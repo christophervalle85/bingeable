@@ -3,9 +3,10 @@ import SwiftData
 
 @Model
 final class TrackedShowEntity {
-    @Attribute(.unique) var scopedShowID: String
+    // Legacy rows receive their per-account key when LibraryStore first loads them.
+    @Attribute(.unique) var scopedShowID: String?
     var showID: Int
-    var scopeID: String
+    var scopeID: String = "guest"
     var shelfRawValue: String
     var name: String
     var posterPath: String?
