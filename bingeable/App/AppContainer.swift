@@ -6,6 +6,7 @@ import SwiftUI
 final class AppContainer: ObservableObject {
     let sessionManager: SessionManager
     let showRepository: any ShowRepository
+    let librarySyncService: any LibrarySyncServicing
     let regionCode: String
     let hasTMDBAPIKey: Bool
 
@@ -16,6 +17,8 @@ final class AppContainer: ObservableObject {
         self.sessionManager = SessionManager()
         let environment = ProcessInfo.processInfo.environment
         let useFixtureRepositoryForUITests = environment["UI_TEST_USE_FIXTURE_REPOSITORY"] == "1"
+        let useLocalOnlySync = useFixtureRepositoryForUITests || AppConfiguration.isRunningInPreviewHost
+        self.librarySyncService = useLocalOnlySync ? NoopLibrarySyncService() : FirestoreLibrarySyncService()
 
         if useFixtureRepositoryForUITests
             || (AppConfiguration.isRunningInPreviewHost && AppConfiguration.discoverPreviewUseFixtureRepository) {
