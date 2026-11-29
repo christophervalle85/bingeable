@@ -1,19 +1,38 @@
 import Foundation
 
+// A missing cloud document means an explicit new save may create it, but an
+// edit to a previously synced show must respect a deletion by another device.
+enum LibraryMutation: Sendable {
+    case save(TrackedShow, createIfMissing: Bool)
+    case remove(id: Int, date: Date)
+
+    nonisolated var showID: Int {
+        switch self {
+        case let .save(show, _): show.id
+        case let .remove(id, _): id
+        }
+    }
+
+    nonisolated func result(against remote: TrackedShow?) -> TrackedShow? {
+        switch self {
+        case let .save(show, createIfMissing):
+            guard let remote else { return createIfMissing ? show : nil }
+            return show.updatedAt > remote.updatedAt ? show : remote
+        case let .remove(_, date):
+            guard let remote, remote.updatedAt > date else { return nil }
+            return remote
+        }
+    }
+}
+
 protocol LibrarySyncServicing {
     func fetchLibrary(for userID: String) async throws -> [TrackedShow]
-    func upsert(_ trackedShow: TrackedShow, for userID: String) async throws
-    func remove(showID: Int, for userID: String) async throws
+    func apply(_ mutation: LibraryMutation, for userID: String) async throws -> TrackedShow?
 }
 
 final class NoopLibrarySyncService: LibrarySyncServicing {
-    func fetchLibrary(for _: String) async throws -> [TrackedShow] {
-        []
-    }
-
-    func upsert(_: TrackedShow, for _: String) async throws {}
-
-    func remove(showID _: Int, for _: String) async throws {}
+    func fetchLibrary(for _: String) async throws -> [TrackedShow] { throw LibrarySyncServiceError.unavailable }
+    func apply(_: LibraryMutation, for _: String) async throws -> TrackedShow? { throw LibrarySyncServiceError.unavailable }
 }
 
 enum LibrarySyncServiceError: LocalizedError {
@@ -57,25 +76,36 @@ final class FirestoreLibrarySyncService: LibrarySyncServicing {
     func fetchLibrary(for userID: String) async throws -> [TrackedShow] {
         let normalizedUserID = try normalizedUserID(userID)
         _ = try resolvedFirestore()
-        let snapshot = try await libraryCollection(for: normalizedUserID).getDocuments()
+        let snapshot = try await libraryCollection(for: normalizedUserID).getDocuments(source: .server)
 
         return snapshot.documents
-            .compactMap(mapTrackedShow(from:))
+            .compactMap { Self.mapTrackedShow(id: $0.documentID, data: $0.data()) }
             .sorted { $0.updatedAt > $1.updatedAt }
     }
 
-    func upsert(_ trackedShow: TrackedShow, for userID: String) async throws {
+    func apply(_ mutation: LibraryMutation, for userID: String) async throws -> TrackedShow? {
         let normalizedUserID = try normalizedUserID(userID)
-        _ = try resolvedFirestore()
-        let doc = libraryCollection(for: normalizedUserID).document(String(trackedShow.id))
-        try await doc.setData(payload(from: trackedShow), merge: true)
-    }
-
-    func remove(showID: Int, for userID: String) async throws {
-        let normalizedUserID = try normalizedUserID(userID)
-        _ = try resolvedFirestore()
-        let doc = libraryCollection(for: normalizedUserID).document(String(showID))
-        try await doc.delete()
+        let firestore = try resolvedFirestore()
+        let doc = libraryCollection(for: normalizedUserID).document(String(mutation.showID))
+        let result = try await firestore.runTransaction { @Sendable transaction, errorPointer -> Any? in
+            do {
+                let snapshot = try transaction.getDocument(doc)
+                let remote = snapshot.data().flatMap { Self.mapTrackedShow(id: snapshot.documentID, data: $0) }
+                let updated = mutation.result(against: remote)
+                if updated != remote {
+                    if let updated {
+                        transaction.setData(Self.payload(from: updated), forDocument: doc, merge: true)
+                    } else {
+                        transaction.deleteDocument(doc)
+                    }
+                }
+                return updated
+            } catch {
+                errorPointer?.pointee = error as NSError
+                return nil
+            }
+        }
+        return result as? TrackedShow
     }
 
     private func normalizedUserID(_ userID: String) throws -> String {
@@ -102,7 +132,7 @@ final class FirestoreLibrarySyncService: LibrarySyncServicing {
         return firestore
     }
 
-    private func payload(from trackedShow: TrackedShow) -> [String: Any] {
+    private nonisolated static func payload(from trackedShow: TrackedShow) -> [String: Any] {
         [
             "showID": trackedShow.id,
             "shelf": trackedShow.shelf.rawValue,
@@ -114,13 +144,12 @@ final class FirestoreLibrarySyncService: LibrarySyncServicing {
         ]
     }
 
-    private func mapTrackedShow(from document: QueryDocumentSnapshot) -> TrackedShow? {
-        let data = document.data()
+    private nonisolated static func mapTrackedShow(id: String, data: [String: Any]) -> TrackedShow? {
 
         let showID: Int
         if let rawShowID = data["showID"] as? Int {
             showID = rawShowID
-        } else if let parsedShowID = Int(document.documentID) {
+        } else if let parsedShowID = Int(id) {
             showID = parsedShowID
         } else {
             return nil
@@ -147,7 +176,7 @@ final class FirestoreLibrarySyncService: LibrarySyncServicing {
         )
     }
 
-    private func dateValue(from rawValue: Any?) -> Date? {
+    private nonisolated static func dateValue(from rawValue: Any?) -> Date? {
         if let timestamp = rawValue as? Timestamp {
             return timestamp.dateValue()
         }
@@ -165,11 +194,7 @@ final class FirestoreLibrarySyncService: LibrarySyncServicing {
         throw LibrarySyncServiceError.unavailable
     }
 
-    func upsert(_: TrackedShow, for _: String) async throws {
-        throw LibrarySyncServiceError.unavailable
-    }
-
-    func remove(showID _: Int, for _: String) async throws {
+    func apply(_: LibraryMutation, for _: String) async throws -> TrackedShow? {
         throw LibrarySyncServiceError.unavailable
     }
 }

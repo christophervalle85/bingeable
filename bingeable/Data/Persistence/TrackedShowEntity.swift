@@ -13,6 +13,7 @@ final class TrackedShowEntity {
     var overview: String
     var addedAt: Date
     var updatedAt: Date
+    var cloudSyncState: String?
 
     init(
         showID: Int,

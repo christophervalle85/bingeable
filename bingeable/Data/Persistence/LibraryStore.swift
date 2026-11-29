@@ -9,9 +9,16 @@ final class LibraryStore: ObservableObject {
     @Published private(set) var items: [TrackedShowEntity] = []
     @Published private(set) var activeScopeID: String = guestScopeID
 
+    // Nil belongs to rows saved by older builds, before sync acknowledgements
+    // were persisted. Preserve those rows on their first successful sync.
+    private enum SyncState: String {
+        case confirmed, pendingCreate, pendingEdit, pendingRemoval
+    }
+
+    private var storedItems: [TrackedShowEntity] = []
     private let context: ModelContext
     private var syncService: (any LibrarySyncServicing)?
-    private var scopeSyncTask: Task<Void, Never>?
+    private var syncTask: Task<Void, Never>?
 
     init(context: ModelContext) {
         self.context = context
@@ -19,12 +26,12 @@ final class LibraryStore: ObservableObject {
     }
 
     deinit {
-        scopeSyncTask?.cancel()
+        syncTask?.cancel()
     }
 
     func configure(syncService: any LibrarySyncServicing) {
         self.syncService = syncService
-        startScopeSynchronization(force: true)
+        enqueueSync(fetchRemote: true)
     }
 
     func setActiveScope(_ scopeID: String) {
@@ -35,7 +42,7 @@ final class LibraryStore: ObservableObject {
 
         activeScopeID = normalized
         refresh()
-        startScopeSynchronization(force: true)
+        enqueueSync(fetchRemote: true)
     }
 
     func refresh() {
@@ -58,10 +65,12 @@ final class LibraryStore: ObservableObject {
         }
 
         do {
-            items = try context.fetch(descriptor)
+            storedItems = try context.fetch(descriptor)
             migrateLoadedItemsIfNeeded()
+            items = storedItems.filter { $0.cloudSyncState != SyncState.pendingRemoval.rawValue }
         } catch {
             NSLog("Unable to fetch tracked shows: \(error.localizedDescription)")
+            storedItems = []
             items = []
         }
     }
@@ -83,7 +92,15 @@ final class LibraryStore: ObservableObject {
     func upsert(show: Show, shelf: LibraryShelf) {
         let scopeID = activeScopeID
 
-        if let existing = items.first(where: { $0.showID == show.id }) {
+        if let existing = storedItems.first(where: { $0.showID == show.id }) {
+            if shouldSync(scopeID: scopeID) {
+                if existing.cloudSyncState == SyncState.pendingRemoval.rawValue {
+                    existing.addedAt = .now
+                    existing.cloudSyncState = SyncState.pendingCreate.rawValue
+                } else {
+                    markEdited(existing)
+                }
+            }
             existing.scopeID = scopeID
             existing.scopedShowID = TrackedShowEntity.makeScopedShowID(scopeID: scopeID, showID: show.id)
             existing.shelf = shelf
@@ -100,14 +117,12 @@ final class LibraryStore: ObservableObject {
                 posterPath: show.posterPath,
                 overview: show.overview
             )
+            if shouldSync(scopeID: scopeID) { entity.cloudSyncState = SyncState.pendingCreate.rawValue }
             context.insert(entity)
         }
 
         saveAndRefresh()
-
-        if shouldSync(scopeID: scopeID), let tracked = trackedShow(for: show.id) {
-            enqueueRemoteUpsert(tracked, scopeID: scopeID)
-        }
+        enqueueSync()
     }
 
     func remove(showID: Int) {
@@ -117,12 +132,14 @@ final class LibraryStore: ObservableObject {
             return
         }
 
-        context.delete(existing)
-        saveAndRefresh()
-
         if shouldSync(scopeID: scopeID) {
-            enqueueRemoteRemoval(showID: showID, scopeID: scopeID)
+            existing.cloudSyncState = SyncState.pendingRemoval.rawValue
+            existing.updatedAt = .now
+        } else {
+            context.delete(existing)
         }
+        saveAndRefresh()
+        enqueueSync()
     }
 
     func move(showID: Int, to shelf: LibraryShelf) {
@@ -134,11 +151,9 @@ final class LibraryStore: ObservableObject {
 
         existing.shelf = shelf
         existing.updatedAt = .now
+        if shouldSync(scopeID: scopeID) { markEdited(existing) }
         saveAndRefresh()
-
-        if shouldSync(scopeID: scopeID), let tracked = trackedShow(for: showID) {
-            enqueueRemoteUpsert(tracked, scopeID: scopeID)
-        }
+        enqueueSync()
     }
 
     func clearAll() {
@@ -177,7 +192,7 @@ final class LibraryStore: ObservableObject {
     private func migrateLoadedItemsIfNeeded() {
         var didMutate = false
 
-        for item in items {
+        for item in storedItems {
             let normalizedScopeID = Self.normalizeScopeID(item.scopeID)
             if normalizedScopeID != item.scopeID {
                 item.scopeID = normalizedScopeID
@@ -197,7 +212,7 @@ final class LibraryStore: ObservableObject {
 
         do {
             try context.save()
-            items.sort { $0.updatedAt > $1.updatedAt }
+            storedItems.sort { $0.updatedAt > $1.updatedAt }
         } catch {
             NSLog("Unable to migrate scoped library items: \(error.localizedDescription)")
         }
@@ -215,124 +230,98 @@ final class LibraryStore: ObservableObject {
         scopeID != Self.guestScopeID
     }
 
-    private func trackedShow(for showID: Int) -> TrackedShow? {
-        guard let entity = items.first(where: { $0.showID == showID }) else {
-            return nil
+    private func markEdited(_ item: TrackedShowEntity) {
+        if item.cloudSyncState != SyncState.pendingCreate.rawValue {
+            item.cloudSyncState = item.cloudSyncState == nil
+                ? SyncState.pendingCreate.rawValue : SyncState.pendingEdit.rawValue
         }
-
-        return mapTrackedShow(from: entity)
     }
 
-    private func enqueueRemoteUpsert(_ trackedShow: TrackedShow, scopeID: String) {
-        guard let syncService else {
-            return
-        }
-
-        Task {
+    // Serialize cloud work. Each task observes the latest edits on this device
+    // and Firestore applies each mutation transactionally across devices.
+    private func enqueueSync(fetchRemote: Bool = false) {
+        let scope = activeScopeID
+        guard shouldSync(scopeID: scope), let syncService else { return }
+        let previous = syncTask
+        syncTask = Task { [weak self] in
+            await previous?.value
+            guard let self, self.activeScopeID == scope, !Task.isCancelled else { return }
             do {
-                try await syncService.upsert(trackedShow, for: scopeID)
-            } catch {
-                NSLog("Unable to sync upsert for show \(trackedShow.id): \(error.localizedDescription)")
-            }
-        }
-    }
-
-    private func enqueueRemoteRemoval(showID: Int, scopeID: String) {
-        guard let syncService else {
-            return
-        }
-
-        Task {
-            do {
-                try await syncService.remove(showID: showID, for: scopeID)
-            } catch {
-                NSLog("Unable to sync removal for show \(showID): \(error.localizedDescription)")
-            }
-        }
-    }
-
-    private func startScopeSynchronization(force: Bool = false) {
-        guard shouldSync(scopeID: activeScopeID), let syncService else {
-            scopeSyncTask?.cancel()
-            scopeSyncTask = nil
-            return
-        }
-
-        if !force, scopeSyncTask != nil {
-            return
-        }
-
-        let scopeID = activeScopeID
-        scopeSyncTask?.cancel()
-        scopeSyncTask = Task { [weak self] in
-            await self?.synchronizeScope(scopeID: scopeID, using: syncService)
-        }
-    }
-
-    private func synchronizeScope(scopeID: String, using syncService: any LibrarySyncServicing) async {
-        guard scopeID == activeScopeID else {
-            return
-        }
-
-        do {
-            let remoteShows = try await syncService.fetchLibrary(for: scopeID)
-
-            if Task.isCancelled || scopeID != activeScopeID {
-                return
-            }
-
-            let localShows = allTrackedShows()
-            let localByID = Dictionary(uniqueKeysWithValues: localShows.map { ($0.id, $0) })
-            let remoteByID = Dictionary(uniqueKeysWithValues: remoteShows.map { ($0.id, $0) })
-            let allIDs = Set(localByID.keys).union(remoteByID.keys)
-
-            var didMutateLocal = false
-            var localShowsToPush: [TrackedShow] = []
-
-            for showID in allIDs {
-                let local = localByID[showID]
-                let remote = remoteByID[showID]
-
-                switch (local, remote) {
-                case let (local?, nil):
-                    localShowsToPush.append(local)
-                case let (nil, remote?):
-                    applyRemoteTrackedShow(remote, scopeID: scopeID)
-                    didMutateLocal = true
-                case let (local?, remote?):
-                    if remote.updatedAt > local.updatedAt {
-                        applyRemoteTrackedShow(remote, scopeID: scopeID)
-                        didMutateLocal = true
-                    } else if local.updatedAt >= remote.updatedAt {
-                        localShowsToPush.append(local)
+                if fetchRemote {
+                    let remote = try await syncService.fetchLibrary(for: scope)
+                    guard self.activeScopeID == scope, !Task.isCancelled else { return }
+                    self.reconcile(remote: remote, scope: scope)
+                }
+                for item in self.storedItems where item.cloudSyncState != SyncState.confirmed.rawValue {
+                    guard self.activeScopeID == scope, !Task.isCancelled else { return }
+                    do {
+                        try await self.flush(item, scope: scope, service: syncService)
+                    } catch {
+                        NSLog("Unable to synchronize show %d: %@", item.showID, error.localizedDescription)
                     }
-                case (nil, nil):
-                    break
                 }
+            } catch {
+                NSLog("Unable to fetch the cloud library: %@", error.localizedDescription)
             }
-
-            if didMutateLocal {
-                saveAndRefresh()
-            }
-
-            for localShow in localShowsToPush {
-                if Task.isCancelled || scopeID != activeScopeID {
-                    return
-                }
-
-                do {
-                    try await syncService.upsert(localShow, for: scopeID)
-                } catch {
-                    NSLog("Unable to push local show \(localShow.id) to cloud: \(error.localizedDescription)")
-                }
-            }
-        } catch {
-            NSLog("Unable to fetch cloud library for scope \(scopeID): \(error.localizedDescription)")
         }
+    }
+
+    private func reconcile(remote: [TrackedShow], scope: String) {
+        var byID = Dictionary(uniqueKeysWithValues: remote.map { ($0.id, $0) })
+        for item in storedItems {
+            let other = byID.removeValue(forKey: item.showID)
+            if item.cloudSyncState == nil {
+                // Legacy records have no acknowledgement history. Upload once
+                // if missing; subsequent confirmed absences represent deletes.
+                if other.map({ item.updatedAt > $0.updatedAt }) ?? true {
+                    item.cloudSyncState = (other == nil ? SyncState.pendingCreate : .pendingEdit).rawValue
+                    continue
+                }
+                item.cloudSyncState = SyncState.confirmed.rawValue
+            }
+            guard item.cloudSyncState == SyncState.confirmed.rawValue else { continue }
+            if let other {
+                if mapTrackedShow(from: item) != other {
+                    applyRemoteTrackedShow(other, scopeID: scope)
+                }
+            } else {
+                context.delete(item)
+            }
+        }
+        for other in byID.values {
+            applyRemoteTrackedShow(other, scopeID: scope)
+        }
+        if context.hasChanges { saveAndRefresh() }
+    }
+
+    private func flush(
+        _ item: TrackedShowEntity, scope: String, service: any LibrarySyncServicing
+    ) async throws {
+        let state = item.cloudSyncState
+        let show = mapTrackedShow(from: item)
+        let mutation: LibraryMutation
+        switch state.flatMap(SyncState.init(rawValue:)) {
+        case .confirmed: return
+        case .pendingRemoval: mutation = .remove(id: show.id, date: show.updatedAt)
+        case .pendingEdit: mutation = .save(show, createIfMissing: false)
+        case .pendingCreate, nil: mutation = .save(show, createIfMissing: true)
+        }
+
+        let result = try await service.apply(mutation, for: scope)
+        guard activeScopeID == scope, let current = storedItems.first(where: { $0.showID == show.id }),
+              current.cloudSyncState == state, current.updatedAt == show.updatedAt else { return }
+
+        if let result {
+            applyRemoteTrackedShow(result, scopeID: scope)
+        } else {
+            context.delete(current)
+        }
+        saveAndRefresh()
     }
 
     private func applyRemoteTrackedShow(_ trackedShow: TrackedShow, scopeID: String) {
-        if let existing = items.first(where: { $0.showID == trackedShow.id }) {
+        if let existing = storedItems.first(where: { $0.showID == trackedShow.id }) {
+            existing.cloudSyncState = SyncState.confirmed.rawValue
             existing.scopeID = scopeID
             existing.scopedShowID = TrackedShowEntity.makeScopedShowID(scopeID: scopeID, showID: trackedShow.id)
             existing.shelf = trackedShow.shelf
@@ -352,6 +341,7 @@ final class LibraryStore: ObservableObject {
                 addedAt: trackedShow.addedAt,
                 updatedAt: trackedShow.updatedAt
             )
+            entity.cloudSyncState = SyncState.confirmed.rawValue
             context.insert(entity)
         }
     }

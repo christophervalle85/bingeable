@@ -17,7 +17,9 @@ struct LibraryStoreSyncTests {
 
         let show = makeShow(id: 101, name: "Write Through")
         store.upsert(show: show, shelf: .waiting)
+        #expect(await waitUntil { sync.snapshot().upsertCalls.contains { $0.shelf == .waiting } })
         store.move(showID: show.id, to: .watching)
+        #expect(await waitUntil { sync.snapshot().upsertCalls.contains { $0.shelf == .watching } })
         store.remove(showID: show.id)
 
         let synced = await waitUntil {
@@ -137,6 +139,77 @@ struct LibraryStoreSyncTests {
         #expect(store.shelf(for: show.id) == .watching)
     }
 
+    @Test("Deleting on one device removes the confirmed copy on another")
+    @MainActor
+    func remoteDeletionStaysDeleted() async throws {
+        let first = try makeStoreHarness()
+        let second = try makeStoreHarness()
+        let sync = MockLibrarySyncService()
+        let user = "shared-account"
+        let show = makeShow(id: 1, name: "Saved on two devices")
+
+        first.store.configure(syncService: sync)
+        first.store.setActiveScope(user)
+        first.store.upsert(show: show, shelf: .waiting)
+        #expect(await waitUntil { sync.snapshot().upsertCalls.count == 1 })
+        second.store.configure(syncService: sync)
+        second.store.setActiveScope(user)
+        #expect(await waitUntil { second.store.shelf(for: show.id) == .waiting })
+
+        first.store.remove(showID: show.id)
+        #expect(await waitUntil { sync.snapshot().removeCalls.count == 1 })
+        second.store.configure(syncService: sync)
+        #expect(await waitUntil { second.store.shelf(for: show.id) == nil })
+        #expect(sync.snapshot().upsertCalls.count == 1)
+
+        // An explicit new save after deletion is still permitted.
+        second.store.upsert(show: show, shelf: .finished)
+        #expect(await waitUntil { sync.remoteByUser[user]?[show.id]?.shelf == .finished })
+    }
+
+    @Test("Offline removals remain hidden and replay when the store reopens")
+    @MainActor
+    func pendingRemovalSurvivesRestart() async throws {
+        let first = try makeStoreHarness()
+        let sync = MockLibrarySyncService()
+        let user = "offline-account"
+        let show = makeShow(id: 2, name: "Offline removal")
+        first.store.configure(syncService: sync)
+        first.store.setActiveScope(user)
+        first.store.upsert(show: show, shelf: .waiting)
+        #expect(await waitUntil { sync.snapshot().upsertCalls.count == 1 })
+
+        sync.offline = true
+        first.store.remove(showID: show.id)
+        #expect(await waitUntil { sync.failedCalls > 0 })
+        #expect(first.store.shelf(for: show.id) == nil)
+        let reopened = LibraryStore(context: ModelContext(first.container))
+        reopened.configure(syncService: sync)
+        reopened.setActiveScope(user)
+        #expect(await waitUntil { sync.failedCalls > 1 })
+        #expect(reopened.shelf(for: show.id) == nil)
+        #expect(sync.remoteByUser[user]?[show.id] != nil)
+
+        sync.offline = false
+        reopened.configure(syncService: sync)
+        #expect(await waitUntil { sync.remoteByUser[user]?[show.id] == nil })
+        #expect(reopened.shelf(for: show.id) == nil)
+    }
+
+    @Test("Stale edits cannot recreate a deleted show or overwrite a newer remote edit")
+    func mutationConflictResolution() {
+        let date = Date.now
+        let original = TrackedShow(id: 7, shelf: .waiting, addedAt: date, updatedAt: date,
+                                   name: "A show", posterPath: nil, overview: "")
+        var newer = original
+        newer.shelf = .watching
+        newer.updatedAt = date.addingTimeInterval(4)
+        #expect(LibraryMutation.save(original, createIfMissing: false).result(against: nil) == nil)
+        #expect(LibraryMutation.save(original, createIfMissing: true).result(against: nil) == original)
+        #expect(LibraryMutation.save(original, createIfMissing: false).result(against: newer) == newer)
+        #expect(LibraryMutation.remove(id: 7, date: date).result(against: newer) == newer)
+    }
+
     @MainActor
     private func makeStoreHarness() throws -> StoreHarness {
         let configuration = ModelConfiguration(isStoredInMemoryOnly: true)
@@ -202,7 +275,9 @@ private final class MockLibrarySyncService: LibrarySyncServicing {
         let removeCalls: [RemoveCall]
     }
 
-    private var remoteByUser: [String: [Int: TrackedShow]] = [:]
+    var offline = false
+    private(set) var failedCalls = 0
+    private(set) var remoteByUser: [String: [Int: TrackedShow]] = [:]
     private var fetchCalls: [String] = []
     private var upsertCalls: [UpsertCall] = []
     private var removeCalls: [RemoveCall] = []
@@ -221,20 +296,27 @@ private final class MockLibrarySyncService: LibrarySyncServicing {
 
     func fetchLibrary(for userID: String) async throws -> [TrackedShow] {
         fetchCalls.append(userID)
+        try checkOnline()
         return Array((remoteByUser[userID] ?? [:]).values).sorted { $0.updatedAt > $1.updatedAt }
     }
 
-    func upsert(_ trackedShow: TrackedShow, for userID: String) async throws {
-        upsertCalls.append(
-            UpsertCall(userID: userID, showID: trackedShow.id, shelf: trackedShow.shelf)
-        )
-        var scoped = remoteByUser[userID] ?? [:]
-        scoped[trackedShow.id] = trackedShow
-        remoteByUser[userID] = scoped
+    func apply(_ mutation: LibraryMutation, for userID: String) async throws -> TrackedShow? {
+        try checkOnline()
+        switch mutation {
+        case let .save(show, _):
+            upsertCalls.append(UpsertCall(userID: userID, showID: show.id, shelf: show.shelf))
+        case let .remove(id, _):
+            removeCalls.append(RemoveCall(userID: userID, showID: id))
+        }
+        let updated = mutation.result(against: remoteByUser[userID]?[mutation.showID])
+        remoteByUser[userID, default: [:]][mutation.showID] = updated
+        return updated
     }
 
-    func remove(showID: Int, for userID: String) async throws {
-        removeCalls.append(RemoveCall(userID: userID, showID: showID))
-        remoteByUser[userID]?[showID] = nil
+    private func checkOnline() throws {
+        if offline {
+            failedCalls += 1
+            throw LibrarySyncServiceError.unavailable
+        }
     }
 }
