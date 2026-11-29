@@ -1,6 +1,6 @@
 import Foundation
 
-protocol ShowRepository: Sendable {
+nonisolated protocol ShowRepository: Sendable {
     func trendingShows() async throws -> [Show]
     func popularShows() async throws -> [Show]
     func searchShows(query: String) async throws -> [Show]
