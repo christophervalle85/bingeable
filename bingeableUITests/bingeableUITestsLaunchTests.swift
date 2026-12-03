@@ -20,6 +20,7 @@ final class bingeableUITestsLaunchTests: XCTestCase {
     @MainActor
     func testLaunch() throws {
         let app = XCUIApplication()
+        app.launchEnvironment["UI_TEST_USE_FIXTURE_REPOSITORY"] = "1"
         app.launch()
 
         // Insert steps here to perform after app launch but before taking a screenshot,

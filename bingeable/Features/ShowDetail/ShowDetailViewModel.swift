@@ -1,133 +1,169 @@
-import Foundation
 import Combine
+import Foundation
 
 @MainActor
 final class ShowDetailViewModel: ObservableObject {
-    @Published var show: Show
-    @Published var providers: [WatchProvider] = []
-    @Published var selectedSeasonNumber: Int?
-    @Published var seasonEpisodes: [ShowEpisode] = []
-    @Published var isLoading = false
-    @Published var isLoadingSeasonEpisodes = false
-    @Published var errorMessage: String?
-    @Published var seasonEpisodesErrorMessage: String?
+    struct AiredSeason: Identifiable {
+        let number: Int
+        let episodeCount: Int
+        let finale: Date
+        let runtimeMinutes: Int?
+
+        var id: Int { number }
+    }
+
+    @Published private(set) var show: Show
+    @Published private(set) var watchAvailability: WatchAvailability?
+    @Published private(set) var providerLookupFailed = false
+    @Published private(set) var isLoadingProviders = false
+    @Published private(set) var selectedSeasonNumber: Int?
+    @Published private(set) var seasonEpisodesByNumber: [Int: [ShowEpisode]] = [:]
+    @Published private(set) var isLoading = false
+    @Published private(set) var failedSeasons: Set<Int> = []
+    @Published private(set) var detailLookupFailed = false
 
     private var hasLoaded = false
-    private var seasonEpisodesByNumber: [Int: [ShowEpisode]] = [:]
+    private var loadWaiters: [UUID: AsyncStream<Void>.Continuation] = [:]
+    private var seasonsInFlight: Set<Int> = []
+    private var providerTask: Task<Void, Never>?
 
     init(seedShow: Show) {
-        self.show = seedShow
+        show = seedShow
     }
 
-    func load(using repository: ShowRepository, force: Bool = false) async {
-        guard !hasLoaded || force else {
-            await hydrateInitialSeasonEpisodes(using: repository)
-            return
+    var releasedSeasons: [ShowSeason] {
+        WatchGuideRelease.regularSeasons(for: show).filter { $0.airDate.map { $0 <= .now } != false }
+    }
+
+    var firstEpisodeArtwork: String? {
+        seasonEpisodesByNumber[1]?.first { $0.episodeNumber == 1 && $0.airDate.map { $0 <= .now } == true }?.stillPath
+    }
+
+    var verifiedSeasons: [AiredSeason] {
+        releasedSeasons.compactMap { season in
+            guard let episodes = seasonEpisodesByNumber[season.seasonNumber],
+                  WatchGuideRelease.isComplete(season, episodes: episodes, for: show),
+                  let finale = episodes.last?.airDate else { return nil }
+
+            let runtimes = episodes.compactMap(\.runtimeMinutes).filter { $0 > 0 }
+            return AiredSeason(
+                number: season.seasonNumber,
+                episodeCount: episodes.count,
+                finale: finale,
+                runtimeMinutes: runtimes.count == episodes.count ? runtimes.reduce(0, +) : nil
+            )
+        }
+    }
+
+    var isFullSeries: Bool {
+        WatchGuideRelease.isFullSeries(show, completedSeasons: Set(verifiedSeasons.map(\.number)))
+    }
+
+    var commitmentSeasons: [AiredSeason] {
+        if show.status == .ended {
+            guard isFullSeries else { return [] }
+            return verifiedSeasons
+        }
+        let verified = verifiedSeasons
+        if WatchGuideRelease.contiguousSeasons(Set(verified.map(\.number))) {
+            return verified
+        }
+        return verified.last.map { [$0] } ?? []
+    }
+
+    func load(using repository: any ShowRepository, force: Bool = false) async {
+        while isLoading, !Task.isCancelled {
+            let id = UUID()
+            let (completion, waiter) = AsyncStream<Void>.makeStream()
+            loadWaiters[id] = waiter
+            var events = completion.makeAsyncIterator()
+            _ = await events.next()
+            loadWaiters.removeValue(forKey: id)
         }
 
-        if force {
+        let expired = show.evidenceFetchedAt != nil && !WatchGuideRelease.hasFreshEvidence(show)
+        guard !Task.isCancelled, !hasLoaded || force || expired else { return }
+        if force || expired {
             seasonEpisodesByNumber.removeAll()
+            failedSeasons.removeAll()
+            hasLoaded = false
         }
-
         isLoading = true
-        errorMessage = nil
-
-        do {
-            show = try await repository.showDetail(showID: show.id)
-        } catch {
-            errorMessage = error.localizedDescription
-        }
-
-        do {
-            providers = try await repository.watchProviders(showID: show.id)
-        } catch {
-            if errorMessage == nil {
-                errorMessage = error.localizedDescription
-            }
-        }
-
-        hasLoaded = true
-        isLoading = false
-
-        await hydrateInitialSeasonEpisodes(using: repository, force: force)
-    }
-
-    func selectSeason(_ seasonNumber: Int, using repository: ShowRepository) async {
-        guard seasonNumber > 0 else {
-            return
-        }
-
-        selectedSeasonNumber = seasonNumber
-        await loadEpisodes(for: seasonNumber, using: repository)
-    }
-
-    private func hydrateInitialSeasonEpisodes(using repository: ShowRepository, force: Bool = false) async {
-        let released = releasedSeasonNumbers(for: show)
-        guard let firstReleased = released.first else {
-            selectedSeasonNumber = nil
-            seasonEpisodes = []
-            seasonEpisodesErrorMessage = nil
-            return
-        }
-
-        if selectedSeasonNumber == nil || !released.contains(selectedSeasonNumber ?? -1) {
-            selectedSeasonNumber = firstReleased
-        }
-
-        if let selectedSeasonNumber {
-            await loadEpisodes(for: selectedSeasonNumber, using: repository, force: force)
-        }
-    }
-
-    private func loadEpisodes(for seasonNumber: Int, using repository: ShowRepository, force: Bool = false) async {
-        if !force, let cached = seasonEpisodesByNumber[seasonNumber] {
-            if selectedSeasonNumber == seasonNumber {
-                seasonEpisodes = cached
-                seasonEpisodesErrorMessage = nil
-            }
-            return
-        }
-
-        if selectedSeasonNumber == seasonNumber {
-            isLoadingSeasonEpisodes = true
-            seasonEpisodesErrorMessage = nil
-        }
-
         defer {
-            if selectedSeasonNumber == seasonNumber {
-                isLoadingSeasonEpisodes = false
-            }
+            isLoading = false
+            for waiter in loadWaiters.values { waiter.finish() }
+            loadWaiters.removeAll()
         }
+        detailLookupFailed = false
 
         do {
-            let episodes = try await repository.seasonEpisodes(showID: show.id, seasonNumber: seasonNumber)
-                .sorted { lhs, rhs in
-                    lhs.episodeNumber < rhs.episodeNumber
-                }
-            seasonEpisodesByNumber[seasonNumber] = episodes
-
-            if selectedSeasonNumber == seasonNumber {
-                seasonEpisodes = episodes
-            }
+            let detail = try await repository.showDetail(showID: show.id)
+            guard !Task.isCancelled else { return }
+            show = detail
         } catch {
-            if selectedSeasonNumber == seasonNumber {
-                seasonEpisodes = []
-                seasonEpisodesErrorMessage = error.localizedDescription
+            guard !Task.isCancelled else { return }
+            detailLookupFailed = true
+        }
+
+        let seasonNumbers = releasedSeasons.map(\.seasonNumber)
+        if !seasonNumbers.contains(selectedSeasonNumber ?? -1) {
+            selectedSeasonNumber = seasonNumbers.first
+        }
+
+        // Fetch the latest season and artwork first. A bounded batch keeps long-running shows responsive.
+        let prioritized = Array(Set(seasonNumbers.suffix(3)).union(seasonNumbers.prefix(1))).sorted(by: >)
+        await withTaskGroup(of: Void.self) { group in
+            for number in prioritized {
+                group.addTask { await self.loadEpisodes(for: number, using: repository, force: force) }
             }
         }
+        for number in seasonNumbers.reversed() where !prioritized.contains(number) {
+            guard !Task.isCancelled else { return }
+            await loadEpisodes(for: number, using: repository, force: force)
+        }
+        hasLoaded = !Task.isCancelled && !detailLookupFailed && failedSeasons.isEmpty
     }
 
-    private func releasedSeasonNumbers(for show: Show) -> [Int] {
-        let now = Date()
-        return (show.seasons ?? [])
-            .filter { $0.seasonNumber > 0 }
-            .filter { season in
-                if let airDate = season.airDate {
-                    return airDate <= now
-                }
-                return (season.episodeCount ?? 0) > 0
+    func selectSeason(_ number: Int, using repository: any ShowRepository) async {
+        selectedSeasonNumber = number
+        await loadEpisodes(for: number, using: repository, force: failedSeasons.contains(number))
+    }
+
+    func loadWatchAvailability(using repository: any ShowRepository, force: Bool = false) async {
+        if let providerTask {
+            await providerTask.value
+            return
+        }
+        guard watchAvailability == nil || force else { return }
+
+        isLoadingProviders = true
+        let id = show.id
+        let lookup = Task {
+            do {
+                watchAvailability = try await repository.watchAvailability(showID: id)
+                providerLookupFailed = false
+            } catch {
+                watchAvailability = nil
+                providerLookupFailed = true
             }
-            .map(\.seasonNumber)
-            .sorted()
+            isLoadingProviders = false
+            providerTask = nil
+        }
+        providerTask = lookup
+        await lookup.value
+    }
+
+    private func loadEpisodes(for number: Int, using repository: any ShowRepository, force: Bool) async {
+        guard (force || seasonEpisodesByNumber[number] == nil), seasonsInFlight.insert(number).inserted else { return }
+        defer { seasonsInFlight.remove(number) }
+        do {
+            let episodes = try await repository.seasonEpisodes(showID: show.id, seasonNumber: number)
+            guard !Task.isCancelled else { return }
+            seasonEpisodesByNumber[number] = episodes.sorted { $0.episodeNumber < $1.episodeNumber }
+            failedSeasons.remove(number)
+        } catch {
+            guard !Task.isCancelled else { return }
+            failedSeasons.insert(number)
+        }
     }
 }

@@ -45,6 +45,28 @@ struct ProfileSettingsStoreTests {
         #expect(guest.subscribedProviderIDs == [384])
     }
 
+    @Test("Service toggles from two settings screens preserve other choices and profile fields")
+    @MainActor
+    func togglesUseLatestScopedRecord() {
+        let defaults = isolatedDefaults()
+        let first = ProfileSettingsStore(defaults: defaults)
+        let second = ProfileSettingsStore(defaults: defaults)
+        first.save(settings: ProfileSettings(displayName: "Viewer", avatarStyle: .cinema, bio: "Drama fan", subscribedProviderIDs: []), scope: .guest)
+        _ = second.load(scope: .guest)
+        first.toggleProvider(8, for: .guest)
+        second.toggleProvider(15, for: .guest)
+        #expect(second.currentSettings.subscribedProviderIDs == [8, 15])
+        first.toggleProvider(8, for: .guest)
+        let saved = second.load(scope: .guest)
+        #expect(saved == ProfileSettings(displayName: "Viewer", avatarStyle: .cinema, bio: "Drama fan", subscribedProviderIDs: [15]))
+
+        let account = ProfileScopeKey.signedIn("viewer")
+        first.toggleProvider(337, for: account)
+        #expect(first.currentScope == account)
+        #expect(first.currentSettings.subscribedProviderIDs == [337])
+        #expect(second.load(scope: .guest) == saved)
+    }
+
     @Test("Corrupt settings payload falls back to defaults")
     @MainActor
     func corruptPayloadFallbacksToDefaults() {

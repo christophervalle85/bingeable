@@ -22,7 +22,9 @@ final class AppContainer: ObservableObject {
 
         if useFixtureRepositoryForUITests
             || (AppConfiguration.isRunningInPreviewHost && AppConfiguration.discoverPreviewUseFixtureRepository) {
-            self.showRepository = PreviewShowRepository()
+            self.showRepository = PreviewShowRepository(
+                includeRegionalOffers: useFixtureRepositoryForUITests && environment["UI_TEST_REGIONAL_OFFERS"] == "1"
+            )
             self.hasTMDBAPIKey = false
         } else {
             let detailCache = ShowDetailCache()

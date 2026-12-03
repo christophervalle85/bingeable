@@ -6,6 +6,6 @@ protocol RegionProviding {
 
 struct DeviceRegionProvider: RegionProviding {
     var regionCode: String {
-        Locale.current.region?.identifier ?? "US"
+        Locale.current.region?.identifier ?? ""
     }
 }

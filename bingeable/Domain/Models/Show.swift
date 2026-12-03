@@ -22,6 +22,23 @@ struct ShowEpisode: Codable, Hashable, Identifiable {
     let airDate: Date?
     let overview: String
     let runtimeMinutes: Int?
+    let stillPath: String?
+    let seasonNumber: Int?
+    let episodeType: String?
+
+    nonisolated init(
+        episodeNumber: Int, name: String, airDate: Date?, overview: String, runtimeMinutes: Int?,
+        stillPath: String? = nil, seasonNumber: Int? = nil, episodeType: String? = nil
+    ) {
+        self.episodeNumber = episodeNumber
+        self.name = name
+        self.airDate = airDate
+        self.overview = overview
+        self.runtimeMinutes = runtimeMinutes
+        self.stillPath = stillPath
+        self.seasonNumber = seasonNumber
+        self.episodeType = episodeType
+    }
 
     var id: Int {
         episodeNumber
@@ -78,10 +95,16 @@ enum ShowStatus: Codable, Hashable {
     }
 }
 
+nonisolated enum NextEpisodeEvidence: Codable, Hashable, Sendable {
+    case noneScheduled
+    case announced(seasonNumber: Int?, episodeNumber: Int?)
+}
+
 struct Show: Identifiable, Hashable, Codable {
     let id: Int
     let name: String
     let posterPath: String?
+    let backdropPath: String?
     let overview: String
     let genres: [Genre]
     let status: ShowStatus?
@@ -91,6 +114,11 @@ struct Show: Identifiable, Hashable, Codable {
     let voteAverage: Double?
     let voteCount: Int?
     let seasons: [ShowSeason]?
+    let declaredSeasonCount: Int?
+    let declaredEpisodeCount: Int?
+    let nextEpisodeEvidence: NextEpisodeEvidence?
+    let evidenceFetchedAt: Date?
+    let sampleSnapshotDate: Date?
 
     nonisolated init(
         id: Int,
@@ -104,11 +132,18 @@ struct Show: Identifiable, Hashable, Codable {
         airedEpisodeCount: Int?,
         voteAverage: Double? = nil,
         voteCount: Int? = nil,
-        seasons: [ShowSeason]? = nil
+        seasons: [ShowSeason]? = nil,
+        backdropPath: String? = nil,
+        declaredSeasonCount: Int? = nil,
+        declaredEpisodeCount: Int? = nil,
+        nextEpisodeEvidence: NextEpisodeEvidence? = nil,
+        evidenceFetchedAt: Date? = nil,
+        sampleSnapshotDate: Date? = nil
     ) {
         self.id = id
         self.name = name
         self.posterPath = posterPath
+        self.backdropPath = backdropPath
         self.overview = overview
         self.genres = genres
         self.status = status
@@ -118,6 +153,11 @@ struct Show: Identifiable, Hashable, Codable {
         self.voteAverage = voteAverage
         self.voteCount = voteCount
         self.seasons = seasons
+        self.declaredSeasonCount = declaredSeasonCount
+        self.declaredEpisodeCount = declaredEpisodeCount
+        self.nextEpisodeEvidence = nextEpisodeEvidence
+        self.evidenceFetchedAt = evidenceFetchedAt
+        self.sampleSnapshotDate = sampleSnapshotDate
     }
 
     var bingeableState: BingeableState {
@@ -125,8 +165,26 @@ struct Show: Identifiable, Hashable, Codable {
     }
 }
 
-struct WatchProvider: Identifiable, Hashable, Codable {
+nonisolated struct WatchProvider: Identifiable, Hashable, Codable, Sendable {
     let id: Int
     let name: String
     let logoPath: String?
+}
+
+nonisolated enum WatchAvailability: Equatable, Sendable {
+    case unconfirmed
+    case regional(country: String, providers: [WatchProvider], link: URL?)
+
+    var providers: [WatchProvider] {
+        guard case let .regional(_, providers, _) = self else { return [] }
+        return providers
+    }
+
+    func prioritizing(_ preferredIDs: Set<Int>) -> WatchAvailability {
+        guard !preferredIDs.isEmpty, case let .regional(country, providers, link) = self else { return self }
+        let preferred = providers.filter { preferredIDs.contains($0.id) }
+        let others = providers.filter { !preferredIDs.contains($0.id) }
+        return .regional(country: country, providers: preferred + others, link: link)
+    }
+
 }

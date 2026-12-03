@@ -79,6 +79,10 @@ final class LibraryStore: ObservableObject {
         items.first(where: { $0.showID == showID })?.shelf
     }
 
+    func trackedShow(for showID: Int) -> TrackedShow? {
+        items.first(where: { $0.showID == showID }).map(mapTrackedShow(from:))
+    }
+
     func allTrackedShows() -> [TrackedShow] {
         items.map(mapTrackedShow(from:))
     }
@@ -89,13 +93,13 @@ final class LibraryStore: ObservableObject {
             .map(mapTrackedShow(from:))
     }
 
-    func upsert(show: Show, shelf: LibraryShelf) {
+    func upsert(show: Show, shelf: LibraryShelf, addedAt: Date = .now) {
         let scopeID = activeScopeID
 
         if let existing = storedItems.first(where: { $0.showID == show.id }) {
             if shouldSync(scopeID: scopeID) {
                 if existing.cloudSyncState == SyncState.pendingRemoval.rawValue {
-                    existing.addedAt = .now
+                    existing.addedAt = addedAt
                     existing.cloudSyncState = SyncState.pendingCreate.rawValue
                 } else {
                     markEdited(existing)
@@ -115,7 +119,8 @@ final class LibraryStore: ObservableObject {
                 shelf: shelf,
                 name: show.name,
                 posterPath: show.posterPath,
-                overview: show.overview
+                overview: show.overview,
+                addedAt: addedAt
             )
             if shouldSync(scopeID: scopeID) { entity.cloudSyncState = SyncState.pendingCreate.rawValue }
             context.insert(entity)

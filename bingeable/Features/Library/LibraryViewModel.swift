@@ -136,6 +136,36 @@ final class LibraryViewModel: ObservableObject {
         var systemImage: String { bucket.systemImage }
     }
 
+    enum GuideGroup: String, CaseIterable {
+        case readyNow, watching, unknown, notYet
+
+        var title: String {
+            switch self {
+            case .readyNow: "Ready to watch"
+            case .watching: "In progress"
+            case .unknown: "Awaiting updates"
+            case .notYet: "Coming up"
+            }
+        }
+    }
+
+    struct GuideItem: Identifiable {
+        let show: Show
+        let shelf: LibraryShelf
+        let release: String
+        let isReady: Bool
+        let nextDate: Date?
+
+        var id: Int { show.id }
+    }
+
+    struct GuideSection: Identifiable {
+        let group: GuideGroup
+        let items: [GuideItem]
+
+        var id: String { group.rawValue }
+    }
+
     struct LibrarySummary: Equatable {
         var totalCount: Int = 0
         var readyCount: Int = 0
@@ -156,13 +186,16 @@ final class LibraryViewModel: ObservableObject {
         }
     }
     @Published private(set) var sections: [LibrarySection] = []
+    @Published private(set) var guideSections: [GuideSection] = []
     @Published private(set) var summary = LibrarySummary()
     @Published private(set) var isHydrating = false
     @Published private(set) var hydrationErrorMessage: String?
 
     private var trackedShows: [TrackedShow] = []
     private var hydratedShowsByID: [Int: Show] = [:]
+    private var completedSeasonsByID: [Int: Set<Int>] = [:]
     private var failedHydrationIDs: Set<Int> = []
+    private var expiriesDuringHydration = Set<Int>()
     private var hydrationTask: Task<Void, Never>?
     
     init() {}
@@ -172,12 +205,32 @@ final class LibraryViewModel: ObservableObject {
     }
 
     func load(tracked: [TrackedShow], repository: any ShowRepository) {
-        trackedShows = tracked.sorted { lhs, rhs in
-            lhs.updatedAt > rhs.updatedAt
+        let sorted = tracked.sorted { $0.updatedAt > $1.updatedAt }
+        let expiredIDs = sorted.compactMap { entry -> Int? in
+            guard let cached = hydratedShowsByID[entry.id], cached.evidenceFetchedAt != nil,
+                  !WatchGuideRelease.hasFreshEvidence(cached) else { return nil }
+            return entry.id
         }
+        if sorted == trackedShows && isHydrating {
+            let newlyExpired = Set(expiredIDs).subtracting(expiriesDuringHydration)
+            if !newlyExpired.isEmpty {
+                expiriesDuringHydration.formUnion(newlyExpired)
+                for id in newlyExpired { completedSeasonsByID[id] = nil }
+                rebuildSections()
+            }
+            return
+        }
+        guard sorted != trackedShows || !expiredIDs.isEmpty || (!failedHydrationIDs.isEmpty && !isHydrating) else { return }
+        for id in expiredIDs {
+            hydratedShowsByID[id] = nil
+            completedSeasonsByID[id] = nil
+        }
+        let retryIDs = failedHydrationIDs
+        failedHydrationIDs.removeAll()
 
+        trackedShows = sorted
         rebuildSections()
-        startHydration(using: repository)
+        startHydration(using: repository, retryIDs: retryIDs)
     }
 
     func move(showID: Int, to shelf: LibraryShelf, using store: LibraryStore, repository: any ShowRepository) {
@@ -188,6 +241,7 @@ final class LibraryViewModel: ObservableObject {
     func remove(showID: Int, using store: LibraryStore, repository: any ShowRepository) {
         store.remove(showID: showID)
         hydratedShowsByID[showID] = nil
+        completedSeasonsByID[showID] = nil
         failedHydrationIDs.remove(showID)
         load(tracked: store.allTrackedShows(), repository: repository)
     }
@@ -196,16 +250,17 @@ final class LibraryViewModel: ObservableObject {
         await hydrationTask?.value
     }
 
-    private func startHydration(using repository: any ShowRepository) {
+    private func startHydration(using repository: any ShowRepository, retryIDs: Set<Int>) {
         hydrationTask?.cancel()
         hydrationTask = nil
         hydrationErrorMessage = nil
 
-        let hydrationIDs = Array(trackedShows.prefix(24).map(\.id)).filter {
-            hydratedShowsByID[$0] == nil && !failedHydrationIDs.contains($0)
+        let needingMetadata = trackedShows.filter { tracked in
+            retryIDs.contains(tracked.id) || hydratedShowsByID[tracked.id] == nil ||
+                (tracked.shelf != .finished && completedSeasonsByID[tracked.id] == nil)
         }
 
-        guard !hydrationIDs.isEmpty else {
+        guard !needingMetadata.isEmpty else {
             isHydrating = false
             return
         }
@@ -213,38 +268,47 @@ final class LibraryViewModel: ObservableObject {
         isHydrating = true
 
         hydrationTask = Task { [weak self] in
-            await self?.hydrate(ids: hydrationIDs, repository: repository)
+            await self?.hydrate(tracked: needingMetadata, repository: repository)
         }
     }
 
-    private func hydrate(ids: [Int], repository: any ShowRepository) async {
+    private func hydrate(tracked: [TrackedShow], repository: any ShowRepository) async {
         var failureCount = 0
 
-        for chunk in ids.chunked(into: 4) {
-            if Task.isCancelled {
-                return
-            }
+        for chunk in tracked.chunked(into: 4) {
+            guard !Task.isCancelled else { return }
 
-            await withTaskGroup(of: (Int, Show?).self) { group in
-                for showID in chunk {
+            await withTaskGroup(of: (Int, Show?, WatchGuideRelease.SeasonVerification?).self) { group in
+                for entry in chunk {
+                    let showID = entry.id
+                    let shouldCheckSeasons = entry.shelf != .finished
+                    let cached = hydratedShowsByID[showID]
                     group.addTask {
                         do {
-                            let detail = try await repository.showDetail(showID: showID)
-                            return (showID, detail)
+                            let detail: Show
+                            if let cached {
+                                detail = cached
+                            } else {
+                                detail = try await repository.showDetail(showID: showID)
+                            }
+                            let seasons = shouldCheckSeasons
+                                ? await WatchGuideRelease.verifySeasons(for: detail, using: repository)
+                                : nil
+                            return (showID, detail, seasons)
                         } catch {
-                            return (showID, nil)
+                            return (showID, nil, nil)
                         }
                     }
                 }
 
-                for await (showID, hydratedShow) in group {
-                    if Task.isCancelled {
-                        return
-                    }
+                for await (showID, hydratedShow, seasons) in group {
+                    guard !Task.isCancelled else { return }
 
                     if let hydratedShow {
                         hydratedShowsByID[showID] = hydratedShow
-                    } else {
+                        completedSeasonsByID[showID] = seasons?.completed
+                    }
+                    if hydratedShow == nil || seasons?.needsRetry == true {
                         failedHydrationIDs.insert(showID)
                         failureCount += 1
                     }
@@ -262,6 +326,10 @@ final class LibraryViewModel: ObservableObject {
 
         if failureCount > 0 {
             hydrationErrorMessage = "Some statuses could not be refreshed right now. Showing saved library data."
+        }
+        if !expiriesDuringHydration.isEmpty {
+            expiriesDuringHydration.removeAll()
+            load(tracked: trackedShows, repository: repository)
         }
     }
 
@@ -305,6 +373,45 @@ final class LibraryViewModel: ObservableObject {
 
         sections = orderedSections
         summary = makeSummary()
+        rebuildGuideSections()
+    }
+
+    private func rebuildGuideSections() {
+        var groups: [GuideGroup: [GuideItem]] = [:]
+        let now = Date.now
+
+        for tracked in trackedShows where tracked.shelf != .finished {
+            let show = hydratedShowsByID[tracked.id] ?? tracked.asSeedShow
+            let seasons = completedSeasonsByID[tracked.id] ?? []
+            let ready = BingeableEvaluator.evaluate(show: show, completedSeasons: seasons) == .ready
+            let upcoming = show.nextEpisodeAirDate.flatMap { $0 > now ? $0 : nil }
+            let release = WatchGuideRelease.description(for: show, completedSeasons: seasons)
+                ?? upcoming.map { "Next episode \(DateParsing.mediumDateFormatter.string(from: $0))" }
+                ?? "Schedule unconfirmed"
+
+            let group: GuideGroup
+            if tracked.shelf == .watching {
+                group = .watching
+            } else if ready {
+                group = .readyNow
+            } else if upcoming != nil {
+                group = .notYet
+            } else {
+                group = .unknown
+            }
+
+            groups[group, default: []].append(GuideItem(
+                show: show, shelf: tracked.shelf, release: release, isReady: ready, nextDate: upcoming
+            ))
+        }
+
+        guideSections = GuideGroup.allCases.compactMap { group in
+            guard let items = groups[group] else { return nil }
+            let ordered = group == .notYet
+                ? items.sorted { ($0.nextDate ?? .distantFuture) < ($1.nextDate ?? .distantFuture) }
+                : items
+            return GuideSection(group: group, items: ordered)
+        }
     }
 
     private func bucket(for tracked: TrackedShow) -> LibraryStatusBucket {
@@ -312,7 +419,7 @@ final class LibraryViewModel: ObservableObject {
             return .unknown
         }
 
-        switch hydratedShow.bingeableState {
+        switch BingeableEvaluator.evaluate(show: hydratedShow, completedSeasons: completedSeasonsByID[tracked.id] ?? []) {
         case .ready:
             return .readyNow
         case .notYet:

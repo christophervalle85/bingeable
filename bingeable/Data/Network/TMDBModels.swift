@@ -8,6 +8,7 @@ nonisolated struct TMDBShowSummaryDTO: Decodable {
     let id: Int
     let name: String
     let posterPath: String?
+    let backdropPath: String?
     let overview: String
     let genreIds: [Int]?
     let voteAverage: Double?
@@ -24,6 +25,7 @@ nonisolated struct TMDBGenreListResponse: Decodable {
 }
 
 nonisolated struct TMDBEpisodeDTO: Decodable {
+    let seasonNumber: Int?
     let airDate: String?
     let episodeNumber: Int?
 }
@@ -36,31 +38,87 @@ nonisolated struct TMDBSeasonDTO: Decodable {
 }
 
 nonisolated struct TMDBSeasonEpisodeDTO: Decodable {
+    let seasonNumber: Int?
+    let episodeType: String?
     let episodeNumber: Int?
     let name: String?
     let airDate: String?
     let overview: String?
     let runtime: Int?
+    let stillPath: String?
 }
 
 nonisolated struct TMDBSeasonDetailDTO: Decodable {
+    let seasonNumber: Int?
     let episodes: [TMDBSeasonEpisodeDTO]
+}
+
+nonisolated struct TMDBSeasonBatchDTO: Decodable {
+    let seasons: [Int: TMDBSeasonDetailDTO]
+
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeyString.self)
+        var seasons: [Int: TMDBSeasonDetailDTO] = [:]
+        for key in values.allKeys where key.stringValue.hasPrefix("season/") {
+            guard let number = Int(key.stringValue.dropFirst("season/".count)),
+                  let season = try? values.decode(TMDBSeasonDetailDTO.self, forKey: key),
+                  season.seasonNumber == number else { continue }
+            seasons[number] = season
+        }
+        self.seasons = seasons
+    }
+
+    private struct CodingKeyString: CodingKey {
+        let stringValue: String
+        let intValue: Int? = nil
+
+        init?(stringValue: String) { self.stringValue = stringValue }
+        init?(intValue: Int) { return nil }
+    }
 }
 
 nonisolated struct TMDBShowDetailDTO: Decodable {
     let id: Int
     let name: String
     let posterPath: String?
+    let backdropPath: String?
     let overview: String
     let genres: [TMDBGenreDTO]
     let status: String?
     let lastAirDate: String?
     let nextEpisodeToAir: TMDBEpisodeDTO?
     let lastEpisodeToAir: TMDBEpisodeDTO?
+    let numberOfSeasons: Int?
     let numberOfEpisodes: Int?
+    let nextEpisodeFieldPresent: Bool
     let voteAverage: Double?
     let voteCount: Int?
     let seasons: [TMDBSeasonDTO]?
+
+    private enum CodingKeys: String, CodingKey {
+        case id, name, posterPath, backdropPath, overview, genres, status, lastAirDate
+        case nextEpisodeToAir, lastEpisodeToAir, numberOfSeasons, numberOfEpisodes, voteAverage, voteCount, seasons
+    }
+
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        nextEpisodeFieldPresent = values.contains(.nextEpisodeToAir)
+        id = try values.decode(Int.self, forKey: .id)
+        name = try values.decode(String.self, forKey: .name)
+        posterPath = try values.decodeIfPresent(String.self, forKey: .posterPath)
+        backdropPath = try values.decodeIfPresent(String.self, forKey: .backdropPath)
+        overview = try values.decode(String.self, forKey: .overview)
+        genres = try values.decode([TMDBGenreDTO].self, forKey: .genres)
+        status = try values.decodeIfPresent(String.self, forKey: .status)
+        lastAirDate = try values.decodeIfPresent(String.self, forKey: .lastAirDate)
+        nextEpisodeToAir = try values.decodeIfPresent(TMDBEpisodeDTO.self, forKey: .nextEpisodeToAir)
+        lastEpisodeToAir = try values.decodeIfPresent(TMDBEpisodeDTO.self, forKey: .lastEpisodeToAir)
+        numberOfSeasons = try values.decodeIfPresent(Int.self, forKey: .numberOfSeasons)
+        numberOfEpisodes = try values.decodeIfPresent(Int.self, forKey: .numberOfEpisodes)
+        voteAverage = try values.decodeIfPresent(Double.self, forKey: .voteAverage)
+        voteCount = try values.decodeIfPresent(Int.self, forKey: .voteCount)
+        seasons = try values.decodeIfPresent([TMDBSeasonDTO].self, forKey: .seasons)
+    }
 }
 
 nonisolated struct TMDBWatchProviderResponse: Decodable {
@@ -69,6 +127,7 @@ nonisolated struct TMDBWatchProviderResponse: Decodable {
 
 nonisolated struct TMDBRegionProviders: Decodable {
     let flatrate: [TMDBProviderDTO]?
+    let link: URL?
 }
 
 nonisolated struct TMDBProviderDTO: Decodable {

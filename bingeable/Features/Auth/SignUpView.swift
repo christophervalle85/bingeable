@@ -48,6 +48,8 @@ struct SignUpView: View {
                 .disabled(isLoading)
             }
         }
+        .scrollContentBackground(.hidden)
+        .background(WatchGuide.paper.ignoresSafeArea())
         .navigationTitle("Sign Up")
 #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)

@@ -19,14 +19,14 @@ private struct AuthEntryView: View {
     var body: some View {
         NavigationStack {
             VStack(spacing: 20) {
-                Image(systemName: "tv.and.mediabox")
+                Image(systemName: "sparkle")
                     .font(.system(size: 56))
-                    .foregroundStyle(.blue)
+                    .foregroundStyle(WatchGuide.green)
 
                 Text("Bingeable")
-                    .font(.largeTitle.weight(.bold))
+                    .font(.system(.largeTitle, design: .serif, weight: .semibold))
 
-                Text("Discover shows that are ready to binge, and track what you are waiting on.")
+                Text("Find a finished series or a full season to watch. Save the shows you’re waiting for.")
                     .font(.subheadline)
                     .multilineTextAlignment(.center)
                     .foregroundStyle(.secondary)
@@ -46,7 +46,12 @@ private struct AuthEntryView: View {
                 }
             }
             .padding()
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(WatchGuide.paper.ignoresSafeArea())
+            .foregroundStyle(WatchGuide.ink)
             .navigationTitle("Welcome")
         }
+        .tint(WatchGuide.green)
+        .preferredColorScheme(.light)
     }
 }

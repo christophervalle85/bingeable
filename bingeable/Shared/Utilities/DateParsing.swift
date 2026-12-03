@@ -1,19 +1,25 @@
 import Foundation
 
 enum DateParsing {
-    nonisolated static func parseTMDBDate(_ value: String?) -> Date? {
-        guard let value, !value.isEmpty else {
-            return nil
-        }
+    private nonisolated static let tmdbDateFormatter: DateFormatter = {
         let formatter = DateFormatter()
         formatter.calendar = Calendar(identifier: .gregorian)
         formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
         formatter.dateFormat = "yyyy-MM-dd"
-        return formatter.date(from: value)
+        formatter.isLenient = false
+        return formatter
+    }()
+
+    nonisolated static func parseTMDBDate(_ value: String?) -> Date? {
+        guard let value, value.utf8.count == 10, let date = tmdbDateFormatter.date(from: value),
+              tmdbDateFormatter.string(from: date) == value else { return nil }
+        return date
     }
 
     static let mediumDateFormatter: DateFormatter = {
         let formatter = DateFormatter()
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
         formatter.dateStyle = .medium
         formatter.timeStyle = .none
         return formatter

@@ -48,6 +48,8 @@ struct SignInView: View {
                 .disabled(isLoading)
             }
         }
+        .scrollContentBackground(.hidden)
+        .background(WatchGuide.paper.ignoresSafeArea())
         .navigationTitle("Sign In")
 #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)

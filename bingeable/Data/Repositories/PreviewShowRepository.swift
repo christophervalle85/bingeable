@@ -1,6 +1,12 @@
 import Foundation
 
 actor PreviewShowRepository: ShowRepository {
+    private let includeRegionalOffers: Bool
+
+    init(includeRegionalOffers: Bool = false) {
+        self.includeRegionalOffers = includeRegionalOffers
+    }
+
     private enum PreviewRepositoryError: LocalizedError {
         case showNotFound
 
@@ -12,31 +18,11 @@ actor PreviewShowRepository: ShowRepository {
         }
     }
 
-    private nonisolated static let fixtureShows: [Show] = [
-        Show(
-            id: 1396,
-            name: "Breaking Bad",
-            posterPath: nil,
-            overview: "A high school chemistry teacher turns to manufacturing methamphetamine.",
-            genres: [Genre(id: 18, name: "Drama")],
-            status: .ended,
-            lastAirDate: DateParsing.parseTMDBDate("2013-09-29"),
-            nextEpisodeAirDate: nil,
-            airedEpisodeCount: 62,
-            voteAverage: 8.9,
-            voteCount: 14500,
-            seasons: [
-                ShowSeason(seasonNumber: 1, name: "Season 1", airDate: DateParsing.parseTMDBDate("2008-01-20"), episodeCount: 7),
-                ShowSeason(seasonNumber: 2, name: "Season 2", airDate: DateParsing.parseTMDBDate("2009-03-08"), episodeCount: 13),
-                ShowSeason(seasonNumber: 3, name: "Season 3", airDate: DateParsing.parseTMDBDate("2010-03-21"), episodeCount: 13),
-                ShowSeason(seasonNumber: 4, name: "Season 4", airDate: DateParsing.parseTMDBDate("2011-07-17"), episodeCount: 13),
-                ShowSeason(seasonNumber: 5, name: "Season 5", airDate: DateParsing.parseTMDBDate("2012-07-15"), episodeCount: 16)
-            ]
-        ),
+    private nonisolated static let fixtureShows: [Show] = PilotCatalog.shows + [
         Show(
             id: 2316,
             name: "The Office",
-            posterPath: nil,
+            posterPath: "sample:the-office",
             overview: "A mockumentary on a group of typical office workers in Scranton, Pennsylvania.",
             genres: [Genre(id: 35, name: "Comedy")],
             status: .ended,
@@ -55,23 +41,6 @@ actor PreviewShowRepository: ShowRepository {
                 ShowSeason(seasonNumber: 7, name: "Season 7", airDate: DateParsing.parseTMDBDate("2010-09-23"), episodeCount: 26),
                 ShowSeason(seasonNumber: 8, name: "Season 8", airDate: DateParsing.parseTMDBDate("2011-09-22"), episodeCount: 24),
                 ShowSeason(seasonNumber: 9, name: "Season 9", airDate: DateParsing.parseTMDBDate("2012-09-20"), episodeCount: 25)
-            ]
-        ),
-        Show(
-            id: 94997,
-            name: "House of the Dragon",
-            posterPath: nil,
-            overview: "The Targaryen dynasty is at the absolute apex of its power.",
-            genres: [Genre(id: 10765, name: "Sci-Fi & Fantasy")],
-            status: .returningSeries,
-            lastAirDate: DateParsing.parseTMDBDate("2024-08-04"),
-            nextEpisodeAirDate: DateParsing.parseTMDBDate("2026-06-14"),
-            airedEpisodeCount: 18,
-            voteAverage: 8.3,
-            voteCount: 5100,
-            seasons: [
-                ShowSeason(seasonNumber: 1, name: "Season 1", airDate: DateParsing.parseTMDBDate("2022-08-21"), episodeCount: 10),
-                ShowSeason(seasonNumber: 2, name: "Season 2", airDate: DateParsing.parseTMDBDate("2024-06-16"), episodeCount: 8)
             ]
         ),
         Show(
@@ -113,23 +82,6 @@ actor PreviewShowRepository: ShowRepository {
                 ShowSeason(seasonNumber: 4, name: "Season 4", airDate: DateParsing.parseTMDBDate("2022-05-27"), episodeCount: 9)
             ]
         ),
-        Show(
-            id: 94605,
-            name: "Arcane",
-            posterPath: nil,
-            overview: "Two sisters are torn apart by opposing sides of a war between technologies and convictions.",
-            genres: [Genre(id: 16, name: "Animation")],
-            status: .ended,
-            lastAirDate: DateParsing.parseTMDBDate("2024-11-23"),
-            nextEpisodeAirDate: nil,
-            airedEpisodeCount: 18,
-            voteAverage: 8.7,
-            voteCount: 4200,
-            seasons: [
-                ShowSeason(seasonNumber: 1, name: "Season 1", airDate: DateParsing.parseTMDBDate("2021-11-06"), episodeCount: 9),
-                ShowSeason(seasonNumber: 2, name: "Season 2", airDate: DateParsing.parseTMDBDate("2024-11-09"), episodeCount: 9)
-            ]
-        )
     ]
 
     private nonisolated static let fixtureProviders: [WatchProvider] = [
@@ -139,24 +91,6 @@ actor PreviewShowRepository: ShowRepository {
     ]
 
     private nonisolated static let fixtureSeasonEpisodes: [Int: [Int: [ShowEpisode]]] = [
-        1396: [
-            1: [
-                ShowEpisode(
-                    episodeNumber: 1,
-                    name: "Pilot",
-                    airDate: DateParsing.parseTMDBDate("2008-01-20"),
-                    overview: "Walter White begins a dangerous new path after a life-changing diagnosis.",
-                    runtimeMinutes: 58
-                ),
-                ShowEpisode(
-                    episodeNumber: 2,
-                    name: "Cat's in the Bag...",
-                    airDate: DateParsing.parseTMDBDate("2008-01-27"),
-                    overview: "Walt and Jesse deal with the consequences of their first cook.",
-                    runtimeMinutes: 48
-                )
-            ]
-        ],
         2316: [
             1: [
                 ShowEpisode(
@@ -165,26 +99,6 @@ actor PreviewShowRepository: ShowRepository {
                     airDate: DateParsing.parseTMDBDate("2005-03-24"),
                     overview: "A documentary crew starts following the Dunder Mifflin Scranton branch.",
                     runtimeMinutes: 23
-                )
-            ]
-        ],
-        94997: [
-            1: [
-                ShowEpisode(
-                    episodeNumber: 1,
-                    name: "The Heirs of the Dragon",
-                    airDate: DateParsing.parseTMDBDate("2022-08-21"),
-                    overview: "The succession question reshapes alliances in King Viserys' court.",
-                    runtimeMinutes: 66
-                )
-            ],
-            2: [
-                ShowEpisode(
-                    episodeNumber: 1,
-                    name: "A Son for a Son",
-                    airDate: DateParsing.parseTMDBDate("2024-06-16"),
-                    overview: "The houses prepare for retaliation as open war approaches.",
-                    runtimeMinutes: 64
                 )
             ]
         ],
@@ -199,17 +113,6 @@ actor PreviewShowRepository: ShowRepository {
                 )
             ]
         ],
-        94605: [
-            1: [
-                ShowEpisode(
-                    episodeNumber: 1,
-                    name: "Welcome to the Playground",
-                    airDate: DateParsing.parseTMDBDate("2021-11-06"),
-                    overview: "In Piltover and Zaun, simmering tensions push sisters onto separate paths.",
-                    runtimeMinutes: 41
-                )
-            ]
-        ]
     ]
 
     func trendingShows() async throws -> [Show] {
@@ -244,12 +147,17 @@ actor PreviewShowRepository: ShowRepository {
         Self.fixtureProviders
     }
 
+    func watchAvailability(showID: Int) async throws -> WatchAvailability {
+        guard includeRegionalOffers, showID == 94605 else { return .unconfirmed }
+        return .regional(country: "US", providers: Self.fixtureProviders, link: nil)
+    }
+
     func seasonEpisodes(showID: Int, seasonNumber: Int) async throws -> [ShowEpisode] {
         guard seasonNumber > 0 else {
             return []
         }
 
-        return Self.fixtureSeasonEpisodes[showID]?[seasonNumber] ?? []
+        return PilotCatalog.episodes[showID]?[seasonNumber] ?? Self.fixtureSeasonEpisodes[showID]?[seasonNumber] ?? []
     }
 
     func clearCache() async {}

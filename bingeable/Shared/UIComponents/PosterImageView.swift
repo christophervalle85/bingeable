@@ -1,79 +1,44 @@
 import SwiftUI
 
-struct PosterImageView: View {
-    @Environment(\.displayScale) private var displayScale
-
-    let posterPath: String?
-    let width: CGFloat
-    let height: CGFloat
-
-    init(posterPath: String?, width: CGFloat = 64, height: CGFloat = 96) {
-        self.posterPath = posterPath
-        self.width = width
-        self.height = height
-    }
+struct WatchGuideArtwork: View {
+    let path: String?
+    var wide = false
+    var pixelWidth = 500
 
     var body: some View {
-        AsyncImage(url: posterURL) { phase in
-            switch phase {
-            case let .success(image):
-                image
-                    .resizable()
-                    .scaledToFill()
-            case .empty:
-                placeholder
-            case .failure:
-                placeholder
-            @unknown default:
-                placeholder
-            }
-        }
-        .frame(width: width, height: height)
-        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .stroke(Color.secondary.opacity(0.2), lineWidth: 1)
+        if let path, path.hasPrefix("sample:") {
+            let asset = "sample-" + path.dropFirst("sample:".count)
+            Image(wide ? asset + "-wide" : asset).resizable().scaledToFill()
+        } else if let path, !path.isEmpty {
+            let size = wide ? "w780" : (pixelWidth <= 185 ? "w185" : pixelWidth <= 342 ? "w342" : "w500")
+            let url = AppConfiguration.tmdbImageBaseURL.appendingPathComponent(size)
+                .appendingPathComponent(path.trimmingCharacters(in: CharacterSet(charactersIn: "/")))
+            AsyncImage(url: url) { image in
+                image.resizable().scaledToFill()
+            } placeholder: { placeholder }
+        } else {
+            placeholder
         }
     }
 
     private var placeholder: some View {
         ZStack {
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .fill(.quaternary)
-            Image(systemName: "tv")
-                .font(.title3)
-                .foregroundStyle(.secondary)
+            Rectangle().fill(WatchGuide.green.opacity(0.18))
+            Image(systemName: "tv").foregroundStyle(WatchGuide.muted)
         }
     }
+}
 
-    private var posterURL: URL? {
-        guard let posterPath, !posterPath.isEmpty else {
-            return nil
-        }
+struct PosterImageView: View {
+    @Environment(\.displayScale) private var displayScale
+    let posterPath: String?
+    var width: CGFloat = 64
+    var height: CGFloat = 96
 
-        let normalizedPath: String
-        if posterPath.hasPrefix("/") {
-            normalizedPath = String(posterPath.dropFirst())
-        } else {
-            normalizedPath = posterPath
-        }
-
-        // For posters, request based on rendered width and clamp DPR to reduce decode pressure in scrolling lists.
-        let requestedPixels = Int(width * min(displayScale, 2.0))
-        let size = posterSizeForTMDB(requestedPixels: requestedPixels)
-
-        return AppConfiguration.tmdbImageBaseURL
-            .appendingPathComponent(size)
-            .appendingPathComponent(normalizedPath)
-    }
-
-    private func posterSizeForTMDB(requestedPixels: Int) -> String {
-        // TMDB poster size tiers. Pick the smallest tier that satisfies the rendered size.
-        let supported = [92, 154, 185, 342, 500]
-        if let match = supported.first(where: { requestedPixels <= $0 }) {
-            return "w\(match)"
-        }
-        // Avoid very large poster variants to reduce decode/memory spikes in scrolling views.
-        return "w500"
+    var body: some View {
+        WatchGuideArtwork(path: posterPath, pixelWidth: Int(width * min(displayScale, 2)))
+            .frame(width: width, height: height)
+            .clipShape(RoundedRectangle(cornerRadius: 6))
+            .accessibilityHidden(true)
     }
 }

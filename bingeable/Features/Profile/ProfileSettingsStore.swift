@@ -106,6 +106,7 @@ struct ProfileSettings: Codable, Equatable {
 @MainActor
 final class ProfileSettingsStore: ObservableObject {
     @Published private(set) var currentSettings: ProfileSettings = .defaults(for: .guest)
+    private(set) var currentScope: ProfileScopeKey = .guest
 
     private let defaults: UserDefaults
 
@@ -127,6 +128,7 @@ final class ProfileSettingsStore: ObservableObject {
             persist(byScope)
         }
 
+        currentScope = scope
         currentSettings = normalized
         return normalized
     }
@@ -135,18 +137,27 @@ final class ProfileSettingsStore: ObservableObject {
         var byScope = loadSettingsByScope()
         byScope[scope.storageKey] = normalizedSettings(settings, for: scope)
         persist(byScope)
+        currentScope = scope
         currentSettings = byScope[scope.storageKey] ?? ProfileSettings.defaults(for: scope)
+    }
+
+    func toggleProvider(_ id: Int, for scope: ProfileScopeKey) {
+        var settings = load(scope: scope)
+        settings.subscribedProviderIDs.formSymmetricDifference([id])
+        save(settings: settings, scope: scope)
     }
 
     func reset(scope: ProfileScopeKey) {
         var byScope = loadSettingsByScope()
         byScope.removeValue(forKey: scope.storageKey)
         persist(byScope)
+        currentScope = scope
         currentSettings = ProfileSettings.defaults(for: scope)
     }
 
     func clearAll() {
         defaults.removeObject(forKey: Keys.settingsByScope)
+        currentScope = .guest
         currentSettings = .defaults(for: .guest)
     }
 

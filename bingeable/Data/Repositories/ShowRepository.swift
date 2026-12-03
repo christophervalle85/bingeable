@@ -6,11 +6,24 @@ nonisolated protocol ShowRepository: Sendable {
     func searchShows(query: String) async throws -> [Show]
     func showDetail(showID: Int) async throws -> Show
     func watchProviders(showID: Int) async throws -> [WatchProvider]
+    func watchAvailability(showID: Int) async throws -> WatchAvailability
     func seasonEpisodes(showID: Int, seasonNumber: Int) async throws -> [ShowEpisode]
+    func seasonEpisodes(showID: Int, seasonNumbers: [Int]) async -> [Int: [ShowEpisode]]
     func clearCache() async
 }
 
 extension ShowRepository {
+    func seasonEpisodes(showID: Int, seasonNumbers: [Int]) async -> [Int: [ShowEpisode]] {
+        var result: [Int: [ShowEpisode]] = [:]
+        for number in seasonNumbers {
+            guard !Task.isCancelled else { break }
+            result[number] = try? await seasonEpisodes(showID: showID, seasonNumber: number)
+        }
+        return result
+    }
+
+    nonisolated func watchAvailability(showID _: Int) async throws -> WatchAvailability { .unconfirmed }
+
     func seasonEpisodes(showID _: Int, seasonNumber _: Int) async throws -> [ShowEpisode] {
         []
     }
@@ -32,15 +45,29 @@ actor TMDBShowRepository: ShowRepository {
         let seasonNumber: Int
     }
 
+    private struct SeasonCacheEntry {
+        let episodes: [ShowEpisode]
+        let fetchedAt: Date
+    }
+
+    private var episodeCache: [SeasonKey: SeasonCacheEntry] = [:]
+    private var seasonGenerations: [Int: UUID] = [:]
+
+    private struct Request<Value: Sendable> {
+        let generation: UUID
+        let task: Task<Value, Error>
+    }
+    private var detailGeneration = UUID()
+
     private let client: TMDBClient
     private let detailCache: ShowDetailCache
     private let regionCode: String
     private let listCacheTTL: TimeInterval
 
     private var listCache: [ListKind: ListCacheEntry] = [:]
-    private var detailTasks: [Int: Task<Show, Error>] = [:]
-    private var providerTasks: [Int: Task<[WatchProvider], Error>] = [:]
-    private var seasonEpisodeTasks: [SeasonKey: Task<[ShowEpisode], Error>] = [:]
+    private var detailTasks: [Int: Request<Show>] = [:]
+    private var providerTasks: [Int: Task<WatchAvailability, Error>] = [:]
+    private var seasonEpisodeTasks: [SeasonKey: Request<[ShowEpisode]>] = [:]
     private var genreLookup: [Int: Genre] = [:]
     private var genreLookupTask: Task<[Int: Genre], Error>?
 
@@ -61,7 +88,7 @@ actor TMDBShowRepository: ShowRepository {
             let response = try await client.trendingTV()
             return response.map(Self.mapSummary)
         } fallback: {
-            ShowFixtures.shows
+            PilotCatalog.shows
         }
     }
 
@@ -70,7 +97,7 @@ actor TMDBShowRepository: ShowRepository {
             let response = try await client.popularTV()
             return response.map(Self.mapSummary)
         } fallback: {
-            ShowFixtures.shows
+            PilotCatalog.shows
         }
     }
 
@@ -85,7 +112,7 @@ actor TMDBShowRepository: ShowRepository {
             let response = try await client.searchTV(query: trimmed)
             return response.map { Self.mapSummary($0, genreLookup: genres) }
         } catch TMDBError.missingAPIKey {
-            return ShowFixtures.shows.filter {
+            return PilotCatalog.shows.filter {
                 $0.name.localizedCaseInsensitiveContains(trimmed)
                     || $0.overview.localizedCaseInsensitiveContains(trimmed)
             }
@@ -93,18 +120,30 @@ actor TMDBShowRepository: ShowRepository {
     }
 
     func showDetail(showID: Int) async throws -> Show {
-        if let task = detailTasks[showID] {
-            return try await task.value
+        let generation = detailGeneration
+        if let request = detailTasks[showID] {
+            let show = try await request.task.value
+            guard generation == detailGeneration else { throw CancellationError() }
+            return show
         }
 
         let task = Task<Show, Error> {
             do {
                 let dto = try await client.showDetail(id: showID)
                 let mapped = Self.mapDetail(dto)
+                let previous = await detailCache.value(for: showID)
+                guard generation == detailGeneration else { throw CancellationError() }
+                if let previous,
+                   previous.status != mapped.status || previous.seasons != mapped.seasons ||
+                   previous.nextEpisodeEvidence != mapped.nextEpisodeEvidence || previous.nextEpisodeAirDate != mapped.nextEpisodeAirDate ||
+                   previous.declaredSeasonCount != mapped.declaredSeasonCount || previous.declaredEpisodeCount != mapped.declaredEpisodeCount {
+                    episodeCache = episodeCache.filter { $0.key.showID != showID }
+                    seasonGenerations[showID] = nil
+                }
                 await detailCache.set(mapped)
                 return mapped
             } catch TMDBError.missingAPIKey {
-                if let fixture = ShowFixtures.shows.first(where: { $0.id == showID }) {
+                if let fixture = PilotCatalog.shows.first(where: { $0.id == showID }) {
                     return fixture
                 }
 
@@ -121,27 +160,43 @@ actor TMDBShowRepository: ShowRepository {
             }
         }
 
-        detailTasks[showID] = task
-        defer { detailTasks[showID] = nil }
-        return try await task.value
+        detailTasks[showID] = Request(generation: generation, task: task)
+        defer {
+            if detailTasks[showID]?.generation == generation { detailTasks[showID] = nil }
+        }
+        let show = try await task.value
+        guard generation == detailGeneration else { throw CancellationError() }
+        return show
     }
 
     func watchProviders(showID: Int) async throws -> [WatchProvider] {
+        try await watchAvailability(showID: showID).providers
+    }
+
+    func watchAvailability(showID: Int) async throws -> WatchAvailability {
+        let country = regionCode.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        guard !country.isEmpty else { return .unconfirmed }
         if let task = providerTasks[showID] {
             return try await task.value
         }
 
-        let task = Task<[WatchProvider], Error> {
+        let task = Task<WatchAvailability, Error> {
             do {
                 let response = try await client.watchProviders(id: showID)
-                let allResults = response.results
-                let region = allResults[regionCode] ?? allResults["US"] ?? allResults.values.first
-                let providers = region?.flatrate ?? []
-                return providers.map {
-                    WatchProvider(id: $0.providerId, name: $0.providerName, logoPath: $0.logoPath)
+                guard let region = response.results[country] else { return .unconfirmed }
+
+                var seenIDs: Set<Int> = []
+                let providers = (region.flatrate ?? []).compactMap { dto -> WatchProvider? in
+                    guard seenIDs.insert(dto.providerId).inserted else { return nil }
+                    return WatchProvider(id: dto.providerId, name: dto.providerName, logoPath: dto.logoPath)
                 }
+                let link = region.link.flatMap { url in
+                    url.scheme == "https" && ["www.themoviedb.org", "themoviedb.org"].contains(url.host ?? "")
+                        ? url : nil
+                }
+                return .regional(country: country, providers: providers, link: link)
             } catch TMDBError.missingAPIKey {
-                return ShowFixtures.providers
+                return .unconfirmed
             }
         }
 
@@ -156,34 +211,99 @@ actor TMDBShowRepository: ShowRepository {
         }
 
         let key = SeasonKey(showID: showID, seasonNumber: seasonNumber)
-        if let task = seasonEpisodeTasks[key] {
-            return try await task.value
+        if let episodes = cachedEpisodes(key) { return episodes }
+        let generation = seasonGeneration(for: showID)
+        if let request = seasonEpisodeTasks[key], request.generation == generation {
+            let episodes = try await request.task.value
+            guard generation == seasonGenerations[showID] else { throw CancellationError() }
+            return episodes
         }
 
         let task = Task<[ShowEpisode], Error> {
             do {
                 let response = try await client.seasonDetail(showID: showID, seasonNumber: seasonNumber)
-                return Self.mapSeasonEpisodes(response.episodes)
+                let episodes = try Self.validatedEpisodes(response, for: seasonNumber)
+                storeEpisodes(episodes, for: key, generation: generation)
+                return episodes
             } catch TMDBError.missingAPIKey {
-                return ShowFixtures.seasonEpisodes[showID]?[seasonNumber] ?? []
+                return PilotCatalog.episodes[showID]?[seasonNumber] ?? []
             }
         }
 
-        seasonEpisodeTasks[key] = task
-        defer { seasonEpisodeTasks[key] = nil }
-        return try await task.value
+        seasonEpisodeTasks[key] = Request(generation: generation, task: task)
+        defer {
+            if seasonEpisodeTasks[key]?.generation == generation { seasonEpisodeTasks[key] = nil }
+        }
+        let episodes = try await task.value
+        guard generation == seasonGenerations[showID] else { throw CancellationError() }
+        return episodes
+    }
+
+    func seasonEpisodes(showID: Int, seasonNumbers: [Int]) async -> [Int: [ShowEpisode]] {
+        var result: [Int: [ShowEpisode]] = [:]
+        let generation = seasonGeneration(for: showID)
+        for number in seasonNumbers {
+            result[number] = cachedEpisodes(SeasonKey(showID: showID, seasonNumber: number))
+        }
+        let missing = seasonNumbers.filter { result[$0] == nil }
+        guard !missing.isEmpty else { return result }
+        do {
+            let response = try await client.seasonDetails(showID: showID, seasonNumbers: missing)
+            for number in missing {
+                guard let season = response.seasons[number], let episodes = try? Self.validatedEpisodes(season, for: number)
+                else { continue }
+                storeEpisodes(episodes, for: SeasonKey(showID: showID, seasonNumber: number), generation: generation)
+                result[number] = episodes
+            }
+        } catch TMDBError.missingAPIKey {
+            result = PilotCatalog.episodes[showID]?.filter { seasonNumbers.contains($0.key) } ?? [:]
+        } catch {
+            // Keep successfully cached seasons; unavailable batches provide no new evidence.
+        }
+        return generation == seasonGenerations[showID] ? result : [:]
+    }
+
+    private func seasonGeneration(for showID: Int) -> UUID {
+        if let generation = seasonGenerations[showID] { return generation }
+        let generation = UUID()
+        seasonGenerations[showID] = generation
+        return generation
+    }
+
+    private func cachedEpisodes(_ key: SeasonKey) -> [ShowEpisode]? {
+        guard let entry = episodeCache[key], Date.now.timeIntervalSince(entry.fetchedAt) < listCacheTTL else { return nil }
+        return entry.episodes
+    }
+
+    private func storeEpisodes(_ episodes: [ShowEpisode], for key: SeasonKey, generation: UUID) {
+        guard generation == seasonGenerations[key.showID] else { return }
+        if episodeCache.count >= 96, episodeCache[key] == nil,
+           let oldest = episodeCache.min(by: { $0.value.fetchedAt < $1.value.fetchedAt })?.key {
+            episodeCache.removeValue(forKey: oldest)
+        }
+        episodeCache[key] = SeasonCacheEntry(episodes: episodes, fetchedAt: .now)
+    }
+
+    nonisolated private static func validatedEpisodes(_ season: TMDBSeasonDetailDTO, for number: Int) throws -> [ShowEpisode] {
+        guard season.seasonNumber == number,
+              season.episodes.allSatisfy({ $0.seasonNumber == number && ($0.episodeNumber ?? 0) > 0 })
+        else { throw TMDBError.invalidResponse }
+        return mapSeasonEpisodes(season.episodes)
     }
 
     func clearCache() async {
+        seasonGenerations.removeAll()
+        episodeCache.removeAll()
         listCache.removeAll()
+        detailGeneration = UUID()
         detailTasks.removeAll()
         providerTasks.removeAll()
         seasonEpisodeTasks.removeAll()
         genreLookup.removeAll()
         genreLookupTask?.cancel()
         genreLookupTask = nil
-        await client.clearURLCache()
         await detailCache.clear()
+        await client.clearURLCache()
     }
 
     private func cachedList(
@@ -222,13 +342,13 @@ actor TMDBShowRepository: ShowRepository {
             nextEpisodeAirDate: nil,
             airedEpisodeCount: nil,
             voteAverage: dto.voteAverage,
-            voteCount: dto.voteCount
+            voteCount: dto.voteCount,
+            backdropPath: dto.backdropPath
         )
     }
 
-    nonisolated private static func mapDetail(_ dto: TMDBShowDetailDTO) -> Show {
+    nonisolated static func mapDetail(_ dto: TMDBShowDetailDTO, fetchedAt: Date = .now, sampleSnapshotDate: Date? = nil) -> Show {
         let genres = dto.genres.map { Genre(id: $0.id, name: $0.name) }
-        let airedCount = dto.lastEpisodeToAir?.episodeNumber ?? dto.numberOfEpisodes
         let seasons = dto.seasons?
             .filter { $0.seasonNumber > 0 }
             .map { season in
@@ -241,6 +361,12 @@ actor TMDBShowRepository: ShowRepository {
                 )
             }
 
+        let nextEpisodeEvidence: NextEpisodeEvidence?
+        if let next = dto.nextEpisodeToAir {
+            nextEpisodeEvidence = .announced(seasonNumber: next.seasonNumber, episodeNumber: next.episodeNumber)
+        } else {
+            nextEpisodeEvidence = dto.nextEpisodeFieldPresent ? .noneScheduled : nil
+        }
         return Show(
             id: dto.id,
             name: dto.name,
@@ -250,15 +376,22 @@ actor TMDBShowRepository: ShowRepository {
             status: ShowStatus(tmdbValue: dto.status),
             lastAirDate: DateParsing.parseTMDBDate(dto.lastAirDate),
             nextEpisodeAirDate: DateParsing.parseTMDBDate(dto.nextEpisodeToAir?.airDate),
-            airedEpisodeCount: airedCount,
+            airedEpisodeCount: nil,
             voteAverage: dto.voteAverage,
             voteCount: dto.voteCount,
-            seasons: seasons
+            seasons: seasons,
+            backdropPath: dto.backdropPath,
+            declaredSeasonCount: dto.numberOfSeasons,
+            declaredEpisodeCount: dto.numberOfEpisodes,
+            nextEpisodeEvidence: nextEpisodeEvidence,
+            evidenceFetchedAt: fetchedAt,
+            sampleSnapshotDate: sampleSnapshotDate
         )
     }
 
-    nonisolated private static func mapSeasonEpisodes(_ episodes: [TMDBSeasonEpisodeDTO]) -> [ShowEpisode] {
-        episodes
+    nonisolated static func mapSeasonEpisodes(_ episodes: [TMDBSeasonEpisodeDTO]) -> [ShowEpisode] {
+        guard episodes.allSatisfy({ ($0.episodeNumber ?? 0) > 0 }) else { return [] }
+        return episodes
             .compactMap { dto in
                 guard let episodeNumber = dto.episodeNumber, episodeNumber > 0 else {
                     return nil
@@ -272,7 +405,10 @@ actor TMDBShowRepository: ShowRepository {
                     name: normalizedName,
                     airDate: DateParsing.parseTMDBDate(dto.airDate),
                     overview: dto.overview?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "",
-                    runtimeMinutes: dto.runtime
+                    runtimeMinutes: dto.runtime,
+                    stillPath: dto.stillPath,
+                    seasonNumber: dto.seasonNumber,
+                    episodeType: dto.episodeType
                 )
             }
             .sorted { lhs, rhs in
@@ -309,139 +445,4 @@ actor TMDBShowRepository: ShowRepository {
             return [:]
         }
     }
-}
-
-private enum ShowFixtures {
-    nonisolated static let shows: [Show] = [
-        Show(
-            id: 1396,
-            name: "Breaking Bad",
-            posterPath: nil,
-            overview: "A high school chemistry teacher turns to manufacturing methamphetamine.",
-            genres: [Genre(id: 18, name: "Drama")],
-            status: .ended,
-            lastAirDate: DateParsing.parseTMDBDate("2013-09-29"),
-            nextEpisodeAirDate: nil,
-            airedEpisodeCount: 62,
-            voteAverage: 8.9,
-            voteCount: 14500,
-            seasons: [
-                ShowSeason(seasonNumber: 1, name: "Season 1", airDate: DateParsing.parseTMDBDate("2008-01-20"), episodeCount: 7),
-                ShowSeason(seasonNumber: 2, name: "Season 2", airDate: DateParsing.parseTMDBDate("2009-03-08"), episodeCount: 13),
-                ShowSeason(seasonNumber: 3, name: "Season 3", airDate: DateParsing.parseTMDBDate("2010-03-21"), episodeCount: 13),
-                ShowSeason(seasonNumber: 4, name: "Season 4", airDate: DateParsing.parseTMDBDate("2011-07-17"), episodeCount: 13),
-                ShowSeason(seasonNumber: 5, name: "Season 5", airDate: DateParsing.parseTMDBDate("2012-07-15"), episodeCount: 16)
-            ]
-        ),
-        Show(
-            id: 94605,
-            name: "Arcane",
-            posterPath: nil,
-            overview: "Two sisters are torn apart by opposing sides of a war between technologies and convictions.",
-            genres: [Genre(id: 16, name: "Animation")],
-            status: .ended,
-            lastAirDate: DateParsing.parseTMDBDate("2024-11-23"),
-            nextEpisodeAirDate: nil,
-            airedEpisodeCount: 18,
-            voteAverage: 8.7,
-            voteCount: 4200,
-            seasons: [
-                ShowSeason(seasonNumber: 1, name: "Season 1", airDate: DateParsing.parseTMDBDate("2021-11-06"), episodeCount: 9),
-                ShowSeason(seasonNumber: 2, name: "Season 2", airDate: DateParsing.parseTMDBDate("2024-11-09"), episodeCount: 9)
-            ]
-        ),
-        Show(
-            id: 94997,
-            name: "House of the Dragon",
-            posterPath: nil,
-            overview: "The Targaryen dynasty is at the absolute apex of its power.",
-            genres: [Genre(id: 10765, name: "Sci-Fi & Fantasy")],
-            status: .returningSeries,
-            lastAirDate: DateParsing.parseTMDBDate("2024-08-04"),
-            nextEpisodeAirDate: DateParsing.parseTMDBDate("2026-06-14"),
-            airedEpisodeCount: 18,
-            voteAverage: 8.3,
-            voteCount: 5100,
-            seasons: [
-                ShowSeason(seasonNumber: 1, name: "Season 1", airDate: DateParsing.parseTMDBDate("2022-08-21"), episodeCount: 10),
-                ShowSeason(seasonNumber: 2, name: "Season 2", airDate: DateParsing.parseTMDBDate("2024-06-16"), episodeCount: 8)
-            ]
-        )
-    ]
-
-    nonisolated static let providers: [WatchProvider] = [
-        WatchProvider(id: 8, name: "Netflix", logoPath: nil),
-        WatchProvider(id: 337, name: "Disney Plus", logoPath: nil),
-        WatchProvider(id: 384, name: "HBO Max", logoPath: nil)
-    ]
-
-    nonisolated static let seasonEpisodes: [Int: [Int: [ShowEpisode]]] = [
-        1396: [
-            1: [
-                ShowEpisode(
-                    episodeNumber: 1,
-                    name: "Pilot",
-                    airDate: DateParsing.parseTMDBDate("2008-01-20"),
-                    overview: "Walter White begins a dangerous new path after a life-changing diagnosis.",
-                    runtimeMinutes: 58
-                ),
-                ShowEpisode(
-                    episodeNumber: 2,
-                    name: "Cat's in the Bag...",
-                    airDate: DateParsing.parseTMDBDate("2008-01-27"),
-                    overview: "Walt and Jesse deal with the consequences of their first cook.",
-                    runtimeMinutes: 48
-                )
-            ],
-            2: [
-                ShowEpisode(
-                    episodeNumber: 1,
-                    name: "Seven Thirty-Seven",
-                    airDate: DateParsing.parseTMDBDate("2009-03-08"),
-                    overview: "Tuco escalates pressure on Walt and Jesse after their encounter.",
-                    runtimeMinutes: 47
-                )
-            ]
-        ],
-        94605: [
-            1: [
-                ShowEpisode(
-                    episodeNumber: 1,
-                    name: "Welcome to the Playground",
-                    airDate: DateParsing.parseTMDBDate("2021-11-06"),
-                    overview: "In Piltover and Zaun, simmering tensions push sisters onto separate paths.",
-                    runtimeMinutes: 41
-                )
-            ],
-            2: [
-                ShowEpisode(
-                    episodeNumber: 1,
-                    name: "Heavy Is the Crown",
-                    airDate: DateParsing.parseTMDBDate("2024-11-09"),
-                    overview: "New alliances and old wounds collide as conflict expands.",
-                    runtimeMinutes: 44
-                )
-            ]
-        ],
-        94997: [
-            1: [
-                ShowEpisode(
-                    episodeNumber: 1,
-                    name: "The Heirs of the Dragon",
-                    airDate: DateParsing.parseTMDBDate("2022-08-21"),
-                    overview: "The succession question reshapes alliances in King Viserys' court.",
-                    runtimeMinutes: 66
-                )
-            ],
-            2: [
-                ShowEpisode(
-                    episodeNumber: 1,
-                    name: "A Son for a Son",
-                    airDate: DateParsing.parseTMDBDate("2024-06-16"),
-                    overview: "The houses prepare for retaliation as open war approaches.",
-                    runtimeMinutes: 64
-                )
-            ]
-        ]
-    ]
 }

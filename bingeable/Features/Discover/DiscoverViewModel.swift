@@ -70,10 +70,19 @@ final class DiscoverViewModel: ObservableObject {
     @Published var activeSection: DiscoverActiveSection = .trending
     @Published private(set) var isHydratingDetails = false
     @Published var errorMessage: String?
+    @Published private(set) var completedSeasons: [Int: Set<Int>] = [:]
 
     private var hasLoaded = false
+    private var incompleteHydrationIDs = Set<Int>()
     private var enrichedShowsByID: [Int: Show] = [:]
     private var detailHydrationTask: Task<Void, Never>?
+    private var hydrationGeneration = 0
+
+    var catalogShows: [Show] { allResolvedUniqueShows }
+
+    var guideCatalog: DiscoverGuideCatalog {
+        DiscoverGuideCatalog(shows: catalogShows, completedSeasons: completedSeasons)
+    }
 
     var visibleTrending: [Show] {
         processed(resolvedTrending, inLibraryIDs: [])
@@ -84,7 +93,8 @@ final class DiscoverViewModel: ObservableObject {
     }
 
     var readyToBingeShows: [Show] {
-        allResolvedUniqueShows.filter { $0.bingeableState == .ready }
+        let catalog = guideCatalog
+        return catalog.shows.filter { !catalog.verifiedSeasons(for: $0).isEmpty }
     }
 
     var readySoonShows: [Show] {
@@ -138,40 +148,68 @@ final class DiscoverViewModel: ObservableObject {
             ),
             DiscoverCategorySection(
                 id: "soon",
-                title: "Ready Soon",
-                subtitle: "Shows expected to become bingeable soon",
+                title: "Upcoming episodes",
+                subtitle: "Shows with an announced upcoming episode",
                 shows: readySoonShows,
-                emptyMessage: isHydratingDetails ? "Estimating upcoming bingeable shows..." : "No upcoming bingeable shows yet."
+                emptyMessage: isHydratingDetails ? "Checking announced air dates…" : "No upcoming episodes have been confirmed."
             )
         ]
     }
 
     func load(using repository: ShowRepository, force: Bool = false) async {
-        guard !hasLoaded || force else {
+        if !hasLoaded || force {
+            await refresh(using: repository)
+            await detailHydrationTask?.value
             return
         }
-
-        await refresh(using: repository)
+        let expired = Set(enrichedShowsByID.values.compactMap { show -> Int? in
+            guard let expiry = WatchGuideRelease.evidenceExpiry(show), expiry <= .now else { return nil }
+            return show.id
+        })
+        if !expired.isDisjoint(with: completedSeasons.keys) {
+            completedSeasons = completedSeasons.filter { !expired.contains($0.key) }
+        }
+        if isHydratingDetails {
+            await detailHydrationTask?.value
+            guard !expired.isEmpty, !Task.isCancelled else { return }
+        }
+        if !isLoading, !isHydratingDetails {
+            let ids = uniqueIDs(from: trending + popular).prefix(24).filter { id in
+                guard let show = enrichedShowsByID[id] else { return true }
+                return incompleteHydrationIDs.contains(id) || !WatchGuideRelease.hasFreshEvidence(show)
+            }
+            startHydratingDetails(using: repository, generation: hydrationGeneration, ids: ids)
+        }
+        await detailHydrationTask?.value
     }
 
     func refresh(using repository: ShowRepository) async {
         isLoading = true
         errorMessage = nil
         detailHydrationTask?.cancel()
+        hydrationGeneration += 1
+        let generation = hydrationGeneration
+        isHydratingDetails = false
+        completedSeasons.removeAll()
 
         do {
             async let trendingTask = repository.trendingShows()
             async let popularTask = repository.popularShows()
             let (trending, popular) = try await (trendingTask, popularTask)
 
+            guard generation == hydrationGeneration else { return }
             self.trending = trending
             self.popular = popular
             self.pruneEnrichedShowsToCurrentIDs()
             hasLoaded = true
 
-            startHydratingDetails(using: repository)
+            incompleteHydrationIDs.removeAll()
+            startHydratingDetails(using: repository, generation: generation, ids: Array(uniqueIDs(from: trending + popular).prefix(24)))
         } catch {
-            errorMessage = error.localizedDescription
+            guard generation == hydrationGeneration else { return }
+            if !Task.isCancelled {
+                errorMessage = error.localizedDescription
+            }
         }
 
         isLoading = false
@@ -206,7 +244,8 @@ final class DiscoverViewModel: ObservableObject {
         var result = shows
 
         if readyToBingeOnly {
-            result = result.filter { $0.bingeableState == .ready }
+            let catalog = guideCatalog
+            result = result.filter { !catalog.verifiedSeasons(for: $0).isEmpty }
         }
 
         if inLibraryOnly {
@@ -227,12 +266,8 @@ final class DiscoverViewModel: ObservableObject {
     }
 
     private func isReadySoon(_ show: Show) -> Bool {
-        guard show.bingeableState == .notYet else {
-            return false
-        }
-
         guard let nextEpisodeAirDate = show.nextEpisodeAirDate else {
-            return true
+            return false
         }
 
         let calendar = Calendar.current
@@ -247,75 +282,65 @@ final class DiscoverViewModel: ObservableObject {
         return shows.filter { seen.insert($0.id).inserted }
     }
 
-    private func startHydratingDetails(using repository: ShowRepository) {
+    private func startHydratingDetails(using repository: ShowRepository, generation: Int, ids: [Int]) {
         guard !AppConfiguration.isRunningInPreviewHost || AppConfiguration.discoverPreviewDetailHydrationEnabled else {
             isHydratingDetails = false
             return
         }
-
-        let hydrationIDs = uniqueIDs(from: trending + popular).prefix(24)
-        let ids = Array(hydrationIDs)
 
         guard !ids.isEmpty else {
             isHydratingDetails = false
             return
         }
 
+        isHydratingDetails = true
         detailHydrationTask = Task { [weak self] in
-            await self?.hydrateDetails(ids: ids, using: repository)
+            await self?.hydrateDetails(ids: ids, using: repository, generation: generation)
         }
     }
 
-    private func hydrateDetails(ids: [Int], using repository: ShowRepository) async {
-        let idsToFetch = ids.filter { enrichedShowsByID[$0] == nil }
-        guard !idsToFetch.isEmpty else {
-            isHydratingDetails = false
-            return
-        }
+    private func hydrateDetails(ids: [Int], using repository: ShowRepository, generation: Int) async {
+        await withTaskGroup(of: (Int, Show?, WatchGuideRelease.SeasonVerification).self) { group in
+            var pendingIDs = ids.makeIterator()
 
-        isHydratingDetails = true
-
-        var fetchedShows: [Int: Show] = [:]
-
-        await withTaskGroup(of: Show?.self) { group in
-            let maxConcurrent = min(6, idsToFetch.count)
-            var nextIndex = 0
-
-            while nextIndex < maxConcurrent {
-                let id = idsToFetch[nextIndex]
+            func enqueue(_ id: Int) {
                 group.addTask {
-                    try? await repository.showDetail(showID: id)
+                    let show = try? await repository.showDetail(showID: id)
+                    let completed = if let show {
+                        await WatchGuideRelease.verifySeasons(for: show, using: repository)
+                    } else {
+                        WatchGuideRelease.SeasonVerification(needsRetry: true)
+                    }
+                    return (id, show, completed)
                 }
-                nextIndex += 1
             }
 
-            while let detailedShow = await group.next() {
-                guard !Task.isCancelled else {
+            for _ in 0..<min(6, ids.count) {
+                if let id = pendingIDs.next() { enqueue(id) }
+            }
+
+            while let (id, show, verification) = await group.next() {
+                guard !Task.isCancelled, generation == hydrationGeneration else {
                     group.cancelAll()
                     break
                 }
 
-                if let detailedShow {
-                    fetchedShows[detailedShow.id] = detailedShow
+                if verification.needsRetry {
+                    incompleteHydrationIDs.insert(id)
+                } else {
+                    incompleteHydrationIDs.remove(id)
                 }
-
-                if nextIndex < idsToFetch.count {
-                    let id = idsToFetch[nextIndex]
-                    group.addTask {
-                        try? await repository.showDetail(showID: id)
-                    }
-                    nextIndex += 1
+                if let show {
+                    enrichedShowsByID[id] = show
+                    completedSeasons[id] = verification.completed
                 }
+                if let id = pendingIDs.next() { enqueue(id) }
             }
         }
 
-        if !Task.isCancelled, !fetchedShows.isEmpty {
-            for (id, show) in fetchedShows {
-                enrichedShowsByID[id] = show
-            }
+        if generation == hydrationGeneration {
+            isHydratingDetails = false
         }
-
-        isHydratingDetails = false
     }
 
     private func uniqueIDs(from shows: [Show]) -> [Int] {
@@ -332,5 +357,6 @@ final class DiscoverViewModel: ObservableObject {
     private func pruneEnrichedShowsToCurrentIDs() {
         let currentIDs = Set((trending + popular).map(\.id))
         enrichedShowsByID = enrichedShowsByID.filter { currentIDs.contains($0.key) }
+        completedSeasons = completedSeasons.filter { currentIDs.contains($0.key) }
     }
 }

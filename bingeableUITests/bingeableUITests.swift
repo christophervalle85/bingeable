@@ -1,135 +1,197 @@
-//
-//  bingeableUITests.swift
-//  bingeableUITests
-//
-//  Created by cvalle on 2/8/26.
-//
-
 import XCTest
 
-final class bingeableUITests: XCTestCase {
+final class bingeableUITests: WatchGuideUITestCase {
+    func testDiscoverBookmarkRestoresPreviousShelfAfterUndo() {
+        let app = launchGuest()
+        let bookmark = app.buttons["discover-save-94605"]
+        XCTAssertTrue(bookmark.waitForExistence(timeout: 8))
+        XCTAssertEqual(bookmark.label, "Save to library")
+        bookmark.tap()
+        assertValue(bookmark, "Waiting")
 
-    override func setUpWithError() throws {
-        // Put setup code here. This method is called before the invocation of each test method in the class.
+        app.tabBars.buttons["Library"].tap()
+        let libraryMenu = app.buttons["library-overflow-94605"]
+        assertValue(libraryMenu, "Waiting")
+        app.tabBars.buttons["Discover"].tap()
+        bookmark.tap()
+        let watching = app.buttons["Move to Watching"]
+        XCTAssertTrue(watching.waitForExistence(timeout: 5))
+        capture("Discover bookmark shelf menu", app)
+        watching.tap()
+        assertValue(bookmark, "Watching")
 
-        // In UI tests it is usually best to stop immediately when a failure occurs.
-        continueAfterFailure = false
+        let undo = app.buttons["Undo"]
+        XCTAssertTrue(undo.waitForExistence(timeout: 5))
+        undo.tap()
+        assertValue(bookmark, "Waiting")
+        bookmark.tap()
+        watching.tap()
+        assertValue(bookmark, "Watching")
+        bookmark.tap()
+        app.buttons["Remove from Library"].tap()
+        let unsaved = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label == %@", "Save to library"), object: bookmark)
+        XCTAssertEqual(XCTWaiter.wait(for: [unsaved], timeout: 5), .completed)
+        capture("Removed bookmark with Undo", app)
+        undo.tap()
+        assertValue(bookmark, "Watching")
 
-        // In UI tests it’s important to set the initial state - such as interface orientation - required for your tests before they run. The setUp method is a good place to do this.
+        app.terminate()
+        let relaunched = launchGuest(reset: false)
+        relaunched.tabBars.buttons["Library"].tap()
+        assertValue(relaunched.buttons["library-overflow-94605"], "Watching")
+        XCTAssertTrue(relaunched.staticTexts["In progress"].exists)
     }
 
-    override func tearDownWithError() throws {
-        // Put teardown code here. This method is called after the invocation of each test method in the class.
+    func testFeaturedMenuStaysOpenAndChangesOriginalShow() {
+        let app = launchGuest()
+        let arcane = app.buttons["discover-save-94605"]
+        XCTAssertTrue(arcane.waitForExistence(timeout: 8))
+        arcane.tap()
+        assertValue(arcane, "Waiting")
+        arcane.tap()
+        let watching = app.buttons["Move to Watching"]
+        XCTAssertTrue(watching.waitForExistence(timeout: 5))
+        XCTAssertFalse(watching.waitForNonExistence(timeout: 9),
+                       "An idle featured card must keep its shelf menu open.")
+        watching.tap()
+        app.tabBars.buttons["Library"].tap()
+        assertValue(app.buttons["library-overflow-94605"], "Watching")
     }
 
-    @MainActor
-    func testExample() throws {
-        let app = launchDiscoverApp()
+    func testGenrePosterSavesAndReturnsDirectlyFromDetail() {
+        let app = launchGuest()
+        let action = app.scrollViews["discover-rail-genre-10759"]
+        let arcane = action.buttons["discover-genre-10759-card-94605"]
+        let dragon = action.buttons["discover-genre-10759-card-94997"]
+        let bookmark = action.buttons["discover-genre-10759-save-94997"]
+        revealGenreShelf(action, in: app)
+        XCTAssertTrue(arcane.label.contains("Full series"))
+        XCTAssertTrue(dragon.label.contains("Through season 3"))
+        capture("Direct genre shelves on Discover", app)
+        let arcaneTitle = arcane.staticTexts["Arcane"]
+        let dragonTitle = dragon.staticTexts["House of the Dragon"]
+        XCTAssertTrue(arcaneTitle.exists && dragonTitle.exists)
+        XCTAssertEqual(arcane.frame.minY, dragon.frame.minY, accuracy: 1)
+        XCTAssertEqual(arcaneTitle.frame.minY, dragonTitle.frame.minY, accuracy: 1,
+                       "A wrapped title should begin at the same poster baseline as a one-line title.")
+        XCTAssertTrue(app.staticTexts["Action & Adventure"].isHittable)
+        XCTAssertTrue(app.staticTexts["Animation"].exists)
 
-        let heroCard = app.buttons["discover-hero-card"]
-        XCTAssertTrue(heroCard.waitForExistence(timeout: 10))
+        bookmark.tap()
+        assertValue(bookmark, "Waiting")
+        XCTAssertTrue(app.buttons["app-settings"].isHittable)
+        dragon.tap()
+        XCTAssertTrue(app.buttons["detail-library-section"].waitForExistence(timeout: 6))
+        XCTAssertTrue(app.staticTexts["House of the Dragon"].exists)
+        XCTAssertTrue(app.staticTexts["3 full seasons · Ongoing"].waitForExistence(timeout: 8))
+        XCTAssertFalse(app.buttons["app-settings"].exists)
 
-        XCTAssertTrue(app.otherElements["discover-section-trending"].exists)
-        XCTAssertTrue(app.otherElements["discover-section-popular"].exists)
-
-        let savePredicate = NSPredicate(format: "identifier BEGINSWITH %@", "discover-save-")
-        let saveButton = app.buttons.matching(savePredicate).firstMatch
-        XCTAssertTrue(saveButton.waitForExistence(timeout: 10))
-        saveButton.tap()
-
-        let cardPredicate = NSPredicate(format: "identifier BEGINSWITH %@", "discover-card-")
-        let card = app.buttons.matching(cardPredicate).firstMatch
-        XCTAssertTrue(card.waitForExistence(timeout: 10))
-        card.tap()
-
-        XCTAssertTrue(app.otherElements["detail-library-section"].waitForExistence(timeout: 8))
-        XCTAssertTrue(app.otherElements["detail-providers-section"].exists)
+        let watch = app.buttons["detail-providers-section"]
+        show(watch, in: app)
+        watch.tap()
+        XCTAssertTrue(app.staticTexts["Streaming availability is unconfirmed for your region."].waitForExistence(timeout: 6))
+        back(app)
+        XCTAssertTrue(app.buttons["app-settings"].waitForExistence(timeout: 5))
+        XCTAssertTrue(dragon.isHittable)
+        assertValue(bookmark, "Waiting")
+        app.tabBars.buttons["Library"].tap()
+        assertValue(app.buttons["library-overflow-94997"], "Waiting")
     }
 
-    @MainActor
-    func testDiscoverVerticalScrollFromHeroDoesNotLock() throws {
-        let app = launchDiscoverApp()
+    func testDramaShelfScrollsHorizontallyAndRestoresItsPoster() {
+        let app = launchGuest()
+        let drama = app.scrollViews["discover-rail-genre-18"]
+        let dragon = drama.buttons["discover-genre-18-card-94997"]
+        let severance = drama.buttons["discover-genre-18-card-95396"]
+        let breakingBad = drama.buttons["discover-genre-18-card-1396"]
+        revealGenreShelf(drama, in: app)
+        XCTAssertTrue(dragon.label.contains("Through season 3"))
+        XCTAssertTrue(severance.label.contains("Through season 2"))
+        let originalX = dragon.frame.minX
+        drama.swipeLeft()
+        XCTAssertLessThan(dragon.frame.minX, originalX - 15)
+        XCTAssertTrue(breakingBad.isHittable)
+        XCTAssertTrue(breakingBad.label.contains("Full series"))
+        let posterPosition = breakingBad.frame.origin
+        breakingBad.tap()
+        XCTAssertTrue(app.staticTexts["Breaking Bad"].waitForExistence(timeout: 6))
+        XCTAssertTrue(app.staticTexts["The whole series is out."].waitForExistence(timeout: 8))
+        back(app)
+        XCTAssertTrue(app.buttons["app-settings"].waitForExistence(timeout: 5))
+        XCTAssertTrue(breakingBad.isHittable)
+        XCTAssertEqual(breakingBad.frame.minX, posterPosition.x, accuracy: 3)
+        XCTAssertEqual(breakingBad.frame.minY, posterPosition.y, accuracy: 3)
 
-        let heroCarousel = app.otherElements["discover-hero-carousel"]
-        XCTAssertTrue(heroCarousel.waitForExistence(timeout: 10))
+        let completeSeries = app.scrollViews["discover-rail-complete-series"]
+        let releasePoster = completeSeries.buttons["discover-card-1396"]
+        show(releasePoster, in: app)
+        releasePoster.tap()
+        XCTAssertTrue(app.staticTexts["Breaking Bad"].waitForExistence(timeout: 6))
+    }
 
-        let initialHeroY = heroCarousel.frame.minY
-
-        for _ in 0..<4 {
-            dragUp(on: heroCarousel, distance: 240)
+    private func revealGenreShelf(_ rail: XCUIElement, in app: XCUIApplication) {
+        show(rail, in: app)
+        // Keep the section heading and poster captions clear of the app header and tab bar.
+        let desiredTop = app.frame.height * 0.19
+        let start = app.coordinate(withNormalizedOffset: CGVector(dx: 0.46, dy: 0.55))
+        for _ in 0..<5 {
+            let distance = rail.frame.minY - desiredTop
+            if abs(distance) < 20 { break }
+            let end = start.withOffset(CGVector(dx: 0, dy: -min(max(distance, -260), 260)))
+            start.press(forDuration: 0.05, thenDragTo: end, withVelocity: .slow, thenHoldForDuration: 0.1)
         }
-
-        XCTAssertLessThan(heroCarousel.frame.minY, initialHeroY - 80)
-        XCTAssertTrue(app.otherElements["discover-section-soon"].waitForExistence(timeout: 5))
     }
 
-    @MainActor
-    func testDiscoverVerticalScrollFromRailDoesNotLock() throws {
-        let app = launchDiscoverApp()
-
-        let heroCarousel = app.otherElements["discover-hero-carousel"]
-        XCTAssertTrue(heroCarousel.waitForExistence(timeout: 10))
-        let trendingRail = app.otherElements["discover-rail-trending"]
-        XCTAssertTrue(trendingRail.waitForExistence(timeout: 10))
-
-        let initialHeroY = heroCarousel.frame.minY
-
-        for _ in 0..<4 {
-            dragUp(on: trendingRail, distance: 240)
+    func testBingeWorthyRailUsesVerifiedPilotsAndKeepsBookmarkOnItsShow() {
+        let app = launchGuest()
+        let rail = app.scrollViews["discover-rail-binge-worthy"]
+        let breakingBad = rail.buttons["discover-binge-worthy-card-1396"]
+        let arcane = rail.buttons["discover-binge-worthy-card-94605"]
+        XCTAssertTrue(rail.waitForExistence(timeout: 10))
+        show(breakingBad, in: app)
+        if breakingBad.frame.maxY > app.frame.height * 0.84 {
+            let start = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.6))
+            let end = start.withOffset(CGVector(dx: 0, dy: -150))
+            start.press(forDuration: 0.05, thenDragTo: end, withVelocity: .slow, thenHoldForDuration: 0.1)
         }
+        XCTAssertLessThan(breakingBad.frame.minX, arcane.frame.minX)
+        capture("Binge-worthy rail with top-rated verified shows", app)
 
-        XCTAssertLessThan(heroCarousel.frame.minY, initialHeroY - 80)
-        XCTAssertTrue(app.otherElements["discover-section-soon"].waitForExistence(timeout: 5))
+        let severance = rail.buttons["discover-binge-worthy-card-95396"]
+        scrollToPoster(severance, in: rail, app: app)
+        let dragon = rail.buttons["discover-binge-worthy-card-94997"]
+        XCTAssertLessThan(dragon.frame.minX, severance.frame.minX)
+        let save = rail.buttons["discover-binge-worthy-save-95396"]
+        save.tap()
+        assertValue(save, "Waiting")
+        severance.tap()
+        XCTAssertTrue(app.staticTexts["Severance"].waitForExistence(timeout: 6))
+        XCTAssertTrue(app.staticTexts["2 full seasons · Ongoing"].waitForExistence(timeout: 8))
+        back(app)
+        XCTAssertTrue(severance.waitForExistence(timeout: 6))
+        app.tabBars.buttons["Library"].tap()
+        assertValue(app.buttons["library-overflow-95396"], "Waiting")
     }
 
-    @MainActor
-    func testDiscoverHorizontalRailStillScrollable() throws {
-        let app = launchDiscoverApp()
-
-        let trendingRail = app.otherElements["discover-rail-trending"]
-        XCTAssertTrue(trendingRail.waitForExistence(timeout: 10))
-
-        let cardPredicate = NSPredicate(format: "identifier BEGINSWITH %@", "discover-card-")
-        let firstCard = app.buttons.matching(cardPredicate).firstMatch
-        XCTAssertTrue(firstCard.waitForExistence(timeout: 10))
-
-        let initialX = firstCard.frame.minX
-        dragLeft(on: trendingRail, distance: 200)
-        XCTAssertLessThan(firstCard.frame.minX, initialX - 20)
+    private func scrollToPoster(_ poster: XCUIElement, in rail: XCUIElement, app: XCUIApplication) {
+        let leading = rail.coordinate(withNormalizedOffset: CGVector(dx: 0.22, dy: 0.5))
+        let trailing = rail.coordinate(withNormalizedOffset: CGVector(dx: 0.78, dy: 0.5))
+        for _ in 0..<7 {
+            let card = poster.exists ? poster.frame : .zero
+            let viewport = rail.frame.intersection(app.frame)
+            let center = CGPoint(x: card.midX, y: card.midY)
+            if !card.isEmpty, viewport.contains(center), poster.isHittable { return }
+            let scrollRight = !card.isEmpty && center.x < viewport.minX
+            let start = scrollRight ? leading : trailing
+            let end = scrollRight ? trailing : leading
+            start.press(forDuration: 0.05, thenDragTo: end, withVelocity: .slow, thenHoldForDuration: 0.15)
+        }
+        XCTFail("Could not reach \(poster.identifier) in \(rail.identifier).")
     }
 
-    private func launchDiscoverApp() -> XCUIApplication {
+    func testLaunchPerformance() {
         let app = XCUIApplication()
-        app.launchEnvironment["DISCOVER_HERO_AUTOPLAY"] = "0"
-        app.launch()
-        continueAsGuestIfNeeded(app)
-        return app
-    }
-
-    private func dragUp(on element: XCUIElement, distance: CGFloat) {
-        let start = element.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.8))
-        let end = start.withOffset(CGVector(dx: 0, dy: -distance))
-        start.press(forDuration: 0.02, thenDragTo: end)
-    }
-
-    private func dragLeft(on element: XCUIElement, distance: CGFloat) {
-        let start = element.coordinate(withNormalizedOffset: CGVector(dx: 0.8, dy: 0.5))
-        let end = start.withOffset(CGVector(dx: -distance, dy: 0))
-        start.press(forDuration: 0.02, thenDragTo: end)
-    }
-
-    private func continueAsGuestIfNeeded(_ app: XCUIApplication) {
-        let continueAsGuestButton = app.buttons["Continue as Guest"]
-        if continueAsGuestButton.waitForExistence(timeout: 3) {
-            continueAsGuestButton.tap()
-        }
-    }
-
-    @MainActor
-    func testLaunchPerformance() throws {
-        // This measures how long it takes to launch your application.
-        measure(metrics: [XCTApplicationLaunchMetric()]) {
-            XCUIApplication().launch()
-        }
+        app.launchEnvironment["UI_TEST_USE_FIXTURE_REPOSITORY"] = "1"
+        measure(metrics: [XCTApplicationLaunchMetric()]) { app.launch() }
     }
 }

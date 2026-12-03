@@ -1,23 +1,15 @@
 import Foundation
 
 enum BingeableEvaluator {
-    static func evaluate(show: Show) -> BingeableState {
-        if show.status == .ended {
+    static func evaluate(show: Show, completedSeasons: Set<Int> = []) -> BingeableState {
+        if !completedSeasons.isEmpty && WatchGuideRelease.hasFreshEvidence(show)
+            && show.status != .planned && show.status != .pilot {
             return .ready
         }
-
-        guard let airedEpisodeCount = show.airedEpisodeCount else {
-            return .tbd
-        }
-
-        if show.nextEpisodeAirDate == nil, airedEpisodeCount > 0 {
-            return .ready
-        }
-
-        if show.nextEpisodeAirDate != nil {
+        let reference = show.sampleSnapshotDate ?? .now
+        if let scheduled = show.nextEpisodeAirDate, scheduled >= reference {
             return .notYet
         }
-
         return .tbd
     }
 }

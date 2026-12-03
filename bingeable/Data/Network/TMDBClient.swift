@@ -23,7 +23,7 @@ actor TMDBClient {
     private let decoder: JSONDecoder
     private let session: URLSession
 
-    init(apiKey: String?, baseURL: URL = AppConfiguration.tmdbBaseURL) {
+    init(apiKey: String?, baseURL: URL = AppConfiguration.tmdbBaseURL, session: URLSession? = nil) {
         self.apiKey = apiKey
         self.baseURL = baseURL
 
@@ -32,11 +32,11 @@ actor TMDBClient {
         self.decoder = decoder
 
         let configuration = URLSessionConfiguration.default
-        configuration.requestCachePolicy = .returnCacheDataElseLoad
+        configuration.requestCachePolicy = .useProtocolCachePolicy
         configuration.urlCache = AppConfiguration.makeURLCache()
         configuration.timeoutIntervalForRequest = 15
         configuration.timeoutIntervalForResource = 30
-        self.session = URLSession(configuration: configuration)
+        self.session = session ?? URLSession(configuration: configuration)
     }
 
     func trendingTV() async throws -> [TMDBShowSummaryDTO] {
@@ -71,6 +71,11 @@ actor TMDBClient {
 
     func seasonDetail(showID: Int, seasonNumber: Int) async throws -> TMDBSeasonDetailDTO {
         try await request(path: "/tv/\(showID)/season/\(seasonNumber)")
+    }
+
+    func seasonDetails(showID: Int, seasonNumbers: [Int]) async throws -> TMDBSeasonBatchDTO {
+        let resources = seasonNumbers.map { "season/\($0)" }.joined(separator: ",")
+        return try await request(path: "/tv/\(showID)", queryItems: [URLQueryItem(name: "append_to_response", value: resources)])
     }
 
     func clearURLCache() {

@@ -8,7 +8,7 @@ struct LibraryViewModelTests {
     @Test("Library sections are status-first and follow sorting rules")
     @MainActor
     func librarySectionsAreOrderedAndSorted() async throws {
-        let base = Date(timeIntervalSince1970: 1_700_000_000)
+        let base = Date.now
 
         let tracked: [TrackedShow] = [
             makeTrackedShow(id: 11, name: "Ready New", updatedAt: base.addingTimeInterval(140)),
@@ -29,7 +29,7 @@ struct LibraryViewModelTests {
         viewModel.load(tracked: tracked, repository: repository)
         await viewModel.waitForHydrationForTesting()
 
-        #expect(viewModel.sections.map(\.bucket) == [.readyNow, .notYet, .unknown])
+        try #require(viewModel.sections.map(\.bucket) == [.readyNow, .notYet, .unknown])
         #expect(viewModel.sections[0].items.map(\.id) == [11, 10])
         #expect(viewModel.sections[1].items.map(\.id) == [20, 21])
         #expect(viewModel.sections[2].items.map(\.id) == [99])
@@ -201,7 +201,12 @@ struct LibraryViewModelTests {
             status: status,
             lastAirDate: nil,
             nextEpisodeAirDate: nextEpisodeAirDate,
-            airedEpisodeCount: airedCount
+            airedEpisodeCount: airedCount,
+            seasons: status == .ended ? [ShowSeason(seasonNumber: 1, name: "Season 1", airDate: .distantPast, episodeCount: airedCount)] : nil,
+            declaredSeasonCount: status == .ended ? 1 : nil,
+            declaredEpisodeCount: status == .ended ? airedCount : nil,
+            nextEpisodeEvidence: nextEpisodeAirDate == nil ? .noneScheduled : .announced(seasonNumber: 1, episodeNumber: 9),
+            evidenceFetchedAt: .now
         )
     }
 
@@ -230,6 +235,14 @@ struct LibraryViewModelTests {
             }
 
             return detail
+        }
+
+        func seasonEpisodes(showID: Int, seasonNumber: Int) async throws -> [ShowEpisode] {
+            guard seasonNumber == 1, let count = detailsByID[showID]?.declaredEpisodeCount, count > 0 else { return [] }
+            return (1...count).map { number in
+                ShowEpisode(episodeNumber: number, name: "Episode \(number)", airDate: .distantPast, overview: "",
+                            runtimeMinutes: nil, seasonNumber: seasonNumber, episodeType: number == count ? "finale" : "standard")
+            }
         }
 
         func watchProviders(showID _: Int) async throws -> [WatchProvider] {
