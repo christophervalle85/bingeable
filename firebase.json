@@ -1,4 +1,8 @@
 {
+  "functions": {
+    "source": "functions",
+    "ignore": ["node_modules", ".git", ".gitignore", ".secret*", ".env*", ".runtimeconfig.json", "*-debug*.log", "test", "*.test.js"]
+  },
   "firestore": {
     "rules": "firebase/firestore.rules",
     "indexes": "firebase/firestore.indexes.json"

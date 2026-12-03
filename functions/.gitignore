@@ -1,0 +1,5 @@
+node_modules/
+.env*
+.secret*
+.runtimeconfig.json
+firebase-debug*.log

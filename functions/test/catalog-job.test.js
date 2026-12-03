@@ -1,0 +1,438 @@
+const assert = require("node:assert/strict");
+const net = require("node:net");
+const {after, test} = require("node:test");
+
+// Each node:test file runs in its own process. Block real transport before
+// loading the worker so a regression cannot send requests during these tests.
+let networkAttempts = 0;
+const originalConnect = net.Socket.prototype.connect;
+const originalFetch = globalThis.fetch;
+function blockNetwork() {
+  networkAttempts++;
+  throw new Error("The offline catalog worker attempted a network request");
+}
+net.Socket.prototype.connect = blockNetwork;
+globalThis.fetch = blockNetwork;
+after(() => {
+  net.Socket.prototype.connect = originalConnect;
+  globalThis.fetch = originalFetch;
+  assert.equal(networkAttempts, 0);
+});
+
+const {runCatalogJob} = require("../catalog-job");
+const {createMemoryCatalogStore} = require("../catalog-store");
+const {createCatalogSource} = require("../catalog-source");
+const pilot = require("../../bingeable/Data/Repositories/pilot-catalog.json");
+const breakingBad = 1396;
+const severance = 95396;
+
+class RecordedSource {
+  constructor(ids) {
+    this.catalog = new Map(pilot.titles.map((title) => [title.show.id, structuredClone(title)]));
+    this.discovered = ids;
+    this.edits = new Map();
+    this.calls = [];
+    this.remainingRequests = 100;
+  }
+
+  record(type, id, season) {
+    assert.ok(this.remainingRequests > 0, "source request budget exhausted");
+    this.remainingRequests--;
+    this.calls.push({type, id, season});
+  }
+
+  async discover() {
+    this.record("discover");
+    return this.discovered;
+  }
+
+  async listChanges({page}) {
+    this.record("listChanges");
+    return {page, total_pages: 1, results: [...this.edits.keys()].map((id) => ({id}))};
+  }
+
+  async changes(id) {
+    this.record("changes", id);
+    return this.edits.get(id);
+  }
+
+  async show(id) {
+    this.record("show", id);
+    return structuredClone(this.catalog.get(id).show);
+  }
+
+  async season(id, number) {
+    this.record("season", id, number);
+    const found = this.catalog.get(id).seasons.find((row) => row.season_number === number);
+    assert.ok(found, `unrecorded season ${number} for show ${id}`);
+    return structuredClone(found);
+  }
+
+  nextRun() {
+    this.calls.length = 0;
+    this.remainingRequests = 100;
+  }
+}
+
+const capturedAt = new Date(pilot.captured_at);
+function hoursAfterCapture(hours) {
+  return new Date(capturedAt.getTime() + hours * 60 * 60 * 1000);
+}
+
+test("six-hour job publishes Breaking Bad — Full series and Severance — 2 full seasons", async (t) => {
+  const records = new RecordedSource([breakingBad, severance]);
+  // Exercise the production source adapter too. This callback serves only
+  // local JSON and fails the test for an unrecorded URL.
+  const source = createCatalogSource({apiKey: "offline-fixture", fetchImpl: async (url) => {
+    const path = url.pathname;
+    let body;
+    if (path === "/3/tv/changes") {
+      body = await records.listChanges({page: Number(url.searchParams.get("page"))});
+    } else if (["/3/trending/tv/week", "/3/tv/popular"].includes(path)) {
+      body = {results: records.discovered.map((id) => ({id}))};
+    } else {
+      const route = /^\/3\/tv\/(\d+)(?:\/season\/(\d+))?$/.exec(path);
+      assert.ok(route, `Unexpected catalog URL: ${path}`);
+      const [, id, season] = route;
+      body = season ? await records.season(Number(id), Number(season)) : await records.show(Number(id));
+    }
+    return {ok: true, status: 200, json: async () => body};
+  }});
+  const store = createMemoryCatalogStore();
+  const run = await runCatalogJob({store, source, now: capturedAt});
+  assert.deepEqual(run.errors, []);
+  assert.equal(run.published, 2);
+  const ended = (await store.readShow(breakingBad)).readiness;
+  const ongoing = (await store.readShow(severance)).readiness;
+
+  assert.deepEqual(ended.fullSeasons, [1, 2, 3, 4, 5]);
+  assert.equal(ended.fullSeasonCount, 5);
+  assert.equal(ended.watchThroughSeason, 5);
+  assert.equal(ended.lifecycle, "ended");
+  assert.equal(ended.fullSeries, true);
+  assert.equal(ended.label, "Full series");
+  assert.equal(ended.expiresAt, null);
+  assert.deepEqual(ongoing.fullSeasons, [1, 2]);
+  assert.equal(ongoing.fullSeasonCount, null);
+  assert.equal(ongoing.watchThroughSeason, 2);
+  assert.equal(ongoing.lifecycle, "ongoing");
+  assert.equal(ongoing.fullSeries, false);
+  assert.equal(ongoing.label, "2 full seasons");
+  assert.ok(Date.parse(ongoing.expiresAt) > capturedAt.getTime());
+  t.diagnostic(`${pilot.captured_at} • Breaking Bad: ${ended.label} • Severance: ${ongoing.label} • 0 network calls`);
+});
+
+test("a year of elapsed time cannot invalidate a verified ended series", async () => {
+  const source = new RecordedSource([breakingBad]);
+  const store = createMemoryCatalogStore();
+  await runCatalogJob({store, source, now: capturedAt});
+  const initial = (await store.readShow(breakingBad)).readiness;
+  source.nextRun();
+  // It remains popular and continues to appear in discovery.
+  await runCatalogJob({store, source, now: hoursAfterCapture(24 * 365)});
+  assert.deepEqual((await store.readShow(breakingBad)).readiness, initial);
+  assert.deepEqual(source.calls.filter((call) => call.id === breakingBad), []);
+});
+
+test("posters leave readiness alone and a relevant season change is rechecked", async () => {
+  const source = new RecordedSource([breakingBad]);
+  const store = createMemoryCatalogStore();
+  await runCatalogJob({store, source, now: capturedAt});
+  const original = (await store.readShow(breakingBad)).readiness;
+
+  source.nextRun();
+  source.edits.set(breakingBad, {relevant: false, changedAt: hoursAfterCapture(5).toISOString()});
+  await runCatalogJob({store, source, now: hoursAfterCapture(6)});
+  assert.deepEqual((await store.readShow(breakingBad)).readiness, original);
+  assert.deepEqual(source.calls.filter((call) => call.id === breakingBad).map((call) => call.type), ["changes"]);
+
+  source.nextRun();
+  source.edits.set(breakingBad, {relevant: true, changedAt: hoursAfterCapture(11).toISOString()});
+  const title = source.catalog.get(breakingBad);
+  title.seasons.at(-1).episodes.at(-1).episode_type = "standard";
+  await runCatalogJob({store, source, now: hoursAfterCapture(12)});
+  const corrected = (await store.readShow(breakingBad)).readiness;
+  assert.equal(corrected.fullSeries, false);
+  assert.equal(corrected.label, "4 full seasons");
+  assert.deepEqual(corrected.fullSeasons, [1, 2, 3, 4]);
+});
+
+test("an interrupted season inventory resumes without publishing a partial series", async () => {
+  const source = new RecordedSource([breakingBad]);
+  const store = createMemoryCatalogStore();
+  source.remainingRequests = 5;
+  await runCatalogJob({store, source, now: capturedAt});
+  assert.ok(source.calls.length <= 5);
+  const readSeasons = source.calls.filter((call) => call.type === "season").map((call) => call.season);
+  assert.ok(readSeasons.length > 0 && readSeasons.length < 5);
+  assert.notEqual((await store.readShow(breakingBad))?.readiness?.fullSeries, true);
+
+  source.nextRun();
+  await runCatalogJob({store, source, now: hoursAfterCapture(6)});
+  const completed = (await store.readShow(breakingBad)).readiness;
+  assert.equal(completed.fullSeries, true);
+  assert.equal(completed.label, "Full series");
+  assert.ok(source.calls.filter((call) => call.type === "season")
+      .every((call) => !readSeasons.includes(call.season)));
+});
+
+test("a truncated routine refresh retains the earlier summary and its original expiry", async () => {
+  const source = new RecordedSource([severance]);
+  const store = createMemoryCatalogStore();
+  await runCatalogJob({store, source, now: capturedAt});
+  const original = (await store.readShow(severance)).readiness;
+  const episodes = source.catalog.get(severance).seasons[1].episodes;
+  const last = episodes.pop();
+  source.nextRun();
+  const incomplete = await runCatalogJob({store, source, now: hoursAfterCapture(30)});
+  assert.equal(incomplete.failed, 1);
+  assert.equal(incomplete.published, 0);
+  assert.deepEqual((await store.readShow(severance)).readiness, original);
+
+  episodes.push(last);
+  source.nextRun();
+  const retry = await runCatalogJob({store, source, now: hoursAfterCapture(36)});
+  assert.equal(retry.published, 1);
+  const restored = (await store.readShow(severance)).readiness;
+  assert.equal(restored.label, "2 full seasons");
+  assert.ok(Date.parse(restored.verifiedAt) > Date.parse(original.verifiedAt));
+});
+
+test("a relevant change followed by an episode from a different series cannot restore Full series", async () => {
+  const source = new RecordedSource([breakingBad]);
+  const store = createMemoryCatalogStore();
+  await runCatalogJob({store, source, now: capturedAt});
+  const original = (await store.readShow(breakingBad)).readiness;
+  source.nextRun();
+  source.edits.set(breakingBad, {relevant: true, changedAt: hoursAfterCapture(5).toISOString()});
+  source.catalog.get(breakingBad).seasons.at(-1).episodes.at(-1).show_id = severance;
+  const broken = await runCatalogJob({store, source, now: hoursAfterCapture(6)});
+  assert.equal(broken.failed, 1);
+  assert.equal(broken.published, 0);
+  const updated = (await store.readShow(breakingBad)).readiness;
+  assert.equal(updated.label, null);
+  assert.equal(updated.fullSeries, false);
+  assert.equal(updated.verifiedAt, original.verifiedAt);
+});
+
+test("the paginated change feed resumes across runs and catches an edit on a later page", async () => {
+  const source = new RecordedSource([breakingBad]);
+  const store = createMemoryCatalogStore();
+  await runCatalogJob({store, source, now: capturedAt});
+  const windows = [];
+  source.listChanges = async (window) => {
+    source.record("listChanges");
+    windows.push(window);
+    return {page: window.page, total_pages: 14, results: window.page === 14 ? [{id: breakingBad}] : []};
+  };
+  source.edits.set(breakingBad, {relevant: true, changedAt: hoursAfterCapture(5).toISOString()});
+  source.catalog.get(breakingBad).show.status = "Returning Series";
+  source.nextRun();
+  await runCatalogJob({store, source, now: hoursAfterCapture(6)});
+  const firstPages = windows.length;
+  assert.ok(firstPages > 0 && firstPages < 14);
+  assert.equal((await store.readShow(breakingBad)).readiness.fullSeries, true);
+  source.nextRun();
+  await runCatalogJob({store, source, now: hoursAfterCapture(12)});
+  assert.equal(windows[firstPages].page, windows[firstPages - 1].page + 1);
+  assert.equal(windows[firstPages].startDate, windows[0].startDate);
+  assert.equal(windows.at(-1).page, 14);
+  assert.equal((await store.readShow(breakingBad)).readiness.lifecycle, "ongoing");
+});
+
+test("a stalled invocation cannot overwrite a newer completed refresh", {timeout: 5000}, async () => {
+  const first = new RecordedSource([breakingBad]);
+  const second = new RecordedSource([breakingBad]);
+  second.catalog.get(breakingBad).show.status = "Returning Series";
+  const store = createMemoryCatalogStore();
+  const paused = Promise.withResolvers();
+  const resume = Promise.withResolvers();
+  const show = first.show.bind(first);
+  first.show = async (id) => {
+    paused.resolve();
+    await resume.promise;
+    return show(id);
+  };
+  const oldRun = runCatalogJob({store, source: first, now: capturedAt}).catch((error) => error);
+  await paused.promise;
+  try {
+    await runCatalogJob({store, source: second, now: hoursAfterCapture(6)});
+    const newer = (await store.readShow(breakingBad)).readiness;
+    assert.equal(newer.lifecycle, "ongoing");
+    assert.equal(newer.fullSeries, false);
+    resume.resolve();
+    const outcome = await oldRun;
+    if (outcome instanceof Error) assert.match(outcome.message, /lease/i);
+    assert.deepEqual((await store.readShow(breakingBad)).readiness, newer);
+  } finally {
+    resume.resolve();
+    await oldRun;
+  }
+});
+
+test("a lost historical change window resumes live coverage and rechecks the catalog in bounded batches", async () => {
+  const arcane = 94605;
+  const source = new RecordedSource([breakingBad, arcane]);
+  const store = createMemoryCatalogStore();
+  await runCatalogJob({store, source, now: capturedAt});
+  assert.equal((await store.readShow(breakingBad)).readiness.fullSeries, true);
+  assert.equal((await store.readShow(arcane)).readiness.fullSeries, true);
+
+  // During an outage a show changes and drops out of discovery. The current
+  // feed alone cannot recover it once the older date is unavailable.
+  source.discovered = [];
+  source.catalog.get(breakingBad).show.status = "Returning Series";
+  const outageDay = hoursAfterCapture(24 * 30).toISOString().slice(0, 10);
+  const windows = [];
+  source.listChanges = async ({startDate, page}) => {
+    source.record("listChanges");
+    windows.push(startDate);
+    if (startDate < outageDay) throw Object.assign(new Error("History unavailable"), {status: 410});
+    return {page, total_pages: 1, results: []};
+  };
+  let queued = 0;
+  for (let tick = 0; tick < 4; tick++) {
+    source.nextRun();
+    const result = await runCatalogJob({store, source, now: hoursAfterCapture(24 * 30 + tick * 6), titleLimit: 1});
+    assert.equal(result.changeGaps, tick === 0 ? 1 : 0);
+    queued += result.recoveryQueued;
+    assert.ok(result.attempted <= 1);
+  }
+  assert.equal(queued, 2);
+  assert.ok(windows.some((day) => day < outageDay));
+  assert.ok(windows.includes(outageDay));
+  const updated = (await store.readShow(breakingBad)).readiness;
+  assert.equal(updated.lifecycle, "ongoing");
+  assert.equal(updated.fullSeries, false);
+  const ended = (await store.readShow(arcane)).readiness;
+  assert.equal(ended.fullSeries, true);
+  assert.ok(Date.parse(ended.verifiedAt) > capturedAt.getTime());
+});
+
+test("authentication and temporary failures retry the same historical change window", async () => {
+  for (const status of [401, 503]) {
+    const source = new RecordedSource([breakingBad]);
+    const store = createMemoryCatalogStore();
+    await runCatalogJob({store, source, now: capturedAt});
+    const original = (await store.readShow(breakingBad)).readiness;
+    const windows = [];
+    source.listChanges = async ({startDate, page}) => {
+      source.record("listChanges");
+      windows.push({startDate, page});
+      throw Object.assign(new Error("Change feed unavailable"), {status});
+    };
+    for (const hours of [24 * 30, 24 * 30 + 6]) {
+      source.nextRun();
+      const result = await runCatalogJob({store, source, now: hoursAfterCapture(hours)});
+      assert.equal(result.changeGaps, 0);
+      assert.equal(result.recoveryQueued, 0);
+      assert.deepEqual(source.calls.filter((item) => item.id === breakingBad), []);
+    }
+    const firstDay = pilot.captured_at.slice(0, 10);
+    assert.deepEqual(windows, [{startDate: firstDay, page: 1}, {startDate: firstDay, page: 1}]);
+    assert.deepEqual((await store.readShow(breakingBad)).readiness, original);
+  }
+});
+
+test("a malformed regular season header cannot be dropped to manufacture a complete series", async () => {
+  const source = new RecordedSource([breakingBad]);
+  const store = createMemoryCatalogStore();
+  source.catalog.get(breakingBad).show.seasons.push({season_number: -1, episode_count: 1});
+  const result = await runCatalogJob({store, source, now: capturedAt});
+  assert.equal(result.failed, 1);
+  assert.equal(result.published, 0);
+  assert.notEqual((await store.readShow(breakingBad))?.readiness?.fullSeries, true);
+});
+
+test("a relevant change also invalidates a previously known zero season count", async () => {
+  const source = new RecordedSource([severance]);
+  const store = createMemoryCatalogStore();
+  const title = source.catalog.get(severance);
+  title.show.seasons = title.show.seasons.slice(0, 1);
+  title.show.number_of_seasons = 1;
+  title.show.number_of_episodes = title.show.seasons[0].episode_count;
+  title.seasons = title.seasons.slice(0, 1);
+  title.seasons[0].episodes.at(-1).air_date = "2026-12-05";
+  await runCatalogJob({store, source, now: capturedAt});
+  const previous = (await store.readShow(severance)).readiness;
+  assert.equal(previous.fullSeasonCount, 0);
+
+  source.nextRun();
+  source.edits.set(severance, {relevant: true, changedAt: hoursAfterCapture(5).toISOString()});
+  source.show = async () => { throw Object.assign(new Error("Unavailable"), {status: 503}); };
+  const run = await runCatalogJob({store, source, now: hoursAfterCapture(6)});
+  assert.equal(run.failed, 1);
+  assert.equal(run.published, 0);
+  const invalidated = (await store.readShow(severance)).readiness;
+  assert.equal(invalidated.fullSeasonCount, null);
+  assert.equal(invalidated.verifiedAt, previous.verifiedAt);
+});
+
+test("an unavailable individual history range refreshes the series while temporary errors retry", async () => {
+  for (const status of [410, 422, 401, 503]) {
+    const source = new RecordedSource([breakingBad]);
+    const store = createMemoryCatalogStore();
+    await runCatalogJob({store, source, now: capturedAt});
+    const oldDay = pilot.captured_at.slice(0, 10);
+    source.catalog.get(breakingBad).show.status = "Returning Series";
+    source.listChanges = async ({startDate, page}) => {
+      source.record("listChanges");
+      return {page, total_pages: 1, results: startDate === oldDay ? [{id: breakingBad}] : []};
+    };
+    const windows = [];
+    source.changes = async (id, window) => {
+      source.record("changes", id);
+      windows.push(window);
+      throw Object.assign(new Error("Unavailable series history"), {status});
+    };
+    source.nextRun();
+    const first = await runCatalogJob({store, source, now: hoursAfterCapture(24)});
+    assert.equal(first.changeGaps, 0); // The global feed was fully readable.
+    assert.equal(windows.length, 1);
+    const permanent = [410, 422].includes(status);
+    if (permanent) {
+      assert.equal(first.published, 1);
+      assert.equal((await store.readShow(breakingBad)).readiness.lifecycle, "ongoing");
+    } else {
+      assert.equal(first.published, 0);
+      assert.ok(!source.calls.some((call) => call.type === "show"));
+      source.changes = async (id, window) => {
+        windows.push(window);
+        return {relevant: true, changedAt: hoursAfterCapture(20).toISOString()};
+      };
+    }
+    source.nextRun();
+    await runCatalogJob({store, source, now: hoursAfterCapture(30)});
+    assert.equal(windows.length, permanent ? 1 : 2);
+    if (!permanent) assert.deepEqual(windows[1], windows[0]);
+    assert.equal((await store.readShow(breakingBad)).readiness.lifecycle, "ongoing");
+  }
+});
+
+test("a gap restarts unpublished staging so pre-gap episodes cannot verify a series", async () => {
+  const source = new RecordedSource([breakingBad]);
+  const store = createMemoryCatalogStore();
+  source.remainingRequests = 5;
+  await runCatalogJob({store, source, now: capturedAt});
+  assert.ok(source.calls.some((call) => call.season === 1));
+  assert.equal(await store.readShow(breakingBad), undefined);
+
+  const latest = source.catalog.get(breakingBad);
+  latest.show.status = "Returning Series";
+  latest.seasons[0].episodes.at(-1).episode_type = "standard";
+  const oldDay = pilot.captured_at.slice(0, 10);
+  source.listChanges = async ({startDate, page}) => {
+    source.record("listChanges");
+    if (startDate === oldDay) throw Object.assign(new Error("Unavailable page"), {status: 410});
+    return {page, total_pages: 1, results: []};
+  };
+  source.nextRun();
+  const result = await runCatalogJob({store, source, now: hoursAfterCapture(24)});
+  assert.equal(result.changeGaps, 1);
+  assert.ok(source.calls.some((call) => call.type === "show"));
+  assert.ok(source.calls.some((call) => call.season === 1));
+  const current = (await store.readShow(breakingBad)).readiness;
+  assert.equal(current.lifecycle, "ongoing");
+  assert.deepEqual(current.fullSeasons, [2, 3, 4, 5]);
+  assert.equal(current.fullSeries, false);
+});

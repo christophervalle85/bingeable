@@ -38,3 +38,17 @@ firebase emulators:start --only auth,firestore
 ```bash
 firebase deploy --only firestore:rules,firestore:indexes
 ```
+
+## Six-hour catalog job
+
+The `syncCatalogScheduled` function declares a six-hour UTC schedule in `us-central1`. When deployed, it publishes completed evaluations to the `readiness` field on `shows/{showId}`. The summary records the series lifecycle, verified season numbers and poster label. `verifiedSeasonCount` counts the seasons the evidence proves complete. `fullSeasonCount` is null while the exact total is unknown. A verified ended series keeps its full-series label until a relevant source change requires another check.
+
+Run the offline tests from the repository root with Node 22:
+
+```sh
+npm --prefix functions test
+```
+
+The job test uses the bundled episode capture and an in-memory catalog. It prints the labels for Breaking Bad and Severance. This test requires neither a TMDB key nor a Firebase emulator. The iOS app continues to use its existing readiness reader.
+
+For an approved release, target only `functions:syncCatalogScheduled` in the intended Firebase project. This checkout contains the scheduled function. Other functions already deployed in a project have a separate release lifecycle. Connected runs use the `TMDB_API_KEY` secret.
