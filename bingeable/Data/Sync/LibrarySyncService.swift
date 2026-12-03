@@ -68,10 +68,10 @@ final class FirestoreLibrarySyncService: LibrarySyncServicing {
 
 #if DEBUG
         if AppConfiguration.firestoreUseEmulator {
-            firestore.useEmulator(
-                withHost: AppConfiguration.firestoreEmulatorHost,
-                port: AppConfiguration.firestoreEmulatorPort
-            )
+            let settings = firestore.settings
+            settings.host = "\(AppConfiguration.firestoreEmulatorHost):\(AppConfiguration.firestoreEmulatorPort)"
+            settings.isSSLEnabled = false
+            firestore.settings = settings
         }
 #endif
     }
