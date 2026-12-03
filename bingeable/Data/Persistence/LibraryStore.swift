@@ -2,6 +2,27 @@ import Foundation
 import Combine
 import SwiftData
 
+private extension Date {
+    // Firebase converts Date through Unix seconds and stores whole microseconds.
+    // Keep the local value when a server echo differs only by that conversion.
+    func preservingPrecision(of local: Date) -> Date {
+        let original = local.timeIntervalSince1970
+        let seconds = original.rounded(.down)
+        let micros = ((original - seconds) * 1_000_000).rounded(.down)
+        let cloudSeconds = timeIntervalSince1970
+        return cloudSeconds == original || cloudSeconds == seconds + micros / 1_000_000 ? local : self
+    }
+}
+
+private extension TrackedShow {
+    func preservingDates(of local: TrackedShow) -> TrackedShow {
+        var row = self
+        row.addedAt = addedAt.preservingPrecision(of: local.addedAt)
+        row.updatedAt = updatedAt.preservingPrecision(of: local.updatedAt)
+        return row
+    }
+}
+
 @MainActor
 final class LibraryStore: ObservableObject {
     static let guestScopeID = "guest"
@@ -19,6 +40,45 @@ final class LibraryStore: ObservableObject {
     private let context: ModelContext
     private var syncService: (any LibrarySyncServicing)?
     private var syncTask: Task<Void, Never>?
+    private var bootstrapTask: Task<Void, Never>?
+    private var observation: LibraryObservation?
+    private var visibleSources: Set<UUID> = []
+    private var session = UUID()
+    private var reader = UUID()
+    private var hasRestoredSession = false
+
+    // A listener can deliver a newer server edit while a transaction is suspended.
+    // Retain only that show's observations for the lifetime of its transaction.
+    private struct ObservedWrite {
+        let showID: Int
+        var present: TrackedShow?
+        var removed: TrackedShow?
+        var sawAbsence = false
+
+        mutating func observe(_ show: TrackedShow?) {
+            if let show {
+                present = show
+                removed = nil
+            } else {
+                sawAbsence = true
+                if let present { removed = present }
+                self.present = nil
+            }
+        }
+
+        func resolve(_ result: TrackedShow?, mutationDate: Date) -> TrackedShow? {
+            // A device can explicitly re-save a deleted show with an older clock.
+            if result == nil, sawAbsence, let present { return present }
+            if let present, present.updatedAt > (result?.updatedAt ?? mutationDate) { return present }
+            if let removed, let result,
+               removed.updatedAt.preservingPrecision(of: result.updatedAt) >= result.updatedAt {
+                return nil
+            }
+            return result
+        }
+    }
+
+    private var observedWrite: ObservedWrite?
 
     init(context: ModelContext) {
         self.context = context
@@ -27,11 +87,12 @@ final class LibraryStore: ObservableObject {
 
     deinit {
         syncTask?.cancel()
+        bootstrapTask?.cancel()
     }
 
     func configure(syncService: any LibrarySyncServicing) {
         self.syncService = syncService
-        enqueueSync(fetchRemote: true)
+        restartSession()
     }
 
     func setActiveScope(_ scopeID: String) {
@@ -42,7 +103,81 @@ final class LibraryStore: ObservableObject {
 
         activeScopeID = normalized
         refresh()
-        enqueueSync(fetchRemote: true)
+        restartSession()
+    }
+
+    func setLiveLibraryVisible(_ visible: Bool, for source: UUID) {
+        let wasVisible = !visibleSources.isEmpty
+        if visible {
+            visibleSources.insert(source)
+        } else {
+            visibleSources.remove(source)
+        }
+        let isVisible = !visibleSources.isEmpty
+        guard wasVisible != isVisible else { return }
+        stopReading()
+        if isVisible || !hasRestoredSession { startReader() }
+    }
+
+    private func restartSession() {
+        session = UUID()
+        hasRestoredSession = false
+        syncTask?.cancel()
+        syncTask = nil
+        observedWrite = nil
+        stopReading()
+        startReader()
+    }
+
+    private func stopReading() {
+        reader = UUID()
+        observation?.cancel()
+        observation = nil
+        bootstrapTask?.cancel()
+        bootstrapTask = nil
+    }
+
+    private func startReader() {
+        let scope = activeScopeID
+        guard shouldSync(scopeID: scope), let syncService else { return }
+        let reader = self.reader
+        if visibleSources.isEmpty {
+            // A window may leave before its first confirmed snapshot, with a
+            // write already in flight. Start the fallback read after that write.
+            let writes = syncTask
+            bootstrapTask = Task { [weak self] in
+                await writes?.value
+                guard !Task.isCancelled else { return }
+                do {
+                    let rows = try await syncService.fetchLibrary(for: scope)
+                    guard let self, self.reader == reader else { return }
+                    self.reconcile(remote: rows, scope: scope)
+                } catch {
+                    guard self?.reader == reader else { return }
+                    NSLog("Unable to fetch the cloud library: %@", error.localizedDescription)
+                }
+                self?.bootstrapTask = nil
+                self?.enqueueSync()
+            }
+            return
+        }
+
+        do {
+            observation = try syncService.observeLibrary(for: scope) { [weak self] result in
+                guard let self, self.reader == reader else { return }
+                switch result {
+                case let .success(snapshot):
+                    guard snapshot.isServerConfirmed else { return }
+                    self.reconcile(remote: snapshot.shows, scope: scope)
+                    self.enqueueSync()
+                case let .failure(error):
+                    NSLog("Unable to observe the cloud library: %@", error.localizedDescription)
+                }
+            }
+        } catch {
+            NSLog("Unable to attach the cloud library listener: %@", error.localizedDescription)
+        }
+        enqueueSync()
     }
 
     func refresh() {
@@ -244,37 +379,46 @@ final class LibraryStore: ObservableObject {
 
     // Serialize cloud work. Each task observes the latest edits on this device
     // and Firestore applies each mutation transactionally across devices.
-    private func enqueueSync(fetchRemote: Bool = false) {
+    private func enqueueSync() {
         let scope = activeScopeID
-        guard shouldSync(scopeID: scope), let syncService else { return }
+        guard shouldSync(scopeID: scope), let syncService, bootstrapTask == nil,
+              storedItems.contains(where: needsWrite) else { return }
+        let session = self.session
         let previous = syncTask
         syncTask = Task { [weak self] in
             await previous?.value
-            guard let self, self.activeScopeID == scope, !Task.isCancelled else { return }
-            do {
-                if fetchRemote {
-                    let remote = try await syncService.fetchLibrary(for: scope)
-                    guard self.activeScopeID == scope, !Task.isCancelled else { return }
-                    self.reconcile(remote: remote, scope: scope)
+            guard let self, self.session == session else { return }
+            for item in self.storedItems where self.needsWrite(item) {
+                guard self.session == session, !Task.isCancelled else { return }
+                do {
+                    try await self.flush(item, scope: scope, session: session, service: syncService)
+                } catch {
+                    guard self.session == session else { return }
+                    NSLog("Unable to synchronize show %d: %@", item.showID, error.localizedDescription)
                 }
-                for item in self.storedItems where item.cloudSyncState != SyncState.confirmed.rawValue {
-                    guard self.activeScopeID == scope, !Task.isCancelled else { return }
-                    do {
-                        try await self.flush(item, scope: scope, service: syncService)
-                    } catch {
-                        NSLog("Unable to synchronize show %d: %@", item.showID, error.localizedDescription)
-                    }
-                }
-            } catch {
-                NSLog("Unable to fetch the cloud library: %@", error.localizedDescription)
             }
         }
     }
 
+    private func needsWrite(_ item: TrackedShowEntity) -> Bool {
+        item.cloudSyncState != nil && item.cloudSyncState != SyncState.confirmed.rawValue
+    }
+
     private func reconcile(remote: [TrackedShow], scope: String) {
-        var byID = Dictionary(uniqueKeysWithValues: remote.map { ($0.id, $0) })
+        var byID: [Int: TrackedShow] = [:]
+        for show in remote {
+            guard show.id > 0, byID.updateValue(show, forKey: show.id) == nil else {
+                NSLog("Ignoring a cloud library snapshot with invalid show identifiers.")
+                return
+            }
+        }
+        hasRestoredSession = true
+        if let write = observedWrite {
+            observedWrite?.observe(byID[write.showID])
+        }
         for item in storedItems {
-            let other = byID.removeValue(forKey: item.showID)
+            let local = mapTrackedShow(from: item)
+            let other = byID.removeValue(forKey: item.showID)?.preservingDates(of: local)
             if item.cloudSyncState == nil {
                 // Legacy records have no acknowledgement history. Upload once
                 // if missing; subsequent confirmed absences represent deletes.
@@ -286,7 +430,7 @@ final class LibraryStore: ObservableObject {
             }
             guard item.cloudSyncState == SyncState.confirmed.rawValue else { continue }
             if let other {
-                if mapTrackedShow(from: item) != other {
+                if local != other {
                     applyRemoteTrackedShow(other, scopeID: scope)
                 }
             } else {
@@ -300,7 +444,7 @@ final class LibraryStore: ObservableObject {
     }
 
     private func flush(
-        _ item: TrackedShowEntity, scope: String, service: any LibrarySyncServicing
+        _ item: TrackedShowEntity, scope: String, session: UUID, service: any LibrarySyncServicing
     ) async throws {
         let state = item.cloudSyncState
         let show = mapTrackedShow(from: item)
@@ -312,12 +456,16 @@ final class LibraryStore: ObservableObject {
         case .pendingCreate, nil: mutation = .save(show, createIfMissing: true)
         }
 
-        let result = try await service.apply(mutation, for: scope)
-        guard activeScopeID == scope, let current = storedItems.first(where: { $0.showID == show.id }),
+        observedWrite = ObservedWrite(showID: show.id)
+        defer { if self.session == session { observedWrite = nil } }
+        let acknowledged = try await service.apply(mutation, for: scope)
+        guard self.session == session, let observedWrite,
+              let current = storedItems.first(where: { $0.showID == show.id }),
               current.cloudSyncState == state, current.updatedAt == show.updatedAt else { return }
 
+        let result = observedWrite.resolve(acknowledged, mutationDate: show.updatedAt)
         if let result {
-            applyRemoteTrackedShow(result, scopeID: scope)
+            applyRemoteTrackedShow(result.preservingDates(of: show), scopeID: scope)
         } else {
             context.delete(current)
         }

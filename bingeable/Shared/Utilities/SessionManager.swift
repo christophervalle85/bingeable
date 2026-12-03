@@ -10,6 +10,15 @@ final class SessionManager: ObservableObject {
         case signedOut
         case guestLocal
         case signedIn(uid: String, email: String?)
+
+        var libraryScopeIdentifier: String {
+            switch self {
+            case let .signedIn(uid, _):
+                return uid
+            case .guestLocal, .signedOut:
+                return "guest"
+            }
+        }
     }
 
     enum AuthError: LocalizedError {
@@ -51,15 +60,6 @@ final class SessionManager: ObservableObject {
             return "guest"
         case .signedOut:
             return "signed_out"
-        }
-    }
-
-    var libraryScopeIdentifier: String {
-        switch authState {
-        case let .signedIn(uid, _):
-            return uid
-        case .guestLocal, .signedOut:
-            return "guest"
         }
     }
 

@@ -8,9 +8,6 @@ enum WatchGuide {
 }
 
 struct MainTabView: View {
-    @EnvironmentObject private var sessionManager: SessionManager
-    @EnvironmentObject private var libraryStore: LibraryStore
-
     var body: some View {
         TabView {
             root { DiscoverView() }
@@ -22,10 +19,6 @@ struct MainTabView: View {
         }
         .tint(WatchGuide.green)
         .preferredColorScheme(.light)
-        .onAppear { libraryStore.setActiveScope(sessionManager.libraryScopeIdentifier) }
-        .onChange(of: sessionManager.authState) { _, _ in
-            libraryStore.setActiveScope(sessionManager.libraryScopeIdentifier)
-        }
     }
 
     private func root<Content: View>(@ViewBuilder content: () -> Content) -> some View {

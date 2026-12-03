@@ -1,3 +1,4 @@
+import Combine
 import SwiftData
 import SwiftUI
 #if canImport(UIKit)
@@ -27,6 +28,7 @@ struct bingeableApp: App {
     @StateObject private var profileSettingsStore: ProfileSettingsStore
 
     private let modelContainer: ModelContainer
+    private let libraryScopeSubscription: AnyCancellable
 
     init() {
         FirebaseBootstrap.configureIfAvailable()
@@ -41,7 +43,10 @@ struct bingeableApp: App {
         let environment = ProcessInfo.processInfo.environment
 
         libraryStore.configure(syncService: appContainer.librarySyncService)
-        libraryStore.setActiveScope(appContainer.sessionManager.libraryScopeIdentifier)
+        libraryScopeSubscription = appContainer.sessionManager.$authState
+            .map(\.libraryScopeIdentifier)
+            .removeDuplicates()
+            .sink { scopeID in libraryStore.setActiveScope(scopeID) }
 
         if environment["UI_TEST_RESET_LIBRARY"] == "1" {
             libraryStore.clearAll()

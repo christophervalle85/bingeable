@@ -243,6 +243,263 @@ struct LibraryStoreSyncTests {
     }
 #endif
 
+    @Test("One visible listener handles shelf changes without additional fetches")
+    @MainActor
+    func visibleLibraryUsesOneSubscription() async throws {
+        let harness = try makeStoreHarness()
+        let store = harness.store
+        let window = UUID()
+        let sync = MockLibrarySyncService()
+        store.configure(syncService: sync)
+        store.setLiveLibraryVisible(true, for: window)
+        #expect(sync.observations.isEmpty)
+        store.setActiveScope("alice")
+        store.setLiveLibraryVisible(true, for: window)
+        try #require(await waitUntil { sync.observations.count == 1 })
+        #expect(sync.observations.map(\.user) == ["alice"])
+
+        let row = liveRow()
+        sync.send([row])
+        #expect(await waitUntil { store.shelf(for: row.id) == .waiting })
+        sync.send([], cached: true)
+        sync.send([], pending: true)
+        sync.observations[0].receive(.failure(LibrarySyncServiceError.unavailable))
+        let duplicate = liveRow(name: "Malformed duplicate")
+        sync.send([duplicate, duplicate])
+        #expect(store.trackedShow(for: row.id)?.name == row.name)
+        #expect(store.shelf(for: row.id) == .waiting)
+
+        var moved = row
+        moved.shelf = .watching
+        moved.updatedAt = row.updatedAt.addingTimeInterval(5)
+        sync.send([moved])
+        #expect(await waitUntil { store.shelf(for: row.id) == .watching })
+        sync.send([])
+        #expect(await waitUntil { store.shelf(for: row.id) == nil })
+        #expect(sync.snapshot().fetchCalls.isEmpty)
+        #expect(sync.snapshot().upsertCalls.isEmpty)
+        #expect(sync.observations.count == 1)
+
+        let secondWindow = UUID()
+        store.setLiveLibraryVisible(true, for: secondWindow)
+        store.setLiveLibraryVisible(false, for: window)
+        #expect(sync.cancellations.isEmpty)
+        store.setLiveLibraryVisible(false, for: secondWindow)
+        store.setLiveLibraryVisible(false, for: window)
+        #expect(sync.cancellations == [0])
+        store.setLiveLibraryVisible(true, for: window)
+        try #require(await waitUntil { sync.observations.count == 2 })
+        store.setActiveScope(LibraryStore.guestScopeID)
+        #expect(sync.cancellations == [0, 1])
+        #expect(sync.observations.count == 2)
+    }
+
+    @Test("Late snapshots cannot cross accounts or restore an expired subscription")
+    @MainActor
+    func lateSnapshotsCannotRepopulateLibrary() async throws {
+        let harness = try makeStoreHarness()
+        let store = harness.store
+        let window = UUID()
+        let sync = MockLibrarySyncService()
+        store.configure(syncService: sync)
+        store.setLiveLibraryVisible(true, for: window)
+        store.setActiveScope("alice")
+        try #require(await waitUntil { sync.observations.count == 1 })
+        let alice = liveRow(name: "Alice’s save")
+        sync.send([alice])
+        #expect(await waitUntil { store.trackedShow(for: alice.id)?.name == alice.name })
+        store.setActiveScope("bob")
+        try #require(await waitUntil { sync.observations.count == 2 })
+        let bob = liveRow(name: "Bob’s save")
+        sync.send([bob])
+        #expect(await waitUntil { store.trackedShow(for: bob.id)?.name == bob.name })
+        sync.send([], registration: 0)
+        #expect(store.trackedShow(for: bob.id)?.name == bob.name)
+        store.setActiveScope("alice")
+        try #require(await waitUntil { sync.observations.count == 3 })
+        sync.send([alice])
+        #expect(await waitUntil { store.trackedShow(for: alice.id)?.name == alice.name })
+        sync.send([], registration: 0)
+        sync.send([bob], registration: 1)
+        #expect(store.trackedShow(for: alice.id)?.name == alice.name)
+        store.setActiveScope(LibraryStore.guestScopeID)
+        sync.send([alice], registration: 2)
+        #expect(store.allTrackedShows().isEmpty)
+        #expect(sync.cancellations == [0, 1, 2])
+    }
+
+    @Test("An earlier sign-in fetch cannot erase data from the active listener")
+    @MainActor
+    func delayedBootstrapCannotReplaceNewerSnapshot() async throws {
+        let harness = try makeStoreHarness()
+        let store = harness.store
+        let window = UUID()
+        let sync = MockLibrarySyncService()
+        var unblock: CheckedContinuation<Void, Never>?
+        sync.beforeFetchReturns = { await withCheckedContinuation { unblock = $0 } }
+        store.configure(syncService: sync)
+        store.setActiveScope("alice")
+        try #require(await waitUntil { unblock != nil })
+        store.setLiveLibraryVisible(true, for: window)
+        try #require(await waitUntil { sync.observations.count == 1 })
+        let row = liveRow()
+        sync.send([row])
+        unblock?.resume()
+        #expect(await waitUntil { store.shelf(for: row.id) == .waiting })
+        // Let the resumed fetch finish before checking the final shelf.
+        store.upsert(show: makeShow(id: 902, name: "Another save"), shelf: .watching)
+        #expect(await waitUntil { sync.snapshot().upsertCalls.contains { $0.showID == 902 } })
+        #expect(store.shelf(for: row.id) == .waiting)
+        #expect(sync.snapshot().fetchCalls == ["alice"])
+    }
+
+    @Test("Leaving Library before its first snapshot still restores bookmarks in other tabs")
+    @MainActor
+    func leavingLibraryDuringInitialRestore() async throws {
+        let harness = try makeStoreHarness()
+        let store = harness.store
+        let sync = MockLibrarySyncService()
+        let window = UUID()
+        let row = liveRow()
+        sync.seedRemote([row], for: "alice")
+        var unblock: CheckedContinuation<Void, Never>?
+        sync.beforeFetchReturns = { await withCheckedContinuation { unblock = $0 } }
+        store.configure(syncService: sync)
+        store.setActiveScope("alice")
+        try #require(await waitUntil { unblock != nil })
+        sync.beforeFetchReturns = nil
+        store.setLiveLibraryVisible(true, for: window)
+        try #require(sync.observations.count == 1)
+        sync.send([], cached: true)
+        store.setLiveLibraryVisible(false, for: window)
+        unblock?.resume()
+        try #require(await waitUntil { store.shelf(for: row.id) == .waiting })
+
+        let fetches = sync.snapshot().fetchCalls
+        #expect((1...2).contains(fetches.count))
+        store.setLiveLibraryVisible(true, for: window)
+        sync.send([row])
+        store.setLiveLibraryVisible(false, for: window)
+        await Task.yield()
+        #expect(sync.snapshot().fetchCalls == fetches)
+    }
+
+    @Test("A newer remote move survives a delayed local write acknowledgement")
+    @MainActor
+    func laterRemoteMoveSurvivesWriteAcknowledgement() async throws {
+        let harness = try makeStoreHarness()
+        let store = harness.store
+        let window = UUID()
+        let sync = MockLibrarySyncService()
+        store.configure(syncService: sync)
+        store.setLiveLibraryVisible(true, for: window)
+        store.setActiveScope("alice")
+        try #require(await waitUntil { sync.observations.count == 1 })
+        sync.send([])
+        var unblock: CheckedContinuation<Void, Never>?
+        sync.beforeWriteReturns = { await withCheckedContinuation { unblock = $0 } }
+        let show = makeShow(id: 903, name: "Concurrent save")
+        store.upsert(show: show, shelf: .waiting)
+        try #require(await waitUntil { unblock != nil })
+        var newer = try #require(store.trackedShow(for: show.id))
+        newer.shelf = .finished
+        newer.updatedAt = newer.updatedAt.addingTimeInterval(20)
+        sync.send([newer])
+        sync.beforeWriteReturns = nil
+        unblock?.resume()
+        #expect(await waitUntil { store.shelf(for: show.id) == .finished })
+    }
+
+    @Test("Reconnecting the live shelf replays offline changes without uploading remote changes")
+    @MainActor
+    func liveReconnectReplaysOfflineEdit() async throws {
+        let harness = try makeStoreHarness()
+        let store = harness.store
+        let sync = MockLibrarySyncService()
+        let user = "alice"
+        let row = liveRow()
+        sync.seedRemote([row], for: user)
+        store.configure(syncService: sync)
+        store.setLiveLibraryVisible(true, for: UUID())
+        store.setActiveScope(user)
+        try #require(await waitUntil { sync.observations.count == 1 })
+        sync.send([row])
+        try #require(await waitUntil { store.shelf(for: row.id) == .waiting })
+
+        sync.offline = true
+        store.move(showID: row.id, to: .watching)
+        try #require(await waitUntil { sync.failedCalls > 0 })
+        sync.send([], cached: true)
+        #expect(store.shelf(for: row.id) == .watching)
+        sync.offline = false
+        sync.send([row])
+        #expect(await waitUntil { sync.remoteByUser[user]?[row.id]?.shelf == .watching })
+        #expect(store.shelf(for: row.id) == .watching)
+        #expect(sync.snapshot().fetchCalls.isEmpty)
+    }
+
+    @Test("A remote re-save arriving during removal stays in the Library", arguments: [false, true])
+    @MainActor
+    func deletionAckRespectsObservedRecreation(recreated: Bool) async throws {
+        let harness = try makeStoreHarness()
+        let store = harness.store
+        let sync = MockLibrarySyncService()
+        let row = liveRow()
+        sync.seedRemote([row], for: "alice")
+        store.configure(syncService: sync)
+        store.setLiveLibraryVisible(true, for: UUID())
+        store.setActiveScope("alice")
+        sync.send([row])
+        var unblock: CheckedContinuation<Void, Never>?
+        sync.beforeWriteReturns = { await withCheckedContinuation { unblock = $0 } }
+        store.remove(showID: row.id)
+        try #require(await waitUntil { unblock != nil })
+        if recreated { sync.send([]) }
+        // A phone may reconnect and explicitly re-save with an older local clock.
+        sync.send([row])
+        sync.beforeWriteReturns = nil
+        unblock?.resume()
+        store.upsert(show: makeShow(id: 904, name: "Following save"), shelf: .waiting)
+        try #require(await waitUntil { sync.snapshot().upsertCalls.contains { $0.showID == 904 } })
+        #expect(store.trackedShow(for: row.id) == (recreated ? row : nil))
+    }
+
+    @Test("A server timestamp echo keeps the same Library move available for Undo")
+    @MainActor
+    func serverEchoPreservesUndoVersion() async throws {
+        let harness = try makeStoreHarness()
+        let store = harness.store
+        let sync = MockLibrarySyncService()
+        let row = liveRow()
+        store.configure(syncService: sync)
+        store.setLiveLibraryVisible(true, for: UUID())
+        store.setActiveScope("alice")
+        sync.seedRemote([row], for: "alice")
+        sync.send([row])
+        store.move(showID: row.id, to: .watching)
+        let move = try #require(store.trackedShow(for: row.id))
+        try #require(await waitUntil { store.items.first?.cloudSyncState == "confirmed" })
+
+        var echo = move
+        let instant = move.updatedAt.timeIntervalSince1970
+        let seconds = floor(instant)
+        let microseconds = floor((instant - seconds) * 1_000_000)
+        echo.updatedAt = Date(timeIntervalSince1970: seconds + microseconds / 1_000_000)
+        sync.send([echo])
+        #expect(store.trackedShow(for: row.id) == move)
+
+        echo.shelf = .finished
+        echo.updatedAt = echo.updatedAt.addingTimeInterval(1)
+        sync.send([echo])
+        #expect(store.trackedShow(for: row.id) == echo)
+    }
+
+    private func liveRow(name: String = "Live save") -> TrackedShow {
+        let date = Date(timeIntervalSince1970: 1_700_000_000)
+        return TrackedShow(id: 901, shelf: .waiting, addedAt: date, updatedAt: date,
+                           name: name, posterPath: nil, overview: "")
+    }
+
     @MainActor
     private func makeStoreHarness() throws -> StoreHarness {
         let configuration = ModelConfiguration(isStoredInMemoryOnly: true)
@@ -308,6 +565,30 @@ private final class MockLibrarySyncService: LibrarySyncServicing {
         let removeCalls: [RemoveCall]
     }
 
+    struct Observation {
+        let user: String
+        let receive: @MainActor (Result<LibrarySnapshot, Error>) -> Void
+    }
+
+    private(set) var observations: [Observation] = []
+    private(set) var cancellations: [Int] = []
+    var beforeFetchReturns: (() async -> Void)?
+    var beforeWriteReturns: (() async -> Void)?
+
+    func observeLibrary(
+        for userID: String, onChange: @escaping @MainActor (Result<LibrarySnapshot, Error>) -> Void
+    ) throws -> LibraryObservation {
+        let index = observations.count
+        observations.append(Observation(user: userID, receive: onChange))
+        return LibraryObservation { [weak self] in self?.cancellations.append(index) }
+    }
+
+    func send(_ rows: [TrackedShow], registration: Int? = nil, cached: Bool = false, pending: Bool = false) {
+        observations[registration ?? (observations.count - 1)].receive(.success(
+            LibrarySnapshot(shows: rows, isFromCache: cached, hasPendingWrites: pending)
+        ))
+    }
+
     var offline = false
     private(set) var failedCalls = 0
     private(set) var remoteByUser: [String: [Int: TrackedShow]] = [:]
@@ -330,7 +611,9 @@ private final class MockLibrarySyncService: LibrarySyncServicing {
     func fetchLibrary(for userID: String) async throws -> [TrackedShow] {
         fetchCalls.append(userID)
         try checkOnline()
-        return Array((remoteByUser[userID] ?? [:]).values).sorted { $0.updatedAt > $1.updatedAt }
+        let result = Array((remoteByUser[userID] ?? [:]).values).sorted { $0.updatedAt > $1.updatedAt }
+        await beforeFetchReturns?()
+        return result
     }
 
     func apply(_ mutation: LibraryMutation, for userID: String) async throws -> TrackedShow? {
@@ -343,6 +626,7 @@ private final class MockLibrarySyncService: LibrarySyncServicing {
         }
         let updated = mutation.result(against: remoteByUser[userID]?[mutation.showID])
         remoteByUser[userID, default: [:]][mutation.showID] = updated
+        await beforeWriteReturns?()
         return updated
     }
 

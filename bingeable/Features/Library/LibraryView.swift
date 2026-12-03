@@ -4,9 +4,12 @@ struct LibraryView: View {
     @EnvironmentObject private var appContainer: AppContainer
     @EnvironmentObject private var libraryStore: LibraryStore
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.scenePhase) private var scenePhase
     @ScaledMetric(relativeTo: .largeTitle) private var headingSize: CGFloat = 49
     @StateObject private var viewModel = LibraryViewModel()
     @State private var pendingUndo: ShelfChange?
+    @State private var isVisible = false
+    @State private var visibilityID = UUID()
 
     private struct ShelfChange {
         let original: TrackedShow
@@ -51,7 +54,18 @@ struct LibraryView: View {
                 undoBar(change)
             }
         }
-        .onAppear { libraryStore.refresh() }
+        .onAppear {
+            isVisible = true
+            libraryStore.refresh()
+            libraryStore.setLiveLibraryVisible(scenePhase == .active, for: visibilityID)
+        }
+        .onDisappear {
+            isVisible = false
+            libraryStore.setLiveLibraryVisible(false, for: visibilityID)
+        }
+        .onChange(of: scenePhase) {
+            libraryStore.setLiveLibraryVisible(isVisible && scenePhase == .active, for: visibilityID)
+        }
         .refreshReadiness(for: viewModel.guideSections.flatMap(\.items).map(\.show)) {
             syncFromStore()
         }

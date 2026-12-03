@@ -28,9 +28,44 @@ enum LibraryMutation: Sendable {
     }
 }
 
+struct LibrarySnapshot: Sendable {
+    let shows: [TrackedShow]
+    let isFromCache: Bool
+    let hasPendingWrites: Bool
+
+    var isServerConfirmed: Bool { !isFromCache && !hasPendingWrites }
+}
+
+@MainActor
+final class LibraryObservation {
+    private var cancellation: (() -> Void)?
+
+    init(_ cancellation: @escaping () -> Void) {
+        self.cancellation = cancellation
+    }
+
+    func cancel() {
+        cancellation?()
+        cancellation = nil
+    }
+
+    isolated deinit { cancel() }
+}
+
 protocol LibrarySyncServicing {
     func fetchLibrary(for userID: String) async throws -> [TrackedShow]
+    func observeLibrary(
+        for userID: String, onChange: @escaping @MainActor (Result<LibrarySnapshot, Error>) -> Void
+    ) throws -> LibraryObservation
     func apply(_ mutation: LibraryMutation, for userID: String) async throws -> TrackedShow?
+}
+
+extension LibrarySyncServicing {
+    func observeLibrary(
+        for _: String, onChange _: @escaping @MainActor (Result<LibrarySnapshot, Error>) -> Void
+    ) throws -> LibraryObservation {
+        throw LibrarySyncServiceError.unavailable
+    }
 }
 
 final class NoopLibrarySyncService: LibrarySyncServicing {
@@ -41,6 +76,7 @@ final class NoopLibrarySyncService: LibrarySyncServicing {
 enum LibrarySyncServiceError: LocalizedError {
     case unavailable
     case invalidUserID
+    case incompleteSnapshot
 
     var errorDescription: String? {
         switch self {
@@ -48,6 +84,8 @@ enum LibrarySyncServiceError: LocalizedError {
             return "Cloud sync is unavailable. Add FirebaseFirestore via Swift Package Manager."
         case .invalidUserID:
             return "Invalid user identifier for cloud sync."
+        case .incompleteSnapshot:
+            return "The cloud library snapshot is incomplete."
         }
     }
 }
@@ -77,20 +115,45 @@ final class FirestoreLibrarySyncService: LibrarySyncServicing {
     }
 
     func fetchLibrary(for userID: String) async throws -> [TrackedShow] {
-        let normalizedUserID = try normalizedUserID(userID)
-        _ = try resolvedFirestore()
-        let snapshot = try await libraryCollection(for: normalizedUserID).getDocuments(source: .server)
+        let snapshot = try await libraryCollection(for: userID).getDocuments(source: .server)
+        let library = try Self.decode(snapshot)
+        guard library.isServerConfirmed else { throw LibrarySyncServiceError.incompleteSnapshot }
+        return library.shows.sorted { $0.updatedAt > $1.updatedAt }
+    }
 
-        return snapshot.documents
-            .compactMap { Self.mapTrackedShow(id: $0.documentID, data: $0.data()) }
-            .sorted { $0.updatedAt > $1.updatedAt }
+    func observeLibrary(
+        for userID: String, onChange: @escaping @MainActor (Result<LibrarySnapshot, Error>) -> Void
+    ) throws -> LibraryObservation {
+        let collection = try libraryCollection(for: userID)
+        let registration = collection.addSnapshotListener(includeMetadataChanges: true) { snapshot, error in
+            // Firestore uses its default main callback queue in this app.
+            // Deliver inline to preserve the SDK's ordering with transaction acknowledgments.
+            MainActor.assumeIsolated {
+                onChange(Result {
+                    if let error { throw error }
+                    guard let snapshot else { throw LibrarySyncServiceError.incompleteSnapshot }
+                    return try Self.decode(snapshot)
+                })
+            }
+        }
+        return LibraryObservation { registration.remove() }
+    }
+
+    private static func decode(_ snapshot: QuerySnapshot) throws -> LibrarySnapshot {
+        let shows = try snapshot.documents.map { document in
+            guard let show = Self.mapTrackedShow(id: document.documentID, data: document.data()),
+                  String(show.id) == document.documentID else {
+                throw LibrarySyncServiceError.incompleteSnapshot
+            }
+            return show
+        }
+        return LibrarySnapshot(shows: shows, isFromCache: snapshot.metadata.isFromCache,
+                               hasPendingWrites: snapshot.metadata.hasPendingWrites)
     }
 
     func apply(_ mutation: LibraryMutation, for userID: String) async throws -> TrackedShow? {
-        let normalizedUserID = try normalizedUserID(userID)
-        let firestore = try resolvedFirestore()
-        let doc = libraryCollection(for: normalizedUserID).document(String(mutation.showID))
-        let result = try await firestore.runTransaction { @Sendable transaction, errorPointer -> Any? in
+        let doc = try libraryCollection(for: userID).document(String(mutation.showID))
+        let result = try await doc.firestore.runTransaction { @Sendable transaction, errorPointer -> Any? in
             do {
                 let snapshot = try transaction.getDocument(doc)
                 let remote = snapshot.data().flatMap { Self.mapTrackedShow(id: snapshot.documentID, data: $0) }
@@ -112,28 +175,16 @@ final class FirestoreLibrarySyncService: LibrarySyncServicing {
         return result as? TrackedShow
     }
 
-    private func normalizedUserID(_ userID: String) throws -> String {
+    private func libraryCollection(for userID: String) throws -> CollectionReference {
+        guard let firestore else { throw LibrarySyncServiceError.unavailable }
         let normalized = userID.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !normalized.isEmpty else {
+        guard !normalized.isEmpty, !normalized.contains("/") else {
             throw LibrarySyncServiceError.invalidUserID
         }
-        return normalized
-    }
-
-    private func libraryCollection(for userID: String) -> CollectionReference {
-        let firestore = self.firestore ?? Firestore.firestore()
         return firestore
             .collection("users")
-            .document(userID)
+            .document(normalized)
             .collection("library")
-    }
-
-    private func resolvedFirestore() throws -> Firestore {
-        guard let firestore else {
-            throw LibrarySyncServiceError.unavailable
-        }
-
-        return firestore
     }
 
     nonisolated static func payload(from trackedShow: TrackedShow, isNewDocument: Bool) -> [String: Any] {

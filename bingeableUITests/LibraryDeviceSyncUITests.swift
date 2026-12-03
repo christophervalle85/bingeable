@@ -8,8 +8,9 @@ import XCTest
 //   suite=bingeableUITests/LibraryDeviceSyncUITests
 //   xcodebuild -scheme bingeable -configuration Debug -destination "id=$A" -parallel-testing-enabled NO -only-testing:"$suite/testWriterSavesGuestLocallyAndAccountToLibrary" test
 //   xcodebuild -scheme bingeable -configuration Debug -destination "id=$B" -parallel-testing-enabled NO -only-testing:"$suite/testReaderSeesOnlyTheAccountSave" test
+// To verify delivery to an already-open Library instead, use scripts/test-live-library.py.
 final class LibraryDeviceSyncUITests: WatchGuideUITestCase {
-    func testWriterSavesGuestLocallyAndAccountToLibrary() throws {
+    func testWriterSavesGuestLocallyAndAccountToLibrary() async throws {
         let (app, email) = try launchForSync()
         enterGuest(in: app)
         openEmptyLibrary(in: app)
@@ -23,27 +24,89 @@ final class LibraryDeviceSyncUITests: WatchGuideUITestCase {
         leaveGuest(in: app)
         authenticate(email: email, registering: true, in: app)
         openEmptyLibrary(in: app)
+        let peer = try peerCoordinator()
+        if let peer {
+            try await peer.signal("registered")
+            try await peer.wait(for: "reader-ready")
+        }
         save("Arcane", id: 94605, in: app)
         openLibrary(in: app)
         assertValue(app.buttons["library-overflow-94605"], "Waiting")
         XCTAssertFalse(app.buttons["library-row-1396"].exists)
         capture("Writer signed-in library", app)
+        if let peer {
+            try await peer.signal("writer-saved")
+            try await peer.wait(for: "reader-saw-save")
+            let menu = app.buttons["library-overflow-94605"]
+            menu.tap()
+            app.buttons["Move to Watching"].tap()
+            assertValue(menu, "Watching")
+            try await peer.wait(for: "reader-saw-move")
+            XCTAssertTrue(app.buttons["library-undo"].exists, "Undo should survive the synchronized shelf move.")
+            capture("Writer Undo after synchronized move", app)
+            menu.tap()
+            app.buttons["Remove from Library"].tap()
+            XCTAssertTrue(app.buttons["library-row-94605"].waitForNonExistence(timeout: 8))
+        }
     }
 
-    func testReaderSeesOnlyTheAccountSave() throws {
+    func testReaderSeesOnlyTheAccountSave() async throws {
         let (app, email) = try launchForSync()
         enterGuest(in: app)
         openEmptyLibrary(in: app)
         capture("Reader guest library", app)
 
         leaveGuest(in: app)
+        let peer = try peerCoordinator()
+        try await peer?.wait(for: "registered")
         authenticate(email: email, registering: false, in: app)
-        openLibrary(in: app)
+        if let peer {
+            openEmptyLibrary(in: app)
+            capture("Reader waiting on signed-in Library", app)
+            try await peer.signal("reader-ready")
+            try await peer.wait(for: "writer-saved")
+        } else {
+            openLibrary(in: app)
+        }
         let arcane = app.buttons["library-row-94605"]
         XCTAssertTrue(arcane.waitForExistence(timeout: 20), "The second device must fetch Arcane saved by the first.")
         assertValue(app.buttons["library-overflow-94605"], "Waiting")
         XCTAssertFalse(app.buttons["library-row-1396"].exists)
         capture("Reader signed-in library", app)
+        if let peer {
+            try await peer.signal("reader-saw-save")
+            let menu = app.buttons["library-overflow-94605"]
+            let moved = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == %@", "Watching"), object: menu)
+            await fulfillment(of: [moved], timeout: 20)
+            capture("Reader after move to Watching", app)
+            try await peer.signal("reader-saw-move")
+            XCTAssertTrue(arcane.waitForNonExistence(timeout: 20))
+            XCTAssertTrue(app.staticTexts["Your library is empty"].exists)
+            capture("Reader after removal", app)
+        }
+    }
+
+    private func peerCoordinator() throws -> PeerCoordinator? {
+        guard let raw = ProcessInfo.processInfo.environment["LIBRARY_SYNC_PEER_PORT"] else { return nil }
+        let port = try XCTUnwrap(UInt16(raw))
+        XCTAssertGreaterThan(port, 0)
+        return PeerCoordinator(port: port)
+    }
+
+    private struct PeerCoordinator {
+        let port: UInt16
+
+        func signal(_ step: String) async throws { try await request(step, method: "POST") }
+
+        func wait(for step: String) async throws { try await request(step, method: "GET") }
+
+        private func request(_ step: String, method: String) async throws {
+            let url = try XCTUnwrap(URL(string: "http://127.0.0.1:\(port)/\(step)"))
+            var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 240)
+            request.httpMethod = method
+            let (_, response) = try await URLSession.shared.data(for: request)
+            XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, 204, "\(method) \(step)")
+        }
     }
 
     private func launchForSync() throws -> (XCUIApplication, String) {
