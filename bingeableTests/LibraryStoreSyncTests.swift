@@ -210,6 +210,39 @@ struct LibraryStoreSyncTests {
         #expect(LibraryMutation.remove(id: 7, date: date).result(against: newer) == newer)
     }
 
+    @Test("An offline save updates the shelf and keeps the original cloud save date")
+    func concurrentSavesKeepOriginalDate() throws {
+        let firstSave = Date(timeIntervalSince1970: 1_700_000_000)
+        let remote = TrackedShow(id: 7, shelf: .waiting, addedAt: firstSave, updatedAt: firstSave,
+                                 name: "A show", posterPath: nil, overview: "")
+        var local = remote
+        local.shelf = .watching
+        local.addedAt = firstSave.addingTimeInterval(60)
+        local.updatedAt = local.addedAt
+
+        let result = try #require(LibraryMutation.save(local, createIfMissing: true).result(against: remote))
+        #expect(result.addedAt == firstSave)
+        #expect(result.updatedAt == local.updatedAt)
+        #expect(result.shelf == .watching)
+    }
+
+#if canImport(FirebaseFirestore)
+    @Test("Library writes carry schema version 1 and only send the save date on creation")
+    func versionedWriteFields() {
+        let date = Date(timeIntervalSince1970: 1_700_000_000)
+        let show = TrackedShow(id: 7, shelf: .waiting, addedAt: date, updatedAt: date,
+                               name: "A show", posterPath: nil, overview: "")
+
+        let create = FirestoreLibrarySyncService.payload(from: show, isNewDocument: true)
+        let edit = FirestoreLibrarySyncService.payload(from: show, isNewDocument: false)
+        #expect(create["schemaVersion"] as? Int == 1)
+        #expect(edit["schemaVersion"] as? Int == 1)
+        #expect(create["addedAt"] as? Date == date)
+        #expect(edit["addedAt"] == nil)
+        #expect(create["posterPath"] is NSNull)
+    }
+#endif
+
     @MainActor
     private func makeStoreHarness() throws -> StoreHarness {
         let configuration = ModelConfiguration(isStoredInMemoryOnly: true)

@@ -1,12 +1,68 @@
 rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
+    function isSchemaV1() {
+      return request.resource.data.schemaVersion is int
+        && request.resource.data.schemaVersion == 1;
+    }
+
     function isOwner(userId) {
       return request.auth != null && request.auth.uid == userId;
     }
 
+    function isValidShowDocumentID(showId) {
+      return showId.matches('^[1-9][0-9]*$');
+    }
+
+    function hasAllowedUserFields() {
+      return request.resource.data.keys().hasOnly([
+        "schemaVersion",
+        "createdAt",
+        "updatedAt",
+        "displayName"
+      ]);
+    }
+
+    function hasRequiredUserFields() {
+      return request.resource.data.keys().hasAll([
+        "schemaVersion",
+        "createdAt",
+        "updatedAt"
+      ]);
+    }
+
+    function hasValidDisplayName() {
+      return !("displayName" in request.resource.data)
+        || (
+          request.resource.data.displayName is string
+          && request.resource.data.displayName.size() > 0
+          && request.resource.data.displayName.size() <= 64
+        );
+    }
+
+    function isValidUserDoc() {
+      return hasAllowedUserFields()
+        && hasRequiredUserFields()
+        && isSchemaV1()
+        && request.resource.data.createdAt is timestamp
+        && request.resource.data.updatedAt is timestamp
+        && request.resource.data.updatedAt >= request.resource.data.createdAt
+        && hasValidDisplayName();
+    }
+
+    function isValidUserDocCreate() {
+      return isValidUserDoc();
+    }
+
+    function isValidUserDocUpdate() {
+      return isValidUserDoc()
+        && request.resource.data.createdAt == resource.data.createdAt
+        && request.resource.data.schemaVersion == resource.data.schemaVersion;
+    }
+
     function hasAllowedFields() {
       return request.resource.data.keys().hasOnly([
+        "schemaVersion",
         "showID",
         "shelf",
         "addedAt",
@@ -34,9 +90,11 @@ service cloud.firestore {
         || request.resource.data.posterPath is string;
     }
 
-    function isValidLibraryDoc() {
+    function isValidLibraryDoc(showId) {
       return hasAllowedFields()
         && hasRequiredFields()
+        // Installed clients omit the version. New clients write version 1.
+        && (!("schemaVersion" in request.resource.data) || isSchemaV1())
         && request.resource.data.showID is int
         && request.resource.data.showID > 0
         && request.resource.data.shelf in ["waiting", "watching", "finished"]
@@ -47,13 +105,30 @@ service cloud.firestore {
         && request.resource.data.name.size() <= 200
         && request.resource.data.overview is string
         && request.resource.data.overview.size() <= 10000
+        && request.resource.data.updatedAt >= request.resource.data.addedAt
+        && string(request.resource.data.showID) == showId
+        && (resource == null || request.resource.data.showID == resource.data.showID)
+        && (resource == null || request.resource.data.addedAt == resource.data.addedAt)
+        && (resource == null || !("schemaVersion" in resource.data)
+          || ("schemaVersion" in request.resource.data
+            && request.resource.data.schemaVersion == resource.data.schemaVersion))
         && hasValidPosterPath();
     }
 
-    match /users/{userId}/library/{showId} {
-      allow get, list: if isOwner(userId);
-      allow create, update: if isOwner(userId) && isValidLibraryDoc();
-      allow delete: if isOwner(userId);
+    match /users/{userId} {
+      allow get: if isOwner(userId);
+      allow list: if false;
+      allow create: if isOwner(userId) && isValidUserDocCreate();
+      allow update: if isOwner(userId) && isValidUserDocUpdate();
+      allow delete: if false;
+
+      match /library/{showId} {
+        allow get: if isOwner(userId) && isValidShowDocumentID(showId);
+        // The app restores this owner's complete Library with a collection query.
+        allow list: if isOwner(userId);
+        allow create, update: if isOwner(userId) && isValidShowDocumentID(showId) && isValidLibraryDoc(showId);
+        allow delete: if isOwner(userId) && isValidShowDocumentID(showId);
+      }
     }
   }
 }

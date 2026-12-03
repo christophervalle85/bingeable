@@ -17,7 +17,10 @@ enum LibraryMutation: Sendable {
         switch self {
         case let .save(show, createIfMissing):
             guard let remote else { return createIfMissing ? show : nil }
-            return show.updatedAt > remote.updatedAt ? show : remote
+            guard show.updatedAt > remote.updatedAt else { return remote }
+            var updated = show
+            updated.addedAt = remote.addedAt
+            return updated
         case let .remove(_, date):
             guard let remote, remote.updatedAt > date else { return nil }
             return remote
@@ -94,7 +97,8 @@ final class FirestoreLibrarySyncService: LibrarySyncServicing {
                 let updated = mutation.result(against: remote)
                 if updated != remote {
                     if let updated {
-                        transaction.setData(Self.payload(from: updated), forDocument: doc, merge: true)
+                        let fields = Self.payload(from: updated, isNewDocument: !snapshot.exists)
+                        transaction.setData(fields, forDocument: doc, merge: true)
                     } else {
                         transaction.deleteDocument(doc)
                     }
@@ -132,16 +136,19 @@ final class FirestoreLibrarySyncService: LibrarySyncServicing {
         return firestore
     }
 
-    private nonisolated static func payload(from trackedShow: TrackedShow) -> [String: Any] {
-        [
+    nonisolated static func payload(from trackedShow: TrackedShow, isNewDocument: Bool) -> [String: Any] {
+        var fields: [String: Any] = [
+            "schemaVersion": 1,
             "showID": trackedShow.id,
             "shelf": trackedShow.shelf.rawValue,
-            "addedAt": trackedShow.addedAt,
             "updatedAt": trackedShow.updatedAt,
             "name": trackedShow.name,
-            "posterPath": trackedShow.posterPath as Any,
+            "posterPath": trackedShow.posterPath ?? NSNull(),
             "overview": trackedShow.overview
         ]
+        // On merge, keep the exact timestamp stored by the first successful save.
+        if isNewDocument { fields["addedAt"] = trackedShow.addedAt }
+        return fields
     }
 
     private nonisolated static func mapTrackedShow(id: String, data: [String: Any]) -> TrackedShow? {

@@ -72,6 +72,11 @@ test('legacy clients can save and update; a versioned client can upgrade the sam
   const edited = { ...legacy, shelf: { stringValue: 'finished' } };
   await write(owner, '402', edited, 200);
   await write(owner, '402', { ...edited, schemaVersion: version }, 200);
+  // The older client merges the whole legacy payload and omits schemaVersion.
+  const legacyEdit = { ...edited, shelf: { stringValue: 'watching' }, posterPath: { nullValue: null } };
+  const mask = new URLSearchParams(Object.keys(legacyEdit).map(key => ['updateMask.fieldPaths', key]));
+  const moved = await request(owner, 'PATCH', '/library/402?' + mask, { fields: legacyEdit }, 200);
+  assert.deepEqual(moved.fields.schemaVersion, version);
   await write(owner, '402', edited, 403);
 });
 
@@ -82,6 +87,19 @@ test('library writes preserve identity, date added and the supported schema', as
   await write(owner, '403', { ...fields, schemaVersion: { integerValue: '2' } }, 403);
   const changedDate = { timestampValue: '2026-01-02T00:00:00Z' };
   await write(owner, '403', { ...fields, addedAt: changedDate, updatedAt: changedDate }, 403);
+});
+
+test('a move on a restored save preserves its exact Firestore timestamp', async () => {
+  const addedAt = { timestampValue: '2026-01-01T00:00:00.123457Z' };
+  const fields = { ...entry('406'), schemaVersion: version, addedAt, updatedAt: addedAt };
+  await write(owner, '406', fields, 200);
+  const edits = { shelf: { stringValue: 'watching' }, updatedAt: { timestampValue: '2026-01-02T00:00:00Z' } };
+  const result = await request(owner, 'PATCH', '/library/406?updateMask.fieldPaths=shelf&updateMask.fieldPaths=updatedAt',
+    { fields: edits }, 200);
+  assert.deepEqual(result.fields.addedAt, addedAt);
+  // Older clients can re-encode the restored Date with different nanoseconds.
+  const rounded = { timestampValue: '2026-01-01T00:00:00.123456954Z' };
+  await write(owner, '406', { ...fields, ...edits, addedAt: rounded }, 403);
 });
 
 test('signed-out clients and other accounts cannot read or mutate private shelves', async () => {
