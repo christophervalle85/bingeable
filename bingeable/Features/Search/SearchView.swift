@@ -49,11 +49,20 @@ struct SearchView: View {
                     ProgressView().accessibilityLabel("Searching")
                 } else if let error = viewModel.errorMessage {
                     Text(error)
+                        .foregroundStyle(WatchGuide.muted)
+                        .accessibilityIdentifier("search-error-message")
+                    if appContainer.searchCatalogRepository != nil {
+                        Button("Retry") { search(debounce: false) }
+                            .buttonStyle(.bordered)
+                            .frame(minHeight: 44)
+                            .accessibilityIdentifier("search-retry")
+                    }
                 } else if viewModel.shouldShowNoResultsState {
                     Text("No shows found").accessibilityIdentifier("search-empty-no-results")
                 } else if !viewModel.shouldShowInitialPrompt {
                     let recent = viewModel.shouldShowRecents
-                    if !recent, !appContainer.hasTMDBAPIKey, let sampleDate = PilotCatalog.capturedAt {
+                    if !recent, appContainer.searchCatalogRepository == nil,
+                       !appContainer.hasTMDBAPIKey, let sampleDate = PilotCatalog.capturedAt {
                         Text("Sample catalog · \(sampleDate.formatted(date: .abbreviated, time: .omitted))")
                             .font(.footnote)
                             .foregroundStyle(WatchGuide.muted)
@@ -86,6 +95,11 @@ struct SearchView: View {
                                                 }
                                             }
                                         Text(show.name).font(.system(.headline, design: .serif))
+                                        if !recent, let readiness = viewModel.readiness(for: show.id) {
+                                            Text(readiness.label)
+                                                .font(.footnote.weight(.semibold))
+                                                .foregroundStyle(readiness.hasFullSeasons ? WatchGuide.green : WatchGuide.muted)
+                                        }
                                     }
                                 }
                                 .buttonStyle(.plain)
@@ -116,9 +130,21 @@ struct SearchView: View {
             if isCurrent == false { pendingUndo = nil }
         }
         .onAppear { viewModel.loadRecentShows(from: recentSearchStore) }
-        .onChange(of: viewModel.query) { _, _ in
-            viewModel.handleQueryChange(using: appContainer.showRepository, recentSearchStore: recentSearchStore)
-        }
+        .onChange(of: viewModel.query) { _, _ in search() }
+        .refreshReadiness(
+            at: viewModel.catalogReadinessDeadlines,
+            onActivation: { viewModel.reevaluateCatalogReadiness() },
+            onDeadline: { viewModel.reevaluateCatalogReadiness() }
+        )
+    }
+
+    private func search(debounce: Bool = true) {
+        viewModel.handleQueryChange(
+            using: appContainer.showRepository,
+            catalogRepository: appContainer.searchCatalogRepository,
+            recentSearchStore: recentSearchStore,
+            debounce: debounce
+        )
     }
 
     private func bookmark(for show: Show) -> some View {

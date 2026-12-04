@@ -1,11 +1,14 @@
 const {initializeApp} = require("firebase-admin/app");
 const {getFirestore} = require("firebase-admin/firestore");
 const {defineInt, defineSecret, defineString} = require("firebase-functions/params");
+const {onRequest} = require("firebase-functions/v2/https");
 const {onSchedule} = require("firebase-functions/v2/scheduler");
 const logger = require("firebase-functions/logger");
 const {createCatalogSource} = require("./catalog-source");
 const {createFirestoreCatalogStore} = require("./catalog-store");
 const {runCatalogJob} = require("./catalog-job");
+const {createSearchStore} = require("./search-store");
+const {createSearchHandler, createTMDBSearch} = require("./search-catalog");
 
 initializeApp();
 const tmdbKey = defineSecret("TMDB_API_KEY");
@@ -31,3 +34,12 @@ exports.syncCatalogScheduled = onSchedule({
   if (result.errors?.length) logger.warn("Catalog readiness run requires follow-up", report);
   else logger.info("Catalog readiness run completed", report);
 });
+
+exports.searchCatalog = onRequest({
+  region: "us-central1", invoker: "public", timeoutSeconds: 20,
+  memory: "256MiB", maxInstances: 4, concurrency: 8, secrets: [tmdbKey],
+}, (req, res) => createSearchHandler({
+  store: createSearchStore(getFirestore()),
+  searchTMDB: createTMDBSearch({apiKey: tmdbKey.value()}),
+  onAdmissionFailure: () => logger.warn("Search catalog title verification queue unavailable"),
+})(req, res));

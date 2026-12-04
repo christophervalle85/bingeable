@@ -197,6 +197,30 @@ enum AppConfiguration {
 #endif
     }()
 
+    nonisolated static let searchUsesCatalog: Bool = {
+#if DEBUG
+        boolFlag(named: "SEARCH_USE_CATALOG", default: false)
+#else
+        return false
+#endif
+    }()
+
+    nonisolated static let functionsUseEmulator: Bool = {
+#if DEBUG
+        boolFlag(named: "FUNCTIONS_USE_EMULATOR", default: false)
+#else
+        return false
+#endif
+    }()
+
+    nonisolated static let functionsEmulatorPort: Int = {
+#if DEBUG
+        intFlag(named: "FUNCTIONS_EMULATOR_PORT", default: 5001)
+#else
+        return 5001
+#endif
+    }()
+
     nonisolated static func makeURLCache() -> URLCache {
         URLCache(memoryCapacity: 50 * 1024 * 1024, diskCapacity: 250 * 1024 * 1024)
     }

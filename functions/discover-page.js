@@ -90,4 +90,4 @@ function buildDiscoverPage(ids, rows, publishedAt) {
   return page;
 }
 
-module.exports = {DISCOVER_PATH, rankedIDs, buildDiscoverPage};
+module.exports = {DISCOVER_PATH, rankedIDs, buildDiscoverPage, makeCard};

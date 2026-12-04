@@ -9,12 +9,20 @@ final class SearchViewModel: ObservableObject {
     @Published var isSearching = false
     @Published var errorMessage: String?
     @Published private(set) var recentShows: [Show] = []
+    @Published private var catalogReadinessDate: Date
+
+    struct ResultReadiness {
+        let label: String
+        let hasFullSeasons: Bool
+    }
 
     private let minimumQueryLength: Int
     private let debounceNanoseconds: UInt64
     private let sleeper: @Sendable (UInt64) async throws -> Void
+    private let now: () -> Date
 
     private var rawResults: [Show] = []
+    private var catalogCardsByID: [Int: DiscoverCatalogCard] = [:]
     private var searchTask: Task<Void, Never>?
     private var searchRequestSequence = 0
 
@@ -23,11 +31,14 @@ final class SearchViewModel: ObservableObject {
         debounceMilliseconds: UInt64 = 350,
         sleeper: @escaping @Sendable (UInt64) async throws -> Void = { nanoseconds in
             try await Task.sleep(nanoseconds: nanoseconds)
-        }
+        },
+        now: @escaping () -> Date = { .now }
     ) {
         self.minimumQueryLength = minimumQueryLength
         self.debounceNanoseconds = debounceMilliseconds * 1_000_000
         self.sleeper = sleeper
+        self.now = now
+        catalogReadinessDate = now()
     }
 
     deinit {
@@ -68,18 +79,30 @@ final class SearchViewModel: ObservableObject {
         loadRecentShows(from: store)
     }
 
-    func handleQueryChange(using repository: any ShowRepository, recentSearchStore: any RecentSearchPersisting) {
-        scheduleSearch(
-            using: repository,
-            recentSearchStore: recentSearchStore,
-            debounce: true
+    var catalogReadinessDeadlines: Set<Date> {
+        Set(catalogCardsByID.values.compactMap(\.expiresAt))
+    }
+
+    func reevaluateCatalogReadiness() {
+        if !catalogCardsByID.isEmpty {
+            catalogReadinessDate = now()
+        }
+    }
+
+    func readiness(for showID: Int) -> ResultReadiness? {
+        guard !isQueryEmpty, let card = catalogCardsByID[showID] else { return nil }
+        let date = max(catalogReadinessDate, now())
+        return ResultReadiness(
+            label: card.readinessLabel(asOf: date) ?? String(localized: "Readiness unconfirmed"),
+            hasFullSeasons: !card.verifiedSeasons(asOf: date).isEmpty
         )
     }
 
-    private func scheduleSearch(
+    func handleQueryChange(
         using repository: any ShowRepository,
+        catalogRepository: (any SearchCatalogServing)? = nil,
         recentSearchStore: any RecentSearchPersisting,
-        debounce: Bool
+        debounce: Bool = true
     ) {
         let trimmed = trimmedQuery
 
@@ -87,6 +110,7 @@ final class SearchViewModel: ObservableObject {
         searchRequestSequence += 1
         let requestSequence = searchRequestSequence
         errorMessage = nil
+        catalogCardsByID.removeAll()
 
         guard !trimmed.isEmpty else {
             isSearching = false
@@ -106,59 +130,52 @@ final class SearchViewModel: ObservableObject {
         let debounceNanoseconds = self.debounceNanoseconds
         let sleeper = self.sleeper
 
-        searchTask = Task {
+        searchTask = Task { [weak self] in
             do {
                 if debounce {
                     try await sleeper(debounceNanoseconds)
                 }
 
                 try Task.checkCancellation()
-                let fetched = try await repository.searchShows(query: trimmed)
+                let cards: [DiscoverCatalogCard]?
+                let fetched: [Show]
+                if let catalogRepository {
+                    let matches = try await catalogRepository.search(query: trimmed)
+                    cards = matches
+                    fetched = matches.map(\.show)
+                } else {
+                    cards = nil
+                    fetched = try await repository.searchShows(query: trimmed)
+                }
                 try Task.checkCancellation()
 
-                await MainActor.run {
-                    guard requestSequence == self.searchRequestSequence else {
-                        return
-                    }
-
-                    self.errorMessage = nil
-                    self.isSearching = false
-                    self.applySearchResults(fetched)
-                }
+                guard let self, requestSequence == searchRequestSequence else { return }
+                applySearchResults(fetched, catalogCards: cards)
+                isSearching = false
             } catch is CancellationError {
-                await MainActor.run {
-                    if requestSequence == self.searchRequestSequence {
-                        self.isSearching = false
-                    }
-                }
+                guard let self, requestSequence == searchRequestSequence else { return }
+                isSearching = false
             } catch {
-                await MainActor.run {
-                    guard requestSequence == self.searchRequestSequence else {
-                        return
-                    }
-
-                    self.errorMessage = error.localizedDescription
-                    self.isSearching = false
-                }
+                guard let self, requestSequence == searchRequestSequence else { return }
+                errorMessage = error.localizedDescription
+                isSearching = false
             }
         }
     }
 
-    private func applySearchResults(_ results: [Show]) {
+    private func applySearchResults(_ results: [Show], catalogCards: [DiscoverCatalogCard]? = nil) {
         rawResults = results
         totalResultCount = results.count
-        applyTransforms()
-    }
-
-    private func applyTransforms() {
-        var transformed = rawResults
-
-        if isSingleCharacterQuery {
-            transformed = filteredSingleCharacterResults(from: transformed)
-            transformed.sort(by: singleCharacterRelevanceComparator)
+        if let catalogCards {
+            catalogCardsByID = Dictionary(catalogCards.map { ($0.show.id, $0) }, uniquingKeysWith: { first, _ in first })
+            catalogReadinessDate = now()
         }
 
-        displayedResults = transformed
+        if isSingleCharacterQuery {
+            displayedResults = filteredSingleCharacterResults(from: results).sorted(by: singleCharacterRelevanceComparator)
+        } else {
+            displayedResults = results
+        }
     }
 
     private func normalizeQuery(_ value: String) -> String {
