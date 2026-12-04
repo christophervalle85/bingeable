@@ -16,7 +16,7 @@ const language = defineString("TMDB_LANGUAGE", {default: "en-US"});
 const catalogLimit = defineInt("CATALOG_SYNC_LIMIT", {default: 30});
 
 exports.syncCatalogScheduled = onSchedule({
-  schedule: "every 6 hours",
+  schedule: "0 12 * * *",
   timeZone: "Etc/UTC",
   region: "us-central1",
   timeoutSeconds: 540,

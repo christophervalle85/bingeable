@@ -79,7 +79,14 @@ function hoursAfterCapture(hours) {
   return new Date(capturedAt.getTime() + hours * 60 * 60 * 1000);
 }
 
-test("six-hour job publishes Breaking Bad — Full series and Severance — 2 full seasons", async (t) => {
+test("Firebase schedules one catalog run per day at noon UTC", () => {
+  const {syncCatalogScheduled} = require("../index");
+  const trigger = syncCatalogScheduled.__endpoint.scheduleTrigger;
+  assert.equal(trigger.schedule, "0 12 * * *");
+  assert.equal(trigger.timeZone, "Etc/UTC");
+});
+
+test("scheduled job publishes Breaking Bad — Full series and Severance — 2 full seasons", async (t) => {
   const records = new RecordedSource([breakingBad, severance]);
   const requests = [];
   // Exercise the production source adapter too. This callback serves only

@@ -39,9 +39,9 @@ firebase emulators:start --only auth,firestore
 firebase deploy --only firestore:rules,firestore:indexes
 ```
 
-## Six-hour catalog job
+## Daily catalog job
 
-The `syncCatalogScheduled` function declares a six-hour UTC schedule in `us-central1`. When deployed, it publishes completed evaluations to the `readiness` field on `shows/{showId}`. The summary records the series lifecycle, verified season numbers and poster label. `verifiedSeasonCount` counts the seasons the evidence proves complete. `fullSeasonCount` is null while the exact total is unknown.
+The `syncCatalogScheduled` function is scheduled to run once a day at 12:00 UTC in `us-central1`. When deployed, it publishes completed evaluations to the `readiness` field on `shows/{showId}`. The summary records the series lifecycle, verified season numbers and poster label. `verifiedSeasonCount` counts the seasons the evidence proves complete. `fullSeasonCount` is null while the exact total is unknown. If an ongoing show’s evidence expires, its count of fully aired seasons stays unconfirmed until a daily run has enough requests left to recheck it.
 
 A verified ended series keeps its full-series label without routine rechecks. A relevant source change triggers a recheck. If the worker detects a gap in TMDB’s change feed, it records the gap and scans up to eight catalog titles per run, saving its place. As it reaches titles whose evidence predates the end of the gap, it clears their readiness claims and queues them for rechecking within the usual run limits.
 
