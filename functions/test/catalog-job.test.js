@@ -81,10 +81,12 @@ function hoursAfterCapture(hours) {
 
 test("six-hour job publishes Breaking Bad — Full series and Severance — 2 full seasons", async (t) => {
   const records = new RecordedSource([breakingBad, severance]);
+  const requests = [];
   // Exercise the production source adapter too. This callback serves only
   // local JSON and fails the test for an unrecorded URL.
   const source = createCatalogSource({apiKey: "offline-fixture", fetchImpl: async (url) => {
     const path = url.pathname;
+    requests.push(path);
     let body;
     if (path === "/3/tv/changes") {
       body = await records.listChanges({page: Number(url.searchParams.get("page"))});
@@ -103,6 +105,14 @@ test("six-hour job publishes Breaking Bad — Full series and Severance — 2 fu
   assert.deepEqual(run.errors, []);
   assert.equal(run.changeFeedDiagnostic, undefined);
   assert.equal(run.published, 2);
+  const page = await store.readDiscoverPage();
+  assert.equal(run.discoverPage, "published");
+  assert.deepEqual(page.cards.map(card => [card.showID, card.readiness.label]),
+      [[breakingBad, "Full series"], [severance, "2 full seasons"]]);
+  assert.equal(requests.filter(path => path === "/3/trending/tv/week").length, 1);
+  assert.equal(requests.filter(path => path === "/3/tv/popular").length, 1);
+  assert.equal(requests.length, records.calls.length + 2); // The two ranking requests are the only calls outside the recorded catalog.
+
   const ended = (await store.readShow(breakingBad)).readiness;
   const ongoing = (await store.readShow(severance)).readiness;
 

@@ -94,25 +94,7 @@ enum LibrarySyncServiceError: LocalizedError {
 import FirebaseFirestore
 
 final class FirestoreLibrarySyncService: LibrarySyncServicing {
-    private let firestore: Firestore?
-
-    init() {
-        guard FirebaseBootstrap.isConfigured else {
-            self.firestore = nil
-            return
-        }
-        let firestore = Firestore.firestore()
-        self.firestore = firestore
-
-#if DEBUG
-        if AppConfiguration.firestoreUseEmulator {
-            let settings = firestore.settings
-            settings.host = "\(AppConfiguration.firestoreEmulatorHost):\(AppConfiguration.firestoreEmulatorPort)"
-            settings.isSSLEnabled = false
-            firestore.settings = settings
-        }
-#endif
-    }
+    private let firestore = FirebaseBootstrap.firestore
 
     func fetchLibrary(for userID: String) async throws -> [TrackedShow] {
         let snapshot = try await libraryCollection(for: userID).getDocuments(source: .server)

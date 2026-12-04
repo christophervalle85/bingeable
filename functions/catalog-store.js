@@ -1,6 +1,7 @@
 "use strict";
 
 const {randomUUID} = require("node:crypto");
+const {DISCOVER_PATH, rankedIDs, buildDiscoverPage} = require("./discover-page");
 
 // All worker state is server-only. Staging uses alternating slots so a failed
 // refresh cannot overwrite the active evidence, or accumulate daily generations.
@@ -47,6 +48,20 @@ function catalogStore(driver) {
         return true;
       });
     },
+    async publishDiscoverPage(token, ranking, publishedAt) {
+      const ids = rankedIDs(ranking);
+      return driver.transaction(async tx => {
+        const control = await tx.get(CONTROL);
+        if (control?.token !== token) throw new Error("Catalog worker lease lost");
+        const previous = await tx.get(DISCOVER_PATH);
+        if (previous && timestampMs(previous.publishedAt) >= Date.parse(publishedAt)) return "newer_page";
+        const rows = ids.length ? await tx.getAll(ids.map(showPath)) : [];
+        const page = buildDiscoverPage(ids, rows, publishedAt);
+        if (!page) return "no_publishable_cards";
+        tx.replace(DISCOVER_PATH, page);
+        return "published";
+      });
+    },
     readShow: (id) => driver.read(showPath(id)),
     readWork: (id) => driver.read(workPath(id)),
     readEvidence: (id, slot, key) => driver.read(evidencePath(id, slot, key)),
@@ -70,7 +85,9 @@ function createFirestoreCatalogStore(db) {
     read: async (path) => (await db.doc(path).get()).data(),
     transaction: (body) => db.runTransaction((t) => body({
       get: async (path) => (await t.get(db.doc(path))).data(),
+      getAll: async paths => (await t.getAll(...paths.map(path => db.doc(path)))).map(doc => doc.data()),
       patch: (path, data) => t.set(db.doc(path), data, {mergeFields: Object.keys(data)}),
+      replace: (path, data) => t.set(db.doc(path), data),
     })),
     async known(collection, ids) {
       const found = [];
@@ -101,13 +118,17 @@ function createMemoryCatalogStore({shows = []} = {}) {
   const read = (path) => structuredClone(docs.get(path));
   const entries = (collection) => [...docs.entries()].filter(([key]) =>
     key.startsWith(collection + "/") && key.split("/").length === 2);
-  return catalogStore({
+  return {...catalogStore({
     read,
     transaction(body) {
       const execute = async () => {
         const changes = [];
-        const result = await body({get: read, patch: (path, fields) => changes.push([path, fields])});
-        for (const [path, fields] of changes) docs.set(path, {...docs.get(path), ...structuredClone(fields)});
+        const result = await body({get: read, getAll: paths => paths.map(read),
+          patch: (path, fields) => changes.push([path, fields, false]),
+          replace: (path, fields) => changes.push([path, fields, true])});
+        for (const [path, fields, replace] of changes) {
+          docs.set(path, {...(replace ? {} : docs.get(path)), ...structuredClone(fields)});
+        }
         return result;
       };
       const next = previous.then(execute);
@@ -121,7 +142,7 @@ function createMemoryCatalogStore({shows = []} = {}) {
         .slice(0, limit).map(([key, value]) => ({id: Number(key.split("/")[1]), ...structuredClone(value)})),
     scan: (collection, after, limit) => entries(collection).map(([key]) => key.split("/")[1])
         .filter((id) => !after || id > after).sort().slice(0, limit),
-  });
+  }), readDiscoverPage: () => read(DISCOVER_PATH)};
 }
 
 module.exports = {createFirestoreCatalogStore, createMemoryCatalogStore, CONTROL, showPath, workPath, evidencePath};

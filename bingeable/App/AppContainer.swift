@@ -7,10 +7,12 @@ final class AppContainer: ObservableObject {
     let sessionManager: SessionManager
     let showRepository: any ShowRepository
     let librarySyncService: any LibrarySyncServicing
+    let discoverCatalogRepository: (any DiscoverCatalogServing)?
     let regionCode: String
     let hasTMDBAPIKey: Bool
 
     init() {
+        self.discoverCatalogRepository = AppConfiguration.discoverUsesFirestore ? FirestoreDiscoverCatalogRepository() : nil
         let regionProvider = DeviceRegionProvider()
         self.regionCode = regionProvider.regionCode
 

@@ -167,6 +167,14 @@ enum AppConfiguration {
         return 9099
 #endif
     }()
+    nonisolated static let discoverUsesFirestore: Bool = {
+#if DEBUG
+        boolFlag(named: "DISCOVER_USE_FIRESTORE", default: false)
+#else
+        return false
+#endif
+    }()
+
     nonisolated static let firestoreUseEmulator: Bool = {
 #if DEBUG
         boolFlag(named: "FIRESTORE_USE_EMULATOR", default: false)

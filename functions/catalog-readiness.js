@@ -145,4 +145,4 @@ function evaluateReadiness({show, seasons}, observedAt, now) {
   };
 }
 
-module.exports = {evaluateReadiness};
+module.exports = {evaluateReadiness, RULE_VERSION, lifecycleOf, labelFor};

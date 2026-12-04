@@ -61,6 +61,20 @@ function createCatalogSource({apiKey, language = "en-US", fetchImpl = globalThis
   function dates({startDate, endDate}) {
     return {start_date: startDate, end_date: endDate};
   }
+  async function discoverRanking() {
+    const ids = new Set();
+    let complete = true;
+    for (const path of ["/trending/tv/week", "/tv/popular"]) {
+      const data = await get(path, {language, page: 1});
+      if (!Array.isArray(data?.results)) throw new Error("Missing discovery results");
+      for (const row of data.results) {
+        if (Number.isSafeInteger(row?.id) && row.id > 0) ids.add(row.id);
+        else complete = false;
+      }
+    }
+    return {ids: [...ids], complete};
+  }
+
   return {
     get remainingRequests() { return throttled ? 0 : requestLimit - requests; },
     get requestCount() { return requests; },
@@ -70,17 +84,8 @@ function createCatalogSource({apiKey, language = "en-US", fetchImpl = globalThis
     async changes(id, window) {
       return classifyChanges(await get(`/tv/${positiveID(id)}/changes`, dates(window)));
     },
-    async discover() {
-      const ids = new Set();
-      for (const path of ["/trending/tv/week", "/tv/popular"]) {
-        const data = await get(path, {language, page: 1});
-        if (!Array.isArray(data?.results)) throw new Error("Missing discovery results");
-        for (const row of data.results) {
-          if (Number.isSafeInteger(row?.id) && row.id > 0) ids.add(row.id);
-        }
-      }
-      return [...ids];
-    },
+    discoverRanking,
+    async discover() { return (await discoverRanking()).ids; },
     show(id) { return get(`/tv/${positiveID(id)}`, {language}); },
     season(id, number) {
       return get(`/tv/${positiveID(id)}/season/${positiveID(number)}`, {language});

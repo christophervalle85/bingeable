@@ -1,9 +1,11 @@
+import Network
 import SwiftUI
 
 struct DiscoverView: View {
     @EnvironmentObject private var appContainer: AppContainer
     @EnvironmentObject private var libraryStore: LibraryStore
     @Environment(\.dynamicTypeSize) private var typeSize
+    @Environment(\.scenePhase) private var scenePhase
     @StateObject private var viewModel = DiscoverViewModel()
     @State private var pendingUndo: BookmarkChange?
 
@@ -17,6 +19,12 @@ struct DiscoverView: View {
 
     var body: some View {
         let catalog = viewModel.guideCatalog
+        let usesSharedCatalog = appContainer.discoverCatalogRepository != nil
+        let observesCatalogNetwork = usesSharedCatalog && scenePhase == .active
+        let hasCachedCatalog = usesSharedCatalog && viewModel.cachedDiscoverPage != nil
+        let deadlines = usesSharedCatalog
+            ? viewModel.catalogDeadlines
+            : Set(catalog.shows.compactMap { WatchGuideRelease.evidenceExpiry($0) })
         let shelves = Dictionary(libraryStore.items.map { ($0.showID, $0.shelf) }, uniquingKeysWith: { first, _ in first })
 
         ScrollView {
@@ -27,7 +35,7 @@ struct DiscoverView: View {
                     .accessibilityAddTraits(.isHeader)
                     .padding(.horizontal, edge)
 
-                if !appContainer.hasTMDBAPIKey, !catalog.shows.isEmpty {
+                if !usesSharedCatalog, !appContainer.hasTMDBAPIKey, !catalog.shows.isEmpty {
                     Text(sampleCatalogLabel)
                         .font(.subheadline)
                         .foregroundStyle(WatchGuide.muted)
@@ -35,17 +43,24 @@ struct DiscoverView: View {
                 }
 
                 if let message = viewModel.errorMessage {
-                    errorBanner(message: message)
+                    errorBanner(message: message, showingSavedCatalog: hasCachedCatalog)
+                } else if usesSharedCatalog, viewModel.showsOfflineCatalogStatus {
+                    Label("Offline. Showing the saved Discover catalog.", systemImage: "wifi.slash")
+                        .font(.subheadline)
+                        .foregroundStyle(WatchGuide.muted)
+                        .padding(.horizontal, edge)
+                        .accessibilityIdentifier("discover-catalog-offline")
                 }
 
                 if catalog.shows.isEmpty {
-                    if viewModel.isLoading {
+                    if !hasCachedCatalog, viewModel.isLoading || (usesSharedCatalog && viewModel.errorMessage == nil) {
                         ProgressView("Loading Discover")
                             .padding(.horizontal, edge)
-                    } else if viewModel.errorMessage == nil {
+                    } else if viewModel.errorMessage == nil || hasCachedCatalog {
                         Text("No shows are available.")
                             .foregroundStyle(WatchGuide.muted)
                             .padding(.horizontal, edge)
+                            .accessibilityIdentifier("discover-catalog-empty")
                     }
                 } else {
                     if !catalog.features.isEmpty {
@@ -54,7 +69,7 @@ struct DiscoverView: View {
                     let bingeWorthy = catalog.bingeWorthyShows
                     if !bingeWorthy.isEmpty {
                         bingeWorthyRail(bingeWorthy, catalog: catalog, shelves: shelves)
-                    } else if viewModel.isLoading || viewModel.isHydratingDetails {
+                    } else if !usesSharedCatalog, viewModel.isLoading || viewModel.isHydratingDetails {
                         ProgressView("Checking which seasons are complete")
                             .font(.subheadline)
                             .foregroundStyle(WatchGuide.muted)
@@ -85,20 +100,53 @@ struct DiscoverView: View {
             }
         }
         .navigationTitle("Discover")
-        .refreshReadiness(for: catalog.shows, perform: loadDiscover)
-        .refreshable {
-            guard !AppConfiguration.isRunningInPreviewHost || AppConfiguration.discoverPreviewDataLoadingEnabled else { return }
-            await viewModel.refresh(using: appContainer.showRepository)
+        .task(id: observesCatalogNetwork) {
+            guard observesCatalogNetwork else { return }
+            await observeCatalogNetwork()
         }
+        .refreshReadiness(at: deadlines, onActivation: { await loadDiscover() }, onDeadline: checkCatalogDeadline)
+        .refreshable { await loadDiscover(force: true) }
         .navigationDestination(for: Show.self) { show in
             ShowDetailView(seedShow: show)
                 .toolbar(.visible, for: .navigationBar)
         }
     }
 
-    private func loadDiscover() async {
+    private func observeCatalogNetwork() async {
+        viewModel.updateCatalogNetworkPath(isOffline: nil)
+        let monitor = NWPathMonitor()
+        defer { monitor.cancel() }
+
+        for await path in monitor {
+            guard !Task.isCancelled else { return }
+            switch path.status {
+            case .satisfied:
+                viewModel.updateCatalogNetworkPath(isOffline: false)
+            case .unsatisfied:
+                viewModel.updateCatalogNetworkPath(isOffline: true)
+            default:
+                viewModel.updateCatalogNetworkPath(isOffline: nil)
+            }
+        }
+    }
+
+    private func loadDiscover(force: Bool = false) async {
         guard !AppConfiguration.isRunningInPreviewHost || AppConfiguration.discoverPreviewDataLoadingEnabled else { return }
-        await viewModel.load(using: appContainer.showRepository)
+        if let repository = appContainer.discoverCatalogRepository {
+            await viewModel.loadCatalog(using: repository, force: force)
+        } else if force {
+            await viewModel.refresh(using: appContainer.showRepository)
+        } else {
+            await viewModel.load(using: appContainer.showRepository)
+        }
+    }
+
+    private func checkCatalogDeadline() async {
+        if let repository = appContainer.discoverCatalogRepository {
+            await viewModel.catalogDeadlineReached(using: repository)
+        } else {
+            await loadDiscover()
+        }
     }
 
     private var sampleCatalogLabel: String {
@@ -361,16 +409,22 @@ struct DiscoverView: View {
         .background(.regularMaterial)
     }
 
-    private func errorBanner(message: String) -> some View {
+    private func errorBanner(message: String, showingSavedCatalog: Bool) -> some View {
         HStack(alignment: .top, spacing: 12) {
             Image(systemName: "exclamationmark.triangle.fill")
                 .foregroundStyle(.red)
                 .padding(.top, 2)
 
             VStack(alignment: .leading, spacing: 4) {
-                Text("Could not refresh Discover")
+                Text(viewModel.catalogIsOffline ? "You’re offline" : "Could not refresh Discover")
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(WatchGuide.ink)
+
+                if showingSavedCatalog {
+                    Text("Showing the saved Discover catalog.")
+                        .font(.caption)
+                        .foregroundStyle(WatchGuide.muted)
+                }
 
                 Text(message)
                     .font(.caption)
@@ -382,7 +436,7 @@ struct DiscoverView: View {
 
             Button("Retry") {
                 Task {
-                    await viewModel.refresh(using: appContainer.showRepository)
+                    await loadDiscover(force: true)
                 }
             }
             .font(.caption.weight(.semibold))
@@ -400,6 +454,8 @@ struct DiscoverView: View {
                 .stroke(Color.red.opacity(0.2), lineWidth: 1)
         }
         .padding(.horizontal, 16)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("discover-catalog-error")
     }
 
 }

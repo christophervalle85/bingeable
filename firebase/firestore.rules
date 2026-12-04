@@ -115,6 +115,10 @@ service cloud.firestore {
         && hasValidPosterPath();
     }
 
+    match /catalogPages/discover-v1 {
+      allow get: if true;
+    }
+
     match /users/{userId} {
       allow get: if isOwner(userId);
       allow list: if false;

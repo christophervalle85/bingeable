@@ -162,12 +162,31 @@ struct DiscoverGuideCatalog {
     }
 
     let shows: [Show]
-    let completedSeasons: [Int: Set<Int>]
+    private let completedSeasons: [Int: Set<Int>]
+    private let publishedCardsByID: [Int: DiscoverCatalogCard]?
+    private let evaluatedAt: Date
+
+    init(shows: [Show], completedSeasons: [Int: Set<Int>]) {
+        self.shows = shows
+        self.completedSeasons = completedSeasons
+        publishedCardsByID = nil
+        evaluatedAt = .now
+    }
+
+    init(publishedCards: [DiscoverCatalogCard], asOf date: Date) {
+        shows = publishedCards.map(\.show)
+        completedSeasons = [:]
+        publishedCardsByID = Dictionary(
+            publishedCards.map { ($0.show.id, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        evaluatedAt = date
+    }
 
     var features: [Show] {
-        let ended = shows.filter { isFullSeries($0) && WatchGuideRelease.listedSeasonCount(for: $0) != 1 }
+        let ended = shows.filter { isFullSeries($0) && listedSeasonCount(for: $0) != 1 }
             .max { ($0.lastAirDate ?? .distantPast) < ($1.lastAirDate ?? .distantPast) }
-        let continuing = shows.first { WatchGuideRelease.isContinuing($0) && !verifiedSeasons(for: $0).isEmpty }
+        let continuing = shows.first { isContinuing($0) && !verifiedSeasons(for: $0).isEmpty }
         return [ended, continuing].compactMap { $0 }
     }
 
@@ -225,14 +244,14 @@ struct DiscoverGuideCatalog {
 
         for show in entries {
             if isFullSeries(show) {
-                if WatchGuideRelease.listedSeasonCount(for: show) == 1 {
+                if listedSeasonCount(for: show) == 1 {
                     oneSeason.append(show)
                 } else {
                     complete.append(show)
                 }
             } else if verifiedSeasons(for: show).isEmpty {
                 other.append(show)
-            } else if WatchGuideRelease.isContinuing(show) {
+            } else if isContinuing(show) {
                 running.append(show)
             } else {
                 partial.append(show)
@@ -254,6 +273,10 @@ struct DiscoverGuideCatalog {
         fromStart: Bool = false,
         verifying: Bool = false
     ) -> String? {
+        if let publishedCardsByID {
+            return publishedCardsByID[show.id]?.readinessLabel(asOf: evaluatedAt) ?? "Readiness unconfirmed"
+        }
+
         if isFullSeries(show) {
             if featured { return "Watch the whole series" }
             if fromStart { return "Full series" }
@@ -281,13 +304,30 @@ struct DiscoverGuideCatalog {
     }
 
     func verifiedSeasons(for show: Show) -> Set<Int> {
+        if let publishedCardsByID {
+            return publishedCardsByID[show.id]?.verifiedSeasons(asOf: evaluatedAt) ?? []
+        }
         guard show.status != .planned, show.status != .pilot,
               WatchGuideRelease.hasFreshEvidence(show) else { return [] }
         return (completedSeasons[show.id] ?? []).filter { $0 > 0 }
     }
 
     private func isFullSeries(_ show: Show) -> Bool {
-        WatchGuideRelease.isFullSeries(show, completedSeasons: verifiedSeasons(for: show))
+        if let publishedCardsByID {
+            return publishedCardsByID[show.id]?.isFullSeries(asOf: evaluatedAt) == true
+        }
+        return WatchGuideRelease.isFullSeries(show, completedSeasons: verifiedSeasons(for: show))
+    }
+
+    private func listedSeasonCount(for show: Show) -> Int? {
+        if publishedCardsByID != nil {
+            return show.declaredSeasonCount ?? verifiedSeasons(for: show).count
+        }
+        return WatchGuideRelease.listedSeasonCount(for: show)
+    }
+
+    private func isContinuing(_ show: Show) -> Bool {
+        show.status == .returningSeries || show.status == .inProduction
     }
 
     private func episodeCount(for show: Show) -> Int? {

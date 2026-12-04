@@ -507,9 +507,15 @@ async function runCatalogJob({store, source, now = new Date(), titleLimit = MAX_
     const priority = new Set();
     try { await collectChanges(ctx, control, priority); }
     catch { stats.errors.push("Change feed unavailable"); }
+    let ranking;
     if (remaining(source) >= 2 && ctx.hasTime()) {
-      try { await enqueueNew(ctx, await source.discover()); }
-      catch { stats.errors.push("Discovery unavailable"); }
+      try {
+        const {ids, complete} = source.discoverRanking ? await source.discoverRanking() :
+          {ids: await source.discover(), complete: true};
+        await enqueueNew(ctx, ids);
+        if (complete) ranking = ids;
+        else stats.errors.push("Discovery unavailable");
+      } catch { stats.errors.push("Discovery unavailable"); }
     }
     await seedLegacy(ctx, control);
     await reconcileGap(ctx);
@@ -547,6 +553,10 @@ async function runCatalogJob({store, source, now = new Date(), titleLimit = MAX_
         if (error.code === "INCOMPLETE_INVENTORY") retry.stage = null;
         await store.apply(token, [[workPath(row.id), retry]]);
       }
+    }
+    if (ranking && ctx.hasTime()) {
+      try { stats.discoverPage = await store.publishDiscoverPage(token, ranking, time); }
+      catch { stats.errors.push("Discover page publication failed"); }
     }
     await store.apply(token, [[CONTROL, {lastRun: time, token: null, leaseUntil: null}]]);
     return stats;

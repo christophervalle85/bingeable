@@ -71,6 +71,16 @@ final class DiscoverViewModel: ObservableObject {
     @Published private(set) var isHydratingDetails = false
     @Published var errorMessage: String?
     @Published private(set) var completedSeasons: [Int: Set<Int>] = [:]
+    @Published private(set) var cachedDiscoverPage: CachedDiscoverPage?
+    @Published private var catalogPathIsOffline: Bool?
+    @Published private var catalogEvaluatedAt: Date
+
+    private let now: () -> Date
+    private let catalogCheckInterval: TimeInterval = 6 * 60 * 60
+    private var usesPublishedCatalog = false
+    private var catalogRetryAt: Date?
+    private var refreshReportedOffline = false
+    private var catalogRefreshTask: Task<Void, Never>?
 
     private var hasLoaded = false
     private var incompleteHydrationIDs = Set<Int>()
@@ -78,10 +88,48 @@ final class DiscoverViewModel: ObservableObject {
     private var detailHydrationTask: Task<Void, Never>?
     private var hydrationGeneration = 0
 
-    var catalogShows: [Show] { allResolvedUniqueShows }
+    init(now: @escaping () -> Date = { .now }) {
+        self.now = now
+        catalogEvaluatedAt = now()
+    }
+
+    var catalogShows: [Show] {
+        usesPublishedCatalog ? cachedDiscoverPage?.page.cards.map(\.show) ?? [] : allResolvedUniqueShows
+    }
 
     var guideCatalog: DiscoverGuideCatalog {
-        DiscoverGuideCatalog(shows: catalogShows, completedSeasons: completedSeasons)
+        if usesPublishedCatalog {
+            return DiscoverGuideCatalog(
+                publishedCards: cachedDiscoverPage?.page.cards ?? [],
+                asOf: max(catalogEvaluatedAt, now())
+            )
+        }
+        return DiscoverGuideCatalog(shows: catalogShows, completedSeasons: completedSeasons)
+    }
+
+    var catalogIsOffline: Bool {
+        catalogPathIsOffline ?? refreshReportedOffline
+    }
+
+    var showsOfflineCatalogStatus: Bool {
+        cachedDiscoverPage != nil && catalogIsOffline && errorMessage == nil
+    }
+
+    func updateCatalogNetworkPath(isOffline: Bool?) {
+        guard catalogPathIsOffline != isOffline else { return }
+        catalogPathIsOffline = isOffline
+    }
+
+    var catalogDeadlines: Set<Date> {
+        var deadlines = Set(cachedDiscoverPage?.page.cards.compactMap(\.expiresAt) ?? [])
+        if let catalogCheckDeadline {
+            deadlines.insert(catalogCheckDeadline)
+        }
+        return deadlines
+    }
+
+    private var catalogCheckDeadline: Date? {
+        catalogRetryAt ?? cachedDiscoverPage?.lastCheckedAt.addingTimeInterval(catalogCheckInterval)
     }
 
     var visibleTrending: [Show] {
@@ -154,6 +202,55 @@ final class DiscoverViewModel: ObservableObject {
                 emptyMessage: isHydratingDetails ? "Checking announced air dates…" : "No upcoming episodes have been confirmed."
             )
         ]
+    }
+
+    func loadCatalog(using repository: any DiscoverCatalogServing, force: Bool = false) async {
+        usesPublishedCatalog = true
+        catalogEvaluatedAt = now()
+        if let catalogRefreshTask {
+            await catalogRefreshTask.value
+            return
+        }
+        if cachedDiscoverPage == nil {
+            cachedDiscoverPage = repository.cachedPage()
+        }
+        if !force, let catalogCheckDeadline, catalogEvaluatedAt < catalogCheckDeadline {
+            return
+        }
+
+        isLoading = true
+        let task = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                isLoading = false
+                catalogRefreshTask = nil
+            }
+
+            do {
+                cachedDiscoverPage = try await repository.refreshPage()
+                catalogEvaluatedAt = now()
+                catalogRetryAt = nil
+                refreshReportedOffline = false
+                errorMessage = nil
+            } catch {
+                catalogEvaluatedAt = now()
+                catalogRetryAt = catalogEvaluatedAt.addingTimeInterval(catalogCheckInterval)
+                let failure = error as NSError
+                refreshReportedOffline = failure.domain == NSURLErrorDomain
+                    && failure.code == NSURLErrorNotConnectedToInternet
+                errorMessage = error.localizedDescription
+            }
+        }
+        catalogRefreshTask = task
+        await task.value
+    }
+
+    func catalogDeadlineReached(using repository: any DiscoverCatalogServing) async {
+        catalogEvaluatedAt = now()
+        // Expiring verdicts redraw locally; only a due page check needs the server.
+        if let catalogCheckDeadline, catalogEvaluatedAt >= catalogCheckDeadline {
+            await loadCatalog(using: repository)
+        }
     }
 
     func load(using repository: ShowRepository, force: Bool = false) async {

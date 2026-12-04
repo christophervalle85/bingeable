@@ -53,3 +53,23 @@ enum FirebaseBootstrap {
 #endif
     }
 }
+
+#if canImport(FirebaseFirestore)
+import FirebaseFirestore
+
+extension FirebaseBootstrap {
+    static let firestore: Firestore? = {
+        guard isConfigured else { return nil }
+        let db = Firestore.firestore()
+#if DEBUG
+        if AppConfiguration.firestoreUseEmulator {
+            let settings = db.settings
+            settings.host = "\(AppConfiguration.firestoreEmulatorHost):\(AppConfiguration.firestoreEmulatorPort)"
+            settings.isSSLEnabled = false
+            db.settings = settings
+        }
+#endif
+        return db
+    }()
+}
+#endif

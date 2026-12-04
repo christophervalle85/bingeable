@@ -112,3 +112,37 @@ test('signed-out clients and other accounts cannot read or mutate private shelve
     await request(stranger, 'DELETE', '/library/405', undefined, 403);
   }
 });
+
+test('guests and accounts can get only the published catalog page and cannot modify it', async () => {
+  const page = '/catalogPages/discover-v1';
+  const response = await fetch(documents + page, { headers: { Authorization: 'Bearer owner' } });
+  if (response.status === 404) {
+    const seed = await fetch(documents + page, {
+      method: 'PATCH', headers: { Authorization: 'Bearer owner', 'Content-Type': 'application/json' },
+      body: JSON.stringify({fields: {schemaVersion: version, cards: {arrayValue: {values: []}},
+        publishedAt: {stringValue: '2026-12-01T00:00:00.000Z'}}}),
+    });
+    assert.equal(seed.status, 200);
+  } else assert.equal(response.status, 200);
+  for (const viewer of [null, owner]) {
+    const headers = {'Content-Type': 'application/json'};
+    if (viewer) headers.Authorization = 'Bearer ' + viewer.idToken;
+    const read = await fetch(documents + page, {headers});
+    assert.equal(read.status, 200);
+    assert.equal((await read.json()).fields.schemaVersion.integerValue, '1');
+    for (const privatePath of ['/catalogPages/other', '/catalogPages/discover-v1/private/record',
+      '/shows/1396', '/catalogReadinessWork/1396/evidence/a-show', '/catalogJobs/sixHour']) {
+      const denied = await fetch(documents + privatePath, {headers});
+      assert.equal(denied.status, 403, privatePath);
+    }
+    const list = await fetch(documents + ':runQuery', {headers, method: 'POST',
+      body: JSON.stringify({structuredQuery: {from: [{collectionId: 'catalogPages'}]}})});
+    assert.equal(list.status, 403);
+    for (const path of [page, '/catalogPages/other']) {
+      const put = await fetch(documents + path, {headers, method: 'PATCH', body: JSON.stringify({fields: {schemaVersion: version}})});
+      assert.equal(put.status, 403);
+      const remove = await fetch(documents + path, {headers, method: 'DELETE'});
+      assert.equal(remove.status, 403);
+    }
+  }
+});

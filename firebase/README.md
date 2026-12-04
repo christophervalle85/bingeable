@@ -51,6 +51,10 @@ Run the offline tests from the repository root with Node 22:
 npm --prefix functions test
 ```
 
-The job test uses the bundled episode capture and an in-memory catalog. It prints the labels for Breaking Bad and Severance. This test requires neither a TMDB key nor a Firebase emulator. The iOS app continues to use its existing readiness reader.
+The job test uses the bundled episode capture and an in-memory catalog. It prints the labels for Breaking Bad and Severance. This test requires neither a TMDB key nor a Firebase emulator.
+
+The scheduled worker uses its existing trending and popular results to publish up to 24 ranked shows in `catalogPages/discover-v1`. The page contains only public show metadata and readiness summaries. Guests and signed-in accounts can `get` that one document. The catalog rules grant no collection queries or client writes.
+
+To try the Firestore reader in a Debug build, start the local emulator as described above and set `DISCOVER_USE_FIRESTORE=1` and `FIRESTORE_USE_EMULATOR=1` in the Xcode Run scheme. Discover checks the page every six hours or on pull-to-refresh and hides expired readiness claims even on a cached page. If the page is unavailable, Discover shows the error with Retry and keeps any saved page. It makes no fallback TMDB request.
 
 For an approved release, target only `functions:syncCatalogScheduled` in the intended Firebase project. This checkout contains the scheduled function. Other functions already deployed in a project have a separate release lifecycle. Connected runs use the `TMDB_API_KEY` secret.
