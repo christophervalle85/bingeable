@@ -130,6 +130,7 @@ actor TMDBShowRepository: ShowRepository {
         let task = Task<Show, Error> {
             do {
                 let dto = try await client.showDetail(id: showID)
+                guard dto.id == showID else { throw TMDBError.invalidResponse }
                 let mapped = Self.mapDetail(dto)
                 let previous = await detailCache.value(for: showID)
                 guard generation == detailGeneration else { throw CancellationError() }
@@ -222,7 +223,7 @@ actor TMDBShowRepository: ShowRepository {
         let task = Task<[ShowEpisode], Error> {
             do {
                 let response = try await client.seasonDetail(showID: showID, seasonNumber: seasonNumber)
-                let episodes = try Self.validatedEpisodes(response, for: seasonNumber)
+                let episodes = try Self.validatedEpisodes(response, for: seasonNumber, showID: showID)
                 storeEpisodes(episodes, for: key, generation: generation)
                 return episodes
             } catch TMDBError.missingAPIKey {
@@ -249,8 +250,9 @@ actor TMDBShowRepository: ShowRepository {
         guard !missing.isEmpty else { return result }
         do {
             let response = try await client.seasonDetails(showID: showID, seasonNumbers: missing)
+            guard response.showID == nil || response.showID == showID else { throw TMDBError.invalidResponse }
             for number in missing {
-                guard let season = response.seasons[number], let episodes = try? Self.validatedEpisodes(season, for: number)
+                guard let season = response.seasons[number], let episodes = try? Self.validatedEpisodes(season, for: number, showID: showID)
                 else { continue }
                 storeEpisodes(episodes, for: SeasonKey(showID: showID, seasonNumber: number), generation: generation)
                 result[number] = episodes
@@ -284,11 +286,15 @@ actor TMDBShowRepository: ShowRepository {
         episodeCache[key] = SeasonCacheEntry(episodes: episodes, fetchedAt: .now)
     }
 
-    nonisolated private static func validatedEpisodes(_ season: TMDBSeasonDetailDTO, for number: Int) throws -> [ShowEpisode] {
-        guard season.seasonNumber == number,
-              season.episodes.allSatisfy({ $0.seasonNumber == number && ($0.episodeNumber ?? 0) > 0 })
-        else { throw TMDBError.invalidResponse }
-        return mapSeasonEpisodes(season.episodes)
+    nonisolated static func validatedEpisodes(
+        _ season: TMDBSeasonDetailDTO, for number: Int, showID: Int
+    ) throws -> [ShowEpisode] {
+        guard season.seasonNumber == number, season.showId == nil || season.showId == showID,
+              season.episodes.allSatisfy({
+                  $0.seasonNumber == number && ($0.episodeNumber ?? 0) > 0
+                    && ($0.showId == nil || $0.showId == showID)
+              }) else { throw TMDBError.invalidResponse }
+        return mapSeasonEpisodes(season.episodes, sourceSeasonID: season.id)
     }
 
     func clearCache() async {
@@ -349,17 +355,16 @@ actor TMDBShowRepository: ShowRepository {
 
     nonisolated static func mapDetail(_ dto: TMDBShowDetailDTO, fetchedAt: Date = .now, sampleSnapshotDate: Date? = nil) -> Show {
         let genres = dto.genres.map { Genre(id: $0.id, name: $0.name) }
-        let seasons = dto.seasons?
-            .filter { $0.seasonNumber > 0 }
-            .map { season in
-                let trimmedName = season.name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                return ShowSeason(
-                    seasonNumber: season.seasonNumber,
-                    name: trimmedName.isEmpty ? "Season \(season.seasonNumber)" : trimmedName,
-                    airDate: DateParsing.parseTMDBDate(season.airDate),
-                    episodeCount: season.episodeCount
-                )
-            }
+        let seasons = dto.seasons?.map { season in
+            let trimmedName = season.name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return ShowSeason(
+                seasonNumber: season.seasonNumber,
+                name: trimmedName.isEmpty ? "Season \(season.seasonNumber)" : trimmedName,
+                airDate: DateParsing.parseTMDBDate(season.airDate),
+                episodeCount: season.episodeCount,
+                sourceSeasonID: season.id
+            )
+        }
 
         let nextEpisodeEvidence: NextEpisodeEvidence?
         if let next = dto.nextEpisodeToAir {
@@ -389,7 +394,9 @@ actor TMDBShowRepository: ShowRepository {
         )
     }
 
-    nonisolated static func mapSeasonEpisodes(_ episodes: [TMDBSeasonEpisodeDTO]) -> [ShowEpisode] {
+    nonisolated static func mapSeasonEpisodes(
+        _ episodes: [TMDBSeasonEpisodeDTO], sourceSeasonID: Int? = nil
+    ) -> [ShowEpisode] {
         guard episodes.allSatisfy({ ($0.episodeNumber ?? 0) > 0 }) else { return [] }
         return episodes
             .compactMap { dto in
@@ -408,7 +415,10 @@ actor TMDBShowRepository: ShowRepository {
                     runtimeMinutes: dto.runtime,
                     stillPath: dto.stillPath,
                     seasonNumber: dto.seasonNumber,
-                    episodeType: dto.episodeType
+                    episodeType: dto.episodeType,
+                    sourceEpisodeID: dto.id,
+                    sourceShowID: dto.showId,
+                    sourceSeasonID: sourceSeasonID
                 )
             }
             .sorted { lhs, rhs in

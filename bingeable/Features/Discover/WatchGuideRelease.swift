@@ -48,16 +48,75 @@ enum WatchGuideRelease {
               canVerifySchedule(for: season.seasonNumber, show: show),
               let count = season.episodeCount, count > 0, episodes.count == count else { return false }
 
-        var numbers = Set<Int>()
-        for episode in episodes {
-            guard episode.seasonNumber == season.seasonNumber,
-                  (1...count).contains(episode.episodeNumber),
-                  numbers.insert(episode.episodeNumber).inserted,
-                  let date = episode.airDate, date < cutoff,
-                  (episode.episodeType == "finale") == (episode.episodeNumber == count)
+        let numbers = Set(episodes.map(\.episodeNumber))
+        guard numbers.count == count, let first = numbers.min(), let last = numbers.max(),
+              first > 0, last <= largestSourceInteger else { return false }
+
+        if first != 1 || last != count {
+            guard let sourceSeasonID = season.sourceSeasonID,
+                  let range = seriesEpisodeRange(for: season, in: show), first == range.lowerBound, last == range.upperBound
             else { return false }
+
+            var episodeIDs = Set<Int>()
+            for episode in episodes {
+                guard episode.sourceSeasonID == sourceSeasonID, episode.sourceShowID == show.id,
+                      let episodeID = episode.sourceEpisodeID, (1...largestSourceInteger).contains(episodeID),
+                      episodeIDs.insert(episodeID).inserted else { return false }
+            }
         }
-        return true
+
+        return episodes.allSatisfy { episode in
+            guard episode.seasonNumber == season.seasonNumber,
+                  episode.sourceShowID == nil || episode.sourceShowID == show.id,
+                  episode.sourceSeasonID == nil || season.sourceSeasonID == nil || episode.sourceSeasonID == season.sourceSeasonID,
+                  let date = episode.airDate, date < cutoff else { return false }
+            return (episode.episodeType == "finale") == (episode.episodeNumber == last)
+        }
+    }
+
+    // Source identifiers and counts must fit the same integer range used by the catalog worker.
+    private static let largestSourceInteger = 9_007_199_254_740_991
+
+    private static func seriesEpisodeRange(for season: ShowSeason, in show: Show) -> ClosedRange<Int>? {
+        guard season.seasonNumber > 1, (1...largestSourceInteger).contains(show.id),
+              let seasonID = season.sourceSeasonID, (1...largestSourceInteger).contains(seasonID),
+              let episodeCount = season.episodeCount, episodeCount > 0,
+              let inventory = show.seasons else { return nil }
+        var seasonNumbers = Set<Int>()
+        var precedingIDs = Set<Int>()
+        var followingIDs = Set<Int>()
+        var matchedSeason = false
+        var offset = 0
+
+        // Earlier regular seasons must account for every number before this season.
+        for row in inventory {
+            guard (0...largestSourceInteger).contains(row.seasonNumber),
+                  seasonNumbers.insert(row.seasonNumber).inserted else { return nil }
+            if row.seasonNumber == 0 { continue }
+            if row.seasonNumber == season.seasonNumber {
+                guard row.sourceSeasonID == seasonID, row.episodeCount == episodeCount else { return nil }
+                matchedSeason = true
+            } else {
+                guard row.sourceSeasonID != seasonID else { return nil }
+                if row.seasonNumber > season.seasonNumber {
+                    if let id = row.sourceSeasonID { followingIDs.insert(id) }
+                    continue
+                }
+
+                guard let id = row.sourceSeasonID, (1...largestSourceInteger).contains(id),
+                      let count = row.episodeCount, (1...largestSourceInteger).contains(count),
+                      precedingIDs.insert(id).inserted
+                else { return nil }
+                let (total, overflow) = offset.addingReportingOverflow(count)
+                guard !overflow, total <= largestSourceInteger else { return nil }
+                offset = total
+            }
+        }
+
+        let (terminal, overflow) = offset.addingReportingOverflow(episodeCount)
+        guard matchedSeason, precedingIDs.count == season.seasonNumber - 1,
+              precedingIDs.isDisjoint(with: followingIDs), !overflow, terminal <= largestSourceInteger else { return nil }
+        return (offset + 1)...terminal
     }
 
     static func isFullSeries(_ show: Show, completedSeasons: Set<Int>, asOf: Date = .now) -> Bool {

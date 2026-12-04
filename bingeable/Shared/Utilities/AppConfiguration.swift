@@ -167,9 +167,17 @@ enum AppConfiguration {
         return 9099
 #endif
     }()
+    // The owner’s Device Hub build keeps using the hosted development catalog
+    // when reopened from the Home Screen without Xcode launch arguments.
+#if DEBUG && targetEnvironment(simulator) && BINGEABLE_DEVICE_HUB
+    private nonisolated static let deviceHubCatalogDefault = true
+#else
+    private nonisolated static let deviceHubCatalogDefault = false
+#endif
+
     nonisolated static let discoverUsesFirestore: Bool = {
 #if DEBUG
-        boolFlag(named: "DISCOVER_USE_FIRESTORE", default: false)
+        boolFlag(named: "DISCOVER_USE_FIRESTORE", default: deviceHubCatalogDefault)
 #else
         return false
 #endif
@@ -199,7 +207,7 @@ enum AppConfiguration {
 
     nonisolated static let searchUsesCatalog: Bool = {
 #if DEBUG
-        boolFlag(named: "SEARCH_USE_CATALOG", default: false)
+        boolFlag(named: "SEARCH_USE_CATALOG", default: deviceHubCatalogDefault)
 #else
         return false
 #endif

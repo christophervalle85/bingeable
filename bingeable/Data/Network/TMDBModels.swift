@@ -31,6 +31,7 @@ nonisolated struct TMDBEpisodeDTO: Decodable {
 }
 
 nonisolated struct TMDBSeasonDTO: Decodable {
+    let id: Int?
     let seasonNumber: Int
     let name: String?
     let airDate: String?
@@ -38,6 +39,8 @@ nonisolated struct TMDBSeasonDTO: Decodable {
 }
 
 nonisolated struct TMDBSeasonEpisodeDTO: Decodable {
+    let id: Int?
+    let showId: Int?
     let seasonNumber: Int?
     let episodeType: String?
     let episodeNumber: Int?
@@ -49,15 +52,19 @@ nonisolated struct TMDBSeasonEpisodeDTO: Decodable {
 }
 
 nonisolated struct TMDBSeasonDetailDTO: Decodable {
+    let id: Int?
+    let showId: Int?
     let seasonNumber: Int?
     let episodes: [TMDBSeasonEpisodeDTO]
 }
 
 nonisolated struct TMDBSeasonBatchDTO: Decodable {
+    let showID: Int?
     let seasons: [Int: TMDBSeasonDetailDTO]
 
     init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeyString.self)
+        showID = try values.decodeIfPresent(Int.self, forKey: CodingKeyString(stringValue: "id"))
         var seasons: [Int: TMDBSeasonDetailDTO] = [:]
         for key in values.allKeys where key.stringValue.hasPrefix("season/") {
             guard let number = Int(key.stringValue.dropFirst("season/".count)),
@@ -72,7 +79,7 @@ nonisolated struct TMDBSeasonBatchDTO: Decodable {
         let stringValue: String
         let intValue: Int? = nil
 
-        init?(stringValue: String) { self.stringValue = stringValue }
+        init(stringValue: String) { self.stringValue = stringValue }
         init?(intValue: Int) { return nil }
     }
 }
