@@ -52,8 +52,8 @@ function mergeWindow(old, day) {
     endDate: old && old.endDate > day ? old.endDate : day};
 }
 
-function permanentRangeError(error) {
-  return [400, 404, 410, 416, 422].includes(error?.status);
+function permanentRangeStatus(status) {
+  return [400, 404, 410, 416, 422].includes(status);
 }
 
 async function resumeChangeFeed(ctx, cursor, today) {
@@ -79,58 +79,110 @@ async function resumeChangeFeed(ctx, cursor, today) {
   return feed;
 }
 
+async function readChangePage(source, day, page) {
+  let data;
+  try {
+    data = await source.listChanges({startDate: day, endDate: day, page});
+  } catch (error) {
+    const status = error?.status;
+    if (Number.isInteger(status) && status >= 400 && status <= 599) {
+      return {reason: "http_error", httpStatus: status};
+    }
+    return {reason: error instanceof SyntaxError ? "invalid_json" : "request_failed"};
+  }
+  if (!Array.isArray(data?.results) || !Number.isInteger(data.total_pages) || data.total_pages < 0) {
+    return {data, reason: "invalid_page"};
+  }
+  if (page > Math.max(1, data.total_pages)) return {data, reason: "page_out_of_range"};
+  if (data.page !== page) return {data, reason: "unexpected_page"};
+  return {data};
+}
+
+// Only bounded, allowlisted facts enter the existing run summary. In particular,
+// a locally detected range mismatch is not an HTTP 416 response.
+function changeFeedDiagnostic(cursor, result, previousTotalPages, reason) {
+  const count = (value) => Number.isSafeInteger(value) && value >= 0 ? value : null;
+  const {data, httpStatus} = result;
+  return {
+    reason,
+    day: typeof cursor.day === "string" && /^\d{4}-\d{2}-\d{2}$/.test(cursor.day) ? cursor.day : null,
+    requestedPage: count(cursor.page),
+    restarted: cursor.restarted === true,
+    returnedPage: count(data?.page),
+    totalPages: count(data?.total_pages),
+    totalResults: count(data?.total_results),
+    itemCount: Array.isArray(data?.results) ? data.results.length : null,
+    previousTotalPages: count(previousTotalPages),
+    ...(httpStatus === undefined ? {} : {httpStatus}),
+  };
+}
+
 async function collectChanges(ctx, control) {
   const {store, source, token, now, stats} = ctx;
   const today = now.slice(0, 10);
   let cursor = control.feed ?? {day: today, page: 1, open: true};
   if (cursor.open && cursor.day < today) cursor = {...cursor, page: 1, open: false};
   const priority = new Set();
+  let previousTotalPages = null;
   // Leave transport capacity for show work even when change volume is high.
   const limit = Math.min(MAX_FEED_PAGES, Math.max(1, Math.floor(remaining(source) / 5)));
   for (let i = 0; i < limit && remaining(source) > 0 && ctx.hasTime(); i++) {
-    const {day, page} = cursor;
-    let data;
+    const requested = cursor;
+    const {day, page} = requested;
+    const result = await readChangePage(source, day, page);
+    const {data} = result;
+    const report = (reason) => {
+      stats.changeFeedDiagnostic = changeFeedDiagnostic(requested, result, previousTotalPages, reason);
+    };
+    let phase = "invalid_page";
     try {
-      data = await source.listChanges({startDate: day, endDate: day, page});
-      if (!Array.isArray(data?.results) || !Number.isInteger(data.total_pages) || data.total_pages < 0) {
-        throw new Error("Invalid changed-series page");
+      if (result.reason) {
+        let resume;
+        if (result.reason === "page_out_of_range" || permanentRangeStatus(result.httpStatus)) {
+          phase = "checkpoint_failed";
+          resume = await resumeChangeFeed(ctx, requested, today);
+        }
+        if (!resume) {
+          phase = result.reason;
+          throw new Error("Change feed unavailable");
+        }
+        if (resume.day !== day) report(result.reason);
+        cursor = resume;
+        previousTotalPages = null;
+        continue;
       }
-      if (page > Math.max(1, data.total_pages)) {
-        throw Object.assign(new Error("Change page unavailable"), {status: 416});
+      const ids = [...new Set(data.results.map((r) => r.id).filter(validID))];
+      phase = "storage_read_failed";
+      const known = await store.knownShows(ids);
+      const changes = [];
+      for (const id of known) {
+        const w = await store.readWork(id);
+        const window = mergeWindow(w?.window, day);
+        priority.add(id);
+        const dueAt = w?.dueAt && w.dueAt < now ? w.dueAt : now;
+        if (!isDeepStrictEqual(w?.window, window) || dueAt !== w?.dueAt) {
+          changes.push([workPath(id), {window, dueAt}]);
+        }
       }
-      if (data.page !== page) throw new Error("Unexpected changed-series page");
+      const done = page >= data.total_pages;
+      if (!done) cursor = {...cursor, day, page: page + 1, open: day === today};
+      else if (day === today) cursor = {day, page: 1, open: true};
+      else {
+        const nextDay = iso(Date.parse(day) + DAY).slice(0, 10);
+        cursor = {day: nextDay, page: 1, open: nextDay === today};
+      }
+      // Queue work before (atomically with) moving past this page. Re-process an
+      // open UTC day because TMDB's range filters are calendar dates.
+      changes.push([CONTROL, {feed: cursor}]);
+      phase = "checkpoint_failed";
+      await store.apply(token, changes);
+      previousTotalPages = done ? null : data.total_pages;
+      stats.changePages++;
+      if (done && day === today) break;
     } catch (error) {
-      if (!permanentRangeError(error)) throw error;
-      const resume = await resumeChangeFeed(ctx, cursor, today);
-      if (!resume) throw error;
-      cursor = resume;
-      continue;
+      report(phase);
+      throw error;
     }
-    const ids = [...new Set(data.results.map((r) => r.id).filter(validID))];
-    const known = await store.knownShows(ids);
-    const changes = [];
-    for (const id of known) {
-      const w = await store.readWork(id);
-      const window = mergeWindow(w?.window, day);
-      priority.add(id);
-      const dueAt = w?.dueAt && w.dueAt < now ? w.dueAt : now;
-      if (!isDeepStrictEqual(w?.window, window) || dueAt !== w?.dueAt) {
-        changes.push([workPath(id), {window, dueAt}]);
-      }
-    }
-    const done = page >= data.total_pages;
-    if (!done) cursor = {...cursor, day, page: page + 1, open: day === today};
-    else if (day === today) cursor = {day, page: 1, open: true};
-    else {
-      const nextDay = iso(Date.parse(day) + DAY).slice(0, 10);
-      cursor = {day: nextDay, page: 1, open: nextDay === today};
-    }
-    // Queue work before (atomically with) moving past this page. Re-process an
-    // open UTC day because TMDB's range filters are calendar dates.
-    changes.push([CONTROL, {feed: cursor}]);
-    await store.apply(token, changes);
-    stats.changePages++;
-    if (done && day === today) break;
   }
   return priority;
 }
@@ -190,7 +242,7 @@ async function checkChange(ctx, w, current) {
     } catch (error) {
       // An unqueryable historical window cannot prove an edit was cosmetic.
       // Refetch the current evidence instead of retrying an expired range.
-      if (!permanentRangeError(error) || w.window.startDate >= now.slice(0, 10)) throw error;
+      if (!permanentRangeStatus(error?.status) || w.window.startDate >= now.slice(0, 10)) throw error;
     }
   }
   const date = Date.parse(change.changedAt);

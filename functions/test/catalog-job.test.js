@@ -101,6 +101,7 @@ test("six-hour job publishes Breaking Bad — Full series and Severance — 2 fu
   const store = createMemoryCatalogStore();
   const run = await runCatalogJob({store, source, now: capturedAt});
   assert.deepEqual(run.errors, []);
+  assert.equal(run.changeFeedDiagnostic, undefined);
   assert.equal(run.published, 2);
   const ended = (await store.readShow(breakingBad)).readiness;
   const ongoing = (await store.readShow(severance)).readiness;
@@ -238,6 +239,78 @@ test("the paginated change feed resumes across runs and catches an edit on a lat
   assert.equal(windows[firstPages].startDate, windows[0].startDate);
   assert.equal(windows.at(-1).page, 14);
   assert.equal((await store.readShow(breakingBad)).readiness.lifecycle, "ongoing");
+});
+
+test("the report identifies contradictory TMDB pages without changing retries or the saved checkpoint", async () => {
+  const day = "2026-12-04";
+  const calls = [];
+  const source = createCatalogSource({apiKey: "offline-fixture", fetchImpl: async (url) => {
+    const page = Number(url.searchParams.get("page"));
+    let body = {results: []};
+    if (url.pathname === "/3/tv/changes") {
+      calls.push(page);
+      body = page === 1 ?
+        {page, total_pages: 3, total_results: 283, results: Array.from({length: 100}, (_, i) => ({id: i + 1}))} :
+        {page, total_pages: 1, total_results: 8, results: []};
+    }
+    return {ok: true, status: 200, json: async () => body};
+  }});
+  const store = createMemoryCatalogStore();
+  const run = await runCatalogJob({store, source, now: day + "T04:21:00Z"});
+  assert.deepEqual(calls, [1, 2, 1, 2]);
+  assert.deepEqual(run.errors, ["Change feed unavailable"]);
+  assert.equal(run.changePages, 2);
+  assert.equal(run.changeGaps, 0);
+  assert.deepEqual(run.changeFeedDiagnostic, {
+    reason: "page_out_of_range", day, requestedPage: 2, restarted: true, returnedPage: 2,
+    previousTotalPages: 3, totalPages: 1, totalResults: 8, itemCount: 0,
+  });
+  const next = await runCatalogJob({store, source, now: day + "T10:21:00Z"});
+  // A restarted cursor resumes page 2 directly. This invocation never saw page 1.
+  assert.deepEqual(calls, [1, 2, 1, 2, 2]);
+  assert.deepEqual(next.changeFeedDiagnostic, {...run.changeFeedDiagnostic, previousTotalPages: null});
+  const {control} = await store.acquire(day + "T16:21:00Z");
+  assert.deepEqual(control.feed, {day, page: 2, open: true, restarted: true});
+});
+
+test("the feed report distinguishes upstream HTTP 416, transport and malformed data without logging raw input", async () => {
+  const secret = "sensitive-fixture-marker";
+  const day = "2026-12-04";
+  const noPage = {day, requestedPage: 1, restarted: false, returnedPage: null, previousTotalPages: null,
+    totalPages: null, totalResults: null, itemCount: null};
+  const failures = [
+    [async () => ({ok: false, status: 416}), {...noPage, reason: "http_error", httpStatus: 416}],
+    [async (url) => { throw new TypeError("fetch failed for " + url); }, {...noPage, reason: "request_failed"}],
+    [async () => ({ok: true, json: () => { throw new SyntaxError(secret); }}), {...noPage, reason: "invalid_json"}],
+    [async () => ({ok: true, json: () => ({page: secret, total_pages: secret, total_results: secret,
+      results: [{id: secret}]})}), {...noPage, reason: "invalid_page", itemCount: 1}],
+  ];
+  for (const [fail, expected] of failures) {
+    const source = createCatalogSource({apiKey: secret, fetchImpl: async url =>
+      url.pathname === "/3/tv/changes" ? fail(url) : {ok: true, json: () => ({results: []})}});
+    const run = await runCatalogJob({store: createMemoryCatalogStore(), source, now: day});
+    assert.deepEqual(run.errors, ["Change feed unavailable"]);
+    assert.deepEqual(run.changeFeedDiagnostic, expected);
+    assert.ok(!JSON.stringify(run).includes(secret));
+  }
+});
+
+test("a feed storage failure identifies the operation and does not advance the page", async () => {
+  const day = "2026-12-04";
+  for (const reason of ["storage_read_failed", "checkpoint_failed"]) {
+    const store = createMemoryCatalogStore();
+    const apply = store.apply.bind(store);
+    function failed() { throw Object.assign(new Error("private database details"), {status: 503}); }
+    if (reason === "storage_read_failed") store.knownShows = failed;
+    else store.apply = (token, writes) => writes.some(([, fields]) => fields.feed) ? failed() : apply(token, writes);
+    const run = await runCatalogJob({store, source: new RecordedSource([]), now: day});
+    assert.deepEqual(run.errors, ["Change feed unavailable"]);
+    assert.equal(run.changePages, 0);
+    assert.deepEqual(run.changeFeedDiagnostic, {reason, day, requestedPage: 1, returnedPage: 1,
+      previousTotalPages: null, totalPages: 1, totalResults: null, itemCount: 0, restarted: false});
+    const {control} = await store.acquire(day + "T06:00:00Z");
+    assert.equal(control.feed, undefined);
+  }
 });
 
 test("a stalled invocation cannot overwrite a newer completed refresh", {timeout: 5000}, async () => {
