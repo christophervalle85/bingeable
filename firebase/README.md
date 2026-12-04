@@ -41,7 +41,9 @@ firebase deploy --only firestore:rules,firestore:indexes
 
 ## Six-hour catalog job
 
-The `syncCatalogScheduled` function declares a six-hour UTC schedule in `us-central1`. When deployed, it publishes completed evaluations to the `readiness` field on `shows/{showId}`. The summary records the series lifecycle, verified season numbers and poster label. `verifiedSeasonCount` counts the seasons the evidence proves complete. `fullSeasonCount` is null while the exact total is unknown. A verified ended series keeps its full-series label until a relevant source change requires another check.
+The `syncCatalogScheduled` function declares a six-hour UTC schedule in `us-central1`. When deployed, it publishes completed evaluations to the `readiness` field on `shows/{showId}`. The summary records the series lifecycle, verified season numbers and poster label. `verifiedSeasonCount` counts the seasons the evidence proves complete. `fullSeasonCount` is null while the exact total is unknown.
+
+A verified ended series keeps its full-series label without routine rechecks. A relevant source change triggers a recheck. If the worker detects a gap in TMDB’s change feed, it records the gap and scans up to eight catalog titles per run, saving its place. As it reaches titles whose evidence predates the end of the gap, it clears their readiness claims and queues them for rechecking within the usual run limits.
 
 Run the offline tests from the repository root with Node 22:
 

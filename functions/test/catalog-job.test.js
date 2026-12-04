@@ -20,7 +20,7 @@ after(() => {
 });
 
 const {runCatalogJob} = require("../catalog-job");
-const {createMemoryCatalogStore} = require("../catalog-store");
+const {CONTROL, workPath, createMemoryCatalogStore} = require("../catalog-store");
 const {createCatalogSource} = require("../catalog-source");
 const pilot = require("../../bingeable/Data/Repositories/pilot-catalog.json");
 const breakingBad = 1396;
@@ -224,7 +224,7 @@ test("the paginated change feed resumes across runs and catches an edit on a lat
   source.listChanges = async (window) => {
     source.record("listChanges");
     windows.push(window);
-    return {page: window.page, total_pages: 14, results: window.page === 14 ? [{id: breakingBad}] : []};
+    return {page: window.page, total_pages: 14, total_results: 14, results: [{id: window.page === 14 ? breakingBad : window.page}]};
   };
   source.edits.set(breakingBad, {relevant: true, changedAt: hoursAfterCapture(5).toISOString()});
   source.catalog.get(breakingBad).show.status = "Returning Series";
@@ -241,7 +241,7 @@ test("the paginated change feed resumes across runs and catches an edit on a lat
   assert.equal((await store.readShow(breakingBad)).readiness.lifecycle, "ongoing");
 });
 
-test("the report identifies contradictory TMDB pages without changing retries or the saved checkpoint", async () => {
+test("contradictory pages restart once, then checkpoint an open day and a precise coverage gap", async () => {
   const day = "2026-12-04";
   const calls = [];
   const source = createCatalogSource({apiKey: "offline-fixture", fetchImpl: async (url) => {
@@ -258,19 +258,19 @@ test("the report identifies contradictory TMDB pages without changing retries or
   const store = createMemoryCatalogStore();
   const run = await runCatalogJob({store, source, now: day + "T04:21:00Z"});
   assert.deepEqual(calls, [1, 2, 1, 2]);
-  assert.deepEqual(run.errors, ["Change feed unavailable"]);
+  assert.deepEqual(run.errors, ["Missing TV change coverage from " + day + " through " + day]);
   assert.equal(run.changePages, 2);
-  assert.equal(run.changeGaps, 0);
+  assert.equal(run.changeGaps, 1);
   assert.deepEqual(run.changeFeedDiagnostic, {
     reason: "page_out_of_range", day, requestedPage: 2, restarted: true, returnedPage: 2,
-    previousTotalPages: 3, totalPages: 1, totalResults: 8, itemCount: 0,
+    previousTotalPages: 3, previousTotalResults: 283, totalPages: 1, totalResults: 8, itemCount: 0,
   });
   const next = await runCatalogJob({store, source, now: day + "T10:21:00Z"});
-  // A restarted cursor resumes page 2 directly. This invocation never saw page 1.
-  assert.deepEqual(calls, [1, 2, 1, 2, 2]);
-  assert.deepEqual(next.changeFeedDiagnostic, {...run.changeFeedDiagnostic, previousTotalPages: null});
+  assert.deepEqual(calls, [1, 2, 1, 2, 1, 2, 1, 2]);
+  assert.deepEqual(next.changeFeedDiagnostic, run.changeFeedDiagnostic);
   const {control} = await store.acquire(day + "T16:21:00Z");
-  assert.deepEqual(control.feed, {day, page: 2, open: true, restarted: true});
+  assert.deepEqual(control.feed, {day, page: 1, open: true});
+  assert.deepEqual(control.lastChangeGap, {from: day, through: day, observedThrough: day + "T10:21:00.000Z"});
 });
 
 test("the feed report distinguishes upstream HTTP 416, transport and malformed data without logging raw input", async () => {
@@ -289,8 +289,10 @@ test("the feed report distinguishes upstream HTTP 416, transport and malformed d
     const source = createCatalogSource({apiKey: secret, fetchImpl: async url =>
       url.pathname === "/3/tv/changes" ? fail(url) : {ok: true, json: () => ({results: []})}});
     const run = await runCatalogJob({store: createMemoryCatalogStore(), source, now: day});
-    assert.deepEqual(run.errors, ["Change feed unavailable"]);
-    assert.deepEqual(run.changeFeedDiagnostic, expected);
+    const isTransient = expected.reason === "request_failed";
+    assert.deepEqual(run.errors, [isTransient ? "Change feed unavailable" :
+      "Missing TV change coverage from " + day + " through " + day]);
+    assert.deepEqual(run.changeFeedDiagnostic, {...expected, restarted: !isTransient});
     assert.ok(!JSON.stringify(run).includes(secret));
   }
 });
@@ -310,6 +312,163 @@ test("a feed storage failure identifies the operation and does not advance the p
       previousTotalPages: null, totalPages: 1, totalResults: null, itemCount: 0, restarted: false});
     const {control} = await store.acquire(day + "T06:00:00Z");
     assert.equal(control.feed, undefined);
+  }
+});
+
+test("an unreadable advertised page fences omitted titles even if its replay is smaller and consistent", async () => {
+  for (const reason of ["http_error", "invalid_json", "invalid_page"]) {
+    const source = new RecordedSource([breakingBad]);
+    const store = createMemoryCatalogStore();
+    await runCatalogJob({store, source, now: capturedAt});
+    source.nextRun();
+    source.discovered = [];
+    source.catalog.get(breakingBad).seasons.at(-1).episodes.at(-1).episode_type = "standard";
+    source.edits.set(breakingBad, {relevant: false, changedAt: null});
+    const pages = [];
+    source.listChanges = async ({page}) => {
+      source.record("listChanges");
+      pages.push(page);
+      if (pages.length === 1) return {page, total_pages: 2, total_results: 2, results: [{id: 1}]};
+      if (page === 1) return {page, total_pages: 1, total_results: 1, results: [{id: 1}]};
+      if (reason === "http_error") throw Object.assign(new Error("private response"), {status: 416});
+      if (reason === "invalid_json") throw new SyntaxError("private payload");
+      return {page, total_pages: 2, total_results: 2, results: [null, {id: breakingBad}]};
+    };
+    const run = await runCatalogJob({store, source, now: hoursAfterCapture(4)});
+    assert.deepEqual(pages, [1, 2, 1]);
+    assert.equal(run.changeGaps, 1);
+    assert.equal(run.changeFeedDiagnostic.reason, reason);
+    assert.equal(run.changeFeedDiagnostic.previousTotalResults, 2);
+    assert.equal((await store.readShow(breakingBad)).readiness.fullSeries, false);
+    // The valid ID on the rejected page was queued. It was absent from the replay.
+    assert.equal(source.calls.some(call => call.type === "changes"), reason === "invalid_page");
+  }
+});
+
+test("ordinary legacy continuations lacking recorded totals replay without inventing a coverage gap", async () => {
+  const store = createMemoryCatalogStore();
+  const {token} = await store.acquire(capturedAt.toISOString());
+  const day = capturedAt.toISOString().slice(0, 10);
+  await store.apply(token, [[CONTROL, {feed: {day, page: 2, open: true}, token: null, leaseUntil: null}]]);
+  const source = new RecordedSource([]);
+  const pages = [];
+  source.listChanges = async ({page}) => {
+    source.record("listChanges");
+    pages.push(page);
+    return {page, total_pages: 2, total_results: 2, results: [{id: page}]};
+  };
+  const run = await runCatalogJob({store, source, now: hoursAfterCapture(1)});
+  assert.deepEqual(pages, [2, 1, 2]);
+  assert.deepEqual(run.errors, []);
+  assert.equal(run.changeGaps, 0);
+});
+
+test("a new series header with pre-gap season parts cannot exempt a title from repair", async () => {
+  const store = createMemoryCatalogStore();
+  const source = new RecordedSource([breakingBad]);
+  await runCatalogJob({store, source, now: capturedAt});
+  const work = await store.readWork(breakingBad);
+  const {token} = await store.acquire(hoursAfterCapture(1).toISOString());
+  const cutoff = hoursAfterCapture(2).toISOString();
+  const day = cutoff.slice(0, 10);
+  await store.apply(token, [
+    [workPath(breakingBad), {active: {...work.active, observedAt: hoursAfterCapture(3).toISOString()}}],
+    [CONTROL, {repair: {through: cutoff, after: null}, lastChangeGap: {from: day, through: day, observedThrough: cutoff},
+      token: null, leaseUntil: null}],
+  ]);
+  source.nextRun();
+  source.catalog.get(breakingBad).seasons.at(-1).episodes.at(-1).episode_type = "standard";
+  const run = await runCatalogJob({store, source, now: hoursAfterCapture(4)});
+  assert.equal(run.recoveryQueued, 1);
+  assert.deepEqual(source.calls.filter(call => call.type === "season").map(call => call.season), [1, 2, 3, 4, 5]);
+  assert.deepEqual((await store.readShow(breakingBad)).readiness.fullSeasons, [1, 2, 3, 4]);
+});
+
+async function assertChangeDuringStaging(changedAt) {
+  const source = new RecordedSource([breakingBad]);
+  const store = createMemoryCatalogStore();
+  await runCatalogJob({store, source, now: capturedAt});
+  const firstGap = hoursAfterCapture(1).toISOString();
+  const day = firstGap.slice(0, 10);
+  const {token} = await store.acquire(firstGap);
+  await store.apply(token, [[CONTROL, {repair: {through: firstGap, after: null},
+    lastChangeGap: {from: day, through: day, observedThrough: firstGap}, token: null, leaseUntil: null}]]);
+  source.nextRun();
+  source.remainingRequests = 5;
+  await runCatalogJob({store, source, now: hoursAfterCapture(2)});
+  const fetched = source.calls.filter(call => call.type === "season").map(call => call.season);
+  assert.ok(fetched.length && fetched.length < 5);
+
+  source.nextRun();
+  source.edits.set(breakingBad, {relevant: true, changedAt});
+  source.catalog.get(breakingBad).seasons[0].episodes.at(-1).episode_type = "standard";
+  await runCatalogJob({store, source, now: hoursAfterCapture(3)});
+  assert.ok(!source.calls.some(call => call.type === "season" && fetched.includes(call.season)));
+  assert.equal((await store.readShow(breakingBad)).readiness.label, null);
+  assert.equal((await store.readWork(breakingBad)).dueAt, hoursAfterCapture(3).toISOString());
+
+  source.nextRun();
+  source.edits.clear();
+  await runCatalogJob({store, source, now: hoursAfterCapture(4)});
+  assert.deepEqual((await store.readShow(breakingBad)).readiness.fullSeasons, [2, 3, 4, 5]);
+}
+test("an undated edit during a long repair keeps its staged seasons and rechecks the title", async () => {
+  await assertChangeDuringStaging(null);
+});
+
+test("a first-seen edit stamped at the time of an earlier season fetch still requires a fresh generation", async () => {
+  await assertChangeDuringStaging(hoursAfterCapture(2).toISOString());
+});
+
+test("a future change timestamp cannot suppress the next real edit, including with an old poisoned watermark", async () => {
+  for (const storedByOldWorker of [false, true]) {
+    const store = createMemoryCatalogStore();
+    const source = new RecordedSource([breakingBad]);
+    await runCatalogJob({store, source, now: capturedAt});
+    const future = hoursAfterCapture(48).toISOString();
+    const real = hoursAfterCapture(5).toISOString();
+    if (storedByOldWorker) {
+      const {token} = await store.acquire(hoursAfterCapture(1).toISOString());
+      await store.apply(token, [[workPath(breakingBad), {lastChangeAt: future}], [CONTROL, {token: null, leaseUntil: null}]]);
+    } else {
+      source.nextRun();
+      source.edits.set(breakingBad, {relevant: true, changedAt: future});
+      await runCatalogJob({store, source, now: hoursAfterCapture(2)});
+      assert.ok(!(await store.readWork(breakingBad)).lastChangeAt);
+    }
+    source.nextRun();
+    source.edits.set(breakingBad, {relevant: true, changedAt: real});
+    source.catalog.get(breakingBad).seasons[0].episodes.at(-1).episode_type = "standard";
+    await runCatalogJob({store, source, now: hoursAfterCapture(6)});
+    assert.equal((await store.readWork(breakingBad)).lastChangeAt, real);
+    assert.deepEqual((await store.readShow(breakingBad)).readiness.fullSeasons, [2, 3, 4, 5]);
+  }
+});
+
+test("an unverifiable legacy change watermark is replaced once after downtime", async () => {
+  for (const oldHours of [1, 48]) {
+    const source = new RecordedSource([breakingBad]);
+    const store = createMemoryCatalogStore();
+    await runCatalogJob({store, source, now: capturedAt});
+    const {token} = await store.acquire(hoursAfterCapture(1).toISOString());
+    await store.apply(token, [[workPath(breakingBad), {lastChangeAt: hoursAfterCapture(oldHours).toISOString()}],
+      [CONTROL, {token: null, leaseUntil: null}]]);
+    source.nextRun();
+    const real = hoursAfterCapture(oldHours === 48 ? 5 : 1).toISOString();
+    source.edits.set(breakingBad, {relevant: true, changedAt: real});
+    source.catalog.get(breakingBad).seasons[0].episodes.at(-1).episode_type = "standard";
+    const resumed = hoursAfterCapture(54);
+    await runCatalogJob({store, source, now: resumed});
+    assert.ok(source.calls.some(call => call.type === "season"));
+    const work = await store.readWork(breakingBad);
+    assert.equal(work.lastChangeAt, real);
+    assert.equal(work.lastChangeObservedAt, resumed.toISOString());
+    assert.deepEqual((await store.readShow(breakingBad)).readiness.fullSeasons, [2, 3, 4, 5]);
+
+    source.nextRun();
+    await runCatalogJob({store, source, now: hoursAfterCapture(55)});
+    assert.ok(source.calls.some(call => call.type === "changes"));
+    assert.ok(!source.calls.some(call => call.type === "season"));
   }
 });
 

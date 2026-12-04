@@ -10,6 +10,7 @@ const HOUR = 3600000;
 const DAY = 24 * HOUR;
 const MAX_TITLES = 30;
 const MAX_FEED_PAGES = 12;
+const MAX_CHANGE_ROWS = 499; // Up to one queued write per row plus the atomic checkpoint.
 const MAX_SEASONS_PER_TURN = 20;
 const EPISODES_PER_CHUNK = 250;
 const iso = (ms) => new Date(ms).toISOString();
@@ -56,30 +57,44 @@ function permanentRangeStatus(status) {
   return [400, 404, 410, 416, 422].includes(status);
 }
 
-async function resumeChangeFeed(ctx, cursor, today) {
-  if (cursor.page > 1 && !cursor.restarted) {
-    // A previously available page can disappear as TMDB's results change.
-    const first = {...cursor, page: 1, restarted: true};
-    await ctx.store.apply(ctx.token, [[CONTROL, {feed: first}]]);
-    return first;
-  }
-  if (cursor.day >= today) return null;
-  const gap = {from: cursor.day, through: iso(Date.parse(today) - DAY).slice(0, 10)};
-  const cutoff = iso(Date.parse(today));
+function gapCheckpoint(ctx, day, today, abandon) {
+  const through = day === today || !abandon ? day : iso(Date.parse(today) - DAY).slice(0, 10);
+  const cutoff = through === today ? ctx.now : iso(Date.parse(through) + DAY);
+  const previous = ctx.control.lastChangeGap;
+  if (previous && previous.from <= day && previous.through >= through && latestGapCutoff(previous) >= cutoff) return {};
   const current = ctx.control.repair;
-  let repair = current || {through: cutoff, after: null};
-  // An additional gap during a sweep may affect titles already visited.
-  if (current && current.through < cutoff) repair = {...current, repeatThrough: cutoff};
-  const feed = {day: today, page: 1, open: true};
-  await ctx.store.apply(ctx.token, [[CONTROL, {feed, lastChangeGap: gap, repair}]]);
-  ctx.control.repair = repair;
-  ctx.control.lastChangeGap = gap;
-  ctx.stats.changeGaps++;
-  ctx.stats.errors.push("Missing TV change coverage from " + gap.from + " through " + gap.through);
-  return feed;
+  let repair = current;
+  if (!current) repair = {through: cutoff, after: null};
+  else if (current.through < cutoff && !(current.repeatThrough >= cutoff)) {
+    repair = current.after ? {...current, repeatThrough: cutoff} : {through: cutoff, after: null};
+  }
+  return {lastChangeGap: {from: day, through, observedThrough: cutoff}, repair};
 }
 
-async function readChangePage(source, day, page) {
+function pageProblem(data, cursor) {
+  const page = cursor.page;
+  if (!Array.isArray(data?.results) || !Number.isSafeInteger(data.total_pages) || data.total_pages < 0 ||
+      (Object.hasOwn(data, "total_results") && (!Number.isSafeInteger(data.total_results) || data.total_results < 0))) {
+    return "invalid_page";
+  }
+  if (page > Math.max(1, data.total_pages)) return "page_out_of_range";
+  if (data.page !== page) return "unexpected_page";
+  const rows = data.results;
+  if (rows.length > MAX_CHANGE_ROWS || rows.some(row => !validID(row?.id))) return "invalid_page";
+  if ((!rows.length && data.total_pages > 1) || (data.total_pages === 0 && rows.length)) return "inconsistent_count";
+  if (page > 1 && cursor.expectedTotalPages === undefined) return "missing_page_context";
+  if (cursor.expectedTotalPages !== undefined && (cursor.expectedTotalPages !== data.total_pages ||
+      cursor.expectedTotalResults !== data.total_results)) return "changed_totals";
+  const received = (cursor.receivedResults ?? 0) + rows.length;
+  if (data.total_results !== undefined && (page >= data.total_pages ?
+      received !== data.total_results : received + data.total_pages - page > data.total_results)) {
+    return "inconsistent_count";
+  }
+  return null;
+}
+
+async function readChangePage(source, cursor) {
+  const {day, page} = cursor;
   let data;
   try {
     data = await source.listChanges({startDate: day, endDate: day, page});
@@ -90,17 +105,12 @@ async function readChangePage(source, day, page) {
     }
     return {reason: error instanceof SyntaxError ? "invalid_json" : "request_failed"};
   }
-  if (!Array.isArray(data?.results) || !Number.isInteger(data.total_pages) || data.total_pages < 0) {
-    return {data, reason: "invalid_page"};
-  }
-  if (page > Math.max(1, data.total_pages)) return {data, reason: "page_out_of_range"};
-  if (data.page !== page) return {data, reason: "unexpected_page"};
-  return {data};
+  return {data, reason: pageProblem(data, cursor)};
 }
 
 // Only bounded, allowlisted facts enter the existing run summary. In particular,
 // a locally detected range mismatch is not an HTTP 416 response.
-function changeFeedDiagnostic(cursor, result, previousTotalPages, reason) {
+function changeFeedDiagnostic(cursor, result, reason) {
   const count = (value) => Number.isSafeInteger(value) && value >= 0 ? value : null;
   const {data, httpStatus} = result;
   return {
@@ -112,79 +122,102 @@ function changeFeedDiagnostic(cursor, result, previousTotalPages, reason) {
     totalPages: count(data?.total_pages),
     totalResults: count(data?.total_results),
     itemCount: Array.isArray(data?.results) ? data.results.length : null,
-    previousTotalPages: count(previousTotalPages),
+    previousTotalPages: count(cursor.expectedTotalPages),
+    ...(count(cursor.expectedTotalResults) === null ? {} : {previousTotalResults: cursor.expectedTotalResults}),
     ...(httpStatus === undefined ? {} : {httpStatus}),
   };
 }
 
-async function collectChanges(ctx, control) {
+async function changeWork(ctx, data, day) {
+  const rows = Array.isArray(data?.results) ? data.results.slice(0, MAX_CHANGE_ROWS) : [];
+  const ids = [...new Set(rows.map(row => row?.id).filter(validID))];
+  const known = await ctx.store.knownShows(ids);
+  const writes = [];
+  for (const id of known) {
+    const w = await ctx.store.readWork(id);
+    const window = mergeWindow(w?.window, day);
+    const dueAt = w?.dueAt && w.dueAt < ctx.now ? w.dueAt : ctx.now;
+    if (!isDeepStrictEqual(w?.window, window) || dueAt !== w?.dueAt) writes.push([workPath(id), {window, dueAt}]);
+  }
+  return {known, writes};
+}
+
+function nextFeedPage(cursor, data, today) {
+  if (cursor.page < data.total_pages) {
+    const next = {...cursor, page: cursor.page + 1, expectedTotalPages: data.total_pages,
+      receivedResults: (cursor.receivedResults ?? 0) + data.results.length};
+    if (data.total_results !== undefined) next.expectedTotalResults = data.total_results;
+    return next;
+  }
+  const day = cursor.day === today ? today : iso(Date.parse(cursor.day) + DAY).slice(0, 10);
+  return {day, page: 1, open: day === today};
+}
+
+async function collectChanges(ctx, control, priority) {
   const {store, source, token, now, stats} = ctx;
   const today = now.slice(0, 10);
   let cursor = control.feed ?? {day: today, page: 1, open: true};
-  if (cursor.open && cursor.day < today) cursor = {...cursor, page: 1, open: false};
-  const priority = new Set();
-  let previousTotalPages = null;
+  // A deployed legacy restarted cursor already witnessed a range loss. A
+  // plain legacy continuation with unknown totals only needs a clean replay.
+  let priorLoss = cursor.restarted === true && !cursor.restartedAt && cursor.expectedTotalPages === undefined;
+  if (cursor.open && cursor.day < today) {
+    const prior = cursor;
+    cursor = {day: prior.day, page: 1, open: false};
+    if (prior.expectedTotalPages !== undefined) cursor.expectedTotalPages = prior.expectedTotalPages;
+    if (prior.expectedTotalResults !== undefined) cursor.expectedTotalResults = prior.expectedTotalResults;
+  }
   // Leave transport capacity for show work even when change volume is high.
   const limit = Math.min(MAX_FEED_PAGES, Math.max(1, Math.floor(remaining(source) / 5)));
   for (let i = 0; i < limit && remaining(source) > 0 && ctx.hasTime(); i++) {
-    const requested = cursor;
-    const {day, page} = requested;
-    const result = await readChangePage(source, day, page);
-    const {data} = result;
-    const report = (reason) => {
-      stats.changeFeedDiagnostic = changeFeedDiagnostic(requested, result, previousTotalPages, reason);
-    };
-    let phase = "invalid_page";
+    const {day, page} = cursor;
+    const result = await readChangePage(source, cursor);
+    const {data, reason} = result;
+    const diagnose = failure => changeFeedDiagnostic(cursor, result, failure);
+    if (reason === "request_failed" || (reason === "http_error" && !permanentRangeStatus(result.httpStatus))) {
+      stats.changeFeedDiagnostic = diagnose(reason);
+      throw new Error("Change feed unavailable");
+    }
+    let phase = "storage_read_failed";
     try {
-      if (result.reason) {
-        let resume;
-        if (result.reason === "page_out_of_range" || permanentRangeStatus(result.httpStatus)) {
-          phase = "checkpoint_failed";
-          resume = await resumeChangeFeed(ctx, requested, today);
-        }
-        if (!resume) {
-          phase = result.reason;
-          throw new Error("Change feed unavailable");
-        }
-        if (resume.day !== day) report(result.reason);
-        cursor = resume;
-        previousTotalPages = null;
-        continue;
-      }
-      const ids = [...new Set(data.results.map((r) => r.id).filter(validID))];
-      phase = "storage_read_failed";
-      const known = await store.knownShows(ids);
-      const changes = [];
-      for (const id of known) {
-        const w = await store.readWork(id);
-        const window = mergeWindow(w?.window, day);
-        priority.add(id);
-        const dueAt = w?.dueAt && w.dueAt < now ? w.dueAt : now;
-        if (!isDeepStrictEqual(w?.window, window) || dueAt !== w?.dueAt) {
-          changes.push([workPath(id), {window, dueAt}]);
-        }
-      }
-      const done = page >= data.total_pages;
-      if (!done) cursor = {...cursor, day, page: page + 1, open: day === today};
-      else if (day === today) cursor = {day, page: 1, open: true};
-      else {
-        const nextDay = iso(Date.parse(day) + DAY).slice(0, 10);
-        cursor = {day: nextDay, page: 1, open: nextDay === today};
-      }
-      // Queue work before (atomically with) moving past this page. Re-process an
-      // open UTC day because TMDB's range filters are calendar dates.
-      changes.push([CONTROL, {feed: cursor}]);
+      // A contradictory page cannot prove coverage, but known IDs it actually
+      // returned still deserve a check. Publish the queue and cursor together.
+      const {known, writes} = data ? await changeWork(ctx, data, day) : {known: [], writes: []};
+      const replay = reason && (!cursor.restarted || reason === "missing_page_context");
+      const abandon = reason && !replay;
+      let checkpoint;
+      if (!reason) checkpoint = {feed: nextFeedPage(cursor, data, today)};
+      else if (replay) checkpoint = {feed: {day, page: 1, open: day === today, restarted: true, restartedAt: now}};
+      else checkpoint = {feed: {day: today, page: 1, open: true}};
+
+      // Even a clean replay of a smaller page set cannot recover edits that
+      // disappeared before the replay. Fence that gap in the same transaction.
+      const coverageLost = abandon || priorLoss ||
+          ["changed_totals", "inconsistent_count", "unexpected_page", "page_out_of_range"].includes(reason) ||
+          (reason && cursor.expectedTotalPages !== undefined);
+      if (coverageLost) Object.assign(checkpoint, gapCheckpoint(ctx, day, today, abandon));
       phase = "checkpoint_failed";
-      await store.apply(token, changes);
-      previousTotalPages = done ? null : data.total_pages;
-      stats.changePages++;
-      if (done && day === today) break;
+      await store.apply(token, [...writes, [CONTROL, checkpoint]]);
+      for (const id of known) priority.add(id);
+      if (!reason) stats.changePages++;
+      if (coverageLost) stats.changeFeedDiagnostic = diagnose(reason || "prior_range_failure");
+      priorLoss = false;
+      if (checkpoint.lastChangeGap) {
+        const gap = checkpoint.lastChangeGap;
+        const warning = "Missing TV change coverage from " + gap.from + " through " + gap.through;
+        if (stats.changeGaps && control.lastChangeGap?.from === day) stats.errors[stats.errors.length - 1] = warning;
+        else {
+          stats.changeGaps++;
+          stats.errors.push(warning);
+        }
+        Object.assign(control, checkpoint);
+      }
+      if (abandon || (!reason && day === today && page >= data.total_pages)) break;
+      cursor = checkpoint.feed;
     } catch (error) {
-      report(phase);
+      stats.changeFeedDiagnostic = diagnose(phase);
       throw error;
     }
   }
-  return priority;
 }
 
 async function enqueueNew(ctx, ids) {
@@ -204,6 +237,16 @@ async function seedLegacy(ctx, control) {
   await ctx.store.apply(ctx.token, [[CONTROL, {scanAfter: ids.at(-1) ?? null, scanDone: ids.length < 8}]]);
 }
 
+function evidenceCovers(generation, cutoff) {
+  return generation?.observedAt >= cutoff && Object.values(generation.parts || {})
+      .every(part => part?.observedAt >= cutoff);
+}
+
+function latestGapCutoff(gap) {
+  // Earlier workers recorded only closed UTC dates.
+  return gap ? gap.observedThrough ?? iso(Date.parse(gap.through) + DAY) : null;
+}
+
 async function reconcileGap(ctx) {
   const repair = ctx.control.repair;
   if (!repair) return;
@@ -213,11 +256,17 @@ async function reconcileGap(ctx) {
     const id = Number(key);
     if (!validID(id)) continue;
     const w = await ctx.store.readWork(id);
-    // A fresh full generation already covers this interval. Allow post-gap
-    // staging to finish; clearing it could throw away several runs' work.
-    if (w?.active?.observedAt >= repair.through || w?.stage?.observedAt >= repair.through) continue;
+    if (evidenceCovers(w?.active, repair.through)) continue;
+    const readiness = (await ctx.store.readShow(id))?.readiness;
+    if (readiness && (readiness.label || readiness.fullSeasonCount != null)) {
+      writes.push([showPath(id), {readiness: invalidate(readiness, ctx.now)}]);
+    }
+    // A started repair must finish its generation even if a later gap extends
+    // the target. Publication checks the newest cutoff and schedules the rest.
+    if (w?.stage?.repairThrough || evidenceCovers(w?.stage, repair.through) ||
+        (w?.forceSeasonRefresh && w.dueAt)) continue;
     const dueAt = w?.dueAt && w.dueAt < ctx.now ? w.dueAt : ctx.now;
-    writes.push([workPath(id), {stage: null, forceSeasonRefresh: true, dueAt, refreshDueAt: dueAt}]);
+    writes.push([workPath(id), {forceSeasonRefresh: true, dueAt, refreshDueAt: dueAt}]);
     ctx.stats.recoveryQueued++;
   }
   const next = ids.length === 8 ? {...repair, after: ids.at(-1)} :
@@ -246,16 +295,36 @@ async function checkChange(ctx, w, current) {
     }
   }
   const date = Date.parse(change.changedAt);
-  const seen = Number.isFinite(date) && date <= Date.parse(w.lastChangeAt);
+  const observed = Date.parse(now);
+  const watermark = Date.parse(w.lastChangeAt);
+  const watermarkObserved = Date.parse(w.lastChangeObservedAt);
+  // Legacy workers did not record when they saw the upstream timestamp.
+  // After downtime an incorrect future timestamp can already look historical.
+  const trustedWatermark = watermark <= watermarkObserved && watermarkObserved <= observed;
+  const dated = Number.isFinite(date) && date <= observed;
+  const seen = dated && trustedWatermark && date <= watermark;
   const relevant = change.relevant && !seen;
   const fields = {window: null};
+  if (!trustedWatermark && (w.lastChangeAt != null || w.lastChangeObservedAt != null)) {
+    fields.lastChangeAt = null;
+    fields.lastChangeObservedAt = null;
+  }
   const updates = [];
   if (relevant) {
-    fields.stage = null;
+    if (w.stage?.repairThrough) {
+      // A known edit during a multi-tick gap repair makes a newer generation
+      // necessary, but discarding each partial generation can starve long shows.
+      fields.stage = {...w.stage, recheckThrough: now};
+    } else {
+      fields.stage = null;
+    }
     fields.forceSeasonRefresh = true;
     fields.dueAt = now;
     fields.refreshDueAt = now;
-    if (Number.isFinite(date)) fields.lastChangeAt = iso(date);
+    if (dated) {
+      fields.lastChangeAt = iso(date);
+      fields.lastChangeObservedAt = now;
+    }
     if (current?.readiness && (current.readiness.label || current.readiness.fullSeasonCount != null)) updates.push([showPath(w.id), {readiness: invalidate(current.readiness, now)}]);
   } else {
     fields.dueAt = w.refreshDueAt ?? (current?.readiness?.fullSeries ? null : now);
@@ -328,8 +397,8 @@ async function stageSeason(ctx, work, stage, expected) {
 async function refreshTitle(ctx, w) {
   const {store, source, token, now, stats} = ctx;
   const current = await store.readShow(w.id);
-  const lastGap = ctx.control.lastChangeGap;
-  if (w.stage && lastGap && Date.parse(w.stage.observedAt) < Date.parse(lastGap.through) + DAY) {
+  const cutoff = latestGapCutoff(ctx.control.lastChangeGap);
+  if (w.stage && cutoff && !w.stage.repairThrough && !evidenceCovers(w.stage, cutoff)) {
     // A first-generation title has no published show for the recovery scan to
     // find. Reject any pre-gap stage here before it can become a durable claim.
     const reset = {stage: null, forceSeasonRefresh: true, dueAt: now, refreshDueAt: now};
@@ -344,9 +413,14 @@ async function refreshTitle(ctx, w) {
   if (!stage) {
     detail = compactDetail(await source.show(w.id), w.id);
     stage = {slot: w.active?.slot === "a" ? "b" : "a", observedAt: now, parts: {}};
+    if (cutoff && (w.forceSeasonRefresh || !evidenceCovers(w.active, cutoff))) stage.repairThrough = cutoff;
     await store.apply(token, [[evidencePath(w.id, stage.slot, "show"), {detail}],
       [workPath(w.id), {stage}]]);
   } else {
+    if (!stage.repairThrough && cutoff && !evidenceCovers(w.active, cutoff)) {
+      stage.repairThrough = cutoff;
+      await store.apply(token, [[workPath(w.id), {stage}]]);
+    }
     detail = (await store.readEvidence(w.id, stage.slot, "show"))?.detail;
     if (!detail) throw new Error("Missing staged series evidence");
   }
@@ -359,7 +433,8 @@ async function refreshTitle(ctx, w) {
   for (const number of numbers) {
     if (Object.hasOwn(stage.parts, number)) continue;
     const oldPart = w.active?.parts[number];
-    if (!w.forceSeasonRefresh && oldPart && current?.readiness?.fullSeasons?.includes(number) &&
+    if (!w.forceSeasonRefresh && oldPart && (!cutoff || oldPart.observedAt >= cutoff) &&
+        current?.readiness?.fullSeasons?.includes(number) &&
         isDeepStrictEqual(legacyRows.get(number), headers.get(number)) &&
         Date.parse(now) < Date.parse(oldPart.observedAt) + evidenceLife) {
       // Point at this season's active slot. New data for a future generation
@@ -384,9 +459,14 @@ async function refreshTitle(ctx, w) {
     seasons.push(await readSeason(store, w.id, number, part));
   }
   // Reusing a current inventory never renews its original observation time.
-  const readiness = evaluateReadiness({show: detail, seasons}, oldest, now);
+  let readiness = evaluateReadiness({show: detail, seasons}, oldest, now);
+  // A first-seen edit arrived after this generation started. Equal upstream
+  // timestamps cannot prove the already-fetched episodes include the edit.
+  const owesRepair = Boolean(stage.recheckThrough) || (cutoff && !evidenceCovers(stage, cutoff));
+  if (owesRepair) readiness = invalidate(readiness, now);
   readiness.sourceObservedAt = stage.observedAt;
-  const {dueAt, unconfirmedChecks} = nextCatalogCheck({show: detail, readiness, observedAt: stage.observedAt,
+  const {dueAt, unconfirmedChecks} = owesRepair ? {dueAt: now, unconfirmedChecks: 0} :
+      nextCatalogCheck({show: detail, readiness, observedAt: stage.observedAt,
     now, unconfirmedChecks: w.unconfirmedChecks || 0});
   const observation = new Date(stage.observedAt);
   const legacyWrites = [];
@@ -400,7 +480,7 @@ async function refreshTitle(ctx, w) {
     if (!await store.apply(token, legacyWrites.splice(0, 300), publication)) break;
   }
   legacyWrites.push([showPath(w.id), {...mapShowDocument(w.id, detail, observation), readiness}],
-      [workPath(w.id), {stage: null, active: stage, dueAt, refreshDueAt: dueAt, failures: 0, unconfirmedChecks, forceSeasonRefresh: false}]);
+      [workPath(w.id), {stage: null, active: stage, dueAt, refreshDueAt: dueAt, failures: 0, unconfirmedChecks, forceSeasonRefresh: Boolean(owesRepair)}]);
   if (await store.apply(token, legacyWrites, publication)) {
     stats.published++;
   } else {
@@ -424,8 +504,8 @@ async function runCatalogJob({store, source, now = new Date(), titleLimit = MAX_
   const ctx = {...lease, store, source, now: time, stats, hasTime: () => performance.now() < deadline};
   const {token, control} = lease;
   try {
-    let priority = new Set();
-    try { priority = await collectChanges(ctx, control); }
+    const priority = new Set();
+    try { await collectChanges(ctx, control, priority); }
     catch { stats.errors.push("Change feed unavailable"); }
     if (remaining(source) >= 2 && ctx.hasTime()) {
       try { await enqueueNew(ctx, await source.discover()); }
