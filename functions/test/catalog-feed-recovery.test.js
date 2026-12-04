@@ -57,7 +57,7 @@ async function fixture(id = 94605) {
       } else if (path === "/3/tv/" + id + "/changes") {
         histories.push(url.searchParams.get("start_date"));
         const editTime = url.searchParams.get("end_date") + "T00:00:00Z";
-        body = {changes: [{key: "status", items: [{time: editTime}]}]};
+        body = {changes: [{key: "episode", items: [{time: editTime}]}]};
       } else if (path === "/3/tv/" + id) {
         body = title.show;
       } else {

@@ -89,7 +89,7 @@ function labelFor(fullSeries, fullSeasons, watchThroughSeason) {
 }
 
 // Evaluate a coherent TMDB inventory. observedAt dates the source evidence, not the job run.
-function evaluateReadiness({show, seasons}, observedAt, now) {
+function evaluateInventory({show, seasons}, observedAt, now, parts) {
   const asOf = instant(now);
   if (!Number.isFinite(asOf)) throw new TypeError("A valid evaluation time is required");
   const observed = instant(observedAt);
@@ -98,20 +98,39 @@ function evaluateReadiness({show, seasons}, observedAt, now) {
   const nextAir = airDay(show.next_episode_to_air?.air_date);
   let deadline = observed + (lifecycle === "ended" && noNext ? 7 : 1) * DAY;
   if (nextAir && Date.parse(nextAir) > observed) deadline = Math.min(deadline, Date.parse(nextAir));
-  const fresh = observed <= asOf && asOf < deadline;
+  const versionTwo = parts !== undefined;
+  const fresh = Number.isFinite(observed) && observed <= asOf && (versionTwo || asOf < deadline);
   const today = new Date(asOf).toISOString().slice(0, 10);
 
   const listed = seasonsByNumber(show.seasons);
   const details = seasonsByNumber(seasons);
   const declared = show.number_of_seasons;
   const fullSeasons = [];
+  const seasonProofs = [];
   let pending = 0;
+  let firstPendingDay = null;
   let expectedEpisodes = 0;
   for (const [number, season] of listed) {
     if (!fresh || lifecycle === "upcoming") continue;
-    const state = assessSeason(season, details.get(number), show, today);
-    if (state === "pending") pending++;
-    if (state === "complete") {
+    const observation = versionTwo ? instant(parts[number]?.observedAt) : observed;
+    const observedDay = Number.isFinite(observation) && observation <= asOf ?
+      new Date(observation).toISOString().slice(0, 10) : null;
+    const detail = details.get(number);
+    const state = assessSeason(season, detail, show, observedDay || today);
+    if (state === "pending" && assessSeason(season, detail, show, today) === "pending") {
+      pending++;
+      if (versionTwo) {
+        // A scheduled episode can establish that a season is still pending.
+        // That negative evidence no longer supports an exact count after it airs.
+        const days = [season.air_date, ...(detail?.episodes || []).map(e => e.air_date)];
+        if (show.next_episode_to_air?.season_number === number) days.push(nextAir);
+        for (const day of days) {
+          if (airDay(day) && day >= today && (!firstPendingDay || day < firstPendingDay)) firstPendingDay = day;
+        }
+      }
+    }
+    if (state === "complete" && observedDay) {
+      if (versionTwo) seasonProofs.push({seasonNumber: number, observedAt: new Date(observation).toISOString()});
       fullSeasons.push(number);
       expectedEpisodes += season.episode_count;
     }
@@ -126,16 +145,16 @@ function evaluateReadiness({show, seasons}, observedAt, now) {
       (positiveInteger(s?.season_number) && s.season_number <= declared && listed.get(s.season_number) === s));
   const allAccounted = inventoryKnown && fullSeasons.length + pending === declared;
   const entireRun = allAccounted && watchThroughSeason === declared;
-  const totalAgrees = show.number_of_episodes == null || expectedEpisodes === show.number_of_episodes;
+  const totalAgrees = (!versionTwo && show.number_of_episodes == null) || expectedEpisodes === show.number_of_episodes;
   const fullSeries = entireRun && totalAgrees && noNext && lifecycle === "ended";
   const fullSeasonCount = allAccounted && (!entireRun || totalAgrees) ? fullSeasons.length : null;
   const sourceObservedAt = Number.isFinite(observed) ? new Date(observed).toISOString() : null;
-  return {
-    ruleVersion: RULE_VERSION,
+  const summary = {
+    ruleVersion: versionTwo ? 2 : RULE_VERSION,
     lifecycle,
     sourceObservedAt,
     verifiedAt: fullSeasons.length > 0 || fullSeasonCount !== null ? sourceObservedAt : null,
-    expiresAt: fullSeries || !Number.isFinite(deadline) ? null : new Date(deadline).toISOString(),
+    expiresAt: versionTwo || fullSeries || !Number.isFinite(deadline) ? null : new Date(deadline).toISOString(),
     fullSeasons,
     verifiedSeasonCount: fullSeasons.length,
     fullSeasonCount,
@@ -143,6 +162,23 @@ function evaluateReadiness({show, seasons}, observedAt, now) {
     fullSeries,
     label: labelFor(fullSeries, fullSeasons, watchThroughSeason),
   };
+  if (versionTwo) {
+    if (fullSeasonCount !== null && firstPendingDay) {
+      summary.exactUntil = new Date(Date.parse(firstPendingDay) + DAY).toISOString();
+    }
+    summary.seasonProofs = seasonProofs.sort((a, b) => a.seasonNumber - b.seasonNumber);
+    if (seasonProofs.length) summary.verifiedAt = seasonProofs.reduce((date, p) => p.observedAt < date ? p.observedAt : date,
+      seasonProofs[0].observedAt);
+  }
+  return summary;
 }
 
-module.exports = {evaluateReadiness, RULE_VERSION, lifecycleOf, labelFor};
+function evaluateReadiness(input, observedAt, now) {
+  return evaluateInventory(input, observedAt, now);
+}
+
+function evaluateSeasonProofs(input, headerObservedAt, now, parts) {
+  return evaluateInventory(input, headerObservedAt, now, parts);
+}
+
+module.exports = {evaluateReadiness, evaluateSeasonProofs, RULE_VERSION, lifecycleOf, labelFor};

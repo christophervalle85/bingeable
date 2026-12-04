@@ -133,7 +133,7 @@ function createSearchHandler({store, searchTMDB, now = Date.now, sleep = sleepFo
         const known = rows[i]?.showID === match.showID ? rows[i] : null;
         // Search supplies the localized title and art. Only a matching catalog
         // row can contribute counts, genre names, lifecycle and readiness.
-        return makeCard(match.showID, {...known, ...match, genres: known?.genres}, publishedAt);
+        return makeCard(match.showID, {...known, ...match, genres: known?.genres}, publishedAt, known?.servingContext);
       });
       if (cold) {
         const missing = ids.filter((_, i) => rows[i] == null).slice(0, 4);

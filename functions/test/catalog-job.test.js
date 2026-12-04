@@ -194,21 +194,28 @@ test("an interrupted season inventory resumes without publishing a partial serie
       .every((call) => !readSeasons.includes(call.season)));
 });
 
-test("a truncated routine refresh retains the earlier summary and its original expiry", async () => {
+test("a truncated explicitly queued refresh retains only independently verified seasons and recovers after a relevant edit", async () => {
   const source = new RecordedSource([severance]);
   const store = createMemoryCatalogStore();
   await runCatalogJob({store, source, now: capturedAt});
   const original = (await store.readShow(severance)).readiness;
+  const {token} = await store.acquire(hoursAfterCapture(1).toISOString());
+  const due = hoursAfterCapture(30).toISOString();
+  await store.apply(token, [[workPath(severance), {dueAt: due, refreshDueAt: due, forceSeasonRefresh: true}],
+    [CONTROL, {token: null, leaseUntil: null}]]);
   const episodes = source.catalog.get(severance).seasons[1].episodes;
   const last = episodes.pop();
   source.nextRun();
   const incomplete = await runCatalogJob({store, source, now: hoursAfterCapture(30)});
-  assert.equal(incomplete.failed, 1);
-  assert.equal(incomplete.published, 0);
-  assert.deepEqual((await store.readShow(severance)).readiness, original);
+  assert.equal(incomplete.failed, 0);
+  assert.equal(incomplete.published, 1);
+  const partial = (await store.readShow(severance)).readinessV2;
+  assert.deepEqual(partial.fullSeasons, [1]);
+  assert.equal(partial.fullSeasonCount, null);
 
   episodes.push(last);
   source.nextRun();
+  source.edits.set(severance, {relevant: true, changedAt: hoursAfterCapture(35).toISOString()});
   const retry = await runCatalogJob({store, source, now: hoursAfterCapture(36)});
   assert.equal(retry.published, 1);
   const restored = (await store.readShow(severance)).readiness;
@@ -220,17 +227,16 @@ test("a relevant change followed by an episode from a different series cannot re
   const source = new RecordedSource([breakingBad]);
   const store = createMemoryCatalogStore();
   await runCatalogJob({store, source, now: capturedAt});
-  const original = (await store.readShow(breakingBad)).readiness;
   source.nextRun();
   source.edits.set(breakingBad, {relevant: true, changedAt: hoursAfterCapture(5).toISOString()});
   source.catalog.get(breakingBad).seasons.at(-1).episodes.at(-1).show_id = severance;
   const broken = await runCatalogJob({store, source, now: hoursAfterCapture(6)});
-  assert.equal(broken.failed, 1);
-  assert.equal(broken.published, 0);
+  assert.equal(broken.failed, 0);
+  assert.equal(broken.published, 1);
   const updated = (await store.readShow(breakingBad)).readiness;
-  assert.equal(updated.label, null);
+  assert.deepEqual(updated.fullSeasons, [1, 2, 3, 4]);
   assert.equal(updated.fullSeries, false);
-  assert.equal(updated.verifiedAt, original.verifiedAt);
+  assert.equal(updated.fullSeasonCount, null);
 });
 
 test("the paginated change feed resumes across runs and catches an edit on a later page", async () => {

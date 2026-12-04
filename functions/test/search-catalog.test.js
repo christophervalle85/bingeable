@@ -234,3 +234,38 @@ test("empty Search pages honor advertised pagination before caching a negative r
     if (expected === 200) assert.deepEqual(got.body.cards, []);
   }
 });
+
+test("warm Search checks current work and change coverage in the same batch as the public summaries", async () => {
+  const {createSearchStore} = require("../search-store");
+  const {CONTROL, workPath, showPath} = require("../catalog-store");
+  const row = known(1396, "ended");
+  const before = new Date(instant - 60 * 3600000).toISOString();
+  row.readinessV2 = {...row.readiness, ruleVersion: 2, sourceObservedAt: before, verifiedAt: before,
+    seasonProofs: row.readiness.fullSeasons.map(seasonNumber => ({seasonNumber, observedAt: before}))};
+  const docs = new Map([[CONTROL, {feedCurrent:true, feedHealthyThrough:time}], [showPath(1396), row],
+    [workPath(1396), {active:{proofVersion:2}}]]);
+  let reads = 0, upstream = 0;
+  const db = {doc: path => path, getAll: async (...paths) => {
+    assert.deepEqual(paths, [CONTROL, showPath(1396), workPath(1396)]);
+    reads++;
+    return paths.map(path => ({data: () => docs.get(path)}));
+  }};
+  const store = memoryStore();
+  store.readShows = createSearchStore(db).readShows;
+  const handler = createSearchHandler({store, now: () => instant, searchTMDB: async () => {
+    upstream++;
+    return response([result(1396, "Localized")]);
+  }});
+  const run = async () => (await request(handler, {query: "test"})).body.cards[0];
+  assert.equal((await run()).readinessV2.label, "Full series");
+  docs.get(workPath(1396)).window = {startDate:"2026-12-04",endDate:"2026-12-04"};
+  const held = await run();
+  assert.equal(held.name, "Localized");
+  assert.equal(held.readinessV2, null);
+  assert.equal(held.readiness, undefined);
+  delete docs.get(workPath(1396)).window;
+  docs.get(CONTROL).feedCurrent = false;
+  assert.equal((await run()).readinessV2, null);
+  assert.equal(reads, 3);
+  assert.equal(upstream, 1);
+});

@@ -133,7 +133,13 @@ struct SearchCatalogPilotTests {
             row["readiness"] = [
                 "ruleVersion": 1, "lifecycle": "ongoing", "fullSeasons": [1, 2], "verifiedSeasonCount": 2,
                 "watchThroughSeason": 2, "fullSeries": false, "sourceObservedAt": now.ISO8601Format(),
-                "verifiedAt": now.ISO8601Format(), "expiresAt": expiry.ISO8601Format()
+                "verifiedAt": now.ISO8601Format(), "expiresAt": expiry.addingTimeInterval(3_600).ISO8601Format()
+            ] as [String: Any]
+            row["readinessV2"] = [
+                "ruleVersion": 2, "lifecycle": "ongoing", "fullSeasons": [1, 2], "verifiedSeasonCount": 2,
+                "watchThroughSeason": 2, "fullSeries": false, "label": "2 full seasons",
+                "sourceObservedAt": now.ISO8601Format(), "verifiedAt": now.ISO8601Format(), "expiresAt": expiry.ISO8601Format(),
+                "seasonProofs": [1, 2].map { ["seasonNumber": $0, "observedAt": now.ISO8601Format()] as [String: Any] }
             ] as [String: Any]
         }
         return row

@@ -1,7 +1,9 @@
 "use strict";
 
 const {randomUUID} = require("node:crypto");
-const {showPath, workPath} = require("./catalog-store");
+const {CONTROL, showPath, workPath} = require("./catalog-store");
+
+const {servingContext} = require("./discover-page");
 
 const MINUTE = 60000;
 const HOUR = 60 * MINUTE;
@@ -69,8 +71,14 @@ function createSearchStore(db) {
 
     async readShows(ids) {
       if (!ids.length) return [];
-      const snapshots = await db.getAll(...ids.map(id => db.doc(showPath(id))));
-      return snapshots.map(snapshot => snapshot.data());
+      const paths = [CONTROL, ...ids.map(showPath), ...ids.map(workPath)];
+      const [control, ...documents] = await db.getAll(...paths.map(path => db.doc(path)));
+      return ids.map((id, index) => {
+        const row = documents[index].data();
+        if (!row) return undefined;
+        const work = documents[ids.length + index].data();
+        return {...row, servingContext: servingContext(row, work, control.data())};
+      });
     },
 
     // Only admit missing TMDB matches. The scheduled worker owns all evidence.

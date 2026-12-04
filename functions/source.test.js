@@ -63,3 +63,18 @@ test("throttling stops further requests in this run", async () => {
   await assert.rejects(source.season(3, 1), /budget/);
   assert.equal(requests.length, 1);
 });
+
+test("only explicit episode and season identities narrow a relevant change", async () => {
+  const time = "2026-12-02T20:00:00Z";
+  const item = (value, original_value) => ({time, value, original_value});
+  const {source} = recordedSource([
+    {changes: [{key: "status", items: [item("Ended")]}]},
+    {changes: [{key: "episode", items: [item({season_number: 3}, {season_number: 2})]}]},
+    {changes: [{key: "season", items: [item({season_number: 3}, {id: 72})]}]},
+    {changes: [{key: "future_key", items: [item({season_number: 2})]}]},
+  ]);
+  assert.deepEqual((await source.changes(1396, window)).affectedSeasons, []);
+  assert.deepEqual((await source.changes(1396, window)).affectedSeasons, [2, 3]);
+  assert.equal((await source.changes(1396, window)).affectedSeasons, undefined);
+  assert.equal((await source.changes(1396, window)).affectedSeasons, undefined);
+});

@@ -1,7 +1,8 @@
 "use strict";
 
+const {isDeepStrictEqual} = require("node:util");
 const {randomUUID} = require("node:crypto");
-const {DISCOVER_PATH, rankedIDs, buildDiscoverPage} = require("./discover-page");
+const {DISCOVER_PATH, rankedIDs, buildDiscoverPage, servingContext} = require("./discover-page");
 
 // All worker state is server-only. Staging uses alternating slots so a failed
 // refresh cannot overwrite the active evidence, or accumulate daily generations.
@@ -48,16 +49,58 @@ function catalogStore(driver) {
         return true;
       });
     },
-    async publishDiscoverPage(token, ranking, publishedAt) {
-      const ids = rankedIDs(ranking);
+    readCampaign: path => driver.read(path),
+    async countCampaignRequest(token, path, completed, limit) {
+      return driver.transaction(async tx => {
+        const [control, ledger] = await tx.getAll([CONTROL, path]);
+        if (control?.token !== token || ledger?.status !== "running" || ledger.limit !== limit) {
+          throw new Error("Inactive verification campaign");
+        }
+        const {requestsUsed, completedRequests} = ledger;
+        if (!Number.isInteger(requestsUsed) || !Number.isInteger(completedRequests) ||
+            completedRequests < 0 || requestsUsed < completedRequests || requestsUsed > limit) {
+          throw new Error("Invalid verification counters");
+        }
+        if (completed) {
+          if (completedRequests === requestsUsed) throw new Error("No reserved request");
+          tx.patch(path, {completedRequests: completedRequests + 1});
+        } else {
+          if (requestsUsed >= limit) throw new Error("Verification request limit reached");
+          tx.patch(path, {requestsUsed: requestsUsed + 1});
+        }
+      });
+    },
+    async publishDiscoverPage(token, ranking, publishedAt, metadata = []) {
       return driver.transaction(async tx => {
         const control = await tx.get(CONTROL);
         if (control?.token !== token) throw new Error("Catalog worker lease lost");
         const previous = await tx.get(DISCOVER_PATH);
         if (previous && timestampMs(previous.publishedAt) >= Date.parse(publishedAt)) return "newer_page";
-        const rows = ids.length ? await tx.getAll(ids.map(showPath)) : [];
-        const page = buildDiscoverPage(ids, rows, publishedAt);
+        if (ranking === null && (!previous || previous.schemaVersion !== 1 || !Array.isArray(previous.cards))) {
+          return "no_publishable_cards";
+        }
+        const ids = rankedIDs(ranking ?? previous.cards.map(card => card.showID));
+        const fallback = new Map((ranking === null ? previous.cards : metadata).map(card => [card.showID, card]));
+        const paths = [...ids.map(showPath), ...ids.map(workPath)];
+        const documents = paths.length ? await tx.getAll(paths) : [];
+        const contexts = [];
+        const rows = ids.map((id, i) => {
+          const row = documents[i];
+          contexts.push(servingContext(row, documents[ids.length + i], control));
+          if (row?.showID === id && typeof row.name === "string" && row.name.trim()) return row;
+          // Reusing rank or display metadata never reuses a previous readiness claim.
+          const safe = fallback.get(id);
+          if (!safe) return undefined;
+          const {showID, name, overview, posterPath, backdropPath, genres, seasonCount, episodeCount,
+            voteAverage, voteCount, lastAirDate} = safe;
+          return {showID, name, overview, posterPath, backdropPath, genres, seasonCount, episodeCount,
+            voteAverage, voteCount, lastAirDate};
+        });
+        const page = buildDiscoverPage(ids, rows, publishedAt, contexts);
         if (!page) return "no_publishable_cards";
+        if (ranking === null && isDeepStrictEqual({...page, publishedAt: previous.publishedAt}, previous)) {
+          return "unchanged_page";
+        }
         tx.replace(DISCOVER_PATH, page);
         return "published";
       });

@@ -6,6 +6,7 @@ const {onSchedule} = require("firebase-functions/v2/scheduler");
 const logger = require("firebase-functions/logger");
 const {createCatalogSource} = require("./catalog-source");
 const {createFirestoreCatalogStore} = require("./catalog-store");
+const {runDiscoverVerification} = require("./discover-verification");
 const {runCatalogJob} = require("./catalog-job");
 const {createSearchStore} = require("./search-store");
 const {createSearchHandler, createTMDBSearch} = require("./search-catalog");
@@ -13,6 +14,7 @@ const {createSearchHandler, createTMDBSearch} = require("./search-catalog");
 initializeApp();
 const tmdbKey = defineSecret("TMDB_API_KEY");
 const language = defineString("TMDB_LANGUAGE", {default: "en-US"});
+const verificationCampaign = defineString("DISCOVER_VERIFICATION_CAMPAIGN", {default: ""});
 const catalogLimit = defineInt("CATALOG_SYNC_LIMIT", {default: 30});
 
 exports.syncCatalogScheduled = onSchedule({
@@ -25,9 +27,18 @@ exports.syncCatalogScheduled = onSchedule({
   concurrency: 1,
   secrets: [tmdbKey],
 }, async () => {
-  const source = createCatalogSource({apiKey: tmdbKey.value(), language: language.value()});
+  const store = createFirestoreCatalogStore(getFirestore());
+  const createSource = budget => createCatalogSource({apiKey: tmdbKey.value(), language: language.value(), ...budget});
+  if (verificationCampaign.value()) {
+    const result = await runDiscoverVerification({projectID: process.env.GCLOUD_PROJECT ||
+      JSON.parse(process.env.FIREBASE_CONFIG || "{}").projectId,
+      campaign: verificationCampaign.value(), store, createSource});
+    logger.info("Discover verification campaign", result);
+    return;
+  }
+  const source = createSource();
   const result = await runCatalogJob({
-    store: createFirestoreCatalogStore(getFirestore()), source, now: new Date(),
+    store, source, now: new Date(),
     titleLimit: Math.min(catalogLimit.value(), 30),
   });
   const report = {...result, tmdbRequests: source.requestCount};
