@@ -249,7 +249,9 @@ test("a sparse season on first verification preserves independent complete seaso
   assert.equal(initial.row.readinessV2.fullSeries, false);
   assert.equal(initial.work.active.parts[2].count, 0);
   episodes[1].episodes.push(terminal);
-  const restored = await tick(12, {key: "status", items: [{time: hour(11)}]});
+  const unrelated = await tick(6, {key: "status", items: [{time: hour(5)}]});
+  assert.ok(!unrelated.calls.some(path => path.includes("/season/")));
+  const restored = await tick(12, {key: "episode", items: [{time: hour(11), value: {season_number: 2}}]});
   assert.deepEqual(restored.calls.filter(path => path.includes("/season/")), ["/3/tv/" + id + "/season/2"]);
   assert.deepEqual(restored.row.readinessV2.fullSeasons, [1, 2]);
   assert.deepEqual(restored.row.readinessV2.seasonProofs.map(p => p.observedAt), [hour(0), hour(12)]);

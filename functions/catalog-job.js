@@ -3,6 +3,7 @@
 const {isDeepStrictEqual} = require("node:util");
 const {evaluateReadiness, evaluateSeasonProofs} = require("./catalog-readiness");
 const {mapShowDocument, mapSeasonDocument} = require("./catalog-metadata");
+const {inspectSeasonInventory} = require("./season-inventory");
 const {nextCatalogCheck} = require("./catalog-schedule");
 const {CONTROL, showPath, workPath, evidencePath} = require("./catalog-store");
 
@@ -373,37 +374,30 @@ function regularSeasonsForFetch(detail, reference) {
     && next?.season_number !== season.season_number).map((s) => s.season_number))];
 }
 
-async function readSeason(store, id, number, {slot, count}) {
+async function readSeason(store, id, number, {slot, count, seasonID}) {
   const episodes = [];
   for (let i = 0; i < count; i++) {
     const chunk = await store.readEvidence(id, slot, number + "-" + i);
     if (!Array.isArray(chunk?.episodes)) throw new Error("Missing staged season evidence");
     episodes.push(...chunk.episodes);
   }
-  return {season_number: number, episodes};
+  return {id: seasonID, season_number: number, episodes};
 }
 
-function incompleteInventory() {
-  const error = new Error("Inconsistent season inventory");
-  error.code = "INCOMPLETE_INVENTORY";
-  return error;
-}
-
-async function stageSeason(ctx, work, stage, expected) {
+async function stageSeason(ctx, work, stage, detail, expected) {
   const number = expected.season_number;
   const raw = await ctx.source.season(work.id, number);
-  if (raw?.season_number !== number || (raw.show_id != null && raw.show_id !== work.id) ||
-      (raw.id != null && expected.id != null && raw.id !== expected.id) ||
-      !Array.isArray(raw.episodes) || raw.episodes.length !== expected.episode_count) throw incompleteInventory();
-  const numbers = new Set();
-  const episodes = raw.episodes.map((e) => {
-    if (!e || (e.show_id != null && e.show_id !== work.id) || e.season_number !== number ||
-        !validID(e.episode_number) || e.episode_number > expected.episode_count || numbers.has(e.episode_number)) {
-      throw incompleteInventory();
-    }
-    numbers.add(e.episode_number);
-    return pick(e, ["id", "show_id", "season_number", "episode_number", "air_date", "episode_type"]);
-  });
+  const inventory = inspectSeasonInventory(detail, expected, raw);
+  if (inventory.reason) {
+    // Discard the entire malformed response. Independently verified neighbors
+    // remain usable, and this zero-count part is retried on a relevant edit.
+    const parts = {...stage.parts, [number]: {count: 0, observedAt: ctx.now, reason: inventory.reason}};
+    await ctx.store.apply(ctx.token, [[workPath(work.id), {stage: {...stage, parts}}]]);
+    stage.parts = parts;
+    return;
+  }
+  const episodes = raw.episodes.map(episode =>
+    pick(episode, ["id", "show_id", "season_number", "episode_number", "air_date", "episode_type"]));
   const slot = work.active?.parts[number]?.slot === "a" ? "b" : "a";
   const count = Math.max(1, Math.ceil(episodes.length / EPISODES_PER_CHUNK));
   const updates = [];
@@ -415,7 +409,9 @@ async function stageSeason(ctx, work, stage, expected) {
   }
   // The progress pointer is written last. An interrupted chunk group can
   // safely be overwritten when this season is retried.
-  const parts = {...stage.parts, [number]: {slot, count, observedAt: ctx.now}};
+  const part = {slot, count, observedAt: ctx.now};
+  if (validID(raw.id)) part.seasonID = raw.id;
+  const parts = {...stage.parts, [number]: part};
   while (updates.length > 300) await ctx.store.apply(ctx.token, updates.splice(0, 300));
   updates.push([workPath(work.id), {stage: {...stage, parts}}]);
   await ctx.store.apply(ctx.token, updates);
@@ -464,10 +460,10 @@ async function refreshTitle(ctx, w) {
     if (Object.hasOwn(stage.parts, number)) continue;
     const oldPart = w.active?.parts[number];
     if (!w.forceSeasonRefresh && !dirty.has(number) && w.active?.proofVersion === 2 &&
-        oldPart?.count > 0 && (!cutoff || oldPart.observedAt >= cutoff) &&
+        oldPart && Number.isSafeInteger(oldPart.count) && oldPart.count >= 0 && (!cutoff || oldPart.observedAt >= cutoff) &&
         isDeepStrictEqual(legacyRows.get(number), headers.get(number))) {
-      // Point at this season's active slot. New data for a future generation
-      // is written to the other slot for this specific season.
+      // A scoped change preserves unrelated seasons, including earlier zero-
+      // chunk rejections. A matching dirty season, new header, or gap retries it.
       stage.parts[number] = oldPart;
       continue;
     }
@@ -477,15 +473,7 @@ async function refreshTitle(ctx, w) {
       stats.deferred++;
       return;
     }
-    try {
-      await stageSeason(ctx, w, stage, headers.get(number));
-    } catch (error) {
-      if (error.code !== "INCOMPLETE_INVENTORY") throw error;
-      // No episode from an inconsistent response can prove completion. Keep
-      // the neighboring seasons and reread this part on the next relevant edit.
-      stage.parts[number] = {count: 0, observedAt: now};
-      await store.apply(token, [[workPath(w.id), {stage}]]);
-    }
+    await stageSeason(ctx, w, stage, detail, headers.get(number));
     fetched++;
   }
   const seasons = [];

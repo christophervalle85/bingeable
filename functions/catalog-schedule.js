@@ -1,5 +1,7 @@
 "use strict";
 
+const {seriesEpisodeOffset} = require("./season-inventory");
+
 const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
 
@@ -17,7 +19,9 @@ function isFinaleCandidate(show, episode) {
   const season = show.seasons.find(s => s.season_number === episode.season_number);
   if (!season) return false;
   if (Number.isSafeInteger(season.episode_count) && season.episode_count > 0) {
-    return season.episode_count === episode.episode_number;
+    if (season.episode_count === episode.episode_number) return true;
+    const offset = seriesEpisodeOffset(show, season);
+    return offset !== null && episode.episode_number === offset + season.episode_count;
   }
   return episode.episode_type === "finale";
 }

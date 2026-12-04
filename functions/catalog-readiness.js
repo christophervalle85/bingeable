@@ -1,5 +1,7 @@
 "use strict";
 
+const {inspectSeasonInventory} = require("./season-inventory");
+
 const DAY = 86_400_000;
 const RULE_VERSION = 1;
 
@@ -57,21 +59,16 @@ function assessSeason(season, detail, show, today) {
   if (season.air_date != null && !premiere) return "unknown";
   if (premiere && premiere >= today) return "pending";
 
-  const expected = season.episode_count;
-  const episodes = detail?.episodes;
-  if (!positiveInteger(expected) || !Array.isArray(episodes) || episodes.length !== expected) return "unknown";
-  const numbers = new Set();
+  const inventory = inspectSeasonInventory(show, season, detail);
+  if (inventory.reason) return "unknown";
   let finale = false;
   let pending = false;
-  for (const episode of episodes) {
-    const n = episode?.episode_number;
-    const day = airDay(episode?.air_date);
-    if (!positiveInteger(n) || n > expected || numbers.has(n) || episode.season_number !== number ||
-        (episode.show_id != null && episode.show_id !== show.id) || !day) return "unknown";
-    numbers.add(n);
+  for (const episode of detail.episodes) {
+    const day = airDay(episode.air_date);
+    if (!day) return "unknown";
     if (day >= today) pending = true;
     if (episode.episode_type === "finale") {
-      if (n !== expected) return "unknown";
+      if (episode.episode_number !== inventory.terminalNumber) return "unknown";
       finale = true;
     }
   }
