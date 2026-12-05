@@ -24,7 +24,7 @@ struct DiscoverCatalogPage: Decodable {
         self.cards = cards
     }
 
-    static func decode(_ data: Data) throws -> Self {
+    static func makeDecoder() -> JSONDecoder {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .custom { decoder in
             let raw = try decoder.singleValueContainer().decode(String.self)
@@ -33,8 +33,12 @@ struct DiscoverCatalogPage: Decodable {
             }
             return try Date.ISO8601FormatStyle().parse(raw)
         }
+        return decoder
+    }
+
+    static func decode(_ data: Data) throws -> Self {
         guard data.count <= 256 * 1024 else { throw DiscoverCatalogError.invalidPage }
-        let page = try decoder.decode(Self.self, from: data)
+        let page = try makeDecoder().decode(Self.self, from: data)
         guard page.schemaVersion == 1, Set(page.cards.map { $0.show.id }).count == page.cards.count else {
             throw DiscoverCatalogError.invalidPage
         }
@@ -52,7 +56,7 @@ struct DiscoverCatalogCard {
         case seasonCount, episodeCount, voteAverage, voteCount, readiness, readinessV2
     }
 
-    fileprivate init(from decoder: Decoder, publishedAt: Date) throws {
+    init(from decoder: Decoder, publishedAt: Date) throws {
         self.publishedAt = publishedAt
         let card = try decoder.container(keyedBy: CodingKeys.self)
         let id = try card.decode(Int.self, forKey: .showID)

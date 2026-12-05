@@ -2,6 +2,8 @@
 
 const {isDeepStrictEqual} = require("node:util");
 const {randomUUID} = require("node:crypto");
+const {BROWSE_MANIFEST_PATH, MAX_BROWSE_SHOWS, BROWSE_SHOW_FIELDS, BROWSE_WORK_FIELDS,
+  BrowseOverflow, buildBrowseCatalog, planBrowseUpdate} = require("./discover-browse");
 const {DISCOVER_PATH, rankedIDs, buildDiscoverPage, servingContext} = require("./discover-page");
 
 // All worker state is server-only. Staging uses alternating slots so a failed
@@ -105,6 +107,42 @@ function catalogStore(driver) {
         return "published";
       });
     },
+    async publishBrowseCatalog(token, publishedAt) {
+      if (!driver.allowBrowse()) throw new Error("Browsing catalog requires development");
+      const reads = {controlReads: 0, showReads: 0, workReads: 0};
+      try {
+        return await driver.transaction(async tx => {
+          const [control, previous, featuredPage] = await tx.getAll([CONTROL, BROWSE_MANIFEST_PATH, DISCOVER_PATH]);
+          reads.controlReads += 3;
+          if (!token || control?.token !== token) throw new Error("Catalog worker lease lost");
+          if (previous && timestampMs(previous.publishedAt) >= Date.parse(publishedAt)) {
+            return {status: "newer_page", ...reads, writes: 0, deletes: 0};
+          }
+          const documents = await tx.browseShows();
+          reads.showReads += documents.length;
+          if (documents.length > MAX_BROWSE_SHOWS) throw new BrowseOverflow("shows");
+          const shows = documents.filter(({id, row}) => row && id === String(row.showID)).map(({row}) => row);
+          // Read private fences only for rows that could affirm readiness.
+          const ids = shows.filter(row => Number.isSafeInteger(row.showID) && row.showID > 0 &&
+            (row.readiness || row.readinessV2)).map(row => row.showID);
+          const work = ids.length ? await tx.getAll(ids.map(workPath), BROWSE_WORK_FIELDS) : [];
+          reads.workReads += work.length;
+          const works = new Map(ids.map((id, i) => [id, work[i]]));
+          const built = buildBrowseCatalog({shows, works, control, featuredPage, publishedAt});
+          if (!built.titleCount) return {status: "no_publishable_cards", ...reads, writes: 0, deletes: 0};
+          const {changed, obsolete, bytes} = planBrowseUpdate(previous, built);
+          for (const [path, page] of changed) tx.replace(path, page);
+          for (const path of obsolete) tx.remove(path);
+          tx.replace(BROWSE_MANIFEST_PATH, built.manifest);
+          return {status: "published", ...reads, writes: changed.size + 1, deletes: obsolete.length,
+            titles: built.titleCount, skipped: documents.length - built.titleCount,
+            shelves: built.manifest.rows.length, pages: built.pages.size, bytes};
+        });
+      } catch (error) {
+        if (!(error instanceof BrowseOverflow)) throw error;
+        return {status: "overflow", limit: error.limit, ...reads, writes: 0, deletes: 0};
+      }
+    },
     readShow: (id) => driver.read(showPath(id)),
     readWork: (id) => driver.read(workPath(id)),
     readEvidence: (id, slot, key) => driver.read(evidencePath(id, slot, key)),
@@ -125,10 +163,21 @@ function createFirestoreCatalogStore(db) {
   const {FieldPath} = require("firebase-admin/firestore");
   const documentID = FieldPath.documentId();
   return catalogStore({
+    allowBrowse: () => db.projectId === "bingeable-b8e5e" ||
+      (db.projectId.startsWith("demo-") && /^127\.0\.0\.1:\d+$/.test(process.env.FIRESTORE_EMULATOR_HOST ?? "")),
     read: async (path) => (await db.doc(path).get()).data(),
     transaction: (body) => db.runTransaction((t) => body({
       get: async (path) => (await t.get(db.doc(path))).data(),
-      getAll: async paths => (await t.getAll(...paths.map(path => db.doc(path)))).map(doc => doc.data()),
+      getAll: async (paths, fieldMask) => {
+        const refs = paths.map(path => db.doc(path));
+        const snapshots = fieldMask ? await t.getAll(...refs, {fieldMask}) : await t.getAll(...refs);
+        return snapshots.map(doc => doc.data());
+      },
+      browseShows: async () => {
+        const query = db.collection(SHOWS).select(...BROWSE_SHOW_FIELDS).limit(MAX_BROWSE_SHOWS + 1);
+        return (await t.get(query)).docs.map(doc => ({id: doc.id, row: doc.data()}));
+      },
+      remove: path => t.delete(db.doc(path)),
       patch: (path, data) => t.set(db.doc(path), data, {mergeFields: Object.keys(data)}),
       replace: (path, data) => t.set(db.doc(path), data),
     })),
@@ -162,15 +211,20 @@ function createMemoryCatalogStore({shows = []} = {}) {
   const entries = (collection) => [...docs.entries()].filter(([key]) =>
     key.startsWith(collection + "/") && key.split("/").length === 2);
   return {...catalogStore({
+    allowBrowse: () => true,
     read,
     transaction(body) {
       const execute = async () => {
         const changes = [];
         const result = await body({get: read, getAll: paths => paths.map(read),
+          browseShows: () => entries(SHOWS).slice(0, MAX_BROWSE_SHOWS + 1)
+              .map(([path, row]) => ({id: path.split("/")[1], row})),
+          remove: path => changes.push([path, null]),
           patch: (path, fields) => changes.push([path, fields, false]),
           replace: (path, fields) => changes.push([path, fields, true])});
         for (const [path, fields, replace] of changes) {
-          docs.set(path, {...(replace ? {} : docs.get(path)), ...structuredClone(fields)});
+          if (fields === null) docs.delete(path);
+          else docs.set(path, {...(replace ? {} : docs.get(path)), ...structuredClone(fields)});
         }
         return result;
       };

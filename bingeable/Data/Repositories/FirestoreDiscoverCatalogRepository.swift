@@ -5,7 +5,7 @@ import FirebaseCore
 #endif
 
 enum DiscoverCatalogError: LocalizedError {
-    case invalidPage, unavailable, unreachable, unpublished, olderPage
+    case invalidPage, unavailable, unreachable, unpublished, olderPage, changedPage
 
     var errorDescription: String? {
         switch self {
@@ -14,6 +14,7 @@ enum DiscoverCatalogError: LocalizedError {
         case .unreachable: "Couldn’t connect to the catalog. Check your connection."
         case .unpublished: "The Discover catalog hasn’t been published yet."
         case .olderPage: "The server returned an older Discover catalog."
+        case .changedPage: "The Discover catalog has changed."
         }
     }
 }
@@ -56,27 +57,8 @@ final class FirestoreDiscoverCatalogRepository: DiscoverCatalogServing {
     }
 
     convenience init() {
-#if canImport(FirebaseFirestore)
-        let db = FirebaseBootstrap.firestore
-        let project = FirebaseApp.app()?.options.projectID ?? "unconfigured"
-        let endpoint = AppConfiguration.firestoreUseEmulator
-            ? "\(AppConfiguration.firestoreEmulatorHost):\(AppConfiguration.firestoreEmulatorPort)" : "hosted"
-        self.init(cacheKey: "discover-v1.\(project).\(endpoint)") {
-            guard let db else { throw DiscoverCatalogError.unavailable }
-            let snapshot: DocumentSnapshot
-            do {
-                snapshot = try await db.document("catalogPages/discover-v1").getDocument(source: .server)
-            } catch let error as NSError where error.domain == FirestoreErrorDomain
-                        && error.code == FirestoreErrorCode.unavailable.rawValue {
-                throw DiscoverCatalogError.unreachable
-            }
-            guard let fields = snapshot.data() else { throw DiscoverCatalogError.unpublished }
-            guard JSONSerialization.isValidJSONObject(fields) else { throw DiscoverCatalogError.invalidPage }
-            return try JSONSerialization.data(withJSONObject: fields, options: .withoutEscapingSlashes)
-        }
-#else
-        self.init(cacheKey: "discover-v1.unconfigured") { throw DiscoverCatalogError.unavailable }
-#endif
+        let source = FirestoreDiscoverDocumentSource()
+        self.init(cacheKey: source.cacheKey("discover-v1")) { try await source.fetch("discover-v1") }
     }
 
     func cachedPage() -> CachedDiscoverPage? { latest }
@@ -93,5 +75,39 @@ final class FirestoreDiscoverCatalogRepository: DiscoverCatalogServing {
         let entry = CachedDiscoverPage(page: page, lastCheckedAt: checkedAt)
         latest = entry
         return entry
+    }
+}
+
+@MainActor
+struct FirestoreDiscoverDocumentSource {
+#if canImport(FirebaseFirestore)
+    private let database = FirebaseBootstrap.firestore
+    private let project = FirebaseApp.app()?.options.projectID ?? "unconfigured"
+#else
+    private let project = "unconfigured"
+#endif
+
+    func cacheKey(_ version: String) -> String {
+        let endpoint = AppConfiguration.firestoreUseEmulator
+            ? "\(AppConfiguration.firestoreEmulatorHost):\(AppConfiguration.firestoreEmulatorPort)" : "hosted"
+        return "\(version).\(project).\(endpoint)"
+    }
+
+    func fetch(_ document: String) async throws -> Data {
+#if canImport(FirebaseFirestore)
+        guard let database else { throw DiscoverCatalogError.unavailable }
+        let snapshot: DocumentSnapshot
+        do {
+            snapshot = try await database.document("catalogPages/\(document)").getDocument(source: .server)
+        } catch let error as NSError where error.domain == FirestoreErrorDomain
+                    && error.code == FirestoreErrorCode.unavailable.rawValue {
+            throw DiscoverCatalogError.unreachable
+        }
+        guard let fields = snapshot.data() else { throw DiscoverCatalogError.unpublished }
+        guard JSONSerialization.isValidJSONObject(fields) else { throw DiscoverCatalogError.invalidPage }
+        return try JSONSerialization.data(withJSONObject: fields, options: .withoutEscapingSlashes)
+#else
+        throw DiscoverCatalogError.unavailable
+#endif
     }
 }

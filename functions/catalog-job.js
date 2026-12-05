@@ -518,7 +518,7 @@ async function refreshTitle(ctx, w) {
   }
 }
 
-async function runCatalogJob({store, source, now = new Date(), titleLimit = MAX_TITLES}) {
+async function runCatalogJob({store, source, now = new Date(), titleLimit = MAX_TITLES, publishBrowse = false}) {
   const time = new Date(now).toISOString();
   if (!Number.isSafeInteger(titleLimit) || titleLimit < 1 || titleLimit > MAX_TITLES) {
     throw new Error("Catalog titleLimit must be between 1 and 30");
@@ -593,6 +593,14 @@ async function runCatalogJob({store, source, now = new Date(), titleLimit = MAX_
     if (ctx.hasTime()) {
       try { stats.discoverPage = await store.publishDiscoverPage(token, ranking, time, rankingMetadata); }
       catch { stats.errors.push("Discover page publication failed"); }
+    }
+    if (publishBrowse && ctx.hasTime()) {
+      try {
+        stats.browseCatalog = await store.publishBrowseCatalog(token, time);
+        if (!["published", "newer_page"].includes(stats.browseCatalog.status)) {
+          stats.errors.push("Browse catalog was not published");
+        }
+      } catch { stats.errors.push("Browse catalog publication failed"); }
     }
     await store.apply(token, [[CONTROL, {lastRun: time, token: null, leaseUntil: null}]]);
     return stats;

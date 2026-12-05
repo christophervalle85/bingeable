@@ -6,7 +6,7 @@ const {onSchedule} = require("firebase-functions/v2/scheduler");
 const logger = require("firebase-functions/logger");
 const {createCatalogSource} = require("./catalog-source");
 const {createFirestoreCatalogStore} = require("./catalog-store");
-const {runDiscoverVerification} = require("./discover-verification");
+const {runDiscoverVerification, DEV_PROJECT} = require("./discover-verification");
 const {runCatalogJob} = require("./catalog-job");
 const {createSearchStore} = require("./search-store");
 const {createSearchHandler, createTMDBSearch} = require("./search-catalog");
@@ -29,9 +29,9 @@ exports.syncCatalogScheduled = onSchedule({
 }, async () => {
   const store = createFirestoreCatalogStore(getFirestore());
   const createSource = budget => createCatalogSource({apiKey: tmdbKey.value(), language: language.value(), ...budget});
+  const projectID = process.env.GCLOUD_PROJECT || JSON.parse(process.env.FIREBASE_CONFIG || "{}").projectId;
   if (verificationCampaign.value()) {
-    const result = await runDiscoverVerification({projectID: process.env.GCLOUD_PROJECT ||
-      JSON.parse(process.env.FIREBASE_CONFIG || "{}").projectId,
+    const result = await runDiscoverVerification({projectID,
       campaign: verificationCampaign.value(), store, createSource});
     logger.info("Discover verification campaign", result);
     return;
@@ -40,6 +40,7 @@ exports.syncCatalogScheduled = onSchedule({
   const result = await runCatalogJob({
     store, source, now: new Date(),
     titleLimit: Math.min(catalogLimit.value(), 30),
+    publishBrowse: projectID === DEV_PROJECT,
   });
   const report = {...result, tmdbRequests: source.requestCount};
   if (result.errors?.length) logger.warn("Catalog readiness run requires follow-up", report);
