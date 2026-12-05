@@ -6,7 +6,8 @@ const {onSchedule} = require("firebase-functions/v2/scheduler");
 const logger = require("firebase-functions/logger");
 const {createCatalogSource} = require("./catalog-source");
 const {createFirestoreCatalogStore} = require("./catalog-store");
-const {runDiscoverVerification, DEV_PROJECT} = require("./discover-verification");
+const {runDiscoverVerification} = require("./discover-verification");
+const {DEV_PROJECT, catalogAdmissionSettings, nearAdmissionLimit} = require("./catalog-projects");
 const {runCatalogJob} = require("./catalog-job");
 const {createSearchStore} = require("./search-store");
 const {createSearchHandler, createTMDBSearch} = require("./search-catalog");
@@ -16,6 +17,10 @@ const tmdbKey = defineSecret("TMDB_API_KEY");
 const language = defineString("TMDB_LANGUAGE", {default: "en-US"});
 const verificationCampaign = defineString("DISCOVER_VERIFICATION_CAMPAIGN", {default: ""});
 const catalogLimit = defineInt("CATALOG_SYNC_LIMIT", {default: 30});
+
+// Only development limits catalog growth. Production admits as before.
+const {projectID, admissionThreshold, projectResolved} = catalogAdmissionSettings();
+if (!projectResolved) logger.warn("Project ID unresolved; catalog size limit is off");
 
 exports.syncCatalogScheduled = onSchedule({
   schedule: "0 12 * * *",
@@ -29,7 +34,6 @@ exports.syncCatalogScheduled = onSchedule({
 }, async () => {
   const store = createFirestoreCatalogStore(getFirestore());
   const createSource = budget => createCatalogSource({apiKey: tmdbKey.value(), language: language.value(), ...budget});
-  const projectID = process.env.GCLOUD_PROJECT || JSON.parse(process.env.FIREBASE_CONFIG || "{}").projectId;
   if (verificationCampaign.value()) {
     const result = await runDiscoverVerification({projectID,
       campaign: verificationCampaign.value(), store, createSource});
@@ -41,8 +45,13 @@ exports.syncCatalogScheduled = onSchedule({
     store, source, now: new Date(),
     titleLimit: Math.min(catalogLimit.value(), 30),
     publishBrowse: projectID === DEV_PROJECT,
+    admissionThreshold,
   });
   const report = {...result, tmdbRequests: source.requestCount};
+  if (nearAdmissionLimit(result.admissions)) {
+    const {workCount, showCount} = result.admissions;
+    logger.warn("Catalog is nearing its development size limit", {workCount, showCount, admissionThreshold});
+  }
   if (result.errors?.length) logger.warn("Catalog readiness run requires follow-up", report);
   else logger.info("Catalog readiness run completed", report);
 });
@@ -51,7 +60,8 @@ exports.searchCatalog = onRequest({
   region: "us-central1", invoker: "public", timeoutSeconds: 20,
   memory: "256MiB", maxInstances: 4, concurrency: 8, secrets: [tmdbKey],
 }, (req, res) => createSearchHandler({
-  store: createSearchStore(getFirestore()),
+  store: createSearchStore(getFirestore(), {admissionThreshold}),
   searchTMDB: createTMDBSearch({apiKey: tmdbKey.value()}),
   onAdmissionFailure: () => logger.warn("Search catalog title verification queue unavailable"),
+  onAdmissionsRefused: outcome => logger.info("Search catalog admissions refused", outcome),
 })(req, res));

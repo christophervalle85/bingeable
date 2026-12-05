@@ -139,19 +139,26 @@ function previousDigests(previous) {
 // All writes, deletions and the new manifest must fit in a single transaction.
 function planBrowseUpdate(previous, {manifest, pages}) {
   const old = previousDigests(previous);
+  const previousPages = old.size;
   const changed = new Map();
-  let bytes = documentBytes(manifest);
+  const manifestBytes = documentBytes(manifest);
+  let bytes = manifestBytes;
+  // A full rewrite of every page, for headroom checks that must not depend on
+  // how many pages happened to change in this publish.
+  let totalBytes = manifestBytes;
   for (const [path, page] of pages) {
+    const pageBytes = documentBytes(page);
+    totalBytes += pageBytes;
     if (old.get(path) !== page.digest) {
       changed.set(path, page);
-      bytes += documentBytes(page);
+      bytes += pageBytes;
     }
     old.delete(path);
   }
   const obsolete = [...old.keys()];
   if (changed.size + obsolete.length + 1 > MAX_WRITES) throw new BrowseOverflow("transaction_writes");
   if (bytes > MAX_WRITE_BYTES) throw new BrowseOverflow("transaction_bytes");
-  return {changed, obsolete, bytes};
+  return {changed, obsolete, bytes, totalBytes, previousPages};
 }
 
 module.exports = {BROWSE_MANIFEST_PATH, MAX_BROWSE_SHOWS, BROWSE_SHOW_FIELDS, BROWSE_WORK_FIELDS,

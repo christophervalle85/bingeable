@@ -3,8 +3,8 @@
 const {isDeepStrictEqual} = require("node:util");
 const {refreshTitle} = require("./catalog-job");
 const {CONTROL, workPath} = require("./catalog-store");
+const {DEV_PROJECT} = require("./catalog-projects");
 
-const DEV_PROJECT = "bingeable-b8e5e";
 const CAMPAIGN = "discover-20261204-18-v1";
 const PATH = "catalogJobs/" + CAMPAIGN;
 const LIMIT = 100;

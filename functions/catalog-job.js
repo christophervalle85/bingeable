@@ -518,10 +518,28 @@ async function refreshTitle(ctx, w) {
   }
 }
 
-async function runCatalogJob({store, source, now = new Date(), titleLimit = MAX_TITLES, publishBrowse = false}) {
+// With a threshold, ranking admissions share the catalog size limit. A count
+// failure admits nothing and is reported, but never hides the new ranking.
+async function admitRanked(ctx, ids, threshold) {
+  const {admitted, refused, skippedReason, workCount, showCount} =
+    await ctx.store.admit(ctx.token, ids, {threshold, now: ctx.now});
+  ctx.stats.admissions = {admitted: admitted.length, refused: refused.length, skippedReason, workCount, showCount};
+}
+
+function browseHeadroom(result, at) {
+  const published = result?.status === "published";
+  return {status: result?.status ?? "failed", pages: published ? result.pages : null,
+    previousPages: published ? result.previousPages : null, totalBytes: published ? result.totalBytes : null, at};
+}
+
+async function runCatalogJob({store, source, now = new Date(), titleLimit = MAX_TITLES, publishBrowse = false,
+  admissionThreshold = null}) {
   const time = new Date(now).toISOString();
   if (!Number.isSafeInteger(titleLimit) || titleLimit < 1 || titleLimit > MAX_TITLES) {
     throw new Error("Catalog titleLimit must be between 1 and 30");
+  }
+  if (admissionThreshold !== null && !(Number.isSafeInteger(admissionThreshold) && admissionThreshold >= 0)) {
+    throw new Error("Catalog admissionThreshold must be null or a non-negative integer");
   }
   const lease = await store.acquire(time);
   if (!lease) return {skipped: true};
@@ -546,7 +564,16 @@ async function runCatalogJob({store, source, now = new Date(), titleLimit = MAX_
       try {
         const {ids, complete, metadata} = source.discoverRanking ? await source.discoverRanking() :
           {ids: await source.discover(), complete: true};
-        await enqueueNew(ctx, ids);
+        if (admissionThreshold === null) await enqueueNew(ctx, ids);
+        else {
+          // Under the size limit, an admission failure never hides the new
+          // ranking. A lost lease still surfaces at the next lease-checked write.
+          try { await admitRanked(ctx, ids, admissionThreshold); }
+          catch {
+            stats.admissions = {admitted: 0, refused: 0, skippedReason: "admit_failed", workCount: null, showCount: null};
+            stats.errors.push("Ranking admissions failed");
+          }
+        }
         if (complete) {
           ranking = ids;
           rankingMetadata = metadata;
@@ -601,6 +628,10 @@ async function runCatalogJob({store, source, now = new Date(), titleLimit = MAX_
           stats.errors.push("Browse catalog was not published");
         }
       } catch { stats.errors.push("Browse catalog publication failed"); }
+      // Record worst-case publish size so a later intake can check headroom.
+      // Anything other than a fresh publish clears the figures.
+      try { await store.apply(token, [[CONTROL, {browseHeadroom: browseHeadroom(stats.browseCatalog, time)}]]); }
+      catch { stats.errors.push("Browse headroom not recorded"); }
     }
     await store.apply(token, [[CONTROL, {lastRun: time, token: null, leaseUntil: null}]]);
     return stats;

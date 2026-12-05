@@ -691,3 +691,203 @@ test("a gap restarts unpublished staging so pre-gap episodes cannot verify a ser
   assert.deepEqual(current.fullSeasons, [2, 3, 4, 5]);
   assert.equal(current.fullSeries, false);
 });
+
+// Shared catalog size limit (genre-discovery-intake phases 1 and 1b).
+// The ranking source spends its whole budget on the ranking, so no title is
+// refreshed and every assertion is about admission and publishing alone.
+const {DISCOVER_PATH} = require("../discover-page");
+const {BROWSE_MANIFEST_PATH} = require("../discover-browse");
+
+const LIMIT_TIME = "2026-12-05T12:00:00.000Z";
+const LATER = "2099-01-01T00:00:00.000Z";
+const range = (start, count) => Array.from({length: count}, (_, i) => start + i);
+const rankedShow = id => ({showID: id, name: "Ranked " + id, overview: "From the ranking", posterPath: "/r" + id + ".jpg",
+  voteAverage: 7, voteCount: 100});
+
+class RankingSource {
+  constructor(ids) {
+    this.ids = ids;
+    this.calls = [];
+    this.remainingRequests = 100;
+  }
+  async listChanges({page}) {
+    this.calls.push("listChanges");
+    return {page, total_pages: 1, results: []};
+  }
+  async discoverRanking() {
+    this.calls.push("discoverRanking");
+    this.remainingRequests = 0;
+    return {ids: this.ids, complete: true, metadata: this.ids.map(rankedShow)};
+  }
+  async show(id) { throw new Error("No show request expected for " + id); }
+  async season(id) { throw new Error("No season request expected for " + id); }
+}
+
+// Writes fixture documents under a short-lived lease, then releases it
+// without recording a run.
+async function seedCatalog(store, writes, at = "2026-12-01T00:00:00.000Z") {
+  const lease = await store.acquire(at);
+  await store.apply(lease.token, writes);
+  await store.apply(lease.token, [[CONTROL, {token: null, leaseUntil: null}]]);
+}
+const parkedWork = ids => ids.map(id => [workPath(id), {dueAt: LATER}]);
+
+test("ranking at 948 of 950 queues exactly 2 of 5 unknown titles and still lists all 5 on Discover", async () => {
+  const store = createMemoryCatalogStore();
+  await seedCatalog(store, [...parkedWork(range(1, 948)), [CONTROL, {scanDone: true}]]);
+  const ranked = range(2001, 5);
+  const run = await runCatalogJob({store, source: new RankingSource(ranked), now: LIMIT_TIME, admissionThreshold: 950});
+  assert.deepEqual(run.admissions, {admitted: 2, refused: 3, skippedReason: null, workCount: 948, showCount: 0});
+  const queued = [];
+  for (const id of ranked) {
+    const work = await store.readWork(id);
+    if (work) {
+      assert.equal(work.dueAt, LIMIT_TIME);
+      queued.push(id);
+    }
+  }
+  assert.equal(queued.length, 2);
+  // Seeded work is untouched.
+  assert.equal((await store.readWork(948)).dueAt, LATER);
+  assert.equal(run.discoverPage, "published");
+  const page = await store.readDiscoverPage();
+  assert.deepEqual(page.cards.map(card => card.showID), ranked);
+  for (const card of page.cards) {
+    assert.equal(card.name, "Ranked " + card.showID);
+    assert.equal(card.readiness, undefined);
+    assert.equal(card.readinessV2, undefined);
+  }
+});
+
+test("a failing catalog count queues nothing, reports count_failed and still publishes the new ranking", async () => {
+  const store = createMemoryCatalogStore({countError: new Error("count unavailable")});
+  await seedCatalog(store, [[CONTROL, {scanDone: true}],
+    [DISCOVER_PATH, {schemaVersion: 1, publishedAt: "2026-12-04T12:00:00.000Z", cards: [rankedShow(3001)]}]]);
+  const ranked = range(2001, 5);
+  const run = await runCatalogJob({store, source: new RankingSource(ranked), now: LIMIT_TIME, admissionThreshold: 950});
+  assert.equal(run.admissions.admitted, 0);
+  assert.equal(run.admissions.skippedReason, "count_failed");
+  assert.ok(!run.errors.includes("Discovery unavailable"), run.errors.join("; "));
+  for (const id of ranked) assert.equal(await store.readWork(id), undefined);
+  assert.equal(run.discoverPage, "published");
+  const page = await store.readDiscoverPage();
+  assert.equal(page.publishedAt, LIMIT_TIME);
+  assert.deepEqual(page.cards.map(card => card.showID), ranked);
+  // The run finished normally and released its lease.
+  const control = await store.readCampaign(CONTROL);
+  assert.equal(control.lastRun, LIMIT_TIME);
+  assert.equal(control.token, null);
+});
+
+test("an admission transaction that throws still publishes the new ranking under the size limit", async () => {
+  const store = createMemoryCatalogStore();
+  await seedCatalog(store, [[CONTROL, {scanDone: true}],
+    [DISCOVER_PATH, {schemaVersion: 1, publishedAt: "2026-12-04T12:00:00.000Z", cards: [rankedShow(3001)]}]]);
+  // Models a commit that fails after a swallowed count error inside real Firestore.
+  store.admit = async () => { throw new Error("transaction aborted"); };
+  const ranked = range(2001, 5);
+  const run = await runCatalogJob({store, source: new RankingSource(ranked), now: LIMIT_TIME, admissionThreshold: 950});
+  assert.equal(run.admissions.skippedReason, "admit_failed");
+  assert.ok(run.errors.includes("Ranking admissions failed"));
+  assert.ok(!run.errors.includes("Discovery unavailable"), run.errors.join("; "));
+  for (const id of ranked) assert.equal(await store.readWork(id), undefined);
+  const page = await store.readDiscoverPage();
+  assert.equal(page.publishedAt, LIMIT_TIME);
+  assert.deepEqual(page.cards.map(card => card.showID), ranked);
+  assert.equal((await store.readCampaign(CONTROL)).token, null);
+});
+
+test("seedLegacy still queues existing legacy shows when the catalog is at 950", async () => {
+  const shows = range(1, 950).map(id => ({showID: id, name: "Legacy " + id}));
+  const store = createMemoryCatalogStore({shows});
+  const ranked = range(2001, 3);
+  const run = await runCatalogJob({store, source: new RankingSource(ranked), now: LIMIT_TIME, admissionThreshold: 950});
+  assert.equal(run.admissions.admitted, 0);
+  assert.equal(run.admissions.skippedReason, "catalog_full");
+  assert.equal(run.admissions.showCount, 950);
+  for (const id of ranked) assert.equal(await store.readWork(id), undefined);
+  // seedLegacy scans eight document IDs in string order.
+  const scanned = range(1, 950).map(String).sort().slice(0, 8).map(Number);
+  for (const id of scanned) assert.equal((await store.readWork(id))?.dueAt, LIMIT_TIME, "legacy show " + id);
+  // The scan batch size is unchanged: "2" sorts after the first eight.
+  assert.equal(await store.readWork(2), undefined);
+});
+
+test("without a threshold, ranking admissions queue the same titles as before, above any size", async () => {
+  // 960 tracked titles, one ranked title already tracked, one with only a
+  // show document. enqueueNew checks work records only.
+  const store = createMemoryCatalogStore({shows: [{showID: 2002, name: "Legacy 2002"}]});
+  await seedCatalog(store, [...parkedWork(range(1, 960)), [workPath(2003), {dueAt: LATER, marker: "kept"}],
+    [CONTROL, {scanDone: true}]]);
+  const ranked = range(2001, 5);
+  const run = await runCatalogJob({store, source: new RankingSource(ranked), now: LIMIT_TIME});
+  assert.equal(run.admissions, undefined);
+  for (const id of [2001, 2002, 2004, 2005]) assert.equal((await store.readWork(id))?.dueAt, LIMIT_TIME, "show " + id);
+  assert.deepEqual(await store.readWork(2003), {dueAt: LATER, marker: "kept"});
+});
+
+test("Browse headroom is recorded with full-rewrite figures after a publish and cleared otherwise", async () => {
+  const comedy = {id: 35, name: "Comedy"};
+  const shows = range(1, 53).map(id => ({showID: id, name: "Show " + id, voteCount: id, genres: [comedy],
+    posterPath: "/poster.jpg"}));
+  const store = createMemoryCatalogStore({shows});
+  const read = path => store.readCampaign(path);
+  async function storedBrowse() {
+    const manifest = await read(BROWSE_MANIFEST_PATH);
+    let totalBytes = Buffer.byteLength(JSON.stringify(manifest));
+    let pages = 0;
+    for (const row of manifest.rows) {
+      for (let i = 0; i < row.pages.length; i++) {
+        totalBytes += Buffer.byteLength(JSON.stringify(await read("catalogPages/browse-v2-" + row.id + "-" + i)));
+        pages++;
+      }
+    }
+    return {pages, totalBytes};
+  }
+
+  const first = await runCatalogJob({store, source: new RankingSource([1, 2, 3]), now: LIMIT_TIME,
+    publishBrowse: true, admissionThreshold: 950});
+  assert.equal(first.browseCatalog.status, "published");
+  const firstStored = await storedBrowse();
+  assert.ok(firstStored.pages >= 3);
+  assert.deepEqual((await read(CONTROL)).browseHeadroom, {status: "published", pages: firstStored.pages,
+    previousPages: 0, totalBytes: firstStored.totalBytes, at: LIMIT_TIME});
+
+  // A quiet second day rewrites little, but headroom still reports every page.
+  const second = "2026-12-06T12:00:00.000Z";
+  const run = await runCatalogJob({store, source: new RankingSource([1, 2, 3]), now: second,
+    publishBrowse: true, admissionThreshold: 950});
+  assert.equal(run.browseCatalog.status, "published");
+  const secondStored = await storedBrowse();
+  assert.deepEqual((await read(CONTROL)).browseHeadroom, {status: "published", pages: secondStored.pages,
+    previousPages: firstStored.pages, totalBytes: secondStored.totalBytes, at: second});
+  assert.ok(secondStored.totalBytes >= run.browseCatalog.bytes);
+
+  // A thrown publish clears the figures.
+  const third = "2026-12-07T12:00:00.000Z";
+  store.publishBrowseCatalog = async () => { throw new Error("publisher unavailable"); };
+  const failed = await runCatalogJob({store, source: new RankingSource([1, 2, 3]), now: third,
+    publishBrowse: true, admissionThreshold: 950});
+  assert.ok(failed.errors.includes("Browse catalog publication failed"));
+  assert.deepEqual((await read(CONTROL)).browseHeadroom, {status: "failed", pages: null, previousPages: null,
+    totalBytes: null, at: third});
+});
+
+test("Browse headroom keeps null figures after overflow, newer_page and no_publishable_cards", async () => {
+  const comedy = {id: 35, name: "Comedy"};
+  const many = range(1, 1001).map(id => ({showID: id, name: "Show " + id, genres: [comedy]}));
+  const cases = [
+    ["overflow", createMemoryCatalogStore({shows: many}), []],
+    ["newer_page", createMemoryCatalogStore({shows: many.slice(0, 3)}),
+      [[BROWSE_MANIFEST_PATH, {schemaVersion: 2, publishedAt: LATER, rows: []}]]],
+    ["no_publishable_cards", createMemoryCatalogStore(), []],
+  ];
+  for (const [status, store, writes] of cases) {
+    await seedCatalog(store, [...writes, [CONTROL, {scanDone: true}]]);
+    const run = await runCatalogJob({store, source: new RankingSource([5001]), now: LIMIT_TIME,
+      publishBrowse: true, admissionThreshold: 950});
+    assert.equal(run.browseCatalog.status, status);
+    assert.deepEqual((await store.readCampaign(CONTROL)).browseHeadroom, {status, pages: null, previousPages: null,
+      totalBytes: null, at: LIMIT_TIME}, status);
+  }
+});

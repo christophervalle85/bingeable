@@ -187,6 +187,29 @@ test("a cold fill admits at most four missing titles and returns results if admi
   assert.equal(warnings.length, 1);
 });
 
+test("a full catalog reports only the refusal outcome and still returns results", async () => {
+  for (const outcome of [
+    {status: "catalog_full", admitted: 0, refused: 3, workCount: 950, showCount: 940},
+    {status: "count_failed", admitted: 0, refused: 3},
+    {status: "admitted", admitted: 2, refused: 1},
+  ]) {
+    const store = memoryStore();
+    store.admitMissing = async () => outcome;
+    const refusals = [];
+    const failures = [];
+    const handler = createSearchHandler({store, now: () => instant,
+      onAdmissionFailure: () => failures.push(true),
+      onAdmissionsRefused: (...args) => refusals.push(args),
+      searchTMDB: async () => response([result(1, "Title"), result(2, "Title"), result(3, "Title")])});
+    const res = await request(handler, {query: "Catalog"});
+    assert.equal(res.code, 200);
+    assert.equal(res.body.cards.length, 3);
+    assert.deepEqual(failures, []);
+    assert.deepEqual(refusals, outcome.status === "admitted" ? [] :
+      [[{status: outcome.status, admissionsRefused: 3}]]);
+  }
+});
+
 test("fixed upstream route bounds response size and transport time with no redirects", async () => {
   const seen = [];
   const search = createTMDBSearch({apiKey:"dummy", fetchImpl: async (url, options) => {

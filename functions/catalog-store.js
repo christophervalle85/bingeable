@@ -5,6 +5,8 @@ const {randomUUID} = require("node:crypto");
 const {BROWSE_MANIFEST_PATH, MAX_BROWSE_SHOWS, BROWSE_SHOW_FIELDS, BROWSE_WORK_FIELDS,
   BrowseOverflow, buildBrowseCatalog, planBrowseUpdate} = require("./discover-browse");
 const {DISCOVER_PATH, rankedIDs, buildDiscoverPage, servingContext} = require("./discover-page");
+const {allowedAdmissions} = require("./catalog-capacity");
+const {DEV_PROJECT} = require("./catalog-projects");
 
 // All worker state is server-only. Staging uses alternating slots so a failed
 // refresh cannot overwrite the active evidence, or accumulate daily generations.
@@ -25,6 +27,8 @@ function chunks(values, size) {
 function timestampMs(value) {
   return typeof value?.toMillis === "function" ? value.toMillis() : new Date(value ?? 0).getTime();
 }
+
+const validCount = value => Number.isSafeInteger(value) && value >= 0;
 
 function catalogStore(driver) {
   return {
@@ -49,6 +53,49 @@ function catalogStore(driver) {
         }
         for (const [path, fields] of changes) tx.patch(path, fields);
         return true;
+      });
+    },
+    // Queue new titles only while the catalog is below `threshold`. Existence,
+    // size and every write share one transaction, fenced by the lease token.
+    // `extraWrites` is written even when nothing is admitted; pass a function
+    // to derive those writes from the admission result.
+    async admit(token, ids, {threshold, now, extraWrites = []} = {}) {
+      if (!validCount(threshold)) throw new Error("Invalid admission threshold");
+      if (typeof now !== "string" || Number.isNaN(Date.parse(now))) throw new Error("Invalid admission time");
+      if (!Array.isArray(ids)) throw new Error("Invalid admission IDs");
+      if (!Array.isArray(extraWrites) && typeof extraWrites !== "function") throw new Error("Invalid extra writes");
+      const candidates = [...new Set(ids)].filter(id => Number.isSafeInteger(id) && id > 0);
+      return driver.transaction(async tx => {
+        const control = await tx.get(CONTROL);
+        if (control?.token !== token) throw new Error("Catalog worker lease lost");
+        const documents = candidates.length ?
+          await tx.getAll([...candidates.map(workPath), ...candidates.map(showPath)]) : [];
+        const existing = new Set(candidates.filter((_, i) => documents[i] || documents[candidates.length + i]));
+        const unknown = candidates.filter(id => !existing.has(id));
+        let workCount = null;
+        let showCount = null;
+        let skippedReason = null;
+        try {
+          // Sequential, so no aggregate read is still in flight at commit.
+          workCount = await tx.count(WORK);
+          showCount = await tx.count(SHOWS);
+          if (!validCount(workCount) || !validCount(showCount)) throw new Error("Invalid catalog count");
+        } catch {
+          // Admission is optional. Never let a failed count block the caller.
+          workCount = null;
+          showCount = null;
+          skippedReason = "count_failed";
+        }
+        const admitted = skippedReason ? [] :
+          allowedAdmissions({ids: unknown, existing, workCount, showCount, threshold});
+        if (!skippedReason && unknown.length && !admitted.length) skippedReason = "catalog_full";
+        const refused = unknown.filter(id => !admitted.includes(id));
+        const result = {admitted, refused, workCount, showCount, skippedReason};
+        const extra = typeof extraWrites === "function" ? extraWrites({...result}) : extraWrites;
+        if (!Array.isArray(extra)) throw new Error("Invalid extra writes");
+        for (const id of admitted) tx.patch(workPath(id), {dueAt: now});
+        for (const [path, fields] of extra) tx.patch(path, fields);
+        return result;
       });
     },
     readCampaign: path => driver.read(path),
@@ -130,13 +177,13 @@ function catalogStore(driver) {
           const works = new Map(ids.map((id, i) => [id, work[i]]));
           const built = buildBrowseCatalog({shows, works, control, featuredPage, publishedAt});
           if (!built.titleCount) return {status: "no_publishable_cards", ...reads, writes: 0, deletes: 0};
-          const {changed, obsolete, bytes} = planBrowseUpdate(previous, built);
+          const {changed, obsolete, bytes, totalBytes, previousPages} = planBrowseUpdate(previous, built);
           for (const [path, page] of changed) tx.replace(path, page);
           for (const path of obsolete) tx.remove(path);
           tx.replace(BROWSE_MANIFEST_PATH, built.manifest);
           return {status: "published", ...reads, writes: changed.size + 1, deletes: obsolete.length,
             titles: built.titleCount, skipped: documents.length - built.titleCount,
-            shelves: built.manifest.rows.length, pages: built.pages.size, bytes};
+            shelves: built.manifest.rows.length, pages: built.pages.size, bytes, totalBytes, previousPages};
         });
       } catch (error) {
         if (!(error instanceof BrowseOverflow)) throw error;
@@ -163,11 +210,13 @@ function createFirestoreCatalogStore(db) {
   const {FieldPath} = require("firebase-admin/firestore");
   const documentID = FieldPath.documentId();
   return catalogStore({
-    allowBrowse: () => db.projectId === "bingeable-b8e5e" ||
+    allowBrowse: () => db.projectId === DEV_PROJECT ||
       (db.projectId.startsWith("demo-") && /^127\.0\.0\.1:\d+$/.test(process.env.FIRESTORE_EMULATOR_HOST ?? "")),
     read: async (path) => (await db.doc(path).get()).data(),
     transaction: (body) => db.runTransaction((t) => body({
       get: async (path) => (await t.get(db.doc(path))).data(),
+      // An aggregate read inside the transaction; it costs about one read.
+      count: async (collection) => (await t.get(db.collection(collection).count())).data().count,
       getAll: async (paths, fieldMask) => {
         const refs = paths.map(path => db.doc(path));
         const snapshots = fieldMask ? await t.getAll(...refs, {fieldMask}) : await t.getAll(...refs);
@@ -204,7 +253,8 @@ function createFirestoreCatalogStore(db) {
 
 // Uses the same state transitions and patch semantics as the Firestore store.
 // Transactions run in order, including when tests start overlapping invocations.
-function createMemoryCatalogStore({shows = []} = {}) {
+// `countError` makes every count fail, to exercise the count_failed path.
+function createMemoryCatalogStore({shows = [], countError = null} = {}) {
   const docs = new Map(shows.map((show) => [showPath(show.showID), structuredClone(show)]));
   let previous = Promise.resolve();
   const read = (path) => structuredClone(docs.get(path));
@@ -217,6 +267,10 @@ function createMemoryCatalogStore({shows = []} = {}) {
       const execute = async () => {
         const changes = [];
         const result = await body({get: read, getAll: paths => paths.map(read),
+          count: async collection => {
+            if (countError) throw countError;
+            return entries(collection).length;
+          },
           browseShows: () => entries(SHOWS).slice(0, MAX_BROWSE_SHOWS + 1)
               .map(([path, row]) => ({id: path.split("/")[1], row})),
           remove: path => changes.push([path, null]),
@@ -242,4 +296,5 @@ function createMemoryCatalogStore({shows = []} = {}) {
   }), readDiscoverPage: () => read(DISCOVER_PATH)};
 }
 
-module.exports = {createFirestoreCatalogStore, createMemoryCatalogStore, CONTROL, showPath, workPath, evidencePath};
+module.exports = {createFirestoreCatalogStore, createMemoryCatalogStore, CONTROL, SHOWS, WORK,
+  showPath, workPath, evidencePath};
