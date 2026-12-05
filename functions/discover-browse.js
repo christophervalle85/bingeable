@@ -11,6 +11,8 @@ const MAX_PAGES = Math.ceil(MAX_BROWSE_SHOWS / PAGE_SIZE);
 const MAX_DOCUMENT_BYTES = 256 * 1024;
 const MAX_WRITES = 450;
 const MAX_WRITE_BYTES = 5 * 1024 * 1024;
+// The first cards of each row, about two or three swipes on a phone.
+const ROW_FRONT_SIZE = 8;
 const BROWSE_SHOW_FIELDS = ["schemaVersion", "showID", "name", "overview", "posterPath", "backdropPath",
   "genres", "seasonCount", "episodeCount", "lastAirDate", "voteCount", "voteAverage", "status",
   "sourceUpdatedAt", "nextEpisodeAirDate", "readiness", "readinessV2"];
@@ -58,6 +60,26 @@ function featureCards(featuredPage, cards, publishedAt) {
   return featured;
 }
 
+// Give each row a front of shows no other row or Featured card leads with. Rows
+// keep every member; claimed shows follow the front in popularity order. Small
+// rows choose first because they have the fewest alternatives.
+function varyRowFronts(rows, featuredIDs) {
+  const claimed = new Set(featuredIDs);
+  const order = rows.map((row, index) => ({row, index}))
+    .sort((a, b) => a.row.members.length - b.row.members.length || a.index - b.index);
+  for (const {row} of order) {
+    const front = [];
+    for (const card of row.members) {
+      if (front.length === ROW_FRONT_SIZE) break;
+      if (!claimed.has(card.showID)) front.push(card);
+    }
+    for (const card of front) claimed.add(card.showID);
+    const inFront = new Set(front);
+    row.members = [...front, ...row.members.filter(card => !inFront.has(card))];
+  }
+  return rows;
+}
+
 function buildBrowseCatalog({shows, works, control, featuredPage, publishedAt}) {
   if (!Array.isArray(shows) || !(works instanceof Map)) throw new Error("Invalid browse input");
   if (shows.length > MAX_BROWSE_SHOWS) throw new BrowseOverflow("shows");
@@ -101,13 +123,15 @@ function buildBrowseCatalog({shows, works, control, featuredPage, publishedAt}) 
     }
     rows.push({id, title, count: members.length, pages: digests});
   }
-  addRow("ready", "Ready to binge", ready);
   const priority = genre => genre.id === 35 ? 0 : genre.id === 18 ? 1 : 2;
   const ordered = [...genres.values()].sort((a, b) =>
     priority(a) - priority(b) || b.cards.length - a.cards.length || a.id - b.id);
-  for (const genre of ordered) addRow("genre-" + genre.id, genre.name, genre.cards);
-  addRow("other", "More to explore", other);
-  const manifest = {schemaVersion: 2, publishedAt: time, featured: featureCards(featuredPage, cards, time), rows};
+  const featured = featureCards(featuredPage, cards, time);
+  const planned = [{id: "ready", title: "Ready to binge", members: ready},
+    ...ordered.map(genre => ({id: "genre-" + genre.id, title: genre.name, members: genre.cards})),
+    {id: "other", title: "More to explore", members: other}].filter(row => row.members.length);
+  for (const row of varyRowFronts(planned, featured.map(card => card.showID))) addRow(row.id, row.title, row.members);
+  const manifest = {schemaVersion: 2, publishedAt: time, featured, rows};
   documentBytes(manifest);
   return {manifest, pages, titleCount: cards.size};
 }
@@ -161,5 +185,5 @@ function planBrowseUpdate(previous, {manifest, pages}) {
   return {changed, obsolete, bytes, totalBytes, previousPages};
 }
 
-module.exports = {BROWSE_MANIFEST_PATH, MAX_BROWSE_SHOWS, BROWSE_SHOW_FIELDS, BROWSE_WORK_FIELDS,
+module.exports = {BROWSE_MANIFEST_PATH, MAX_BROWSE_SHOWS, ROW_FRONT_SIZE, BROWSE_SHOW_FIELDS, BROWSE_WORK_FIELDS,
   BrowseOverflow, buildBrowseCatalog, planBrowseUpdate};

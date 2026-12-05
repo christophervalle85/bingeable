@@ -3,7 +3,7 @@
 const assert = require("node:assert/strict");
 const {randomBytes} = require("node:crypto");
 const test = require("node:test");
-const {BROWSE_MANIFEST_PATH, buildBrowseCatalog, planBrowseUpdate} = require("../discover-browse");
+const {BROWSE_MANIFEST_PATH, ROW_FRONT_SIZE, buildBrowseCatalog, planBrowseUpdate} = require("../discover-browse");
 const {createMemoryCatalogStore, createFirestoreCatalogStore, CONTROL, showPath, workPath} = require("../catalog-store");
 const {runCatalogJob} = require("../catalog-job");
 const {DISCOVER_PATH} = require("../discover-page");
@@ -49,6 +49,81 @@ test("browsing exhausts three distinct pages; unconfirmed titles and sparse proo
   });
   assert.deepEqual(pages.map(p => p.cards.length), [24, 24, 8]);
   assert.equal(new Set(pages.flatMap(p => p.cards.map(c => c.showID))).size, row.count);
+});
+
+function rowCards(built) {
+  return new Map(built.manifest.rows.map(row => [row.id,
+    row.pages.flatMap((_, i) => built.pages.get(prefix + row.id + "-" + i).cards.map(c => c.showID))]));
+}
+
+test("each row opens with shows no other row or Featured card leads with", () => {
+  const crime = {id: 80, name: "Crime"};
+  const mystery = {id: 9648, name: "Mystery"};
+  // 60 popular titles share all four genres; each genre also has 10 titles of its own.
+  const shared = Array.from({length: 60}, (_, i) => ({...show(1000 - i), genres: [comedy, drama, crime, mystery]}));
+  const own = [comedy, drama, crime, mystery].flatMap((genre, g) =>
+    Array.from({length: 10}, (_, i) => ({...show(100 + g * 10 + i), genres: [genre]})));
+  const featuredPage = {schemaVersion: 1, cards: [show(1000), show(999)]};
+  const input = {shows: [...shared, ...own], works: new Map(), featuredPage, publishedAt: time(1)};
+  const built = buildBrowseCatalog(input);
+  assert.deepEqual(built, buildBrowseCatalog({...input, shows: [...input.shows].reverse()}));
+
+  const before = new Map([[35, 70], [18, 70], [80, 70], [9648, 70]]);
+  const rows = rowCards(built);
+  const fronts = [...rows.values()].map(ids => ids.slice(0, ROW_FRONT_SIZE));
+  const leads = fronts.flat();
+  assert.equal(new Set(leads).size, leads.length);
+  assert.ok(!leads.includes(1000) && !leads.includes(999));
+  for (const [genre, count] of before) {
+    const ids = rows.get("genre-" + genre);
+    assert.equal(ids.length, count);
+    assert.equal(new Set(ids).size, count);
+    assert.equal(built.manifest.rows.find(r => r.id === "genre-" + genre).count, count);
+    // Same-size rows choose in display order, so Comedy takes the most popular unclaimed titles.
+    const front = ids.slice(0, ROW_FRONT_SIZE);
+    const rest = ids.slice(ROW_FRONT_SIZE);
+    assert.deepEqual(front, [...front].sort((a, b) => b - a));
+    assert.deepEqual(rest, [...rest].sort((a, b) => b - a));
+  }
+  assert.deepEqual(rows.get("genre-35").slice(0, ROW_FRONT_SIZE), [998, 997, 996, 995, 994, 993, 992, 991]);
+  assert.deepEqual(rows.get("genre-18").slice(0, ROW_FRONT_SIZE), [990, 989, 988, 987, 986, 985, 984, 983]);
+  // Featured titles still lead the rest of each row they belong to.
+  assert.deepEqual(rows.get("genre-35").slice(ROW_FRONT_SIZE, ROW_FRONT_SIZE + 3), [1000, 999, 990]);
+});
+
+test("a small row chooses first and keeps every member when it runs short", () => {
+  const western = {id: 37, name: "Western"};
+  // 30 comedies; the three most popular are also the only Westerns.
+  const shows = Array.from({length: 30}, (_, i) =>
+    ({...show(500 - i), genres: i < 3 ? [comedy, western] : [comedy]}));
+  const featuredPage = {schemaVersion: 1, cards: [show(500)]};
+  const built = buildBrowseCatalog({shows, works: new Map(), featuredPage, publishedAt: time(1)});
+  const rows = rowCards(built);
+  // Western cannot avoid Featured: its only other titles lead, then the claimed one follows.
+  assert.deepEqual(rows.get("genre-37"), [499, 498, 500]);
+  const comedyIDs = rows.get("genre-35");
+  assert.equal(comedyIDs.length, 30);
+  assert.deepEqual(comedyIDs.slice(0, 3), [497, 496, 495]);
+  assert.ok(comedyIDs.includes(500) && comedyIDs.includes(499) && comedyIDs.includes(498));
+});
+
+test("claim order runs from small rows to large without changing display order", () => {
+  // 12 popular titles in Comedy and Drama, two of them Ready; then 30 comedies and 10 dramas of their own.
+  const both = Array.from({length: 12}, (_, i) => ({...show(911 - i), genres: [comedy, drama]}));
+  for (const id of [900, 901]) both[911 - id] = {...verified(id), voteCount: id, genres: [comedy, drama]};
+  const shows = [...both,
+    ...Array.from({length: 30}, (_, i) => ({...show(100 + i), genres: [comedy]})),
+    ...Array.from({length: 10}, (_, i) => ({...show(200 + i), genres: [drama]}))];
+  const works = new Map([[900, work], [901, work]]);
+  const built = buildBrowseCatalog({shows, works, featuredPage: null, publishedAt: time(1)});
+  assert.deepEqual(built.manifest.rows.map(r => r.id), ["ready", "genre-35", "genre-18"]);
+  const rows = rowCards(built);
+  assert.deepEqual(rows.get("ready"), [901, 900]);
+  // Drama (22) claims before the larger Comedy (42), although Comedy is displayed first.
+  assert.deepEqual(rows.get("genre-18").slice(0, ROW_FRONT_SIZE), [911, 910, 909, 908, 907, 906, 905, 904]);
+  assert.deepEqual(rows.get("genre-35").slice(0, ROW_FRONT_SIZE), [903, 902, 129, 128, 127, 126, 125, 124]);
+  assert.deepEqual(rows.get("genre-35").slice(ROW_FRONT_SIZE, ROW_FRONT_SIZE + 3), [911, 910, 909]);
+  assert.deepEqual(built.manifest.rows.map(r => r.count), [2, 42, 22]);
 });
 
 test("an expired or pending canonical proof cannot reappear through an older ranked card", () => {
