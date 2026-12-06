@@ -163,3 +163,61 @@ test('guests and accounts can get the published catalog and cannot modify it', a
     }
   }
 });
+
+test('Show Detail cache and budget documents are server-only for guests and accounts', async () => {
+  const admin = { Authorization: 'Bearer owner', 'Content-Type': 'application/json' };
+  const seeded = {
+    '/catalogDetailCache/qa-detail-entry': { fields: { v: version, fetchedAt: { integerValue: '1' },
+      payload: { mapValue: { fields: { id: { integerValue: '1399' } } } } } },
+    '/catalogDetailBudgets/hour': { fields: { window: { integerValue: '1' }, count: { integerValue: '1' } } },
+    '/catalogDetailBudgets/peer-abc': { fields: { window: { integerValue: '1' }, count: { integerValue: '1' } } },
+    '/catalogDetailBudgets/breaker': { fields: { retryAt: { integerValue: '1' } } },
+  };
+  for (const [path, body] of Object.entries(seeded)) {
+    const seed = await fetch(documents + path, { method: 'PATCH', headers: admin, body: JSON.stringify(body) });
+    assert.equal(seed.status, 200, path);
+  }
+  const forged = { fields: { count: { integerValue: '0' }, payload: { stringValue: 'forged' } } };
+  for (const viewer of [null, owner, other]) {
+    const who = viewer ? 'signed-in' : 'signed-out';
+    const headers = { 'Content-Type': 'application/json' };
+    if (viewer) headers.Authorization = `Bearer ${viewer.idToken}`;
+    const expect = async (method, path, body, label) => {
+      const response = await fetch(documents + path, { method, headers,
+        body: body === undefined ? undefined : JSON.stringify(body) });
+      assert.equal(response.status, 403, `${who} ${label ?? method} ${path}`);
+    };
+    for (const collection of ['catalogDetailCache', 'catalogDetailBudgets']) {
+      const existing = Object.keys(seeded).find(path => path.startsWith(`/${collection}/`));
+      await expect('GET', existing);
+      await expect('GET', `/${collection}/qa-missing-doc`);
+      await expect('GET', `/${collection}`, undefined, 'list');
+      for (const allDescendants of [false, true]) {
+        await expect('POST', ':runQuery', { structuredQuery: { from: [{ collectionId: collection, allDescendants }] } },
+          `query(allDescendants=${allDescendants}) ${collection}`);
+      }
+      await expect('POST', `/${collection}?documentId=qa-created-${who}`, forged, 'create');
+      await expect('PATCH', `/${collection}/qa-upserted-${who}`, forged, 'upsert');
+      await expect('PATCH', `${existing}?updateMask.fieldPaths=count`, forged, 'update');
+      await expect('PATCH', `${existing}?currentDocument.exists=true`, forged, 'replace');
+      await expect('DELETE', existing);
+      await expect('POST', ':commit', { writes: [{ update: { name: `projects/${project}/databases/(default)/documents${existing}`,
+        ...forged } }] }, 'commit');
+      await expect('POST', ':batchGet', { documents: [`projects/${project}/databases/(default)/documents${existing}`] },
+        'batchGet');
+    }
+  }
+  // Nothing a client sent changed or created a document.
+  for (const [path, body] of Object.entries(seeded)) {
+    const current = await fetch(documents + path, { headers: admin });
+    assert.equal(current.status, 200, path);
+    assert.deepEqual((await current.json()).fields, body.fields, path);
+  }
+  for (const collection of ['catalogDetailCache', 'catalogDetailBudgets']) {
+    for (const who of ['signed-out', 'signed-in']) {
+      for (const id of [`qa-created-${who}`, `qa-upserted-${who}`]) {
+        assert.equal((await fetch(`${documents}/${collection}/${id}`, { headers: admin })).status, 404, `${collection}/${id}`);
+      }
+    }
+  }
+});
