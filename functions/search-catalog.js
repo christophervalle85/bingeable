@@ -157,4 +157,4 @@ function createSearchHandler({store, searchTMDB, now = Date.now, sleep = sleepFo
   };
 }
 
-module.exports = {createSearchHandler, createTMDBSearch};
+module.exports = {createSearchHandler, createTMDBSearch, LANGUAGES};
