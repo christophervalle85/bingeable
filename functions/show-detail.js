@@ -1,0 +1,563 @@
+"use strict";
+
+const {createHash} = require("node:crypto");
+const {isIP} = require("node:net");
+const {setTimeout: sleepFor} = require("node:timers/promises");
+const {lifecycleOf} = require("./catalog-readiness");
+
+// Search's language allowlist and the Discover page's image path rule.
+const {LANGUAGES} = require("./search-catalog");
+const {artwork: isArtwork} = require("./discover-page");
+
+const MAX_BODY_BYTES = 1024;
+const MAX_SHOW_ID = 10_000_000;
+const MAX_SEASON_NUMBER = 200;
+const MAX_SEASONS_PER_REQUEST = 8;
+const DETAIL_UPSTREAM_BYTES = 512 * 1024;
+const SEASONS_UPSTREAM_BYTES = 2 * 1024 * 1024;
+const DETAIL_TIMEOUT_MS = 5000;
+const SEASONS_TIMEOUT_MS = 8000;
+// Time a phase needs beyond its fetch timeout: claim, projection and writes.
+const PHASE_MARGIN_MS = 500;
+const MAX_DOCUMENT_BYTES = 900 * 1024;
+const MAX_SEASONS = 100;
+const MAX_EPISODES = 500;
+const MAX_PROVIDERS = 50;
+const MAX_GENRES = 20;
+const MAX_OVERVIEW = 2000;
+const MAX_NAME = 200;
+const HOUR = 3600000;
+const DETAIL_TTL = 6 * HOUR;
+const ENDED_DETAIL_TTL = 24 * HOUR;
+const SEASON_TTL = 24 * HOUR;
+const AIRING_SEASON_TTL = 6 * HOUR;
+const NOT_FOUND_TTL = HOUR;
+const STALE_LIMIT = 7 * 24 * HOUR;
+const WAIT_MS = [200, 400, 800, 1500, 2000, 2500, 3000];
+// Leave room inside the 20 s function timeout for the response.
+const REQUEST_BUDGET_MS = 15000;
+const ENTRY_VERSION = 1;
+const LINK_HOSTS = new Set(["themoviedb.org", "www.themoviedb.org"]);
+
+const UNAVAILABLE = "Show detail temporarily unavailable";
+const INVALID = "Invalid request";
+
+const hash = value => createHash("sha256").update(value).digest("hex");
+const isObject = value => value !== null && typeof value === "object" && !Array.isArray(value);
+const count = value => (Number.isSafeInteger(value) && value >= 0 ? value : null);
+const positive = value => (Number.isSafeInteger(value) && value > 0 ? value : null);
+const artwork = value => (isArtwork(value) ? value : null);
+const truncate = (value, limit) => Array.from(value.trim()).slice(0, limit).join("");
+const text = (value, limit) => (typeof value === "string" ? truncate(value, limit) : "");
+const optionalText = (value, limit) => (typeof value === "string" ? truncate(value, limit) : null);
+
+function day(value) {
+  if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return null;
+  const parsed = new Date(value + "T00:00:00Z");
+  return Number.isFinite(parsed.getTime()) && parsed.toISOString().startsWith(value) ? value : null;
+}
+
+class ShowDetailError extends Error {
+  constructor(status, message, retryAfterSeconds) {
+    super(message);
+    this.status = status;
+    this.retryAfterSeconds = retryAfterSeconds;
+  }
+}
+
+// Fixed messages only, and never a `cause`: the request URL carries the key.
+class UpstreamError extends Error {
+  constructor(message, {notFound = false, throttled = false} = {}) {
+    super(message);
+    this.notFound = notFound;
+    this.throttled = throttled;
+  }
+}
+
+const DETAIL_FIELDS = ["kind", "showID", "region", "language"];
+const SEASON_FIELDS = ["kind", "showID", "seasonNumbers", "language"];
+
+function parseRequest(req) {
+  if (req.method !== "POST") throw new ShowDetailError(405, "Use POST");
+  if (req.originalUrl?.includes("?") || Object.keys(req.query ?? {}).length) throw new ShowDetailError(400, INVALID);
+  const contentType = req.headers?.["content-type"];
+  if (typeof contentType !== "string" || contentType.split(";")[0].trim().toLowerCase() !== "application/json") {
+    throw new ShowDetailError(415, "Use application/json");
+  }
+  if (req.rawBody?.length > MAX_BODY_BYTES || Number(req.headers?.["content-length"]) > MAX_BODY_BYTES) {
+    throw new ShowDetailError(413, "Request too large");
+  }
+  const body = req.body;
+  if (!isObject(body)) throw new ShowDetailError(400, INVALID);
+  if (Buffer.byteLength(JSON.stringify(body)) > MAX_BODY_BYTES) throw new ShowDetailError(413, "Request too large");
+  const fields = body.kind === "detail" ? DETAIL_FIELDS : body.kind === "seasons" ? SEASON_FIELDS : null;
+  // Own enumerable keys include a JSON `__proto__`, so it is rejected here too.
+  if (!fields || Object.keys(body).some(key => !fields.includes(key))) throw new ShowDetailError(400, INVALID);
+  const {kind, showID, language = "en-US"} = body;
+  if (!Number.isSafeInteger(showID) || showID < 1 || showID > MAX_SHOW_ID || !LANGUAGES.has(language)) {
+    throw new ShowDetailError(400, INVALID);
+  }
+  if (kind === "detail") {
+    if (typeof body.region !== "string" || !/^[A-Z]{2}$/.test(body.region)) throw new ShowDetailError(400, INVALID);
+    return {kind, showID, region: body.region, language};
+  }
+  const numbers = body.seasonNumbers;
+  if (!Array.isArray(numbers) || numbers.length < 1 || numbers.length > MAX_SEASONS_PER_REQUEST ||
+      numbers.some(n => !Number.isSafeInteger(n) || n < 0 || n > MAX_SEASON_NUMBER) ||
+      new Set(numbers).size !== numbers.length) throw new ShowDetailError(400, INVALID);
+  return {kind, showID, seasonNumbers: [...numbers], language};
+}
+
+// ---- Projection -------------------------------------------------------------
+
+function safeLink(value) {
+  if (typeof value !== "string" || value.length > 2048) return null;
+  let url;
+  try {
+    url = new URL(value);
+  } catch {
+    return null; // Not a URL: the link is optional, so it is dropped.
+  }
+  if (url.protocol !== "https:" || !LINK_HOSTS.has(url.hostname) || url.port || url.username || url.password) return null;
+  return url.href;
+}
+
+function projectProviders(results) {
+  const regions = {};
+  if (!isObject(results)) return regions;
+  for (const [region, entry] of Object.entries(results)) {
+    if (!/^[A-Z]{2}$/.test(region) || !isObject(entry)) continue;
+    const flatrate = [];
+    const seen = new Set();
+    for (const provider of Array.isArray(entry.flatrate) ? entry.flatrate : []) {
+      if (flatrate.length === MAX_PROVIDERS) break;
+      const id = positive(provider?.provider_id);
+      const name = text(provider?.provider_name, MAX_NAME);
+      if (!id || !name || seen.has(id)) continue;
+      seen.add(id);
+      flatrate.push({provider_id: id, provider_name: name, logo_path: artwork(provider.logo_path)});
+    }
+    const projected = {flatrate};
+    const link = safeLink(entry.link);
+    if (link) projected.link = link;
+    regions[region] = projected;
+  }
+  return regions;
+}
+
+function projectNextEpisode(value) {
+  if (!isObject(value)) return null;
+  return {air_date: day(value.air_date), season_number: count(value.season_number),
+    episode_number: count(value.episode_number)};
+}
+
+/**
+ * Projects TMDB's `/tv/{id}?append_to_response=watch/providers` response (or a
+ * stored projection of it) to the allowlisted subset, with providers for every
+ * region. Throws when the response is for another show.
+ */
+function projectDetail(raw, showID) {
+  if (!isObject(raw) || raw.id !== showID) throw new Error("Detail response mismatch");
+  const genres = [];
+  for (const genre of Array.isArray(raw.genres) ? raw.genres : []) {
+    if (genres.length === MAX_GENRES) break;
+    const id = positive(genre?.id);
+    const name = text(genre?.name, MAX_NAME);
+    if (id && name && !genres.some(known => known.id === id)) genres.push({id, name});
+  }
+  const seasons = [];
+  for (const season of Array.isArray(raw.seasons) ? raw.seasons : []) {
+    if (seasons.length === MAX_SEASONS) break;
+    const number = count(season?.season_number);
+    if (number === null || seasons.some(known => known.season_number === number)) continue;
+    seasons.push({id: positive(season.id), season_number: number, name: optionalText(season.name, MAX_NAME),
+      air_date: day(season.air_date), episode_count: count(season.episode_count)});
+  }
+  const voteAverage = Number.isFinite(raw.vote_average) && raw.vote_average >= 0 && raw.vote_average <= 10 ?
+    raw.vote_average : null;
+  const detail = {
+    id: showID,
+    name: text(raw.name, MAX_NAME),
+    overview: text(raw.overview, MAX_OVERVIEW),
+    poster_path: artwork(raw.poster_path),
+    backdrop_path: artwork(raw.backdrop_path),
+    genres,
+    status: optionalText(raw.status, 40),
+    last_air_date: day(raw.last_air_date),
+    number_of_seasons: count(raw.number_of_seasons),
+    number_of_episodes: count(raw.number_of_episodes),
+    vote_average: voteAverage,
+    vote_count: count(raw.vote_count),
+    seasons,
+    "watch/providers": {results: projectProviders(raw["watch/providers"]?.results)},
+  };
+  // Null means "nothing scheduled"; an omitted field means "unknown".
+  if (Object.hasOwn(raw, "next_episode_to_air")) detail.next_episode_to_air = projectNextEpisode(raw.next_episode_to_air);
+  return detail;
+}
+
+/** Narrows a projected detail's providers to one region (empty results when absent). */
+function forRegion(detail, region) {
+  const entry = detail["watch/providers"].results[region];
+  return {...detail, "watch/providers": {results: entry ? {[region]: entry} : {}}};
+}
+
+/** Projects one `season/<n>` object. Throws on another show's or season's data. */
+function projectSeason(raw, showID, seasonNumber) {
+  if (!isObject(raw) || raw.season_number !== seasonNumber || !Array.isArray(raw.episodes)) {
+    throw new Error("Season response mismatch");
+  }
+  const episodes = [];
+  for (const episode of raw.episodes) {
+    if (episodes.length === MAX_EPISODES) break;
+    if (!isObject(episode)) continue;
+    if ((episode.show_id != null && episode.show_id !== showID) ||
+        (episode.season_number != null && episode.season_number !== seasonNumber)) {
+      throw new Error("Episode response mismatch");
+    }
+    const number = count(episode.episode_number);
+    if (number === null) continue;
+    episodes.push({
+      id: positive(episode.id), show_id: showID, season_number: seasonNumber, episode_number: number,
+      episode_type: optionalText(episode.episode_type, 40), name: optionalText(episode.name, MAX_NAME),
+      overview: optionalText(episode.overview, MAX_OVERVIEW), air_date: day(episode.air_date),
+      runtime: count(episode.runtime), still_path: artwork(episode.still_path),
+    });
+  }
+  return {id: positive(raw.id), season_number: seasonNumber, episodes};
+}
+
+/** Projects a seasons batch response. Every requested season must be present. */
+function projectSeasons(raw, showID, seasonNumbers) {
+  if (!isObject(raw) || raw.id !== showID) throw new Error("Seasons response mismatch");
+  return new Map(seasonNumbers.map(n => [n, projectSeason(raw["season/" + n], showID, n)]));
+}
+
+const today = now => new Date(now).toISOString().slice(0, 10);
+
+function detailTTL(detail) {
+  const ended = lifecycleOf(detail.status) === "ended" && detail.next_episode_to_air === null;
+  return ended ? ENDED_DETAIL_TTL : DETAIL_TTL;
+}
+
+function seasonTTL(season, detail, now) {
+  const date = today(now);
+  const airing = detail.next_episode_to_air?.season_number === season.season_number ||
+    season.episodes.some(episode => episode.air_date === null || episode.air_date > date);
+  return airing ? AIRING_SEASON_TTL : SEASON_TTL;
+}
+
+// ---- TMDB transport --------------------------------------------------------
+
+// A caller may shorten the timeout to what is left of its request, never extend it.
+const capTimeout = (limit, requested) => (Number.isFinite(requested) ? Math.max(1, Math.min(limit, Math.floor(requested))) : limit);
+
+async function discard(response) {
+  try {
+    await response?.body?.cancel();
+  } catch {
+    // The response is already being rejected; a failed cancel changes nothing.
+  }
+}
+
+/**
+ * TMDB client for Show Detail. Every failure is a new UpstreamError with a
+ * fixed message, so no URL (and no key) can reach an error message or cause.
+ */
+function createTMDBDetail({apiKey, fetchImpl = globalThis.fetch}) {
+  async function get(showID, append, language, maxBytes, timeoutMs) {
+    if (!apiKey || !Number.isSafeInteger(showID) || showID < 1 || showID > MAX_SHOW_ID) {
+      throw new UpstreamError("Detail provider unavailable");
+    }
+    let response;
+    try {
+      const url = new URL("https://api.themoviedb.org/3/tv/" + showID);
+      url.search = new URLSearchParams({language, append_to_response: append, api_key: apiKey});
+      response = await fetchImpl(url, {signal: AbortSignal.timeout(timeoutMs), redirect: "error"});
+      if (response.status === 404) throw new UpstreamError("Detail provider has no such show", {notFound: true});
+      if (response.status === 429) throw new UpstreamError("Detail provider throttled", {throttled: true});
+      if (!response.ok || !response.body) throw new UpstreamError("Detail provider unavailable");
+      if (Number(response.headers?.get("content-length")) > maxBytes) {
+        throw new UpstreamError("Detail provider response too large");
+      }
+      const chunks = [];
+      let bytes = 0;
+      for await (const chunk of response.body) {
+        bytes += chunk.length;
+        if (bytes > maxBytes) throw new UpstreamError("Detail provider response too large");
+        chunks.push(chunk);
+      }
+      response = null;
+      return JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    } catch (error) {
+      await discard(response);
+      if (error instanceof UpstreamError) throw error;
+      throw new UpstreamError("Detail provider unavailable");
+    }
+  }
+
+  return {
+    detail: ({showID, language, timeoutMs}) =>
+      get(showID, "watch/providers", language, DETAIL_UPSTREAM_BYTES, capTimeout(DETAIL_TIMEOUT_MS, timeoutMs)),
+    seasons({showID, seasonNumbers, language, timeoutMs}) {
+      if (!Array.isArray(seasonNumbers) || !seasonNumbers.length || seasonNumbers.length > MAX_SEASONS_PER_REQUEST ||
+          seasonNumbers.some(n => !Number.isSafeInteger(n) || n < 0 || n > MAX_SEASON_NUMBER)) {
+        return Promise.reject(new UpstreamError("Detail provider unavailable"));
+      }
+      const append = [...seasonNumbers].sort((a, b) => a - b).map(n => "season/" + n).join(",");
+      return get(showID, append, language, SEASONS_UPSTREAM_BYTES, capTimeout(SEASONS_TIMEOUT_MS, timeoutMs));
+    },
+  };
+}
+
+// ---- Cache entries ---------------------------------------------------------
+
+const detailKey = (showID, language) => hash("detail:" + showID + ":" + language);
+const seasonKey = (showID, n, language) => hash("season:" + showID + ":" + n + ":" + language);
+
+function detailFields(detail, now) {
+  const {next_episode_to_air: _next, ...stored} = detail;
+  const present = Object.hasOwn(detail, "next_episode_to_air");
+  // Firestore cannot store `undefined`, so presence is recorded explicitly.
+  if (present) stored.next_episode_to_air = detail.next_episode_to_air;
+  return {v: ENTRY_VERSION, payload: stored, nextEpisodePresent: present, fetchedAt: now, expiresAt: now + detailTTL(detail)};
+}
+
+function storedDetail(entry, showID) {
+  const raw = {...entry.payload};
+  if (entry.nextEpisodePresent === true) raw.next_episode_to_air = raw.next_episode_to_air ?? null;
+  else delete raw.next_episode_to_air;
+  return projectDetail(raw, showID);
+}
+
+function seasonFields(season, listing, detail, now) {
+  return {v: ENTRY_VERSION, payload: season, detailEpisodeCount: listing.episode_count, detailAirDate: listing.air_date,
+    fetchedAt: now, expiresAt: now + seasonTTL(season, detail, now)};
+}
+
+const notFoundFields = now => ({v: ENTRY_VERSION, notFound: true, fetchedAt: now, expiresAt: now + NOT_FOUND_TTL});
+const hasPayload = entry => entry?.v === ENTRY_VERSION && isObject(entry.payload) && Number.isFinite(entry.fetchedAt);
+const usable = entry => entry?.v === ENTRY_VERSION && Number.isFinite(entry.fetchedAt) &&
+  (entry.notFound === true || isObject(entry.payload));
+const retryAfterSeconds = ms => (Number.isFinite(ms) ? Math.max(1, Math.ceil(ms / 1000)) : 60);
+
+// ---- Handler ---------------------------------------------------------------
+
+const CACHE_RANK = {none: -1, hit: 0, miss: 1, stale: 2, notFound: 3};
+
+/**
+ * Claims the requested keys and fills the owned ones with one upstream call.
+ * `fetchOwned(ownedKeys)` returns Map<key, fields> for every owned key and
+ * throws on an upstream failure. Resolves to `{entries, cache}`.
+ * `fetchTimeoutMs` is the phase's upstream timeout: a claim is only attempted
+ * while the request still has that long left, plus a margin.
+ */
+async function loadEntries(ctx, requests, fetchTimeoutMs, fetchOwned) {
+  const {store, now, sleep, log, kind} = ctx;
+  for (let attempt = 0; ; attempt++) {
+    // Never claim (and so never spend budget or own a lease) when the fetch
+    // could not finish inside the function timeout.
+    if (ctx.deadline - now() < fetchTimeoutMs + PHASE_MARGIN_MS) throw new ShowDetailError(503, UNAVAILABLE);
+    let claim;
+    try {
+      claim = await store.claim({requests, peerBucket: ctx.peerBucket, now: now()});
+    } catch {
+      // Fail closed: without a working admission check, TMDB is not called.
+      throw new ShowDetailError(503, UNAVAILABLE);
+    }
+    if (claim.state === "hit") return {entries: claim.entries, cache: "hit"};
+    if (claim.state === "limited") {
+      log.refused({kind, reason: claim.reason});
+      throw new ShowDetailError(429, "Show detail limit reached", retryAfterSeconds(claim.retryAfterMs));
+    }
+    if (claim.state === "unavailable") return serveStale(requests, claim.entries, now());
+    if (claim.state === "owner") {
+      let filled;
+      try {
+        filled = await fetchOwned(claim.owned);
+        if (!claim.owned.every(key => filled.has(key))) throw new Error("Incomplete fill");
+      } catch (error) {
+        if (error?.throttled === true) {
+          try {
+            await store.tripBreaker({now: now()});
+          } catch {
+            log.storeFailure({kind, operation: "breaker"});
+          }
+        }
+        try {
+          await store.fail({token: claim.token, keys: claim.owned, now: now()});
+        } catch {
+          // The lease expires on its own; waiters then claim again.
+          log.storeFailure({kind, operation: "release"});
+        }
+        return serveStale(requests, claim.entries, now());
+      }
+      const writes = [];
+      const oversize = [];
+      for (const key of claim.owned) {
+        const fields = filled.get(key);
+        if (Buffer.byteLength(JSON.stringify(fields)) < MAX_DOCUMENT_BYTES) writes.push({key, fields});
+        else oversize.push(key);
+      }
+      if (writes.length) {
+        try {
+          await store.finish({token: claim.token, writes, now: now()});
+        } catch {
+          // Only here, after an admitted fetch, may the result be served uncached.
+          log.storeFailure({kind, operation: "write"});
+          // The fetch worked, so release without a backoff and let waiters retry.
+          try {
+            await store.release({token: claim.token, keys: writes.map(write => write.key), now: now()});
+          } catch {
+            log.storeFailure({kind, operation: "release"});
+          }
+        }
+      }
+      if (oversize.length) {
+        try {
+          await store.fail({token: claim.token, keys: oversize, now: now()});
+        } catch {
+          log.storeFailure({kind, operation: "release"});
+        }
+      }
+      const entries = new Map(claim.entries);
+      for (const [key, fields] of filled) entries.set(key, fields);
+      const notFound = [...filled.values()].some(fields => fields.notFound);
+      return {entries, cache: notFound ? "notFound" : "miss"};
+    }
+    if (claim.state !== "wait" || attempt >= WAIT_MS.length || now() + WAIT_MS[attempt] > ctx.deadline) {
+      throw new ShowDetailError(503, UNAVAILABLE);
+    }
+    await sleep(WAIT_MS[attempt]);
+  }
+}
+
+// Stale entries are served only after an upstream failure, and only up to
+// seven days old. TTL deletion can lag, so the age is checked here.
+function serveStale(requests, entries, at) {
+  const result = new Map();
+  for (const {key, fresh} of requests) {
+    const entry = entries?.get(key);
+    const current = entry?.expiresAt > at && usable(entry) && fresh(entry, at);
+    if (!current && !(hasPayload(entry) && entry.fetchedAt >= at - STALE_LIMIT && entry.fetchedAt <= at)) {
+      throw new ShowDetailError(503, UNAVAILABLE);
+    }
+    result.set(key, entry);
+  }
+  return {entries: result, cache: "stale"};
+}
+
+async function loadDetail(ctx, {showID, language}) {
+  const key = detailKey(showID, language);
+  const requests = [{key, fresh: usable}];
+  const {entries, cache} = await loadEntries(ctx, requests, DETAIL_TIMEOUT_MS, async () => {
+    const at = ctx.now();
+    try {
+      const raw = await ctx.tmdb.detail({showID, language, timeoutMs: ctx.deadline - at});
+      return new Map([[key, detailFields(projectDetail(raw, showID), at)]]);
+    } catch (error) {
+      if (error instanceof UpstreamError && error.notFound) return new Map([[key, notFoundFields(at)]]);
+      throw error;
+    }
+  });
+  const entry = entries.get(key);
+  if (entry?.notFound === true) return {notFound: true, cache: "notFound"};
+  return {detail: storedDetail(entry, showID), fetchedAt: entry.fetchedAt, cache, stale: cache === "stale"};
+}
+
+async function serveDetail(ctx, input) {
+  const loaded = await loadDetail(ctx, input);
+  ctx.cache = loaded.cache;
+  if (loaded.notFound) throw new ShowDetailError(404, "Show not found");
+  return {schemaVersion: 1, fetchedAt: new Date(loaded.fetchedAt).toISOString(), stale: loaded.stale,
+    payload: forRegion(loaded.detail, input.region)};
+}
+
+async function serveSeasons(ctx, input) {
+  const {showID, seasonNumbers, language} = input;
+  // The detail decides which seasons exist. It costs a miss of its own when
+  // it is not already cached.
+  const loaded = await loadDetail(ctx, input);
+  // A detail hit alone is not this request's outcome: if the seasons phase is
+  // refused or fails, the log says "none". A detail miss or stale still counts.
+  ctx.cache = loaded.cache === "hit" ? "none" : loaded.cache;
+  if (loaded.notFound) throw new ShowDetailError(404, "Show not found");
+  const listings = new Map(loaded.detail.seasons.map(season => [season.season_number, season]));
+  if (seasonNumbers.some(n => !listings.has(n))) {
+    ctx.cache = "notFound";
+    throw new ShowDetailError(404, "Season not found");
+  }
+
+  const keyed = seasonNumbers.map(n => ({n, key: seasonKey(showID, n, language), listing: listings.get(n)}));
+  const requests = keyed.map(({key, listing}) => ({key, fresh: entry => usable(entry) && (entry.notFound === true ||
+    (entry.detailEpisodeCount === listing.episode_count && entry.detailAirDate === listing.air_date))}));
+  const {entries, cache} = await loadEntries(ctx, requests, SEASONS_TIMEOUT_MS, async owned => {
+    const wanted = keyed.filter(({key}) => owned.includes(key));
+    const at = ctx.now();
+    let seasons;
+    try {
+      seasons = projectSeasons(await ctx.tmdb.seasons({showID, seasonNumbers: wanted.map(w => w.n), language,
+        timeoutMs: ctx.deadline - at}),
+        showID, wanted.map(w => w.n));
+    } catch (error) {
+      if (error instanceof UpstreamError && error.notFound) return new Map(wanted.map(({key}) => [key, notFoundFields(at)]));
+      throw error;
+    }
+    return new Map(wanted.map(({n, key, listing}) => [key, seasonFields(seasons.get(n), listing, loaded.detail, at)]));
+  });
+  if (CACHE_RANK[cache] > CACHE_RANK[ctx.cache]) ctx.cache = cache;
+  const payload = {};
+  let fetchedAt = Infinity;
+  for (const {n, key} of keyed) {
+    const entry = entries.get(key);
+    if (entry?.notFound === true) {
+      ctx.cache = "notFound";
+      throw new ShowDetailError(404, "Season not found");
+    }
+    // Re-project on every read, as Search does for its matches.
+    payload["season/" + n] = projectSeason(entry.payload, showID, n);
+    fetchedAt = Math.min(fetchedAt, entry.fetchedAt);
+  }
+  return {schemaVersion: 1, fetchedAt: new Date(fetchedAt).toISOString(), stale: cache === "stale", payload};
+}
+
+const noop = () => {};
+
+/**
+ * HTTPS handler. `log.info({kind, cache, status})` runs once per request;
+ * `log.refused({kind, reason})` when a limit, the breaker or the worker window
+ * refuses a miss; `log.storeFailure({kind, operation})` when a best-effort
+ * store write fails. None of them receive IDs, bodies, peers or errors.
+ */
+function createShowDetailHandler({store, tmdb, now = Date.now, sleep = sleepFor, log = {}}) {
+  const logger = {info: log.info ?? noop, refused: log.refused ?? noop, storeFailure: log.storeFailure ?? noop};
+  return async function showDetail(req, res) {
+    res.set("Cache-Control", "no-store");
+    const ctx = {store, tmdb, now, sleep, log: logger, kind: "invalid", cache: "none"};
+    let status = 200;
+    try {
+      const input = parseRequest(req);
+      ctx.kind = input.kind;
+      // Never use client-supplied forwarding headers as an admission identity.
+      const peer = req.socket?.remoteAddress;
+      ctx.peerBucket = hash(isIP(peer ?? "") ? peer : "unknown-peer").slice(0, 3);
+      ctx.deadline = now() + REQUEST_BUDGET_MS;
+      const body = input.kind === "detail" ? await serveDetail(ctx, input) : await serveSeasons(ctx, input);
+      res.status(200).json(body);
+    } catch (error) {
+      status = error instanceof ShowDetailError ? error.status : 503;
+      if (status === 405) res.set("Allow", "POST");
+      if (status === 429) res.set("Retry-After", String(error.retryAfterSeconds ?? 60));
+      res.status(status).json({error: error instanceof ShowDetailError ? error.message : UNAVAILABLE});
+    }
+    logger.info({kind: ctx.kind, cache: ctx.cache, status});
+  };
+}
+
+module.exports = {
+  createShowDetailHandler, createTMDBDetail, parseRequest, projectDetail, projectSeason, projectSeasons, forRegion,
+  detailKey, seasonKey, ShowDetailError, UpstreamError,
+  limits: {MAX_BODY_BYTES, DETAIL_UPSTREAM_BYTES, SEASONS_UPSTREAM_BYTES, MAX_DOCUMENT_BYTES, STALE_LIMIT,
+    DETAIL_TTL, ENDED_DETAIL_TTL, SEASON_TTL, AIRING_SEASON_TTL, NOT_FOUND_TTL},
+  timing: {DETAIL_TIMEOUT_MS, SEASONS_TIMEOUT_MS, PHASE_MARGIN_MS, REQUEST_BUDGET_MS, WAIT_MS},
+};

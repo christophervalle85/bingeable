@@ -11,6 +11,8 @@ const {DEV_PROJECT, catalogAdmissionSettings, nearAdmissionLimit} = require("./c
 const {runCatalogJob} = require("./catalog-job");
 const {createSearchStore} = require("./search-store");
 const {createSearchHandler, createTMDBSearch} = require("./search-catalog");
+const {createShowDetailStore} = require("./show-detail-store");
+const {createShowDetailHandler, createTMDBDetail} = require("./show-detail");
 
 initializeApp();
 const tmdbKey = defineSecret("TMDB_API_KEY");
@@ -67,4 +69,19 @@ exports.searchCatalog = onRequest({
   searchTMDB: createTMDBSearch({apiKey: tmdbKey.value()}),
   onAdmissionFailure: () => logger.warn("Search catalog title verification queue unavailable"),
   onAdmissionsRefused: outcome => logger.info("Search catalog admissions refused", outcome),
+})(req, res));
+
+// Show detail, regional providers and season episodes for the app, so the app
+// holds no TMDB key. Logs carry outcomes only: no show IDs, bodies or peers.
+exports.showDetail = onRequest({
+  region: "us-central1", invoker: "public", timeoutSeconds: 20,
+  memory: "256MiB", maxInstances: 4, concurrency: 8, secrets: [tmdbKey],
+}, (req, res) => createShowDetailHandler({
+  store: createShowDetailStore(getFirestore()),
+  tmdb: createTMDBDetail({apiKey: tmdbKey.value()}),
+  log: {
+    info: outcome => logger.info("Show detail request", outcome),
+    refused: refusal => logger.warn("Show detail miss refused", refusal),
+    storeFailure: failure => logger.warn("Show detail store write failed", failure),
+  },
 })(req, res));
