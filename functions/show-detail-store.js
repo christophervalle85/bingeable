@@ -1,6 +1,7 @@
 "use strict";
 
 const {randomUUID} = require("node:crypto");
+const {CONTROL} = require("./catalog-store");
 
 const SECOND = 1000;
 const MINUTE = 60 * SECOND;
@@ -20,6 +21,28 @@ const WINDOW_END = (12 * 60 + 15) * MINUTE;
 
 const CACHE = "catalogDetailCache";
 const BUDGETS = "catalogDetailBudgets";
+// One document per cached finished show, keyed by show ID. The catalog job
+// records `changedAt` on it from TMDB's changes feed.
+const SHOWS_INDEX = "catalogDetailShows";
+// The job's feed coverage changes at most daily; re-read it every 10 minutes.
+const COVERAGE_CACHE_MS = 10 * MINUTE;
+const coverageCache = new WeakMap();
+
+const validShowID = id => Number.isSafeInteger(id) && id > 0;
+const millis = value => (typeof value?.toMillis === "function" ? value.toMillis() :
+  value instanceof Date ? value.getTime() : value);
+
+function readIndex(snapshot) {
+  const data = snapshot?.data();
+  if (!data) return undefined;
+  return {...data, changedAt: Number.isFinite(data.changedAt) ? data.changedAt : undefined};
+}
+
+function parseCoverage(control) {
+  const from = Date.parse(control?.detailCoverageFrom);
+  const through = Date.parse(control?.detailCheckedThrough);
+  return Number.isFinite(from) && Number.isFinite(through) && from < through ? {from, through} : null;
+}
 
 /** Milliseconds until the worker window closes, or 0 outside it. */
 function workerWindowWait(now) {
@@ -47,6 +70,7 @@ const untilNextWindow = (now, duration) => (Math.floor(now / duration) + 1) * du
 function createShowDetailStore(db) {
   const cacheRef = key => db.collection(CACHE).doc(key);
   const budgetRef = name => db.collection(BUDGETS).doc(name);
+  const indexRef = showID => db.collection(SHOWS_INDEX).doc(String(showID));
 
   // Fenced like finish: only the current, unexpired lease holder may release.
   // Returns the number of keys released.
@@ -68,28 +92,36 @@ function createShowDetailStore(db) {
   return {
     /**
      * Claims every key that needs a fetch, as one miss. `requests` is a list
-     * of `{key, fresh(entry, now)}`. Returns one of:
-     * - `{state: "hit", entries}` when every key is fresh;
+     * of `{key, fresh(entry, now, index)}`. `companions` are keys claimed
+     * alongside a miss (unless another caller leases them), never on their
+     * own and at no extra cost. With `showID`, the show's change index
+     * document is read in the same transaction and passed to `fresh`.
+     * Returns one of:
+     * - `{state: "hit", entries, index}` when every key is fresh;
      * - `{state: "wait"}` when another caller holds a lease on any key;
-     * - `{state: "unavailable", entries}` during a recent failure's backoff;
+     * - `{state: "unavailable", entries, index}` during a recent failure's backoff;
      * - `{state: "limited", reason, retryAfterMs}` when a limit refuses the miss;
-     * - `{state: "owner", token, owned, entries}` for an admitted miss.
+     * - `{state: "owner", token, owned, entries, index}` for an admitted miss.
      * `entries` maps each key to its stored document, or undefined.
      */
-    async claim({requests, peerBucket, now}) {
+    async claim({requests, companions = [], showID, peerBucket, now}) {
       if (!Array.isArray(requests) || !requests.length) throw new Error("Nothing to claim");
       if (typeof peerBucket !== "string" || !/^[a-f0-9]{3}$/.test(peerBucket)) throw new Error("Invalid peer bucket");
+      if (!Array.isArray(companions)) throw new Error("Invalid companions");
+      if (showID !== undefined && !validShowID(showID)) throw new Error("Invalid show ID");
+      const keys = [...new Set([...requests.map(request => request.key), ...companions])];
       return db.runTransaction(async tx => {
-        const refs = requests.map(request => cacheRef(request.key));
-        const snapshots = await tx.getAll(...refs);
-        const entries = new Map(requests.map((request, i) => [request.key, snapshots[i].data()]));
+        const refs = keys.map(cacheRef);
+        const snapshots = await tx.getAll(...refs, ...(showID === undefined ? [] : [indexRef(showID)]));
+        const entries = new Map(keys.map((key, i) => [key, snapshots[i].data()]));
+        const index = showID === undefined ? undefined : readIndex(snapshots[keys.length]);
         const needed = requests.filter(request => {
           const entry = entries.get(request.key);
-          return !(entry?.expiresAt > now && request.fresh(entry, now));
+          return !(entry?.expiresAt > now && request.fresh(entry, now, index));
         });
-        if (!needed.length) return {state: "hit", entries};
+        if (!needed.length) return {state: "hit", entries, index};
         if (needed.some(request => entries.get(request.key)?.leaseUntil > now)) return {state: "wait"};
-        if (needed.some(request => entries.get(request.key)?.retryAt > now)) return {state: "unavailable", entries};
+        if (needed.some(request => entries.get(request.key)?.retryAt > now)) return {state: "unavailable", entries, index};
 
         const refusals = [];
         const windowWait = workerWindowWait(now);
@@ -118,33 +150,68 @@ function createShowDetailStore(db) {
         }
 
         const token = randomUUID();
+        const owned = needed.map(request => request.key);
+        // A companion rides along with this miss unless someone else holds it.
+        for (const key of companions) {
+          if (!owned.includes(key) && !(entries.get(key)?.leaseUntil > now)) owned.push(key);
+        }
         for (const counter of counters) tx.set(counter.ref, {window: counter.value.window, count: counter.value.count + 1});
-        for (const request of needed) {
-          const ref = cacheRef(request.key);
-          if (entries.get(request.key)) tx.update(ref, {token, leaseUntil: now + LEASE_MS});
+        for (const key of owned) {
+          const ref = cacheRef(key);
+          if (entries.get(key)) tx.update(ref, {token, leaseUntil: now + LEASE_MS});
           else tx.set(ref, {token, leaseUntil: now + LEASE_MS, purgeAt: new Date(now + PURGE_AFTER)});
         }
-        return {state: "owner", token, owned: needed.map(request => request.key), entries};
+        return {state: "owner", token, owned, entries, index};
       });
     },
 
     /**
      * Writes fetched entries that this token still owns. Each document is
      * replaced on its own, so a lost lease on one key never blocks another.
-     * Returns the keys written.
+     * `fields.purgeAt` (milliseconds) sets the entry's TTL; it defaults to 7
+     * days. With `index` ({showID, seasons, languages, purgeAt}), and once at
+     * least one entry is written, the show's change index document is created
+     * or extended in the same transaction. It keeps any recorded `changedAt`,
+     * and its purgeAt never moves earlier. Returns the keys written.
      */
-    async finish({token, writes, now}) {
+    async finish({token, writes, now, index}) {
+      if (index !== undefined && (!validShowID(index?.showID) || !Number.isFinite(index.purgeAt))) {
+        throw new Error("Invalid show index update");
+      }
       return db.runTransaction(async tx => {
-        const snapshots = await tx.getAll(...writes.map(write => cacheRef(write.key)));
+        const snapshots = await tx.getAll(...writes.map(write => cacheRef(write.key)),
+          ...(index ? [indexRef(index.showID)] : []));
         const written = [];
         writes.forEach((write, i) => {
           const entry = snapshots[i].data();
           if (!entry || entry.token !== token || !(entry.leaseUntil > now)) return;
-          tx.set(cacheRef(write.key), {...write.fields, purgeAt: new Date(now + PURGE_AFTER)});
+          const purgeAt = Number.isFinite(write.fields.purgeAt) ? write.fields.purgeAt : now + PURGE_AFTER;
+          tx.set(cacheRef(write.key), {...write.fields, purgeAt: new Date(purgeAt)});
           written.push(write.key);
         });
+        if (index && written.length) {
+          const current = snapshots[writes.length].data() ?? {};
+          const union = (old, added) => [...new Set([...(Array.isArray(old) ? old : []), ...added])]
+            .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+          const purgeAt = Math.max(index.purgeAt, millis(current.purgeAt) || 0);
+          tx.set(indexRef(index.showID), {...current, showID: index.showID,
+            seasons: union(current.seasons, index.seasons), languages: union(current.languages, index.languages),
+            purgeAt: new Date(purgeAt)});
+        }
         return written;
       });
+    },
+
+    /**
+     * The changes feed's coverage, as `{from, through}` milliseconds, or null.
+     * Cached per database for 10 minutes of the caller's clock.
+     */
+    async readCoverage({now}) {
+      const cached = coverageCache.get(db);
+      if (cached && now >= cached.at && now - cached.at < COVERAGE_CACHE_MS) return cached.value;
+      const value = parseCoverage((await db.doc(CONTROL).get()).data());
+      coverageCache.set(db, {at: now, value});
+      return value;
     },
 
     /**
@@ -175,5 +242,5 @@ function createShowDetailStore(db) {
   };
 }
 
-module.exports = {createShowDetailStore, workerWindowWait, LIMITS, LEASE_MS, FAILURE_BACKOFF, BREAKER_MS, PURGE_AFTER,
+module.exports = {createShowDetailStore, workerWindowWait, SHOWS_INDEX, COVERAGE_CACHE_MS, LIMITS, LEASE_MS, FAILURE_BACKOFF, BREAKER_MS, PURGE_AFTER,
   CACHE, BUDGETS};

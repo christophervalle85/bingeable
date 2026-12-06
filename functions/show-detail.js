@@ -27,16 +27,33 @@ const MAX_GENRES = 20;
 const MAX_OVERVIEW = 2000;
 const MAX_NAME = 200;
 const HOUR = 3600000;
+const DAY = 24 * HOUR;
+// Ongoing shows.
 const DETAIL_TTL = 6 * HOUR;
-const ENDED_DETAIL_TTL = 24 * HOUR;
 const SEASON_TTL = 24 * HOUR;
 const AIRING_SEASON_TTL = 6 * HOUR;
+const PROVIDERS_TTL = 6 * HOUR;
+// Finished shows (Ended or Canceled, nothing scheduled). TMDB's terms allow
+// caching for at most 6 months, so entries purge at 180 days.
+// 171 days fresh and a 178-day purge leave room for Firestore's TTL deletion
+// lag (up to about a day) inside TMDB's 6-month caching limit.
+const FINISHED_TTL = 171 * DAY;
+const FINISHED_PURGE = 178 * DAY;
+// TMDB's CDN can serve pre-change data for a while after a change, so a
+// finished entry fetched up to 6 hours after a recorded change is suspect.
+const CHANGE_MARGIN = 6 * HOUR;
+const FINISHED_PROVIDERS_TTL = 7 * DAY;
 const NOT_FOUND_TTL = HOUR;
-const STALE_LIMIT = 7 * 24 * HOUR;
+// Ongoing detail and season entries, and not-found entries, purge 7 days after
+// fetchedAt. Providers purge 7 days after their fresh window ends.
+const PURGE_AFTER = 7 * DAY;
+// Stale entries are served for up to this long past their fresh window.
+const STALE_GRACE = 7 * DAY;
 const WAIT_MS = [200, 400, 800, 1500, 2000, 2500, 3000];
 // Leave room inside the 20 s function timeout for the response.
 const REQUEST_BUDGET_MS = 15000;
-const ENTRY_VERSION = 1;
+// Version 2 moved providers to their own entry; version 1 entries are misses.
+const ENTRY_VERSION = 2;
 const LINK_HOSTS = new Set(["themoviedb.org", "www.themoviedb.org"]);
 
 const UNAVAILABLE = "Show detail temporarily unavailable";
@@ -145,8 +162,12 @@ function projectProviders(results) {
   return regions;
 }
 
+// Null only for TMDB's explicit null ("nothing scheduled"). A malformed value
+// (string, number, array, boolean) is unknown, so the field is omitted.
+const MALFORMED = Symbol("malformed next episode");
 function projectNextEpisode(value) {
-  if (!isObject(value)) return null;
+  if (value === null) return null;
+  if (!isObject(value)) return MALFORMED;
   return {air_date: day(value.air_date), season_number: count(value.season_number),
     episode_number: count(value.episode_number)};
 }
@@ -192,8 +213,17 @@ function projectDetail(raw, showID) {
     "watch/providers": {results: projectProviders(raw["watch/providers"]?.results)},
   };
   // Null means "nothing scheduled"; an omitted field means "unknown".
-  if (Object.hasOwn(raw, "next_episode_to_air")) detail.next_episode_to_air = projectNextEpisode(raw.next_episode_to_air);
+  if (Object.hasOwn(raw, "next_episode_to_air")) {
+    const next = projectNextEpisode(raw.next_episode_to_air);
+    if (next !== MALFORMED) detail.next_episode_to_air = next;
+  }
   return detail;
+}
+
+/** Projects `/tv/{id}/watch/providers`, for every region. Throws on another show's data. */
+function projectProvidersResponse(raw, showID) {
+  if (!isObject(raw) || raw.id !== showID) throw new Error("Providers response mismatch");
+  return {id: showID, results: projectProviders(raw.results)};
 }
 
 /** Narrows a projected detail's providers to one region (empty results when absent). */
@@ -235,12 +265,17 @@ function projectSeasons(raw, showID, seasonNumbers) {
 
 const today = now => new Date(now).toISOString().slice(0, 10);
 
-function detailTTL(detail) {
-  const ended = lifecycleOf(detail.status) === "ended" && detail.next_episode_to_air === null;
-  return ended ? ENDED_DETAIL_TTL : DETAIL_TTL;
+/**
+ * Finished: TMDB status Ended or Canceled, and next_episode_to_air explicitly
+ * null. Anything else is ongoing, including an omitted next episode.
+ */
+function isFinished(detail) {
+  return ["ended", "canceled"].includes(lifecycleOf(detail?.status)) &&
+    Object.hasOwn(detail, "next_episode_to_air") && detail.next_episode_to_air === null;
 }
 
 function seasonTTL(season, detail, now) {
+  if (isFinished(detail)) return FINISHED_TTL;
   const date = today(now);
   const airing = detail.next_episode_to_air?.season_number === season.season_number ||
     season.episodes.some(episode => episode.air_date === null || episode.air_date > date);
@@ -265,14 +300,15 @@ async function discard(response) {
  * fixed message, so no URL (and no key) can reach an error message or cause.
  */
 function createTMDBDetail({apiKey, fetchImpl = globalThis.fetch}) {
-  async function get(showID, append, language, maxBytes, timeoutMs) {
+  // `suffix` and `params` are fixed strings or built from validated numbers.
+  async function get(showID, suffix, params, maxBytes, timeoutMs) {
     if (!apiKey || !Number.isSafeInteger(showID) || showID < 1 || showID > MAX_SHOW_ID) {
       throw new UpstreamError("Detail provider unavailable");
     }
     let response;
     try {
-      const url = new URL("https://api.themoviedb.org/3/tv/" + showID);
-      url.search = new URLSearchParams({language, append_to_response: append, api_key: apiKey});
+      const url = new URL("https://api.themoviedb.org/3/tv/" + showID + suffix);
+      url.search = new URLSearchParams({...params, api_key: apiKey});
       response = await fetchImpl(url, {signal: AbortSignal.timeout(timeoutMs), redirect: "error"});
       if (response.status === 404) throw new UpstreamError("Detail provider has no such show", {notFound: true});
       if (response.status === 429) throw new UpstreamError("Detail provider throttled", {throttled: true});
@@ -297,49 +333,108 @@ function createTMDBDetail({apiKey, fetchImpl = globalThis.fetch}) {
   }
 
   return {
-    detail: ({showID, language, timeoutMs}) =>
-      get(showID, "watch/providers", language, DETAIL_UPSTREAM_BYTES, capTimeout(DETAIL_TIMEOUT_MS, timeoutMs)),
+    detail: ({showID, language, timeoutMs}) => get(showID, "", {language, append_to_response: "watch/providers"},
+      DETAIL_UPSTREAM_BYTES, capTimeout(DETAIL_TIMEOUT_MS, timeoutMs)),
+    // Streaming data only, for a finished show whose detail is still fresh.
+    providers: ({showID, timeoutMs}) => get(showID, "/watch/providers", {},
+      DETAIL_UPSTREAM_BYTES, capTimeout(DETAIL_TIMEOUT_MS, timeoutMs)),
     seasons({showID, seasonNumbers, language, timeoutMs}) {
       if (!Array.isArray(seasonNumbers) || !seasonNumbers.length || seasonNumbers.length > MAX_SEASONS_PER_REQUEST ||
           seasonNumbers.some(n => !Number.isSafeInteger(n) || n < 0 || n > MAX_SEASON_NUMBER)) {
         return Promise.reject(new UpstreamError("Detail provider unavailable"));
       }
       const append = [...seasonNumbers].sort((a, b) => a - b).map(n => "season/" + n).join(",");
-      return get(showID, append, language, SEASONS_UPSTREAM_BYTES, capTimeout(SEASONS_TIMEOUT_MS, timeoutMs));
+      return get(showID, "", {language, append_to_response: append}, SEASONS_UPSTREAM_BYTES,
+        capTimeout(SEASONS_TIMEOUT_MS, timeoutMs));
     },
   };
 }
+
 
 // ---- Cache entries ---------------------------------------------------------
 
 const detailKey = (showID, language) => hash("detail:" + showID + ":" + language);
 const seasonKey = (showID, n, language) => hash("season:" + showID + ":" + n + ":" + language);
+// Streaming data is language-independent and holds every region.
+const providersKey = showID => hash("providers:" + showID);
+
+// Firestore returns Timestamps; freshly filled entries carry milliseconds.
+const millis = value => (typeof value?.toMillis === "function" ? value.toMillis() :
+  value instanceof Date ? value.getTime() : value);
 
 function detailFields(detail, now) {
-  const {next_episode_to_air: _next, ...stored} = detail;
+  const {next_episode_to_air: _next, "watch/providers": _providers, ...stored} = detail;
   const present = Object.hasOwn(detail, "next_episode_to_air");
   // Firestore cannot store `undefined`, so presence is recorded explicitly.
   if (present) stored.next_episode_to_air = detail.next_episode_to_air;
-  return {v: ENTRY_VERSION, payload: stored, nextEpisodePresent: present, fetchedAt: now, expiresAt: now + detailTTL(detail)};
+  const finished = isFinished(detail);
+  return {v: ENTRY_VERSION, type: "detail", payload: stored, nextEpisodePresent: present, finished, fetchedAt: now,
+    expiresAt: now + (finished ? FINISHED_TTL : DETAIL_TTL), purgeAt: now + (finished ? FINISHED_PURGE : PURGE_AFTER)};
 }
 
-function storedDetail(entry, showID) {
-  const raw = {...entry.payload};
+// Providers purge 7 days past their fresh window (14 days for a finished show,
+// 6 h + 7 days for an ongoing one), so they can be served stale like any entry.
+function providersFields(providers, finished, now) {
+  const expiresAt = now + (finished ? FINISHED_PROVIDERS_TTL : PROVIDERS_TTL);
+  return {v: ENTRY_VERSION, type: "providers", payload: providers, finished, fetchedAt: now, expiresAt,
+    purgeAt: expiresAt + STALE_GRACE};
+}
+
+function seasonFields(season, listing, detail, now) {
+  const finished = isFinished(detail);
+  return {v: ENTRY_VERSION, type: "season", payload: season, finished, detailEpisodeCount: listing.episode_count,
+    detailAirDate: listing.air_date, fetchedAt: now, expiresAt: now + seasonTTL(season, detail, now),
+    purgeAt: now + (finished ? FINISHED_PURGE : PURGE_AFTER)};
+}
+
+const notFoundFields = now => ({v: ENTRY_VERSION, notFound: true, fetchedAt: now, expiresAt: now + NOT_FOUND_TTL,
+  purgeAt: now + PURGE_AFTER});
+
+function storedDetail(entry, providersEntry, showID) {
+  const providers = providersEntry ? projectProvidersResponse(providersEntry.payload, showID) : {results: {}};
+  const raw = {...entry.payload, "watch/providers": {results: providers.results}};
   if (entry.nextEpisodePresent === true) raw.next_episode_to_air = raw.next_episode_to_air ?? null;
   else delete raw.next_episode_to_air;
   return projectDetail(raw, showID);
 }
 
-function seasonFields(season, listing, detail, now) {
-  return {v: ENTRY_VERSION, payload: season, detailEpisodeCount: listing.episode_count, detailAirDate: listing.air_date,
-    fetchedAt: now, expiresAt: now + seasonTTL(season, detail, now)};
-}
-
-const notFoundFields = now => ({v: ENTRY_VERSION, notFound: true, fetchedAt: now, expiresAt: now + NOT_FOUND_TTL});
 const hasPayload = entry => entry?.v === ENTRY_VERSION && isObject(entry.payload) && Number.isFinite(entry.fetchedAt);
 const usable = entry => entry?.v === ENTRY_VERSION && Number.isFinite(entry.fetchedAt) &&
   (entry.notFound === true || isObject(entry.payload));
+// A finished entry fetched before the changes feed flagged its show is a miss.
+// A finished entry counts as changed when the feed recorded a change after, or
+// up to 6 hours before, its fetch (CDN lag). One fetched before the change is
+// a miss at once. One fetched in the 6 hours after it stays usable until the
+// margin has passed, then is a miss once: refetching inside the margin would
+// still be inside it, so every request would otherwise miss for 6 hours.
+const recentlyChanged = (entry, index) => entry?.finished === true && Number.isFinite(index?.changedAt) &&
+  index.changedAt > entry.fetchedAt - CHANGE_MARGIN;
+const unchanged = (entry, index, now) => !(recentlyChanged(entry, index) &&
+  (index.changedAt > entry.fetchedAt || now >= index.changedAt + CHANGE_MARGIN));
 const retryAfterSeconds = ms => (Number.isFinite(ms) ? Math.max(1, Math.ceil(ms / 1000)) : 60);
+
+// Stale entries are served only after an upstream failure: up to 7 days past
+// their fresh window, and never past purgeAt. TTL deletion can lag a day, so
+// both bounds are checked here.
+function servableStale(entry, at) {
+  if (!hasPayload(entry) || entry.fetchedAt > at || !Number.isFinite(entry.expiresAt)) return false;
+  const purgeAt = millis(entry.purgeAt);
+  return at <= entry.expiresAt + STALE_GRACE && at <= (Number.isFinite(purgeAt) ? purgeAt : entry.fetchedAt + PURGE_AFTER);
+}
+
+/**
+ * The latest time the server can vouch for an entry: its fetchedAt, raised to
+ * the changes feed's coverage for a finished show whose index records no change
+ * since the fetch. Coverage must start at or before the fetch. Never later than
+ * the response time `at`.
+ */
+function checkedAtFor(entry, index, coverage, at) {
+  const fetched = entry.fetchedAt;
+  if (entry.finished !== true || !index || !coverage) return fetched;
+  if (recentlyChanged(entry, index)) return fetched;
+  if (!(coverage.from <= fetched && coverage.through > fetched)) return fetched;
+  return Math.max(fetched, Math.min(coverage.through, at));
+}
 
 // ---- Handler ---------------------------------------------------------------
 
@@ -347,12 +442,14 @@ const CACHE_RANK = {none: -1, hit: 0, miss: 1, stale: 2, notFound: 3};
 
 /**
  * Claims the requested keys and fills the owned ones with one upstream call.
- * `fetchOwned(ownedKeys)` returns Map<key, fields> for every owned key and
- * throws on an upstream failure. Resolves to `{entries, cache}`.
+ * `companions` are claimed alongside any miss, without counting as one.
+ * `fetchOwned(ownedKeys, knownEntries)` returns Map<key, fields> for every
+ * owned key and throws on an upstream failure. Resolves to
+ * `{entries, cache, index}`, where `index` is the show's change index document.
  * `fetchTimeoutMs` is the phase's upstream timeout: a claim is only attempted
  * while the request still has that long left, plus a margin.
  */
-async function loadEntries(ctx, requests, fetchTimeoutMs, fetchOwned) {
+async function loadEntries(ctx, {requests, companions = [], fetchTimeoutMs}, fetchOwned) {
   const {store, now, sleep, log, kind} = ctx;
   for (let attempt = 0; ; attempt++) {
     // Never claim (and so never spend budget or own a lease) when the fetch
@@ -360,21 +457,21 @@ async function loadEntries(ctx, requests, fetchTimeoutMs, fetchOwned) {
     if (ctx.deadline - now() < fetchTimeoutMs + PHASE_MARGIN_MS) throw new ShowDetailError(503, UNAVAILABLE);
     let claim;
     try {
-      claim = await store.claim({requests, peerBucket: ctx.peerBucket, now: now()});
+      claim = await store.claim({requests, companions, showID: ctx.showID, peerBucket: ctx.peerBucket, now: now()});
     } catch {
       // Fail closed: without a working admission check, TMDB is not called.
       throw new ShowDetailError(503, UNAVAILABLE);
     }
-    if (claim.state === "hit") return {entries: claim.entries, cache: "hit"};
+    if (claim.state === "hit") return {entries: claim.entries, cache: "hit", index: claim.index};
     if (claim.state === "limited") {
       log.refused({kind, reason: claim.reason});
       throw new ShowDetailError(429, "Show detail limit reached", retryAfterSeconds(claim.retryAfterMs));
     }
-    if (claim.state === "unavailable") return serveStale(requests, claim.entries, now());
+    if (claim.state === "unavailable") return serveStale(requests, claim.entries, claim.index, now());
     if (claim.state === "owner") {
       let filled;
       try {
-        filled = await fetchOwned(claim.owned);
+        filled = await fetchOwned(claim.owned, claim.entries);
         if (!claim.owned.every(key => filled.has(key))) throw new Error("Incomplete fill");
       } catch (error) {
         if (error?.throttled === true) {
@@ -390,7 +487,7 @@ async function loadEntries(ctx, requests, fetchTimeoutMs, fetchOwned) {
           // The lease expires on its own; waiters then claim again.
           log.storeFailure({kind, operation: "release"});
         }
-        return serveStale(requests, claim.entries, now());
+        return serveStale(requests, claim.entries, claim.index, now());
       }
       const writes = [];
       const oversize = [];
@@ -401,7 +498,7 @@ async function loadEntries(ctx, requests, fetchTimeoutMs, fetchOwned) {
       }
       if (writes.length) {
         try {
-          await store.finish({token: claim.token, writes, now: now()});
+          await store.finish({token: claim.token, writes, now: now(), index: indexUpdate(ctx, writes)});
         } catch {
           // Only here, after an admitted fetch, may the result be served uncached.
           log.storeFailure({kind, operation: "write"});
@@ -423,7 +520,7 @@ async function loadEntries(ctx, requests, fetchTimeoutMs, fetchOwned) {
       const entries = new Map(claim.entries);
       for (const [key, fields] of filled) entries.set(key, fields);
       const notFound = [...filled.values()].some(fields => fields.notFound);
-      return {entries, cache: notFound ? "notFound" : "miss"};
+      return {entries, cache: notFound ? "notFound" : "miss", index: claim.index};
     }
     if (claim.state !== "wait" || attempt >= WAIT_MS.length || now() + WAIT_MS[attempt] > ctx.deadline) {
       throw new ShowDetailError(503, UNAVAILABLE);
@@ -432,52 +529,108 @@ async function loadEntries(ctx, requests, fetchTimeoutMs, fetchOwned) {
   }
 }
 
-// Stale entries are served only after an upstream failure, and only up to
-// seven days old. TTL deletion can lag, so the age is checked here.
-function serveStale(requests, entries, at) {
+// The change index lists each finished show's cached seasons and languages, so
+// the catalog job can flag them from TMDB's changes feed.
+function indexUpdate(ctx, writes) {
+  const finished = writes.filter(write => write.fields.finished === true);
+  if (!finished.length) return undefined;
+  return {
+    showID: ctx.showID,
+    languages: [ctx.language],
+    seasons: finished.filter(write => write.fields.type === "season").map(write => write.fields.payload.season_number),
+    purgeAt: Math.max(...finished.map(write => write.fields.purgeAt)),
+  };
+}
+
+function serveStale(requests, entries, index, at) {
   const result = new Map();
   for (const {key, fresh} of requests) {
     const entry = entries?.get(key);
-    const current = entry?.expiresAt > at && usable(entry) && fresh(entry, at);
-    if (!current && !(hasPayload(entry) && entry.fetchedAt >= at - STALE_LIMIT && entry.fetchedAt <= at)) {
-      throw new ShowDetailError(503, UNAVAILABLE);
-    }
+    const current = entry?.expiresAt > at && usable(entry) && fresh(entry, at, index);
+    if (!current && !servableStale(entry, at)) throw new ShowDetailError(503, UNAVAILABLE);
     result.set(key, entry);
   }
-  return {entries: result, cache: "stale"};
+  return {entries: result, cache: "stale", index};
 }
 
-async function loadDetail(ctx, {showID, language}) {
-  const key = detailKey(showID, language);
-  const requests = [{key, fresh: usable}];
-  const {entries, cache} = await loadEntries(ctx, requests, DETAIL_TIMEOUT_MS, async () => {
-    const at = ctx.now();
-    try {
-      const raw = await ctx.tmdb.detail({showID, language, timeoutMs: ctx.deadline - at});
-      return new Map([[key, detailFields(projectDetail(raw, showID), at)]]);
-    } catch (error) {
-      if (error instanceof UpstreamError && error.notFound) return new Map([[key, notFoundFields(at)]]);
-      throw error;
-    }
-  });
-  const entry = entries.get(key);
-  if (entry?.notFound === true) return {notFound: true, cache: "notFound"};
-  return {detail: storedDetail(entry, showID), fetchedAt: entry.fetchedAt, cache, stale: cache === "stale"};
+/**
+ * Loads the detail entry and, for a detail request, the providers entry. A
+ * detail miss makes one combined call and also refreshes providers. When only
+ * the providers entry is due, one `/watch/providers` call and no detail call.
+ */
+async function loadShow(ctx, {showID, language}, withProviders) {
+  const dKey = detailKey(showID, language);
+  const pKey = providersKey(showID);
+  const requests = [{key: dKey, fresh: (entry, at, index) => usable(entry) && unchanged(entry, index, at)}];
+  if (withProviders) requests.push({key: pKey, fresh: usable});
+  const loaded = await loadEntries(ctx, {requests, companions: [pKey], fetchTimeoutMs: DETAIL_TIMEOUT_MS},
+    async (owned, known) => {
+      const at = ctx.now();
+      const timeoutMs = ctx.deadline - at;
+      try {
+        if (owned.includes(dKey)) {
+          const detail = projectDetail(await ctx.tmdb.detail({showID, language, timeoutMs}), showID);
+          const filled = new Map([[dKey, detailFields(detail, at)]]);
+          if (owned.includes(pKey)) {
+            filled.set(pKey, providersFields({id: showID, results: detail["watch/providers"].results},
+              isFinished(detail), at));
+          }
+          return filled;
+        }
+        const detailEntry = known.get(dKey);
+        // A show TMDB doesn't have has no streaming data either.
+        if (detailEntry?.notFound === true) return new Map([[pKey, notFoundFields(at)]]);
+        const providers = projectProvidersResponse(await ctx.tmdb.providers({showID, timeoutMs}), showID);
+        return new Map([[pKey, providersFields(providers, detailEntry?.finished === true, at)]]);
+      } catch (error) {
+        if (error instanceof UpstreamError && error.notFound) return new Map(owned.map(key => [key, notFoundFields(at)]));
+        throw error;
+      }
+    });
+  const detailEntry = loaded.entries.get(dKey);
+  const providersEntry = withProviders ? loaded.entries.get(pKey) : null;
+  if (detailEntry?.notFound === true || providersEntry?.notFound === true) return {notFound: true, cache: "notFound"};
+  return {detail: storedDetail(detailEntry, providersEntry, showID), detailEntry, providersEntry,
+    cache: loaded.cache, index: loaded.index, stale: loaded.cache === "stale"};
 }
 
+// Coverage only raises checkedAt, so a failed read just leaves it at fetchedAt.
+async function readCoverage(ctx) {
+  try {
+    return await ctx.store.readCoverage({now: ctx.now()});
+  } catch {
+    ctx.log.storeFailure({kind: ctx.kind, operation: "coverage"});
+    return null;
+  }
+}
+
+const iso = ms => new Date(ms).toISOString();
+
+// Ordering invariant: coverage is read BEFORE any claim reads the change index.
+// The job commits a page's changedAt before the checkpoint that extends
+// coverage over that page. So coverage read first can only vouch for days
+// whose changedAt writes the later index read already sees. Reading coverage
+// after the index could pair an index from before a change with coverage from
+// after it. A cached (older) coverage value only vouches for less: safe.
+// CONTROL is deliberately not read inside the claim transaction.
 async function serveDetail(ctx, input) {
-  const loaded = await loadDetail(ctx, input);
+  const coverage = await readCoverage(ctx);
+  const loaded = await loadShow(ctx, input, true);
   ctx.cache = loaded.cache;
   if (loaded.notFound) throw new ShowDetailError(404, "Show not found");
-  return {schemaVersion: 1, fetchedAt: new Date(loaded.fetchedAt).toISOString(), stale: loaded.stale,
-    payload: forRegion(loaded.detail, input.region)};
+  const {detailEntry, providersEntry} = loaded;
+  const checkedAt = loaded.stale ? detailEntry.fetchedAt : checkedAtFor(detailEntry, loaded.index, coverage, ctx.now());
+  return {schemaVersion: 1, fetchedAt: iso(detailEntry.fetchedAt), checkedAt: iso(checkedAt),
+    providersFetchedAt: iso(providersEntry.fetchedAt), stale: loaded.stale, payload: forRegion(loaded.detail, input.region)};
 }
 
 async function serveSeasons(ctx, input) {
   const {showID, seasonNumbers, language} = input;
+  // Read before either claim; see the ordering invariant above serveDetail.
+  const coverage = await readCoverage(ctx);
   // The detail decides which seasons exist. It costs a miss of its own when
   // it is not already cached.
-  const loaded = await loadDetail(ctx, input);
+  const loaded = await loadShow(ctx, input, false);
   // A detail hit alone is not this request's outcome: if the seasons phase is
   // refused or fails, the log says "none". A detail miss or stale still counts.
   ctx.cache = loaded.cache === "hit" ? "none" : loaded.cache;
@@ -489,16 +642,16 @@ async function serveSeasons(ctx, input) {
   }
 
   const keyed = seasonNumbers.map(n => ({n, key: seasonKey(showID, n, language), listing: listings.get(n)}));
-  const requests = keyed.map(({key, listing}) => ({key, fresh: entry => usable(entry) && (entry.notFound === true ||
-    (entry.detailEpisodeCount === listing.episode_count && entry.detailAirDate === listing.air_date))}));
-  const {entries, cache} = await loadEntries(ctx, requests, SEASONS_TIMEOUT_MS, async owned => {
+  const requests = keyed.map(({key, listing}) => ({key, fresh: (entry, at, index) => usable(entry) &&
+    unchanged(entry, index, at) && (entry.notFound === true ||
+      (entry.detailEpisodeCount === listing.episode_count && entry.detailAirDate === listing.air_date))}));
+  const {entries, cache, index} = await loadEntries(ctx, {requests, fetchTimeoutMs: SEASONS_TIMEOUT_MS}, async owned => {
     const wanted = keyed.filter(({key}) => owned.includes(key));
     const at = ctx.now();
     let seasons;
     try {
       seasons = projectSeasons(await ctx.tmdb.seasons({showID, seasonNumbers: wanted.map(w => w.n), language,
-        timeoutMs: ctx.deadline - at}),
-        showID, wanted.map(w => w.n));
+        timeoutMs: ctx.deadline - at}), showID, wanted.map(w => w.n));
     } catch (error) {
       if (error instanceof UpstreamError && error.notFound) return new Map(wanted.map(({key}) => [key, notFoundFields(at)]));
       throw error;
@@ -507,7 +660,7 @@ async function serveSeasons(ctx, input) {
   });
   if (CACHE_RANK[cache] > CACHE_RANK[ctx.cache]) ctx.cache = cache;
   const payload = {};
-  let fetchedAt = Infinity;
+  const served = [];
   for (const {n, key} of keyed) {
     const entry = entries.get(key);
     if (entry?.notFound === true) {
@@ -516,9 +669,14 @@ async function serveSeasons(ctx, input) {
     }
     // Re-project on every read, as Search does for its matches.
     payload["season/" + n] = projectSeason(entry.payload, showID, n);
-    fetchedAt = Math.min(fetchedAt, entry.fetchedAt);
+    served.push(entry);
   }
-  return {schemaVersion: 1, fetchedAt: new Date(fetchedAt).toISOString(), stale: cache === "stale", payload};
+  const stale = cache === "stale";
+  const at = ctx.now();
+  // The oldest season decides: no season is vouched for past its own check.
+  const fetchedAt = Math.min(...served.map(entry => entry.fetchedAt));
+  const checkedAt = Math.min(...served.map(entry => (stale ? entry.fetchedAt : checkedAtFor(entry, index, coverage, at))));
+  return {schemaVersion: 1, fetchedAt: iso(fetchedAt), checkedAt: iso(checkedAt), stale, payload};
 }
 
 const noop = () => {};
@@ -527,7 +685,7 @@ const noop = () => {};
  * HTTPS handler. `log.info({kind, cache, status})` runs once per request;
  * `log.refused({kind, reason})` when a limit, the breaker or the worker window
  * refuses a miss; `log.storeFailure({kind, operation})` when a best-effort
- * store write fails. None of them receive IDs, bodies, peers or errors.
+ * store write or read fails. None of them receive IDs, bodies, peers or errors.
  */
 function createShowDetailHandler({store, tmdb, now = Date.now, sleep = sleepFor, log = {}}) {
   const logger = {info: log.info ?? noop, refused: log.refused ?? noop, storeFailure: log.storeFailure ?? noop};
@@ -538,6 +696,8 @@ function createShowDetailHandler({store, tmdb, now = Date.now, sleep = sleepFor,
     try {
       const input = parseRequest(req);
       ctx.kind = input.kind;
+      ctx.showID = input.showID;
+      ctx.language = input.language;
       // Never use client-supplied forwarding headers as an admission identity.
       const peer = req.socket?.remoteAddress;
       ctx.peerBucket = hash(isIP(peer ?? "") ? peer : "unknown-peer").slice(0, 3);
@@ -555,9 +715,12 @@ function createShowDetailHandler({store, tmdb, now = Date.now, sleep = sleepFor,
 }
 
 module.exports = {
-  createShowDetailHandler, createTMDBDetail, parseRequest, projectDetail, projectSeason, projectSeasons, forRegion,
-  detailKey, seasonKey, ShowDetailError, UpstreamError,
-  limits: {MAX_BODY_BYTES, DETAIL_UPSTREAM_BYTES, SEASONS_UPSTREAM_BYTES, MAX_DOCUMENT_BYTES, STALE_LIMIT,
-    DETAIL_TTL, ENDED_DETAIL_TTL, SEASON_TTL, AIRING_SEASON_TTL, NOT_FOUND_TTL},
+  createShowDetailHandler, createTMDBDetail, parseRequest, projectDetail, projectSeason, projectSeasons,
+  projectProvidersResponse, forRegion, isFinished, checkedAtFor, detailKey, seasonKey, providersKey,
+  ShowDetailError, UpstreamError,
+  limits: {MAX_BODY_BYTES, DETAIL_UPSTREAM_BYTES, SEASONS_UPSTREAM_BYTES, MAX_DOCUMENT_BYTES, STALE_GRACE,
+    PURGE_AFTER, DETAIL_TTL, SEASON_TTL, AIRING_SEASON_TTL, PROVIDERS_TTL, FINISHED_TTL, FINISHED_PURGE,
+    FINISHED_PROVIDERS_TTL, NOT_FOUND_TTL},
+  CHANGE_MARGIN,
   timing: {DETAIL_TIMEOUT_MS, SEASONS_TIMEOUT_MS, PHASE_MARGIN_MS, REQUEST_BUDGET_MS, WAIT_MS},
 };

@@ -4,8 +4,9 @@ const assert = require("node:assert/strict");
 const {createHash, randomBytes} = require("node:crypto");
 const test = require("node:test");
 const {Firestore} = require("firebase-admin/firestore");
-const {createShowDetailStore, LIMITS, LEASE_MS, BREAKER_MS, PURGE_AFTER} = require("../show-detail-store");
-const {createShowDetailHandler, detailKey} = require("../show-detail");
+const {createShowDetailStore, LIMITS, LEASE_MS, BREAKER_MS, PURGE_AFTER, SHOWS_INDEX, COVERAGE_CACHE_MS} =
+  require("../show-detail-store");
+const {createShowDetailHandler, detailKey, providersKey} = require("../show-detail");
 
 const host = process.env.FIRESTORE_EMULATOR_HOST;
 const offline = /^127\.0\.0\.1:\d+$/.test(host ?? "");
@@ -316,6 +317,206 @@ test("Show Detail storage against the local Firestore emulator", {
     await budgets.doc("hour").set({window: hourWindow + 1, count: 3});
     assert.equal((await first.claim(claimOf("skewed-open", now, "d00"))).state, "owner");
     assert.deepEqual((await budgets.doc("hour").get()).data(), {window: hourWindow + 1, count: 4});
+    await resetBudgets();
+  });
+
+  await t.test("companions ride along with a miss, never alone, and skip another caller's lease", async () => {
+    const now = Date.parse("2026-12-09T02:00:00Z");
+    const [main, companion, leased] = ["main", "companion", "leased"].map(hash);
+    // A fresh companion alone is not a miss.
+    const seed = await first.claim({requests: [{key: companion, fresh: always}], peerBucket: "abc", now});
+    await first.finish({token: seed.token, writes: [{key: companion, fields: fields(now)}], now});
+    const alone = await first.claim({requests: [{key: main, fresh: always}], companions: [], peerBucket: "abc", now});
+    await first.fail({token: alone.token, keys: [main], now});
+    assert.equal((await second.claim({requests: [{key: companion, fresh: always}], companions: [main],
+      peerBucket: "abc", now: now + 1})).state, "hit");
+    // Another caller leases `leased`; a miss on `main` takes `companion` but not `leased`.
+    await second.claim({requests: [{key: leased, fresh: always}], peerBucket: "abc", now: now + 2});
+    const owner = await first.claim({requests: [{key: main, fresh: always}], companions: [companion, leased],
+      peerBucket: "abc", now: now + 6000});
+    assert.equal(owner.state, "owner");
+    assert.deepEqual(owner.owned, [main, companion]);
+    assert.equal((await docs.doc(companion).get()).data().token, owner.token);
+    // One miss unit for the batch, companions included.
+    assert.equal((await budgets.doc("hour").get()).data().count, 4);
+    await resetBudgets();
+  });
+
+  await t.test("finish sets each entry's purgeAt and maintains the change index", async () => {
+    const now = Date.parse("2026-12-09T03:00:00Z");
+    const DAY = 86400000;
+    const [detail, season] = ["idx-detail", "idx-season"].map(hash);
+    const index = db.collection(SHOWS_INDEX);
+    await index.doc("4242").set({showID: 4242, seasons: [5], languages: ["en-US"], changedAt: 7,
+      purgeAt: new Date(now + 400 * DAY)});
+    const owner = await first.claim({requests: [detail, season].map(key => ({key, fresh: always})), showID: 4242,
+      peerBucket: "abc", now});
+    assert.equal(owner.index.changedAt, 7);
+    const written = await first.finish({token: owner.token, now, index: {showID: 4242, seasons: [2, 1],
+      languages: ["fr-FR"], purgeAt: now + 180 * DAY}, writes: [
+      {key: detail, fields: fields(now, {finished: true, purgeAt: now + 180 * DAY})},
+      {key: season, fields: fields(now)},
+    ]});
+    assert.deepEqual(written, [detail, season]);
+    assert.equal((await docs.doc(detail).get()).data().purgeAt.toMillis(), now + 180 * DAY);
+    assert.equal((await docs.doc(season).get()).data().purgeAt.toMillis(), now + PURGE_AFTER);
+    const stored = (await index.doc("4242").get()).data();
+    assert.deepEqual(stored.seasons, [1, 2, 5]);
+    assert.deepEqual(stored.languages, ["en-US", "fr-FR"]);
+    assert.equal(stored.changedAt, 7, "a recorded change is kept");
+    assert.equal(stored.purgeAt.toMillis(), now + 400 * DAY, "purgeAt never moves earlier");
+    // A finish whose writes all lost their lease leaves the index alone.
+    assert.deepEqual(await first.finish({token: "lost", now, index: {showID: 4343, seasons: [], languages: ["en-US"],
+      purgeAt: now}, writes: [{key: detail, fields: fields(now)}]}), []);
+    assert.equal((await index.doc("4343").get()).exists, false);
+    await assert.rejects(first.finish({token: owner.token, now, index: {showID: 0, purgeAt: now}, writes: []}),
+      /Invalid show index/);
+    await resetBudgets();
+  });
+
+  await t.test("coverage is read from the job's control document and cached for 10 minutes", async () => {
+    const isolated = new Firestore({projectId: "demo-detail-coverage-" + randomBytes(5).toString("hex")});
+    t.after(() => isolated.terminate());
+    const store = createShowDetailStore(isolated);
+    const now = Date.parse("2026-12-09T04:00:00Z");
+    assert.equal(await store.readCoverage({now}), null);
+    await isolated.doc("catalogJobs/sixHour").set({detailCoverageFrom: "2026-12-01T00:00:00.000Z",
+      detailCheckedThrough: "2026-12-08T00:00:00.000Z"});
+    assert.equal(await store.readCoverage({now: now + COVERAGE_CACHE_MS - 1}), null, "still cached");
+    const fresh = await createShowDetailStore(isolated).readCoverage({now: now + COVERAGE_CACHE_MS});
+    assert.deepEqual(fresh, {from: Date.parse("2026-12-01T00:00:00Z"), through: Date.parse("2026-12-08T00:00:00Z")});
+    for (const control of [{detailCoverageFrom: null, detailCheckedThrough: "2026-12-08T00:00:00.000Z"},
+      {detailCoverageFrom: "2026-12-08T00:00:00.000Z", detailCheckedThrough: "2026-12-01T00:00:00.000Z"},
+      {detailCoverageFrom: "nonsense", detailCheckedThrough: "2026-12-08T00:00:00.000Z"}]) {
+      await isolated.doc("catalogJobs/sixHour").set(control);
+      const later = now + 10 * COVERAGE_CACHE_MS + Math.floor(Math.random() * 1000);
+      assert.equal(await store.readCoverage({now: later}), null, JSON.stringify(control));
+    }
+  });
+
+  await t.test("the handler caches a finished show with separate providers and a change index", async () => {
+    const now = Date.parse("2026-12-09T05:00:00Z");
+    const raw = {id: 88, name: "Finished", overview: "", genres: [], status: "Canceled", next_episode_to_air: null,
+      seasons: [{id: 1, season_number: 1, episode_count: 1, air_date: "2020-01-01"}],
+      "watch/providers": {results: {US: {flatrate: [{provider_id: 8, provider_name: "Netflix"}]}}}};
+    const calls = [];
+    const tmdb = {
+      async detail() { calls.push("detail"); return raw; },
+      async providers() { calls.push("providers"); return {id: 88, results: {}}; },
+      async seasons() { calls.push("seasons"); return {id: 88, "season/1": {id: 9, season_number: 1, episodes: []}}; },
+    };
+    let clock = now;
+    const handler = createShowDetailHandler({store: first, tmdb, now: () => clock});
+    async function call(body) {
+      const res = {headers: {}, set(k, v) { this.headers[k] = v; }, status(s) { this.code = s; return this; },
+        json(value) { this.body = value; }};
+      await handler({method: "POST", headers: {"content-type": "application/json"}, socket: {remoteAddress: "127.0.0.1"},
+        body}, res);
+      return res;
+    }
+    assert.equal((await call({kind: "detail", showID: 88, region: "US"})).code, 200);
+    assert.equal((await call({kind: "seasons", showID: 88, seasonNumbers: [1]})).code, 200);
+    const detail = (await docs.doc(detailKey(88, "en-US")).get()).data();
+    const providers = (await docs.doc(providersKey(88)).get()).data();
+    assert.equal(detail.finished, true);
+    assert.equal(detail.payload["watch/providers"], undefined);
+    assert.equal(detail.purgeAt.toMillis(), now + 178 * 86400000);
+    assert.equal(providers.purgeAt.toMillis(), now + 14 * 86400000);
+    const index = (await db.collection(SHOWS_INDEX).doc("88").get()).data();
+    assert.deepEqual([index.showID, index.seasons, index.languages], [88, [1], ["en-US"]]);
+    // A week later only the providers entry is due: one providers call.
+    clock = now + 7 * 86400000;
+    const weekly = await call({kind: "detail", showID: 88, region: "US"});
+    assert.equal(weekly.code, 200);
+    assert.deepEqual(weekly.body.payload["watch/providers"].results, {});
+    assert.deepEqual(calls, ["detail", "seasons", "providers"]);
+    // A change recorded after the fetch makes the detail a miss again.
+    await db.collection(SHOWS_INDEX).doc("88").update({changedAt: now + 1});
+    clock = now + 8 * 86400000;
+    await call({kind: "detail", showID: 88, region: "US"});
+    assert.deepEqual(calls, ["detail", "seasons", "providers", "detail"]);
+    await resetBudgets();
+  });
+
+  await t.test("concurrent finishes for different seasons and languages merge into one change index", async () => {
+    const now = Date.parse("2026-12-09T06:00:00Z");
+    const DAY = 86400000;
+    const parts = [
+      {name: "merge-s1", seasons: [1], languages: ["en-US"], purgeAt: now + 180 * DAY},
+      {name: "merge-s2", seasons: [2], languages: ["fr-FR"], purgeAt: now + 14 * DAY},
+      {name: "merge-s3", seasons: [3, 0], languages: ["de-DE"], purgeAt: now + 181 * DAY},
+      {name: "merge-s4", seasons: [], languages: ["en-US"], purgeAt: now + 1},
+    ];
+    const owners = [];
+    for (const part of parts) {
+      owners.push(await first.claim({requests: [{key: hash(part.name), fresh: always}], showID: 5151,
+        peerBucket: "abc", now}));
+    }
+    assert.ok(owners.every(owner => owner.state === "owner"));
+    // Two store instances, all finishes at once: each transaction must see the
+    // others. The emulator may reject a losing transaction outright
+    // (INVALID_ARGUMENT); the handler then serves the data uncached. Whatever
+    // committed must all be in the index.
+    const results = await Promise.all(parts.map((part, i) => (i % 2 ? second : first).finish({token: owners[i].token, now,
+      writes: [{key: hash(part.name), fields: fields(now, {finished: true, purgeAt: part.purgeAt})}],
+      index: {showID: 5151, seasons: part.seasons, languages: part.languages, purgeAt: part.purgeAt}})
+      .then(written => written, () => "rejected")));
+    const committed = parts.filter((part, i) => Array.isArray(results[i]));
+    assert.ok(committed.length >= 2, JSON.stringify(results));
+    for (const [i, result] of results.entries()) if (result !== "rejected") assert.deepEqual(result, [hash(parts[i].name)]);
+    const stored = (await db.collection(SHOWS_INDEX).doc("5151").get()).data();
+    const union = list => [...new Set(committed.flatMap(part => part[list]))].sort();
+    assert.deepEqual(stored.seasons, union("seasons").map(Number).sort((a, b) => a - b));
+    assert.deepEqual(stored.languages, union("languages"));
+    assert.equal(stored.purgeAt.toMillis(), Math.max(...committed.map(part => part.purgeAt)));
+    assert.equal(stored.showID, 5151);
+    await resetBudgets();
+  });
+
+  await t.test("a companion is owned by exactly one caller and each owner counts one miss", async () => {
+    const DAY = 86400000;
+    // Two rounds: the emulator serializes contended transactions with locks, so more rounds add time, not cases.
+    for (let round = 0; round < 2; round++) {
+      await resetBudgets();
+      const now = Date.parse("2026-12-10T02:00:00Z") + round * DAY;
+      const detail = hash("race-detail-" + round);
+      const providers = hash("race-providers-" + round);
+      // As above, the emulator may reject a losing transaction (fail closed).
+      const rejected = {state: "rejected"};
+      const [a, b] = await Promise.all([
+        first.claim({requests: [{key: detail, fresh: always}], companions: [providers], peerBucket: "abc", now})
+          .catch(() => rejected),
+        second.claim({requests: [{key: providers, fresh: always}], peerBucket: "def", now}).catch(() => rejected),
+      ]);
+      const owners = [a, b].filter(claim => claim.state === "owner");
+      assert.ok(owners.length >= 1, `round ${round}`);
+      assert.ok([a, b].every(claim => ["owner", "wait", "rejected"].includes(claim.state)), `round ${round}`);
+      // The providers key has one lease holder, and it is the owner that lists it.
+      const holders = owners.filter(owner => owner.owned.includes(providers));
+      assert.equal(holders.length, 1, `round ${round}`);
+      assert.equal((await docs.doc(providers).get()).data().token, holders[0].token, `round ${round}`);
+      // A detail key, when claimed, is never lost to the providers-only caller.
+      if (a.state === "owner") assert.equal((await docs.doc(detail).get()).data().token, a.token);
+      if (b.state === "owner") assert.deepEqual(b.owned, [providers]);
+      // One miss unit per owner, companions free.
+      assert.equal((await budgets.doc("hour").get()).data().count, owners.length, `round ${round}`);
+    }
+    await resetBudgets();
+  });
+
+  await t.test("a change index with a malformed changedAt reads as unchanged", async () => {
+    const now = Date.parse("2026-12-09T07:00:00Z");
+    await db.collection(SHOWS_INDEX).doc("6161").set({showID: 6161, changedAt: "2026-12-09"});
+    const claim = await first.claim({requests: [{key: hash("malformed-changed"), fresh: always}], showID: 6161,
+      peerBucket: "abc", now});
+    assert.equal(claim.index.changedAt, undefined);
+    assert.equal(claim.index.showID, 6161);
+    // No index document: the claim's index is undefined.
+    const none = await first.claim({requests: [{key: hash("no-index"), fresh: always}], showID: 6262,
+      peerBucket: "abc", now});
+    assert.equal(none.index, undefined);
+    await assert.rejects(first.claim({requests: [{key: hash("x"), fresh: always}], showID: 0, peerBucket: "abc", now}),
+      /Invalid show ID/);
     await resetBudgets();
   });
 
