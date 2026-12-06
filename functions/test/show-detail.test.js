@@ -128,6 +128,10 @@ function memoryStore({limited, claimError, coverage = null} = {}) {
   };
 }
 
+// A changes feed that has vouched for everything cached since a day before
+// `instant`: finished entries then stay fresh to their 171-day expiry.
+const healthyFeed = () => memoryStore({coverage: {from: instant - DAY, through: instant + 400 * DAY}});
+
 const rawProviders = (id = 1399) => ({id, results: rawDetail(id)["watch/providers"].results});
 
 function fakeTMDB({detail = () => rawDetail(), seasons = ({seasonNumbers}) => rawSeasons(seasonNumbers),
@@ -326,7 +330,7 @@ test("a cache hit is projected again rather than trusted", async () => {
 
 test("detail freshness is 6 h, or 171 days for a finished show", async () => {
   const clock = {now: instant};
-  const ended = harness({clock, tmdb: fakeTMDB({detail: () => finishedDetail()})});
+  const ended = harness({store: healthyFeed(), clock, tmdb: fakeTMDB({detail: () => finishedDetail()})});
   await call(ended.handler, detailBody());
   // Providers expire weekly on their own; only the detail call is counted here.
   clock.now = instant + 171 * DAY - 1;
@@ -773,7 +777,7 @@ test("a finished show's seasons stay fresh until exactly 171 days, even with und
   const tmdb = fakeTMDB({detail: () => finishedDetail(),
     seasons: ({seasonNumbers}) => ({id: 1399, ...Object.fromEntries(seasonNumbers.map(n =>
       ["season/" + n, rawSeason(n, 1399, 3, null)]))})});
-  const {handler} = harness({clock, tmdb});
+  const {handler} = harness({store: healthyFeed(), clock, tmdb});
   await call(handler, seasonsBody([1]));
   clock.now = instant + 171 * DAY - 1;
   await call(handler, seasonsBody([1]));
@@ -1334,7 +1338,7 @@ test("a finished show's providers are served stale for 7 days past their fresh w
   const clock = {now: instant};
   const tmdb = fakeTMDB({detail: () => finishedDetail(),
     providers: () => { if (fail) throw new UpstreamError("Detail provider unavailable"); return rawProviders(); }});
-  const {handler} = harness({clock, tmdb});
+  const {handler} = harness({store: healthyFeed(), clock, tmdb});
   await call(handler, detailBody());
   fail = true;
   clock.now = instant + 7 * DAY + 1;
@@ -1407,7 +1411,7 @@ test("a seasons request's detail miss writes the providers entry, so the next de
 
 test("a seasons request never fetches providers on their own", async () => {
   const clock = {now: instant};
-  const {handler, tmdb} = harness({clock, tmdb: fakeTMDB({detail: () => finishedDetail()})});
+  const {handler, tmdb} = harness({store: healthyFeed(), clock, tmdb: fakeTMDB({detail: () => finishedDetail()})});
   await call(handler, seasonsBody([1]));
   clock.now = instant + 30 * DAY;
   await call(handler, seasonsBody([1]));
@@ -1418,7 +1422,7 @@ test("a seasons request never fetches providers on their own", async () => {
 test("a providers-only response for another show is an upstream error and is not cached", async () => {
   const clock = {now: instant};
   const tmdb = fakeTMDB({detail: () => finishedDetail(), providers: () => rawProviders(1400)});
-  const {handler, store} = harness({clock, tmdb});
+  const {handler, store} = harness({store: healthyFeed(), clock, tmdb});
   await call(handler, detailBody());
   // An upstream error: the old providers are served stale and nothing is written.
   clock.now = instant + 7 * DAY + 1;
@@ -1664,7 +1668,7 @@ test("a Canceled show with nothing scheduled is cached 171 days; with the next e
 
 test("a finished detail request is a hit at 171 days minus 1 ms and a detail miss at exactly 171 days", async () => {
   const clock = {now: instant};
-  const {handler, tmdb, store} = harness({clock, tmdb: fakeTMDB({detail: () => finishedDetail()})});
+  const {handler, tmdb, store} = harness({store: healthyFeed(), clock, tmdb: fakeTMDB({detail: () => finishedDetail()})});
   await call(handler, detailBody());
   clock.now = instant + 171 * 86400000 - 1;
   const before = await call(handler, detailBody());
@@ -1683,7 +1687,7 @@ test("a finished detail request is a hit at 171 days minus 1 ms and a detail mis
 
 test("a finished show's providers are a hit at 7 days minus 1 ms and a providers-only miss at exactly 7 days", async () => {
   const clock = {now: instant};
-  const {handler, tmdb} = harness({clock, tmdb: fakeTMDB({detail: () => finishedDetail()})});
+  const {handler, tmdb} = harness({store: healthyFeed(), clock, tmdb: fakeTMDB({detail: () => finishedDetail()})});
   await call(handler, detailBody());
   clock.now = instant + 7 * 86400000 - 1;
   await call(handler, detailBody());
@@ -1704,7 +1708,7 @@ test("a finished detail is served stale through exactly 178 days while its provi
     if (detailFails) throw new UpstreamError("Detail provider unavailable");
     return finishedDetail();
   }});
-  const {handler} = harness({clock, tmdb});
+  const {handler} = harness({store: healthyFeed(), clock, tmdb});
   await call(handler, detailBody());
   // Day 170: providers refresh on their own (detail still fresh).
   clock.now = instant + 170 * 86400000;
@@ -1883,7 +1887,7 @@ test("concurrent detail and seasons requests share one providers fetch and one d
     async providers(input) { await tick(); await tick(); return tmdb.providers(input); },
   };
   // Waiters yield to the event loop, as a real sleep would.
-  const {handler, store} = harness({clock, tmdb: slow, sleep: tick});
+  const {handler, store} = harness({store: healthyFeed(), clock, tmdb: slow, sleep: tick});
   await call(handler, seasonsBody([1]));
   assert.deepEqual([tmdb.calls.detail.length, tmdb.calls.providers.length], [1, 0]);
   clock.now = instant + 8 * 86400000;
@@ -2015,4 +2019,156 @@ test("a next_episode_to_air that isn't an object or null is unknown, so the show
   const scheduled = projectDetail(finishedDetail(1399, {next_episode_to_air: {air_date: "2027-01-01"}}), 1399);
   assert.equal(scheduled.next_episode_to_air.air_date, "2027-01-01");
   assert.equal(isFinished(scheduled), false);
+});
+
+// ---- Season id fallback and the unvouched fallback --------------------------
+
+const withoutSeasonID = ({seasonNumbers}) => {
+  const raw = rawSeasons(seasonNumbers);
+  for (const n of seasonNumbers) delete raw["season/" + n].id;
+  return raw;
+};
+
+test("projectSeason fills a missing or invalid season id from the listing; a valid raw id wins", () => {
+  const raw = rawSeason(1);
+  assert.equal(projectSeason(raw, 1399, 1, 101).id, 501);
+  for (const bad of [undefined, null, 0, -3, 1.5, "501", [501]]) {
+    assert.equal(projectSeason({...raw, id: bad}, 1399, 1, 101).id, 101, String(bad));
+    assert.equal(projectSeason({...raw, id: bad}, 1399, 1).id, null, String(bad));
+    assert.equal(projectSeason({...raw, id: bad}, 1399, 1, "101").id, null, String(bad));
+  }
+});
+
+test("an appended season with no id gets the detail's season id, stored and served", async () => {
+  const {handler, store} = harness({tmdb: fakeTMDB({seasons: withoutSeasonID})});
+  const {body} = await call(handler, seasonsBody([1, 2]));
+  assert.equal(body.payload["season/1"].id, 101);
+  assert.equal(body.payload["season/2"].id, 102);
+  assert.equal(store.entries.get(seasonKey(1399, 1, "en-US")).payload.id, 101);
+});
+
+test("a raw season id that differs from the detail's is kept", async () => {
+  const {handler} = harness({tmdb: fakeTMDB({seasons: ({seasonNumbers}) => {
+    const raw = rawSeasons(seasonNumbers);
+    raw["season/1"].id = 777;
+    return raw;
+  }})});
+  assert.equal((await call(handler, seasonsBody([1]))).body.payload["season/1"].id, 777);
+});
+
+test("a cached season stored without an id is a hit, served with the detail's season id and no TMDB call", async () => {
+  const {handler, store, tmdb} = harness();
+  await call(handler, seasonsBody([1, 2]));
+  store.entries.get(seasonKey(1399, 1, "en-US")).payload.id = null;
+  const {body} = await call(handler, seasonsBody([1, 2]));
+  assert.equal(tmdb.calls.seasons.length, 1);
+  assert.equal(tmdb.calls.detail.length, 1);
+  assert.equal(body.payload["season/1"].id, 101);
+  assert.equal(body.payload["season/2"].id, 502);
+  // The stored entry isn't rewritten; the fill happens on every read.
+  assert.equal(store.entries.get(seasonKey(1399, 1, "en-US")).payload.id, null);
+});
+
+test("with no id in the raw season or the detail, the id stays null and the entry is still a hit", async () => {
+  const detail = () => {
+    const raw = rawDetail();
+    for (const season of raw.seasons) delete season.id;
+    return raw;
+  };
+  const {handler, tmdb} = harness({tmdb: fakeTMDB({detail, seasons: withoutSeasonID})});
+  assert.equal((await call(handler, seasonsBody([1]))).body.payload["season/1"].id, null);
+  assert.equal((await call(handler, seasonsBody([1]))).body.payload["season/1"].id, null);
+  assert.equal(tmdb.calls.seasons.length, 1);
+});
+
+test("an unvouched finished detail is a hit at exactly 7 days and a miss at 7 days + 1 ms", async () => {
+  const clock = {now: instant};
+  const {handler, tmdb} = harness({clock, tmdb: fakeTMDB({detail: () => finishedDetail()})});
+  await call(handler, detailBody());
+  clock.now = instant + 604800000;
+  const atWindow = (await call(handler, detailBody())).body;
+  assert.equal(tmdb.calls.detail.length, 1);
+  assert.equal(atWindow.checkedAt, atWindow.fetchedAt);
+  clock.now = instant + 604800001;
+  const after = (await call(handler, detailBody())).body;
+  assert.equal(tmdb.calls.detail.length, 2);
+  assert.equal(after.fetchedAt, new Date(instant + 604800001).toISOString());
+});
+
+test("unvouched finished seasons are refetched at 7 days + 1 ms", async () => {
+  const clock = {now: instant};
+  const {handler, tmdb} = harness({clock, tmdb: fakeTMDB({detail: () => finishedDetail()})});
+  await call(handler, seasonsBody([1]));
+  clock.now = instant + 604800000;
+  await call(handler, seasonsBody([1]));
+  assert.equal(tmdb.calls.seasons.length, 1);
+  clock.now = instant + 604800001;
+  await call(handler, seasonsBody([1]));
+  assert.equal(tmdb.calls.seasons.length, 2);
+  assert.equal(tmdb.calls.detail.length, 2);
+});
+
+test("a finished entry vouched within 7 days is a hit; once its checkedAt is 7 days + 1 ms old, a miss", async () => {
+  const clock = {now: instant};
+  // The feed vouched through day 3, then stalled.
+  const store = memoryStore({coverage: {from: instant - DAY, through: instant + 3 * DAY}});
+  const {handler, tmdb} = harness({store, clock, tmdb: fakeTMDB({detail: () => finishedDetail()})});
+  await call(handler, detailBody());
+  clock.now = instant + 10 * DAY;
+  const vouchedBody = (await call(handler, detailBody())).body;
+  assert.equal(tmdb.calls.detail.length, 1);
+  assert.equal(vouchedBody.checkedAt, new Date(instant + 3 * DAY).toISOString());
+  clock.now = instant + 10 * DAY + 1;
+  await call(handler, detailBody());
+  assert.equal(tmdb.calls.detail.length, 2);
+});
+
+test("a feed that keeps covering a finished entry keeps it a hit up to 171 days", async () => {
+  const clock = {now: instant};
+  const {handler, tmdb} = harness({store: healthyFeed(), clock, tmdb: fakeTMDB({detail: () => finishedDetail()})});
+  await call(handler, seasonsBody([1]));
+  clock.now = instant + 171 * DAY - 1;
+  const body = (await call(handler, seasonsBody([1]))).body;
+  assert.deepEqual([tmdb.calls.detail.length, tmdb.calls.seasons.length], [1, 1]);
+  assert.equal(body.checkedAt, new Date(instant + 171 * DAY - 1).toISOString());
+  clock.now = instant + 171 * DAY;
+  await call(handler, seasonsBody([1]));
+  assert.deepEqual([tmdb.calls.detail.length, tmdb.calls.seasons.length], [2, 2]);
+});
+
+test("an unvouched entry whose refetch fails is served stale with checkedAt at its own fetch", async () => {
+  let fail = false;
+  const clock = {now: instant};
+  const tmdb = fakeTMDB({detail: () => {
+    if (fail) throw new UpstreamError("Detail provider unavailable");
+    return finishedDetail();
+  }});
+  const {handler} = harness({clock, tmdb});
+  await call(handler, detailBody());
+  fail = true;
+  clock.now = instant + 604800001;
+  const res = await call(handler, detailBody());
+  assert.equal(res.code, 200);
+  assert.equal(res.body.stale, true);
+  assert.equal(res.body.fetchedAt, new Date(instant).toISOString());
+  assert.equal(res.body.checkedAt, res.body.fetchedAt);
+});
+
+test("the vouch window is exactly 7 days", () => {
+  assert.equal(require("../show-detail").VOUCH_WINDOW, 604800000);
+});
+
+test("a failed coverage read makes a finished entry fetched more than 7 days ago a miss for that request", async () => {
+  const clock = {now: instant};
+  const {handler, store, tmdb, logs} = harness({store: healthyFeed(), clock,
+    tmdb: fakeTMDB({detail: () => finishedDetail()})});
+  await call(handler, detailBody());
+  clock.now = instant + 604800001;
+  await call(handler, detailBody());
+  assert.equal(tmdb.calls.detail.length, 1, "vouched by the feed: a hit");
+  store.readCoverage = async () => { throw new Error("read failed"); };
+  const res = await call(handler, detailBody());
+  assert.equal(res.code, 200);
+  assert.equal(tmdb.calls.detail.length, 2);
+  assert.deepEqual(logs.storeFailure.at(-1), {kind: "detail", operation: "coverage"});
 });

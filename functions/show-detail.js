@@ -42,6 +42,9 @@ const FINISHED_PURGE = 178 * DAY;
 // TMDB's CDN can serve pre-change data for a while after a change, so a
 // finished entry fetched up to 6 hours after a recorded change is suspect.
 const CHANGE_MARGIN = 6 * HOUR;
+// The app trusts settled evidence for 7 days. A finished entry the server can't
+// vouch for within that window (the changes feed fell behind or is off) is due.
+const VOUCH_WINDOW = 7 * DAY;
 const FINISHED_PROVIDERS_TTL = 7 * DAY;
 const NOT_FOUND_TTL = HOUR;
 // Ongoing detail and season entries, and not-found entries, purge 7 days after
@@ -232,8 +235,13 @@ function forRegion(detail, region) {
   return {...detail, "watch/providers": {results: entry ? {[region]: entry} : {}}};
 }
 
-/** Projects one `season/<n>` object. Throws on another show's or season's data. */
-function projectSeason(raw, showID, seasonNumber) {
+/**
+ * Projects one `season/<n>` object. Throws on another show's or season's data.
+ * Appended `season/<n>` objects can lack an integer `id`, so `listingID` (the
+ * detail's `seasons[].id` for the same season number) fills it. A valid raw id
+ * wins over the listing: it comes from the season's own object.
+ */
+function projectSeason(raw, showID, seasonNumber, listingID = null) {
   if (!isObject(raw) || raw.season_number !== seasonNumber || !Array.isArray(raw.episodes)) {
     throw new Error("Season response mismatch");
   }
@@ -254,13 +262,16 @@ function projectSeason(raw, showID, seasonNumber) {
       runtime: count(episode.runtime), still_path: artwork(episode.still_path),
     });
   }
-  return {id: positive(raw.id), season_number: seasonNumber, episodes};
+  return {id: positive(raw.id) ?? positive(listingID), season_number: seasonNumber, episodes};
 }
 
-/** Projects a seasons batch response. Every requested season must be present. */
-function projectSeasons(raw, showID, seasonNumbers) {
+/**
+ * Projects a seasons batch response. Every requested season must be present.
+ * `listingIDs` maps season numbers to the detail's season ids.
+ */
+function projectSeasons(raw, showID, seasonNumbers, listingIDs = new Map()) {
   if (!isObject(raw) || raw.id !== showID) throw new Error("Seasons response mismatch");
-  return new Map(seasonNumbers.map(n => [n, projectSeason(raw["season/" + n], showID, n)]));
+  return new Map(seasonNumbers.map(n => [n, projectSeason(raw["season/" + n], showID, n, listingIDs.get(n))]));
 }
 
 const today = now => new Date(now).toISOString().slice(0, 10);
@@ -411,6 +422,11 @@ const recentlyChanged = (entry, index) => entry?.finished === true && Number.isF
   index.changedAt > entry.fetchedAt - CHANGE_MARGIN;
 const unchanged = (entry, index, now) => !(recentlyChanged(entry, index) &&
   (index.changedAt > entry.fetchedAt || now >= index.changedAt + CHANGE_MARGIN));
+// Fallback for a stalled changes feed: a finished entry whose checkedAt (the
+// same rule the response uses) would be more than 7 days old is due. With the
+// feed healthy, coverage keeps it vouched up to its 171-day expiry.
+const vouched = (entry, index, coverage, now) => entry?.finished !== true ||
+  now - checkedAtFor(entry, index, coverage, now) <= VOUCH_WINDOW;
 const retryAfterSeconds = ms => (Number.isFinite(ms) ? Math.max(1, Math.ceil(ms / 1000)) : 60);
 
 // Stale entries are served only after an upstream failure: up to 7 days past
@@ -558,10 +574,11 @@ function serveStale(requests, entries, index, at) {
  * detail miss makes one combined call and also refreshes providers. When only
  * the providers entry is due, one `/watch/providers` call and no detail call.
  */
-async function loadShow(ctx, {showID, language}, withProviders) {
+async function loadShow(ctx, {showID, language}, withProviders, coverage) {
   const dKey = detailKey(showID, language);
   const pKey = providersKey(showID);
-  const requests = [{key: dKey, fresh: (entry, at, index) => usable(entry) && unchanged(entry, index, at)}];
+  const requests = [{key: dKey, fresh: (entry, at, index) => usable(entry) && unchanged(entry, index, at) &&
+    vouched(entry, index, coverage, at)}];
   if (withProviders) requests.push({key: pKey, fresh: usable});
   const loaded = await loadEntries(ctx, {requests, companions: [pKey], fetchTimeoutMs: DETAIL_TIMEOUT_MS},
     async (owned, known) => {
@@ -594,7 +611,9 @@ async function loadShow(ctx, {showID, language}, withProviders) {
     cache: loaded.cache, index: loaded.index, stale: loaded.cache === "stale"};
 }
 
-// Coverage only raises checkedAt, so a failed read just leaves it at fetchedAt.
+// A failed read leaves checkedAt at fetchedAt for this request. Through
+// `vouched`, that also makes a finished entry fetched more than 7 days ago a
+// miss for this request (it is refetched, or served stale if TMDB fails).
 async function readCoverage(ctx) {
   try {
     return await ctx.store.readCoverage({now: ctx.now()});
@@ -615,7 +634,7 @@ const iso = ms => new Date(ms).toISOString();
 // CONTROL is deliberately not read inside the claim transaction.
 async function serveDetail(ctx, input) {
   const coverage = await readCoverage(ctx);
-  const loaded = await loadShow(ctx, input, true);
+  const loaded = await loadShow(ctx, input, true, coverage);
   ctx.cache = loaded.cache;
   if (loaded.notFound) throw new ShowDetailError(404, "Show not found");
   const {detailEntry, providersEntry} = loaded;
@@ -630,7 +649,7 @@ async function serveSeasons(ctx, input) {
   const coverage = await readCoverage(ctx);
   // The detail decides which seasons exist. It costs a miss of its own when
   // it is not already cached.
-  const loaded = await loadShow(ctx, input, false);
+  const loaded = await loadShow(ctx, input, false, coverage);
   // A detail hit alone is not this request's outcome: if the seasons phase is
   // refused or fails, the log says "none". A detail miss or stale still counts.
   ctx.cache = loaded.cache === "hit" ? "none" : loaded.cache;
@@ -643,7 +662,8 @@ async function serveSeasons(ctx, input) {
 
   const keyed = seasonNumbers.map(n => ({n, key: seasonKey(showID, n, language), listing: listings.get(n)}));
   const requests = keyed.map(({key, listing}) => ({key, fresh: (entry, at, index) => usable(entry) &&
-    unchanged(entry, index, at) && (entry.notFound === true ||
+    unchanged(entry, index, at) && vouched(entry, index, coverage, at) &&
+    (entry.notFound === true ||
       (entry.detailEpisodeCount === listing.episode_count && entry.detailAirDate === listing.air_date))}));
   const {entries, cache, index} = await loadEntries(ctx, {requests, fetchTimeoutMs: SEASONS_TIMEOUT_MS}, async owned => {
     const wanted = keyed.filter(({key}) => owned.includes(key));
@@ -651,7 +671,8 @@ async function serveSeasons(ctx, input) {
     let seasons;
     try {
       seasons = projectSeasons(await ctx.tmdb.seasons({showID, seasonNumbers: wanted.map(w => w.n), language,
-        timeoutMs: ctx.deadline - at}), showID, wanted.map(w => w.n));
+        timeoutMs: ctx.deadline - at}), showID, wanted.map(w => w.n),
+        new Map(wanted.map(({n, listing}) => [n, listing.id])));
     } catch (error) {
       if (error instanceof UpstreamError && error.notFound) return new Map(wanted.map(({key}) => [key, notFoundFields(at)]));
       throw error;
@@ -668,7 +689,8 @@ async function serveSeasons(ctx, input) {
       throw new ShowDetailError(404, "Season not found");
     }
     // Re-project on every read, as Search does for its matches.
-    payload["season/" + n] = projectSeason(entry.payload, showID, n);
+    // The listing id also fills seasons cached before the fetch-time fill.
+    payload["season/" + n] = projectSeason(entry.payload, showID, n, listings.get(n).id);
     served.push(entry);
   }
   const stale = cache === "stale";
@@ -722,5 +744,6 @@ module.exports = {
     PURGE_AFTER, DETAIL_TTL, SEASON_TTL, AIRING_SEASON_TTL, PROVIDERS_TTL, FINISHED_TTL, FINISHED_PURGE,
     FINISHED_PROVIDERS_TTL, NOT_FOUND_TTL},
   CHANGE_MARGIN,
+  VOUCH_WINDOW,
   timing: {DETAIL_TIMEOUT_MS, SEASONS_TIMEOUT_MS, PHASE_MARGIN_MS, REQUEST_BUDGET_MS, WAIT_MS},
 };
