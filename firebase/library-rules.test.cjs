@@ -164,7 +164,7 @@ test('guests and accounts can get the published catalog and cannot modify it', a
   }
 });
 
-test('Show Detail cache and budget documents are server-only for guests and accounts', async () => {
+test('Show Detail cache, budget and change index documents are server-only for guests and accounts', async () => {
   const admin = { Authorization: 'Bearer owner', 'Content-Type': 'application/json' };
   const seeded = {
     '/catalogDetailCache/qa-detail-entry': { fields: { v: version, fetchedAt: { integerValue: '1' },
@@ -172,12 +172,17 @@ test('Show Detail cache and budget documents are server-only for guests and acco
     '/catalogDetailBudgets/hour': { fields: { window: { integerValue: '1' }, count: { integerValue: '1' } } },
     '/catalogDetailBudgets/peer-abc': { fields: { window: { integerValue: '1' }, count: { integerValue: '1' } } },
     '/catalogDetailBudgets/breaker': { fields: { retryAt: { integerValue: '1' } } },
+    '/catalogDetailShows/1399': { fields: { showID: { integerValue: '1399' }, changedAt: { integerValue: '1' },
+      seasons: { arrayValue: { values: [{ integerValue: '1' }] } },
+      languages: { arrayValue: { values: [{ stringValue: 'en-US' }] } } } },
   };
   for (const [path, body] of Object.entries(seeded)) {
     const seed = await fetch(documents + path, { method: 'PATCH', headers: admin, body: JSON.stringify(body) });
     assert.equal(seed.status, 200, path);
   }
-  const forged = { fields: { count: { integerValue: '0' }, payload: { stringValue: 'forged' } } };
+  // A forged changedAt of 0 would make a changed finished show look current.
+  const forged = { fields: { count: { integerValue: '0' }, payload: { stringValue: 'forged' },
+    changedAt: { integerValue: '0' } } };
   for (const viewer of [null, owner, other]) {
     const who = viewer ? 'signed-in' : 'signed-out';
     const headers = { 'Content-Type': 'application/json' };
@@ -187,7 +192,7 @@ test('Show Detail cache and budget documents are server-only for guests and acco
         body: body === undefined ? undefined : JSON.stringify(body) });
       assert.equal(response.status, 403, `${who} ${label ?? method} ${path}`);
     };
-    for (const collection of ['catalogDetailCache', 'catalogDetailBudgets']) {
+    for (const collection of ['catalogDetailCache', 'catalogDetailBudgets', 'catalogDetailShows']) {
       const existing = Object.keys(seeded).find(path => path.startsWith(`/${collection}/`));
       await expect('GET', existing);
       await expect('GET', `/${collection}/qa-missing-doc`);
@@ -213,7 +218,7 @@ test('Show Detail cache and budget documents are server-only for guests and acco
     assert.equal(current.status, 200, path);
     assert.deepEqual((await current.json()).fields, body.fields, path);
   }
-  for (const collection of ['catalogDetailCache', 'catalogDetailBudgets']) {
+  for (const collection of ['catalogDetailCache', 'catalogDetailBudgets', 'catalogDetailShows']) {
     for (const who of ['signed-out', 'signed-in']) {
       for (const id of [`qa-created-${who}`, `qa-upserted-${who}`]) {
         assert.equal((await fetch(`${documents}/${collection}/${id}`, { headers: admin })).status, 404, `${collection}/${id}`);

@@ -4,6 +4,7 @@
     {"collectionGroup": "catalogSearchCache", "fieldPath": "purgeAt", "ttl": true, "indexes": []},
     {"collectionGroup": "catalogSearchCache", "fieldPath": "matches", "indexes": []},
     {"collectionGroup": "catalogDetailCache", "fieldPath": "purgeAt", "ttl": true, "indexes": []},
-    {"collectionGroup": "catalogDetailCache", "fieldPath": "payload", "indexes": []}
+    {"collectionGroup": "catalogDetailCache", "fieldPath": "payload", "indexes": []},
+    {"collectionGroup": "catalogDetailShows", "fieldPath": "purgeAt", "ttl": true, "indexes": []}
   ]
 }
