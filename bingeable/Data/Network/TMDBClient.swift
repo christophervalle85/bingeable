@@ -17,7 +17,7 @@ enum TMDBError: LocalizedError {
     }
 }
 
-actor TMDBClient {
+actor TMDBClient: ShowDetailSource {
     private let apiKey: String?
     private let baseURL: URL
     private let decoder: JSONDecoder
@@ -61,11 +61,14 @@ actor TMDBClient {
         return response.genres
     }
 
-    func showDetail(id: Int) async throws -> TMDBShowDetailDTO {
-        try await request(path: "/tv/\(id)")
+    /// The detail and the device's own fetch time.
+    func showDetail(id: Int) async throws -> (TMDBShowDetailDTO, Date) {
+        let dto: TMDBShowDetailDTO = try await request(path: "/tv/\(id)")
+        return (dto, .now)
     }
 
-    func watchProviders(id: Int) async throws -> TMDBWatchProviderResponse {
+    /// TMDB returns every region; the repository picks `region` from the results.
+    func watchProviders(id: Int, region _: String) async throws -> TMDBWatchProviderResponse {
         try await request(path: "/tv/\(id)/watch/providers")
     }
 

@@ -37,10 +37,19 @@ final class AppContainer: ObservableObject {
             let client = TMDBClient(apiKey: AppConfiguration.tmdbAPIKey)
             self.showRepository = TMDBShowRepository(
                 client: client,
+                detailSource: Self.makeDetailSource(
+                    usesCatalog: AppConfiguration.showDetailUsesCatalog,
+                    regionCode: regionProvider.regionCode
+                ),
                 detailCache: detailCache,
                 regionProvider: regionProvider
             )
             self.hasTMDBAPIKey = AppConfiguration.tmdbAPIKey?.isEmpty == false
         }
+    }
+
+    /// The `showDetail` function when the flag is on; nil keeps the repository on its TMDB client.
+    nonisolated static func makeDetailSource(usesCatalog: Bool, regionCode: String) -> (any ShowDetailSource)? {
+        usesCatalog ? CatalogShowDetailClient(region: regionCode) : nil
     }
 }

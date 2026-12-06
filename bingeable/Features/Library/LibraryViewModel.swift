@@ -197,8 +197,18 @@ final class LibraryViewModel: ObservableObject {
     private var failedHydrationIDs: Set<Int> = []
     private var expiriesDuringHydration = Set<Int>()
     private var hydrationTask: Task<Void, Never>?
-    
-    init() {}
+    /// When each show's detail was last fetched successfully. Evidence can stay old after a
+    /// successful fetch, so this gates the next automatic re-hydration of that show.
+    private var lastHydratedAt: [Int: Date] = [:]
+    /// After a 429, automatic retries and expiry refreshes wait until this time.
+    private var automaticRetryNotBefore: Date?
+    /// Shows displayed from the saved copy because their detail fetch failed. Retries refetch them.
+    private var savedCopyIDs: Set<Int> = []
+    private let now: () -> Date
+
+    init(now: @escaping () -> Date = { .now }) {
+        self.now = now
+    }
 
     deinit {
         hydrationTask?.cancel()
@@ -206,9 +216,12 @@ final class LibraryViewModel: ObservableObject {
 
     func load(tracked: [TrackedShow], repository: any ShowRepository) {
         let sorted = tracked.sorted { $0.updatedAt > $1.updatedAt }
-        let expiredIDs = sorted.compactMap { entry -> Int? in
-            guard let cached = hydratedShowsByID[entry.id], cached.evidenceFetchedAt != nil,
-                  !WatchGuideRelease.hasFreshEvidence(cached) else { return nil }
+        let start = now()
+        let retryAllowed = automaticRetryNotBefore.map { start >= $0 } ?? true
+        let expiredIDs = !retryAllowed ? [] : sorted.compactMap { entry -> Int? in
+            guard let cached = hydratedShowsByID[entry.id],
+                  WatchGuideRelease.automaticRefreshDue(cached, lastRefresh: lastHydratedAt[entry.id], asOf: start)
+            else { return nil }
             return entry.id
         }
         if sorted == trackedShows && isHydrating {
@@ -220,17 +233,18 @@ final class LibraryViewModel: ObservableObject {
             }
             return
         }
-        guard sorted != trackedShows || !expiredIDs.isEmpty || (!failedHydrationIDs.isEmpty && !isHydrating) else { return }
+        guard sorted != trackedShows || !expiredIDs.isEmpty || (retryAllowed && !failedHydrationIDs.isEmpty && !isHydrating)
+        else { return }
         for id in expiredIDs {
             hydratedShowsByID[id] = nil
             completedSeasonsByID[id] = nil
         }
-        let retryIDs = failedHydrationIDs
-        failedHydrationIDs.removeAll()
+        let retryIDs = retryAllowed ? failedHydrationIDs : []
+        if retryAllowed { failedHydrationIDs.removeAll() }
 
         trackedShows = sorted
         rebuildSections()
-        startHydration(using: repository, retryIDs: retryIDs)
+        startHydration(using: repository, retryIDs: retryIDs, holding: !retryAllowed)
     }
 
     func move(showID: Int, to shelf: LibraryShelf, using store: LibraryStore, repository: any ShowRepository) {
@@ -243,6 +257,8 @@ final class LibraryViewModel: ObservableObject {
         hydratedShowsByID[showID] = nil
         completedSeasonsByID[showID] = nil
         failedHydrationIDs.remove(showID)
+        lastHydratedAt[showID] = nil
+        savedCopyIDs.remove(showID)
         load(tracked: store.allTrackedShows(), repository: repository)
     }
 
@@ -250,14 +266,22 @@ final class LibraryViewModel: ObservableObject {
         await hydrationTask?.value
     }
 
-    private func startHydration(using repository: any ShowRepository, retryIDs: Set<Int>) {
+    private func startHydration(using repository: any ShowRepository, retryIDs: Set<Int>, holding: Bool) {
         hydrationTask?.cancel()
         hydrationTask = nil
-        hydrationErrorMessage = nil
 
-        let needingMetadata = trackedShows.filter { tracked in
-            retryIDs.contains(tracked.id) || hydratedShowsByID[tracked.id] == nil ||
-                (tracked.shelf != .finished && completedSeasonsByID[tracked.id] == nil)
+        let needingMetadata: [TrackedShow]
+        if holding {
+            // During a Retry-After hold, a tracked-list change hydrates only shows never tried;
+            // the ones the refused run failed or skipped wait for the hold to end.
+            needingMetadata = trackedShows.filter { hydratedShowsByID[$0.id] == nil && !failedHydrationIDs.contains($0.id) }
+        } else {
+            hydrationErrorMessage = nil
+            needingMetadata = trackedShows.filter { tracked in
+                // A show still on its saved copy is refetched, including after a remove and Undo.
+                retryIDs.contains(tracked.id) || savedCopyIDs.contains(tracked.id) || hydratedShowsByID[tracked.id] == nil ||
+                    (tracked.shelf != .finished && completedSeasonsByID[tracked.id] == nil)
+            }
         }
 
         guard !needingMetadata.isEmpty else {
@@ -274,36 +298,86 @@ final class LibraryViewModel: ObservableObject {
 
     private func hydrate(tracked: [TrackedShow], repository: any ShowRepository) async {
         var failureCount = 0
+        var refused = false
+        var unprocessedIDs = Set(tracked.map(\.id))
 
         for chunk in tracked.chunked(into: 4) {
             guard !Task.isCancelled else { return }
+            // After a 429 or 503, leave the rest for the next retry instead of spending more allowance.
+            if refused {
+                for entry in chunk {
+                    failedHydrationIDs.insert(entry.id)
+                    failureCount += 1
+                }
+                continue
+            }
 
-            await withTaskGroup(of: (Int, Show?, WatchGuideRelease.SeasonVerification?).self) { group in
+            await withTaskGroup(of: (Int, Show?, WatchGuideRelease.SeasonVerification?, ShowDetailRefresh?).self) { group in
                 for entry in chunk {
                     let showID = entry.id
                     let shouldCheckSeasons = entry.shelf != .finished
-                    let cached = hydratedShowsByID[showID]
+                    // A saved copy shown after a failed fetch is refetched, not reused.
+                    let cached = savedCopyIDs.contains(showID) ? nil : hydratedShowsByID[showID]
                     group.addTask {
                         do {
                             let detail: Show
+                            var refresh: ShowDetailRefresh?
                             if let cached {
                                 detail = cached
                             } else {
-                                detail = try await repository.showDetail(showID: showID)
+                                refresh = try await repository.refreshShowDetail(showID: showID)
+                                detail = refresh!.show
+                            }
+                            if let fallbackError = refresh?.fallbackError {
+                                // Not a refresh: retry next time, and honor a 429's Retry-After.
+                                let refused = ShowDetailRefusal.stopsSeasonLoop(fallbackError)
+                                var seasons = shouldCheckSeasons && !refused
+                                    ? await WatchGuideRelease.verifySeasons(for: detail, using: repository)
+                                    : WatchGuideRelease.SeasonVerification(completed: [], needsRetry: true, refused: false, retryAfter: nil)
+                                seasons.needsRetry = true
+                                seasons.refused = seasons.refused || refused
+                                if let delay = ShowDetailRefusal.automaticRetryDelay(after: fallbackError) {
+                                    seasons.retryAfter = max(seasons.retryAfter ?? delay, delay)
+                                }
+                                return (showID, detail, seasons, refresh)
                             }
                             let seasons = shouldCheckSeasons
                                 ? await WatchGuideRelease.verifySeasons(for: detail, using: repository)
                                 : nil
-                            return (showID, detail, seasons)
+                            return (showID, detail, seasons, refresh)
                         } catch {
-                            return (showID, nil, nil)
+                            let refusal = WatchGuideRelease.SeasonVerification(
+                                needsRetry: true,
+                                refused: ShowDetailRefusal.stopsSeasonLoop(error),
+                                retryAfter: ShowDetailRefusal.automaticRetryDelay(after: error)
+                            )
+                            return (showID, nil, refusal, nil)
                         }
                     }
                 }
 
-                for await (showID, hydratedShow, seasons) in group {
+                for await (showID, hydratedShow, seasons, refresh) in group {
                     guard !Task.isCancelled else { return }
 
+                    unprocessedIDs.remove(showID)
+                    if seasons?.refused == true {
+                        refused = true
+                        // Mark the rest now: a tracked-list change can cancel this run before it
+                        // reaches them, and the Retry-After hold must keep them waiting too.
+                        failedHydrationIDs.formUnion(unprocessedIDs)
+                    }
+                    if let delay = seasons?.retryAfter {
+                        let until = now().addingTimeInterval(delay)
+                        automaticRetryNotBefore = max(automaticRetryNotBefore ?? until, until)
+                    }
+                    if let refresh {
+                        if refresh.isFetched {
+                            lastHydratedAt[showID] = now()
+                            savedCopyIDs.remove(showID)
+                        } else {
+                            savedCopyIDs.insert(showID)
+                        }
+                    }
                     if let hydratedShow {
                         hydratedShowsByID[showID] = hydratedShow
                         completedSeasonsByID[showID] = seasons?.completed
@@ -311,6 +385,9 @@ final class LibraryViewModel: ObservableObject {
                     if hydratedShow == nil || seasons?.needsRetry == true {
                         failedHydrationIDs.insert(showID)
                         failureCount += 1
+                    } else {
+                        // It may have been marked by an earlier refusal in this run while in flight.
+                        failedHydrationIDs.remove(showID)
                     }
 
                     rebuildSections()

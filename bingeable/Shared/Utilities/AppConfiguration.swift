@@ -213,6 +213,20 @@ enum AppConfiguration {
 #endif
     }()
 
+    /// Show detail, providers and seasons through the `showDetail` function instead of TMDB.
+    /// On by default in the Device Hub build; Release builds keep the current source.
+    nonisolated static let showDetailUsesCatalog: Bool = resolveShowDetailUsesCatalog(
+        environment: ProcessInfo.processInfo.environment
+    )
+
+    nonisolated static func resolveShowDetailUsesCatalog(environment: [String: String]) -> Bool {
+#if DEBUG
+        boolFlag(named: "DETAIL_USE_CATALOG", default: deviceHubCatalogDefault, environment: environment)
+#else
+        return false
+#endif
+    }
+
     nonisolated static let functionsUseEmulator: Bool = {
 #if DEBUG
         boolFlag(named: "FUNCTIONS_USE_EMULATOR", default: false)
@@ -233,8 +247,12 @@ enum AppConfiguration {
         URLCache(memoryCapacity: 50 * 1024 * 1024, diskCapacity: 250 * 1024 * 1024)
     }
 
-    private nonisolated static func boolFlag(named key: String, default defaultValue: Bool) -> Bool {
-        guard let rawValue = ProcessInfo.processInfo.environment[key]?.trimmingCharacters(in: .whitespacesAndNewlines),
+    private nonisolated static func boolFlag(
+        named key: String,
+        default defaultValue: Bool,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> Bool {
+        guard let rawValue = environment[key]?.trimmingCharacters(in: .whitespacesAndNewlines),
               !rawValue.isEmpty else {
             return defaultValue
         }
