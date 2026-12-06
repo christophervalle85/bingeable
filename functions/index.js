@@ -21,6 +21,9 @@ const verificationCampaign = defineString("DISCOVER_VERIFICATION_CAMPAIGN", {def
 const catalogLimit = defineInt("CATALOG_SYNC_LIMIT", {default: 30});
 // Genre discovery intake. Runs only in development, and only when this is true.
 const genreIntake = defineBoolean("CATALOG_GENRE_INTAKE", {default: false});
+// Show Detail change invalidation from TMDB's changes feed. Development only,
+// and only when this is true.
+const detailChangeInvalidation = defineBoolean("DETAIL_CHANGE_INVALIDATION", {default: false});
 
 // Only development limits catalog growth. Production admits as before.
 const {projectID, admissionThreshold, projectResolved} = catalogAdmissionSettings();
@@ -51,6 +54,7 @@ exports.syncCatalogScheduled = onSchedule({
     publishBrowse: projectID === DEV_PROJECT,
     admissionThreshold,
     genreIntake: projectID === DEV_PROJECT && genreIntake.value(),
+    detailChangeInvalidation: projectID === DEV_PROJECT && detailChangeInvalidation.value(),
   });
   const report = {...result, tmdbRequests: source.requestCount};
   if (nearAdmissionLimit(result.admissions)) {

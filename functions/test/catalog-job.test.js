@@ -1460,3 +1460,583 @@ test("the flag-off report has no intake key and otherwise the same keys as befor
     for (const key of observability) assert.ok(key in run, key);
   }
 });
+
+// ---- Show Detail change invalidation (DETAIL_CHANGE_INVALIDATION) ----------
+
+const {nextDetailCoverage, detailChangedAt} = require("../catalog-job");
+const {detailShowPath} = require("../catalog-store");
+
+const detailDay = "2026-12-05";
+const detailNow = "2026-12-06T12:00:00.000Z";
+const dayEnd = Date.parse("2026-12-06T00:00:00Z");
+
+// A feed with two clean pages for the closed day before `detailNow`, and an
+// empty page for today. Only listChanges and discover reach this source.
+function detailFeedSource(pagesByDay = {[detailDay]: [[11, 12], [13, 14]]}) {
+  return {
+    remainingRequests: 100, requestCount: 0, calls: [],
+    async listChanges({startDate, page}) {
+      this.calls.push({startDate, page});
+      this.remainingRequests--;
+      this.requestCount++;
+      const pages = pagesByDay[startDate] ?? [[]];
+      const total = pages.flat().length;
+      return {page, total_pages: pages.length, total_results: total, results: (pages[page - 1] ?? []).map(id => ({id}))};
+    },
+    async discover() {
+      this.remainingRequests--;
+      this.requestCount++;
+      return [];
+    },
+  };
+}
+
+async function seedDetail(store, writes, control = {}) {
+  const {token} = await store.acquire("2026-12-01T00:00:00.000Z");
+  await store.apply(token, [...writes, [CONTROL, {feed: {day: detailDay, page: 1, open: false}, scanDone: true,
+    ...control, token: null, leaseUntil: null}]]);
+}
+
+const indexDoc = (id, extra = {}) => [detailShowPath(id), {showID: id, seasons: [1], languages: ["en-US"], ...extra}];
+
+test("detail invalidation flags indexed IDs from pages read, records coverage and makes no extra TMDB request", async () => {
+  const off = createMemoryCatalogStore();
+  await seedDetail(off, [indexDoc(12), indexDoc(14), indexDoc(99)]);
+  const offSource = detailFeedSource();
+  const offRun = await runCatalogJob({store: off, source: offSource, now: detailNow});
+
+  const on = createMemoryCatalogStore();
+  await seedDetail(on, [indexDoc(12), indexDoc(14), indexDoc(99)]);
+  const onSource = detailFeedSource();
+  const run = await runCatalogJob({store: on, source: onSource, now: detailNow, detailChangeInvalidation: true});
+
+  assert.deepEqual(run.detailChanges, {pagesChecked: 3, matched: 2, failures: 0});
+  assert.equal(onSource.requestCount, offSource.requestCount);
+  assert.deepEqual(onSource.calls, offSource.calls);
+  assert.equal(on.readDocument(detailShowPath(12)).changedAt, dayEnd);
+  assert.equal(on.readDocument(detailShowPath(14)).changedAt, dayEnd);
+  assert.equal(on.readDocument(detailShowPath(99)).changedAt, undefined);
+  assert.equal(on.readDocument(detailShowPath(11)), undefined, "unindexed IDs are not created");
+  const control = on.readDocument(CONTROL);
+  assert.equal(control.detailCheckedThrough, "2026-12-06T00:00:00.000Z");
+  assert.equal(control.detailCoverageFrom, "2026-12-05T00:00:00.000Z");
+  assert.deepEqual(control.detailCoverageDay, {day: "2026-12-06", ok: true, next: 2});
+  // The flag doesn't change the feed cursor or its health.
+  const offControl = off.readDocument(CONTROL);
+  for (const field of ["feed", "feedCurrent", "feedHealthyThrough"]) {
+    assert.deepEqual(control[field], offControl[field], field);
+  }
+  assert.equal(offRun.detailChanges, undefined);
+  assert.equal(offControl.detailCheckedThrough, undefined);
+  assert.equal(off.readDocument(detailShowPath(12)).changedAt, undefined);
+});
+
+test("with the flag off the job never calls the detail lookup", async () => {
+  const store = createMemoryCatalogStore();
+  await seedDetail(store, [indexDoc(12)]);
+  let lookups = 0;
+  store.expireDetailShows = async () => { lookups++; return 0; };
+  await runCatalogJob({store, source: detailFeedSource(), now: detailNow});
+  assert.equal(lookups, 0);
+});
+
+test("a failed detail lookup leaves the feed cursor unchanged, doesn't fail the run and stops coverage", async () => {
+  const reference = createMemoryCatalogStore();
+  await seedDetail(reference, [indexDoc(12)]);
+  await runCatalogJob({store: reference, source: detailFeedSource(), now: detailNow});
+
+  const store = createMemoryCatalogStore();
+  await seedDetail(store, [indexDoc(12)], {detailCoverageFrom: "2026-11-01T00:00:00.000Z",
+    detailCheckedThrough: "2026-12-05T00:00:00.000Z", detailCoverageDay: {day: "2026-12-04", ok: true}});
+  const expire = store.expireDetailShows;
+  let calls = 0;
+  store.expireDetailShows = async (...args) => {
+    if (calls++ === 1) throw new Error("index read failed");
+    return expire(...args);
+  };
+  const run = await runCatalogJob({store, source: detailFeedSource(), now: detailNow, detailChangeInvalidation: true});
+  assert.deepEqual(run.detailChanges, {pagesChecked: 2, matched: 1, failures: 1});
+  assert.equal(run.errors.length, 0);
+  const control = store.readDocument(CONTROL);
+  const referenceControl = reference.readDocument(CONTROL);
+  for (const field of ["feed", "feedCurrent", "feedHealthyThrough"]) {
+    assert.deepEqual(control[field], referenceControl[field], field);
+  }
+  // Page 2 of the day wasn't looked up, so the day can't be vouched for: the
+  // earlier coverage run ends rather than leaping past the hole.
+  assert.equal(control.detailCheckedThrough, null);
+  assert.equal(control.detailCoverageFrom, null);
+});
+
+test("only IDs on pages actually read are flagged", async () => {
+  const store = createMemoryCatalogStore();
+  await seedDetail(store, [indexDoc(11), indexDoc(13)]);
+  const source = detailFeedSource();
+  // Five remaining requests allow one feed page this run.
+  source.remainingRequests = 5;
+  const run = await runCatalogJob({store, source, now: detailNow, detailChangeInvalidation: true});
+  assert.deepEqual(source.calls.filter(call => call.page), [{startDate: detailDay, page: 1}]);
+  assert.equal(run.detailChanges.pagesChecked, 1);
+  assert.equal(store.readDocument(detailShowPath(11)).changedAt, dayEnd);
+  assert.equal(store.readDocument(detailShowPath(13)).changedAt, undefined);
+  // The day isn't finished, so coverage doesn't move.
+  assert.equal(store.readDocument(CONTROL).detailCheckedThrough, null);
+});
+
+test("a later recorded changedAt is never moved earlier", async () => {
+  const store = createMemoryCatalogStore();
+  await seedDetail(store, [indexDoc(12, {changedAt: dayEnd + 1})]);
+  await runCatalogJob({store, source: detailFeedSource(), now: detailNow, detailChangeInvalidation: true});
+  assert.equal(store.readDocument(detailShowPath(12)).changedAt, dayEnd + 1);
+});
+
+test("a change on today's open page is dated no later than the run", () => {
+  assert.equal(detailChangedAt("2026-12-06", detailNow), Date.parse(detailNow));
+  assert.equal(detailChangedAt(detailDay, detailNow), dayEnd);
+});
+
+test("detail coverage extends only over contiguous whole days read cleanly", () => {
+  const empty = {from: null, through: null, day: null, ok: false};
+  const D = "2026-12-04";
+  const E = "2026-12-05";
+  const start = day => new Date(Date.parse(day)).toISOString();
+  const end = day => new Date(Date.parse(day) + 86400000).toISOString();
+  // A clean day from page 1 starts a run.
+  let state = nextDetailCoverage(empty, {day: D, page: 1, restarted: false, ok: true, dayDone: false});
+  state = nextDetailCoverage(state, {day: D, page: 2, restarted: false, ok: true, dayDone: true});
+  assert.deepEqual([state.from, state.through], [start(D), end(D)]);
+  // The next clean day extends it.
+  state = nextDetailCoverage(state, {day: E, page: 1, restarted: false, ok: true, dayDone: true});
+  assert.deepEqual([state.from, state.through], [start(D), end(E)]);
+  // A skipped day starts a new run.
+  const later = nextDetailCoverage(state, {day: "2026-12-07", page: 1, restarted: false, ok: true, dayDone: true});
+  assert.deepEqual([later.from, later.through], ["2026-12-07T00:00:00.000Z", "2026-12-08T00:00:00.000Z"]);
+  // A failed page ends the run, even if later pages succeed.
+  let broken = nextDetailCoverage(state, {day: "2026-12-06", page: 1, restarted: false, ok: false, dayDone: false});
+  broken = nextDetailCoverage(broken, {day: "2026-12-06", page: 2, restarted: false, ok: true, dayDone: true});
+  assert.deepEqual([broken.from, broken.through], [null, null]);
+  // Tracking that begins mid-day can't vouch for the day.
+  const midday = nextDetailCoverage(empty, {day: D, page: 3, restarted: false, ok: true, dayDone: true});
+  assert.deepEqual([midday.from, midday.through], [null, null]);
+  // A replay of a troubled day keeps the trouble; a fresh re-read from page 1 clears it.
+  let replay = nextDetailCoverage(empty, {day: D, page: 1, restarted: false, ok: false, dayDone: false});
+  replay = nextDetailCoverage(replay, {day: D, page: 1, restarted: true, ok: true, dayDone: true});
+  assert.deepEqual([replay.from, replay.through], [null, null]);
+  let reread = nextDetailCoverage(empty, {day: D, page: 1, restarted: false, ok: false, dayDone: false});
+  reread = nextDetailCoverage(reread, {day: D, page: 1, restarted: false, ok: true, dayDone: true});
+  assert.deepEqual([reread.from, reread.through], [start(D), end(D)]);
+});
+
+test("a contradictory page breaks detail coverage for its day", async () => {
+  const store = createMemoryCatalogStore();
+  await seedDetail(store, [indexDoc(12)], {detailCoverageFrom: "2026-11-01T00:00:00.000Z",
+    detailCheckedThrough: "2026-12-05T00:00:00.000Z", detailCoverageDay: {day: "2026-12-04", ok: true}});
+  const source = detailFeedSource();
+  const clean = source.listChanges.bind(source);
+  let first = true;
+  source.listChanges = async window => {
+    const data = await clean(window);
+    // The first read of page 2 claims different totals, forcing a replay.
+    if (window.page === 2 && first) {
+      first = false;
+      return {...data, total_pages: 3};
+    }
+    return data;
+  };
+  const run = await runCatalogJob({store, source, now: detailNow, detailChangeInvalidation: true});
+  const control = store.readDocument(CONTROL);
+  // The day was replayed after changed totals; edits may have been lost.
+  assert.ok(run.changeGaps >= 1);
+  assert.equal(control.detailCheckedThrough, null);
+  assert.equal(control.detailCoverageFrom, null);
+  // Its IDs were still flagged.
+  assert.equal(store.readDocument(detailShowPath(12)).changedAt, dayEnd);
+});
+
+// ---- Show Detail change invalidation: revision 3 hardening (qa_engineer) ---
+
+const pagesOf = (count, first = 1000) => Array.from({length: count}, (_, i) => [first + i * 2, first + i * 2 + 1]);
+const coverageOf = store => {
+  const control = store.readDocument(CONTROL);
+  return {from: control.detailCoverageFrom, through: control.detailCheckedThrough, day: control.detailCoverageDay};
+};
+
+// Wraps every store method to record its name and arguments, with lease
+// tokens normalized, so two runs can be compared call for call.
+function recordStore(store) {
+  const log = [];
+  const uuid = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/g;
+  for (const [name, value] of Object.entries(store)) {
+    if (typeof value !== "function" || name === "readDocument") continue;
+    store[name] = async (...args) => {
+      log.push(JSON.parse(JSON.stringify([name, args]).replace(uuid, "TOKEN")));
+      return value.apply(store, args);
+    };
+  }
+  return log;
+}
+
+test("detail coverage survives a day split across two runs by the 12-page feed limit", async () => {
+  const store = createMemoryCatalogStore();
+  // 14 pages for the closed day; the run reads at most 12 feed pages.
+  const source = detailFeedSource({[detailDay]: pagesOf(14)});
+  await seedDetail(store, [indexDoc(1000), indexDoc(1027)], {detailCoverageFrom: "2026-11-20T00:00:00.000Z",
+    detailCheckedThrough: "2026-12-05T00:00:00.000Z", detailCoverageDay: {day: "2026-12-04", ok: true}});
+  const first = await runCatalogJob({store, source, now: detailNow, detailChangeInvalidation: true});
+  assert.equal(first.detailChanges.pagesChecked, 12);
+  assert.deepEqual(source.calls.at(-1), {startDate: detailDay, page: 12});
+  // Mid-day: the earlier run is kept, the day is tracked as clean so far.
+  assert.deepEqual(coverageOf(store), {from: "2026-11-20T00:00:00.000Z", through: "2026-12-05T00:00:00.000Z",
+    day: {day: detailDay, ok: true, next: 13}});
+  assert.equal(store.readDocument(detailShowPath(1000)).changedAt, dayEnd);
+  assert.equal(store.readDocument(detailShowPath(1027)).changedAt, undefined, "page 14 not read yet");
+
+  const second = await runCatalogJob({store, source, now: "2026-12-06T18:00:00.000Z", detailChangeInvalidation: true});
+  // Pages 13 and 14 of the day, then today's single page.
+  assert.deepEqual(source.calls.slice(12), [{startDate: detailDay, page: 13}, {startDate: detailDay, page: 14},
+    {startDate: "2026-12-06", page: 1}]);
+  assert.equal(second.detailChanges.pagesChecked, 3);
+  assert.equal(store.readDocument(detailShowPath(1027)).changedAt, dayEnd);
+  // The run continues across the split day.
+  assert.deepEqual(coverageOf(store), {from: "2026-11-20T00:00:00.000Z", through: "2026-12-06T00:00:00.000Z",
+    day: {day: "2026-12-06", ok: true, next: 2}});
+});
+
+test("detail coverage survives a day split by the run's time budget", async () => {
+  const realNow = performance.now;
+  let clock = 0;
+  performance.now = () => clock;
+  try {
+    const store = createMemoryCatalogStore();
+    const source = detailFeedSource({[detailDay]: pagesOf(4)});
+    const list = source.listChanges.bind(source);
+    source.listChanges = async window => {
+      const data = await list(window);
+      // The 480 s budget runs out while page 2 is read.
+      if (window.page === 2 && clock === 0) clock = 480001;
+      return data;
+    };
+    await seedDetail(store, [], {detailCoverageFrom: "2026-11-20T00:00:00.000Z",
+      detailCheckedThrough: "2026-12-05T00:00:00.000Z", detailCoverageDay: {day: "2026-12-04", ok: true}});
+    await runCatalogJob({store, source, now: detailNow, detailChangeInvalidation: true});
+    assert.deepEqual(source.calls.map(call => call.page), [1, 2]);
+    assert.equal(coverageOf(store).through, "2026-12-05T00:00:00.000Z");
+    clock = 0;
+    performance.now = () => clock;
+    await runCatalogJob({store, source, now: "2026-12-06T18:00:00.000Z", detailChangeInvalidation: true});
+    assert.deepEqual(source.calls.map(call => call.page), [1, 2, 3, 4, 1]);
+    assert.deepEqual(coverageOf(store), {from: "2026-11-20T00:00:00.000Z", through: "2026-12-06T00:00:00.000Z",
+      day: {day: "2026-12-06", ok: true, next: 2}});
+  } finally {
+    performance.now = realNow;
+  }
+});
+
+test("a run that crashes mid-day keeps the pages it checkpointed, and the next run completes the day", async () => {
+  const store = createMemoryCatalogStore();
+  const source = detailFeedSource({[detailDay]: pagesOf(3)});
+  const list = source.listChanges.bind(source);
+  let crash = true;
+  source.listChanges = async window => {
+    if (window.page === 2 && crash) {
+      crash = false;
+      throw new Error("socket hang up");
+    }
+    return list(window);
+  };
+  await seedDetail(store, [indexDoc(1000)], {detailCoverageFrom: "2026-11-20T00:00:00.000Z",
+    detailCheckedThrough: "2026-12-05T00:00:00.000Z", detailCoverageDay: {day: "2026-12-04", ok: true}});
+  const first = await runCatalogJob({store, source, now: detailNow, detailChangeInvalidation: true});
+  assert.ok(first.errors.includes("Change feed unavailable"));
+  assert.deepEqual(first.detailChanges, {pagesChecked: 1, matched: 1, failures: 0});
+  assert.deepEqual(store.readDocument(CONTROL).feed.page, 2);
+  assert.deepEqual(coverageOf(store).day, {day: detailDay, ok: true, next: 2});
+  assert.equal(coverageOf(store).through, "2026-12-05T00:00:00.000Z");
+  await runCatalogJob({store, source, now: "2026-12-06T18:00:00.000Z", detailChangeInvalidation: true});
+  assert.equal(coverageOf(store).from, "2026-11-20T00:00:00.000Z");
+  assert.equal(coverageOf(store).through, "2026-12-06T00:00:00.000Z");
+});
+
+test("a checkpoint that fails after the lookup re-reads the page and keeps coverage honest", async () => {
+  const store = createMemoryCatalogStore();
+  const source = detailFeedSource({[detailDay]: pagesOf(2)});
+  await seedDetail(store, [indexDoc(1002)]);
+  const apply = store.apply.bind(store);
+  let failed = false;
+  store.apply = async (token, writes) => {
+    const control = writes.find(([path]) => path === CONTROL)?.[1];
+    if (!failed && control?.feed?.page === 2 && control.feed.day === detailDay) {
+      failed = true;
+      throw new Error("commit failed");
+    }
+    return apply(token, writes);
+  };
+  await runCatalogJob({store, source, now: detailNow, detailChangeInvalidation: true});
+  assert.ok(failed, "precondition: page 1's checkpoint failed");
+  // Nothing about the day was recorded; the lookup alone may already have run.
+  assert.deepEqual(coverageOf(store), {from: undefined, through: undefined, day: undefined});
+  await runCatalogJob({store, source, now: "2026-12-06T18:00:00.000Z", detailChangeInvalidation: true});
+  assert.equal(store.readDocument(detailShowPath(1002)).changedAt, dayEnd);
+  assert.deepEqual([coverageOf(store).from, coverageOf(store).through],
+    ["2026-12-05T00:00:00.000Z", "2026-12-06T00:00:00.000Z"]);
+});
+
+test("detail coverage across four runs: extend, extend, break on a failed lookup, restart", async () => {
+  const store = createMemoryCatalogStore();
+  const days = {"2026-12-01": [[1]], "2026-12-02": [[2]], "2026-12-03": [[3], [4]], "2026-12-04": [[5]]};
+  const source = detailFeedSource(days);
+  const {token} = await store.acquire("2026-11-30T00:00:00.000Z");
+  await store.apply(token, [[CONTROL, {feed: {day: "2026-12-01", page: 1, open: false}, scanDone: true,
+    token: null, leaseUntil: null}]]);
+  const expire = store.expireDetailShows;
+  let failDay = null;
+  let lookupDay = null;
+  store.expireDetailShows = async (...args) => {
+    if (lookupDay === failDay) throw new Error("index unavailable");
+    return expire(...args);
+  };
+  const list = source.listChanges.bind(source);
+  // One closed day per run: today is the day after the one being read.
+  source.listChanges = async window => {
+    lookupDay = window.startDate;
+    return list(window);
+  };
+  const runOn = async (today, fail = null) => {
+    failDay = fail;
+    return runCatalogJob({store, source, now: today + "T12:00:00.000Z", detailChangeInvalidation: true});
+  };
+  await runOn("2026-12-02");
+  assert.deepEqual([coverageOf(store).from, coverageOf(store).through], ["2026-12-01T00:00:00.000Z", "2026-12-02T00:00:00.000Z"]);
+  await runOn("2026-12-03");
+  assert.deepEqual([coverageOf(store).from, coverageOf(store).through], ["2026-12-01T00:00:00.000Z", "2026-12-03T00:00:00.000Z"]);
+  // Day 3's second page lookup fails: the run breaks, and nothing is vouched.
+  const broken = await runOn("2026-12-04", "2026-12-03");
+  assert.equal(broken.detailChanges.failures, 2);
+  assert.deepEqual([coverageOf(store).from, coverageOf(store).through], [null, null]);
+  await runOn("2026-12-05");
+  assert.deepEqual([coverageOf(store).from, coverageOf(store).through], ["2026-12-04T00:00:00.000Z", "2026-12-05T00:00:00.000Z"]);
+});
+
+test("a change on today's open page is flagged at the run time and never advances coverage", async () => {
+  const store = createMemoryCatalogStore();
+  const source = detailFeedSource({"2026-12-06": [[77]]});
+  const {token} = await store.acquire("2026-12-01T00:00:00.000Z");
+  await store.apply(token, [indexDoc(77), [CONTROL, {feed: {day: "2026-12-06", page: 1, open: true}, scanDone: true,
+    detailCoverageFrom: "2026-11-20T00:00:00.000Z", detailCheckedThrough: "2026-12-06T00:00:00.000Z",
+    detailCoverageDay: {day: detailDay, ok: true}, token: null, leaseUntil: null}]]);
+  await runCatalogJob({store, source, now: detailNow, detailChangeInvalidation: true});
+  assert.equal(store.readDocument(detailShowPath(77)).changedAt, Date.parse(detailNow));
+  assert.deepEqual(coverageOf(store), {from: "2026-11-20T00:00:00.000Z", through: "2026-12-06T00:00:00.000Z",
+    day: {day: "2026-12-06", ok: true, next: 2}});
+});
+
+test("a page with invalid rows still flags its valid IDs, deduplicated, and can't advance coverage", async () => {
+  const store = createMemoryCatalogStore();
+  const source = detailFeedSource();
+  source.listChanges = async ({startDate, page}) => {
+    source.calls.push({startDate, page});
+    source.remainingRequests--;
+    source.requestCount++;
+    if (startDate !== detailDay) return {page, total_pages: 1, total_results: 0, results: []};
+    return {page: 1, total_pages: 1, total_results: 7,
+      results: [{id: 12}, {id: 12}, {id: -1}, {id: "13"}, null, {id: 1.5}, {id: 14}]};
+  };
+  await seedDetail(store, [indexDoc(12)], {detailCoverageFrom: "2026-11-20T00:00:00.000Z",
+    detailCheckedThrough: "2026-12-05T00:00:00.000Z", detailCoverageDay: {day: "2026-12-04", ok: true}});
+  const seen = [];
+  const expire = store.expireDetailShows;
+  store.expireDetailShows = async (token, ids, changedAt) => {
+    seen.push({ids, changedAt});
+    return expire(token, ids, changedAt);
+  };
+  const run = await runCatalogJob({store, source, now: detailNow, detailChangeInvalidation: true});
+  // The invalid page is read, replayed once, then abandoned: each read is looked up.
+  assert.equal(run.changeFeedDiagnostic.reason, "invalid_page");
+  assert.ok(seen.length >= 1);
+  for (const lookup of seen.filter((_, i) => source.calls[i]?.startDate === detailDay)) {
+    assert.deepEqual(lookup, {ids: [12, 14], changedAt: Date.parse("2026-12-06T00:00:00Z")});
+  }
+  assert.equal(store.readDocument(detailShowPath(12)).changedAt, Date.parse("2026-12-06T00:00:00Z"));
+  // The abandoned day never completes, so the earlier run stays where it was:
+  // it vouches up to the start of that day, not past it.
+  assert.deepEqual([coverageOf(store).from, coverageOf(store).through],
+    ["2026-11-20T00:00:00.000Z", "2026-12-05T00:00:00.000Z"]);
+  assert.equal(store.readDocument(CONTROL).feed.day, "2026-12-06", "the cursor moved on to today");
+  // The next day completes 2026-12-06 cleanly: a new run starts there instead of leaping the hole.
+  await runCatalogJob({store, source, now: "2026-12-07T12:00:00.000Z", detailChangeInvalidation: true});
+  assert.deepEqual([coverageOf(store).from, coverageOf(store).through],
+    ["2026-12-06T00:00:00.000Z", "2026-12-07T00:00:00.000Z"]);
+});
+
+test("a lookup that throws on every page fails no run and changes neither TMDB calls nor show work", async () => {
+  const reference = createMemoryCatalogStore();
+  await seedDetail(reference, [indexDoc(12)]);
+  const referenceSource = detailFeedSource();
+  const off = await runCatalogJob({store: reference, source: referenceSource, now: detailNow});
+
+  const store = createMemoryCatalogStore();
+  await seedDetail(store, [indexDoc(12)], {detailCoverageFrom: "2026-11-20T00:00:00.000Z",
+    detailCheckedThrough: "2026-12-05T00:00:00.000Z", detailCoverageDay: {day: "2026-12-04", ok: true}});
+  store.expireDetailShows = async () => { throw new Error("index unavailable"); };
+  const source = detailFeedSource();
+  const run = await runCatalogJob({store, source, now: detailNow, detailChangeInvalidation: true});
+  assert.deepEqual(run.detailChanges, {pagesChecked: 0, matched: 0, failures: 3});
+  assert.deepEqual(source.calls, referenceSource.calls);
+  const {detailChanges: _d, ...rest} = run;
+  assert.deepEqual(rest, off);
+  assert.deepEqual([coverageOf(store).from, coverageOf(store).through], [null, null]);
+  assert.equal(store.readDocument(detailShowPath(12)).changedAt, undefined);
+  assert.equal(store.readDocument(CONTROL).token, null, "the lease is released");
+});
+
+test("flag off is identical to the flag omitted, call for call, and never touches the index", async () => {
+  const runs = [];
+  for (const options of [{}, {detailChangeInvalidation: false}]) {
+    const store = createMemoryCatalogStore();
+    await seedDetail(store, [indexDoc(12), indexDoc(14, {changedAt: 5})]);
+    const log = recordStore(store);
+    const source = detailFeedSource({[detailDay]: [[11, 12], [13, 14]], "2026-12-06": [[12]]});
+    const report = await runCatalogJob({store, source, now: detailNow, ...options});
+    runs.push({log, calls: source.calls, report, control: store.readDocument(CONTROL),
+      index: [12, 14].map(id => store.readDocument(detailShowPath(id)))});
+  }
+  assert.deepEqual(runs[1], runs[0]);
+  const [{log, report, control, index}] = runs;
+  assert.equal(log.some(([name]) => name === "expireDetailShows"), false);
+  assert.equal(JSON.stringify(log).includes("detail"), false, "no detail field in any store call");
+  assert.equal("detailChanges" in report, false);
+  for (const field of ["detailCoverageFrom", "detailCheckedThrough", "detailCoverageDay"]) assert.equal(field in control, false);
+  assert.deepEqual(index, [indexDoc(12)[1], indexDoc(14, {changedAt: 5})[1]]);
+});
+
+test("flag on differs from flag off only by the lookups, the coverage fields and the report key", async () => {
+  const runs = {};
+  for (const flag of [false, true]) {
+    const store = createMemoryCatalogStore();
+    await seedDetail(store, [indexDoc(12)]);
+    const log = recordStore(store);
+    const source = detailFeedSource({[detailDay]: [[11, 12], [13, 14]], "2026-12-06": [[12]]});
+    const report = await runCatalogJob({store, source, now: detailNow, detailChangeInvalidation: flag});
+    runs[flag] = {log, calls: source.calls, report, requests: source.requestCount};
+  }
+  const strip = log => log.filter(([name]) => name !== "expireDetailShows").map(([name, args]) =>
+    [name, JSON.parse(JSON.stringify(args, (key, value) => (/^detail(CoverageFrom|CheckedThrough|CoverageDay)$/.test(key) ?
+      undefined : value)))]);
+  assert.deepEqual(strip(runs.true.log), strip(runs.false.log));
+  assert.deepEqual(runs.true.calls, runs.false.calls);
+  assert.equal(runs.true.requests, runs.false.requests);
+  const {detailChanges, ...rest} = runs.true.report;
+  assert.deepEqual(rest, runs.false.report);
+  assert.deepEqual(detailChanges, {pagesChecked: 3, matched: 2, failures: 0});
+  assert.equal(runs.true.log.filter(([name]) => name === "expireDetailShows").length, 3);
+});
+
+test("detailChangeInvalidation must be a boolean", async () => {
+  const store = createMemoryCatalogStore();
+  for (const value of ["true", 1, null]) {
+    await assert.rejects(runCatalogJob({store, source: detailFeedSource(), now: detailNow, detailChangeInvalidation: value}),
+      /detailChangeInvalidation must be a boolean/);
+  }
+});
+
+test("nextDetailCoverage: a replayed day stays broken even when every later page is clean", () => {
+  const start = {from: "2026-11-01T00:00:00.000Z", through: "2026-12-04T00:00:00.000Z", day: "2026-12-03", ok: true};
+  // Page 1 clean, then a replay from page 1 (restarted) after a contradiction.
+  let state = nextDetailCoverage(start, {day: "2026-12-04", page: 1, restarted: false, ok: true, dayDone: false});
+  state = nextDetailCoverage(state, {day: "2026-12-04", page: 2, restarted: false, ok: false, dayDone: false});
+  state = nextDetailCoverage(state, {day: "2026-12-04", page: 1, restarted: true, ok: true, dayDone: false});
+  state = nextDetailCoverage(state, {day: "2026-12-04", page: 2, restarted: true, ok: true, dayDone: true});
+  assert.deepEqual(state, {from: null, through: null, day: "2026-12-04", ok: false, next: 3});
+  // A clean day after the break starts a new run at that day.
+  state = nextDetailCoverage(state, {day: "2026-12-05", page: 1, restarted: false, ok: true, dayDone: true});
+  assert.deepEqual(state, {from: "2026-12-05T00:00:00.000Z", through: "2026-12-06T00:00:00.000Z", day: "2026-12-05",
+    ok: true, next: 2});
+  // Without dayDone nothing moves, even for a clean page.
+  const open = nextDetailCoverage(start, {day: "2026-12-04", page: 1, restarted: false, ok: true, dayDone: false});
+  assert.deepEqual([open.from, open.through], [start.from, start.through]);
+  // A clean contiguous day extends; a day already counted (through past its start) restarts at that day.
+  const extended = nextDetailCoverage(start, {day: "2026-12-04", page: 1, restarted: false, ok: true, dayDone: true});
+  assert.deepEqual([extended.from, extended.through], ["2026-11-01T00:00:00.000Z", "2026-12-05T00:00:00.000Z"]);
+  const replayedEarlier = nextDetailCoverage(start, {day: "2026-12-02", page: 1, restarted: false, ok: true, dayDone: true});
+  assert.deepEqual([replayedEarlier.from, replayedEarlier.through], ["2026-12-02T00:00:00.000Z", "2026-12-03T00:00:00.000Z"]);
+});
+
+test("detailChangedAt is the end of the listed UTC day, capped at the run time", () => {
+  assert.equal(detailChangedAt("2026-12-05", "2026-12-06T12:00:00.000Z"), Date.parse("2026-12-06T00:00:00.000Z"));
+  assert.equal(detailChangedAt("2026-12-05", "2026-12-06T00:00:00.000Z"), Date.parse("2026-12-06T00:00:00.000Z"));
+  assert.equal(detailChangedAt("2026-12-05", "2026-12-05T23:59:59.999Z"), Date.parse("2026-12-05T23:59:59.999Z"));
+  assert.equal(detailChangedAt("2026-02-28", "2026-03-10T00:00:00.000Z"), Date.parse("2026-03-01T00:00:00.000Z"));
+});
+
+// ---- Phase 1b review fixes: page continuity ---------------------------------
+
+test("nextDetailCoverage continues a day only from the page after the last one checked", () => {
+  const start = {from: "2026-11-01T00:00:00.000Z", through: "2026-12-05T00:00:00.000Z", day: "2026-12-04", ok: true,
+    next: 2};
+  let state = nextDetailCoverage(start, {day: "2026-12-05", page: 1, restarted: false, ok: true, dayDone: false});
+  assert.deepEqual([state.ok, state.next], [true, 2]);
+  state = nextDetailCoverage(state, {day: "2026-12-05", page: 2, restarted: false, ok: true, dayDone: false});
+  assert.deepEqual([state.ok, state.next], [true, 3]);
+  // Page 3 checked elsewhere (tracking off): page 4 is not the expected page.
+  const gap = nextDetailCoverage(state, {day: "2026-12-05", page: 4, restarted: false, ok: true, dayDone: true});
+  assert.deepEqual(gap, {from: null, through: null, day: "2026-12-05", ok: false, next: 5});
+  // The same page again is not a continuation either.
+  const repeat = nextDetailCoverage(state, {day: "2026-12-05", page: 2, restarted: false, ok: true, dayDone: true});
+  assert.equal(repeat.ok, false);
+  // A legacy state with no `next` can't vouch for a continuation.
+  const legacy = nextDetailCoverage({...state, next: null}, {day: "2026-12-05", page: 3, restarted: false, ok: true,
+    dayDone: true});
+  assert.equal(legacy.ok, false);
+  const continued = nextDetailCoverage(state, {day: "2026-12-05", page: 3, restarted: false, ok: true, dayDone: true});
+  assert.deepEqual(continued, {from: "2026-11-01T00:00:00.000Z", through: "2026-12-06T00:00:00.000Z",
+    day: "2026-12-05", ok: true, next: 4});
+});
+
+test("nextDetailCoverage: a restarted page 1 on a new day can't start the day clean", () => {
+  const start = {from: "2026-11-01T00:00:00.000Z", through: "2026-12-05T00:00:00.000Z", day: "2026-12-04", ok: true,
+    next: 3};
+  const state = nextDetailCoverage(start, {day: "2026-12-05", page: 1, restarted: true, ok: true, dayDone: true});
+  assert.deepEqual(state, {from: null, through: null, day: "2026-12-05", ok: false, next: 2});
+});
+
+test("flag on for pages 1-12, off for 13-15 and on again from 16 doesn't count the day as covered", async () => {
+  const store = createMemoryCatalogStore();
+  const source = detailFeedSource({[detailDay]: pagesOf(18)});
+  await seedDetail(store, [indexDoc(1024), indexDoc(1030)], {detailCoverageFrom: "2026-11-20T00:00:00.000Z",
+    detailCheckedThrough: "2026-12-05T00:00:00.000Z", detailCoverageDay: {day: "2026-12-04", ok: true, next: 3}});
+  const first = await runCatalogJob({store, source, now: detailNow, detailChangeInvalidation: true});
+  assert.equal(first.detailChanges.pagesChecked, 12);
+  assert.deepEqual(coverageOf(store).day, {day: detailDay, ok: true, next: 13});
+  // Three runs with the flag off, one feed page each (5 requests leave room for one page).
+  for (const hour of [13, 14, 15]) {
+    source.remainingRequests = 5;
+    await runCatalogJob({store, source, now: `2026-12-06T${hour}:00:00.000Z`});
+  }
+  assert.deepEqual(source.calls.slice(12).map(call => call.page), [13, 14, 15]);
+  assert.equal(store.readDocument(detailShowPath(1024)).changedAt, undefined, "page 13 was read with the flag off");
+  assert.deepEqual(coverageOf(store).day, {day: detailDay, ok: true, next: 13});
+  source.remainingRequests = 100;
+  const last = await runCatalogJob({store, source, now: "2026-12-06T18:00:00.000Z", detailChangeInvalidation: true});
+  assert.deepEqual(source.calls.slice(15).map(call => [call.startDate, call.page]),
+    [[detailDay, 16], [detailDay, 17], [detailDay, 18], ["2026-12-06", 1]]);
+  assert.equal(last.detailChanges.pagesChecked, 4);
+  assert.equal(store.readDocument(detailShowPath(1030)).changedAt, dayEnd, "page 16 was checked");
+  const coverage = coverageOf(store);
+  assert.equal(coverage.from, null);
+  assert.equal(coverage.through, null);
+});
+
+test("a run that resumes a restarted replay on a new coverage day doesn't extend coverage", async () => {
+  const store = createMemoryCatalogStore();
+  const source = detailFeedSource();
+  await seedDetail(store, [indexDoc(12)], {
+    feed: {day: detailDay, page: 1, open: false, restarted: true, restartedAt: "2026-12-06T06:00:00.000Z"},
+    detailCoverageFrom: "2026-11-20T00:00:00.000Z", detailCheckedThrough: "2026-12-05T00:00:00.000Z",
+    detailCoverageDay: {day: "2026-12-04", ok: true, next: 2}});
+  const run = await runCatalogJob({store, source, now: detailNow, detailChangeInvalidation: true});
+  assert.equal(run.detailChanges.failures, 0);
+  assert.equal(store.readDocument(detailShowPath(12)).changedAt, dayEnd);
+  const coverage = coverageOf(store);
+  assert.equal(coverage.through, null);
+  assert.equal(coverage.from, null);
+});
