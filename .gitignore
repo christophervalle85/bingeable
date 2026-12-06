@@ -8,3 +8,7 @@ ui-debug.log
 # Xcode user-specific metadata
 *.xcuserdatad/
 *.xcuserstate
+
+# Specs and design files stay local
+docs/specs/
+docs/design/
