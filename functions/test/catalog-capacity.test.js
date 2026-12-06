@@ -134,3 +134,95 @@ test("store.admit rejects malformed options before reading", async () => {
   await assert.rejects(store.admit(token, "1", {threshold: 950, now: NOW}), /IDs/);
   assert.equal(await store.readWork(1), undefined);
 });
+
+// ---- Optional admission limit (genre-discovery-intake phase 4 contract) ----
+// Intake admits at most 4 per run; `limit` caps the result at min(room, limit).
+
+test("allowedAdmissions caps the result at limit when more room remains", () => {
+  const ids = [11, 12, 13, 14, 15, 16];
+  assert.deepEqual(allowedAdmissions({ids, existing: [], workCount: 10, showCount: 0, threshold: 900, limit: 4}),
+    [11, 12, 13, 14]);
+  assert.deepEqual(allowedAdmissions({ids, existing: [], workCount: 10, showCount: 0, threshold: 900, limit: 1}),
+    [11]);
+});
+
+test("allowedAdmissions uses the smaller of room and limit", () => {
+  const ids = [21, 22, 23, 24, 25];
+  // Room 2, limit 4.
+  assert.deepEqual(allowedAdmissions({ids, existing: [], workCount: 898, showCount: 0, threshold: 900, limit: 4}),
+    [21, 22]);
+  // Room 0.
+  assert.deepEqual(allowedAdmissions({ids, existing: [], workCount: 0, showCount: 900, threshold: 900, limit: 4}), []);
+  // Without a threshold, a limit admits nothing as before.
+  assert.deepEqual(allowedAdmissions({ids, existing: [], workCount: 0, showCount: 0, threshold: null, limit: 4}), []);
+});
+
+test("the limit counts only admitted IDs, not skipped existing, duplicate or invalid ones", () => {
+  const ids = [3, 3, 0, "8", 4, 5, 6, 7];
+  assert.deepEqual(allowedAdmissions({ids, existing: new Set([3, 5]), workCount: 0, showCount: 0, threshold: 900,
+    limit: 3}), [4, 6, 7]);
+});
+
+test("omitting limit leaves allowedAdmissions unchanged", () => {
+  const ids = range(1, 40);
+  const base = {ids, existing: [2], workCount: 10, showCount: 3, threshold: 950};
+  assert.deepEqual(allowedAdmissions(base), ids.filter(id => id !== 2));
+  assert.deepEqual(allowedAdmissions({...base, limit: undefined}), allowedAdmissions(base));
+  assert.deepEqual(allowedAdmissions({...base, workCount: 945}), [1, 3, 4, 5, 6]);
+});
+
+test("allowedAdmissions rejects a malformed limit", () => {
+  const base = {ids: [1, 2], existing: [], workCount: 0, showCount: 0, threshold: 900};
+  for (const limit of [-1, 1.5, "4", NaN]) {
+    assert.throws(() => allowedAdmissions({...base, limit}), undefined, String(limit));
+  }
+});
+
+test("store.admit with a limit admits the first limit unknown IDs and refuses the rest without catalog_full", async () => {
+  const {store, token} = await leasedStore({shows: 2, work: 10});
+  // 1 and 2 are known shows; 5001..5006 are unknown.
+  const ids = [1, 5001, 2, 5002, 5003, 5004, 5005, 5006];
+  const result = await store.admit(token, ids, {threshold: 900, now: NOW, limit: 4});
+  assert.deepEqual(result, {admitted: [5001, 5002, 5003, 5004], refused: [5005, 5006], workCount: 10, showCount: 2,
+    skippedReason: null});
+  for (const id of [5001, 5002, 5003, 5004]) assert.deepEqual(await store.readWork(id), {dueAt: NOW});
+  for (const id of [5005, 5006, 1, 2]) assert.equal(await store.readWork(id), undefined);
+});
+
+test("store.admit with a limit still stops at the threshold and reports catalog_full only without room", async () => {
+  const {store, token} = await leasedStore({work: 898});
+  const partial = await store.admit(token, [6001, 6002, 6003], {threshold: 900, now: NOW, limit: 4});
+  assert.deepEqual(partial, {admitted: [6001, 6002], refused: [6003], workCount: 898, showCount: 0,
+    skippedReason: null});
+  const full = await store.admit(token, [6003], {threshold: 900, now: NOW, limit: 4});
+  assert.deepEqual(full, {admitted: [], refused: [6003], workCount: 900, showCount: 0, skippedReason: "catalog_full"});
+  assert.equal(await store.readWork(6003), undefined);
+});
+
+test("store.admit without a limit behaves as before", async () => {
+  const {store, token} = await leasedStore();
+  const ids = range(7001, 6);
+  const result = await store.admit(token, ids, {threshold: 950, now: NOW});
+  assert.deepEqual(result, {admitted: ids, refused: [], workCount: 0, showCount: 0, skippedReason: null});
+});
+
+test("store.admit passes the limited result to derived extraWrites", async () => {
+  const {store, token} = await leasedStore();
+  let seen;
+  await store.admit(token, [8001, 8002, 8003], {threshold: 900, now: NOW, limit: 2, extraWrites: result => {
+    seen = result;
+    return [[CONTROL, {genreIntake: {next: 1, admitted: result.admitted.length}}]];
+  }});
+  assert.deepEqual(seen, {admitted: [8001, 8002], refused: [8003], workCount: 0, showCount: 0, skippedReason: null});
+  assert.deepEqual((await store.readCampaign(CONTROL)).genreIntake, {next: 1, admitted: 2});
+});
+
+test("store.admit rejects a malformed limit before writing", async () => {
+  const {store, token} = await leasedStore();
+  for (const limit of [-1, 1.5, "4"]) {
+    await assert.rejects(store.admit(token, [9001], {threshold: 900, now: NOW, limit,
+      extraWrites: [[CONTROL, {genreIntake: {next: 1}}]]}), undefined, String(limit));
+  }
+  assert.equal(await store.readWork(9001), undefined);
+  assert.equal((await store.readCampaign(CONTROL)).genreIntake, undefined);
+});

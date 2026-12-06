@@ -1,6 +1,6 @@
 const {initializeApp} = require("firebase-admin/app");
 const {getFirestore} = require("firebase-admin/firestore");
-const {defineInt, defineSecret, defineString} = require("firebase-functions/params");
+const {defineBoolean, defineInt, defineSecret, defineString} = require("firebase-functions/params");
 const {onRequest} = require("firebase-functions/v2/https");
 const {onSchedule} = require("firebase-functions/v2/scheduler");
 const logger = require("firebase-functions/logger");
@@ -17,6 +17,8 @@ const tmdbKey = defineSecret("TMDB_API_KEY");
 const language = defineString("TMDB_LANGUAGE", {default: "en-US"});
 const verificationCampaign = defineString("DISCOVER_VERIFICATION_CAMPAIGN", {default: ""});
 const catalogLimit = defineInt("CATALOG_SYNC_LIMIT", {default: 30});
+// Genre discovery intake. Runs only in development, and only when this is true.
+const genreIntake = defineBoolean("CATALOG_GENRE_INTAKE", {default: false});
 
 // Only development limits catalog growth. Production admits as before.
 const {projectID, admissionThreshold, projectResolved} = catalogAdmissionSettings();
@@ -46,6 +48,7 @@ exports.syncCatalogScheduled = onSchedule({
     titleLimit: Math.min(catalogLimit.value(), 30),
     publishBrowse: projectID === DEV_PROJECT,
     admissionThreshold,
+    genreIntake: projectID === DEV_PROJECT && genreIntake.value(),
   });
   const report = {...result, tmdbRequests: source.requestCount};
   if (nearAdmissionLimit(result.admissions)) {

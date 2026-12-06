@@ -59,8 +59,10 @@ function catalogStore(driver) {
     // size and every write share one transaction, fenced by the lease token.
     // `extraWrites` is written even when nothing is admitted; pass a function
     // to derive those writes from the admission result.
-    async admit(token, ids, {threshold, now, extraWrites = []} = {}) {
+    // `limit` caps how many this call may admit; reaching it is not "catalog_full".
+    async admit(token, ids, {threshold, now, extraWrites = [], limit} = {}) {
       if (!validCount(threshold)) throw new Error("Invalid admission threshold");
+      if (limit !== undefined && !(Number.isSafeInteger(limit) && limit > 0)) throw new Error("Invalid admission limit");
       if (typeof now !== "string" || Number.isNaN(Date.parse(now))) throw new Error("Invalid admission time");
       if (!Array.isArray(ids)) throw new Error("Invalid admission IDs");
       if (!Array.isArray(extraWrites) && typeof extraWrites !== "function") throw new Error("Invalid extra writes");
@@ -87,8 +89,12 @@ function catalogStore(driver) {
           skippedReason = "count_failed";
         }
         const admitted = skippedReason ? [] :
-          allowedAdmissions({ids: unknown, existing, workCount, showCount, threshold});
-        if (!skippedReason && unknown.length && !admitted.length) skippedReason = "catalog_full";
+          allowedAdmissions({ids: unknown, existing, workCount, showCount, threshold, limit});
+        // Only a catalog with no room is full. A positive `limit` always admits
+        // at least one unknown ID when room remains.
+        if (!skippedReason && unknown.length && threshold - Math.max(workCount, showCount) <= 0) {
+          skippedReason = "catalog_full";
+        }
         const refused = unknown.filter(id => !admitted.includes(id));
         const result = {admitted, refused, workCount, showCount, skippedReason};
         const extra = typeof extraWrites === "function" ? extraWrites({...result}) : extraWrites;
