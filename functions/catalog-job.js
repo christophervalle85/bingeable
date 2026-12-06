@@ -1,8 +1,9 @@
 "use strict";
 
 const {isDeepStrictEqual} = require("node:util");
-const {evaluateReadiness} = require("./catalog-readiness");
+const {evaluateReadiness, evaluateSeasonProofs} = require("./catalog-readiness");
 const {mapShowDocument, mapSeasonDocument} = require("./catalog-metadata");
+const {inspectSeasonInventory} = require("./season-inventory");
 const {nextCatalogCheck} = require("./catalog-schedule");
 const {CONTROL, showPath, workPath, evidencePath} = require("./catalog-store");
 
@@ -128,18 +129,25 @@ function changeFeedDiagnostic(cursor, result, reason) {
   };
 }
 
+function dayCoveredByParking(day, parkedAt) {
+  return Date.parse(day) + DAY <= Date.parse(parkedAt);
+}
+
 async function changeWork(ctx, data, day) {
   const rows = Array.isArray(data?.results) ? data.results.slice(0, MAX_CHANGE_ROWS) : [];
   const ids = [...new Set(rows.map(row => row?.id).filter(validID))];
   const known = await ctx.store.knownShows(ids);
   const writes = [];
+  const eligible = [];
   for (const id of known) {
     const w = await ctx.store.readWork(id);
+    if (dayCoveredByParking(day, w?.campaignParkedAt)) continue;
+    eligible.push(id);
     const window = mergeWindow(w?.window, day);
     const dueAt = w?.dueAt && w.dueAt < ctx.now ? w.dueAt : ctx.now;
     if (!isDeepStrictEqual(w?.window, window) || dueAt !== w?.dueAt) writes.push([workPath(id), {window, dueAt}]);
   }
-  return {known, writes};
+  return {known: eligible, writes};
 }
 
 function nextFeedPage(cursor, data, today) {
@@ -195,6 +203,9 @@ async function collectChanges(ctx, control, priority) {
           ["changed_totals", "inconsistent_count", "unexpected_page", "page_out_of_range"].includes(reason) ||
           (reason && cursor.expectedTotalPages !== undefined);
       if (coverageLost) Object.assign(checkpoint, gapCheckpoint(ctx, day, today, abandon));
+      const finishedToday = !reason && day === today && page >= data.total_pages;
+      checkpoint.feedCurrent = finishedToday;
+      if (finishedToday) checkpoint.feedHealthyThrough = now;
       phase = "checkpoint_failed";
       await store.apply(token, [...writes, [CONTROL, checkpoint]]);
       for (const id of known) priority.add(id);
@@ -256,11 +267,9 @@ async function reconcileGap(ctx) {
     const id = Number(key);
     if (!validID(id)) continue;
     const w = await ctx.store.readWork(id);
-    if (evidenceCovers(w?.active, repair.through)) continue;
-    const readiness = (await ctx.store.readShow(id))?.readiness;
-    if (readiness && (readiness.label || readiness.fullSeasonCount != null)) {
-      writes.push([showPath(id), {readiness: invalidate(readiness, ctx.now)}]);
-    }
+    if (w?.campaignParkedAt >= repair.through || evidenceCovers(w?.active, repair.through)) continue;
+    const invalid = invalidateSummaries(await ctx.store.readShow(id), ctx.now);
+    if (Object.keys(invalid).length) writes.push([showPath(id), invalid]);
     // A started repair must finish its generation even if a later gap extends
     // the target. Publication checks the newest cutoff and schedules the rest.
     if (w?.stage?.repairThrough || evidenceCovers(w?.stage, repair.through) ||
@@ -280,18 +289,36 @@ function invalidate(summary, at) {
     watchThroughSeason: 0, fullSeasonCount: null, expiresAt: at, invalidatedAt: at};
 }
 
+function invalidateSummaries(show, at) {
+  const patch = {};
+  if (show?.readiness && (show.readiness.label || show.readiness.fullSeasonCount != null)) {
+    patch.readiness = invalidate(show.readiness, at);
+  }
+  if (show?.readinessV2 && !show.readinessV2.invalidatedAt) {
+    patch.readinessV2 = {...invalidate(show.readinessV2, at), verifiedAt: null, seasonProofs: []};
+  }
+  return patch;
+}
+
 async function checkChange(ctx, w, current) {
   const {source, token, store, now} = ctx;
   if (!w.window) return false;
-  const span = Date.parse(w.window.endDate) - Date.parse(w.window.startDate);
-  let change = {relevant: true};
-  if (span < 14 * DAY) {
+  const parkedAt = Date.parse(w.campaignParkedAt);
+  const beforeParking = dayCoveredByParking(w.window.endDate, w.campaignParkedAt);
+  // The feed gives calendar days. Skip a wholly historical window without a
+  // title request; on the overlapping day only the history can date the edit.
+  const parkedDay = Number.isFinite(parkedAt) ? iso(parkedAt).slice(0, 10) : null;
+  const window = parkedDay && w.window.startDate < parkedDay ?
+    {...w.window, startDate: parkedDay} : w.window;
+  const span = Date.parse(window.endDate) - Date.parse(window.startDate);
+  let change = {relevant: !beforeParking};
+  if (!beforeParking && span < 14 * DAY) {
     try {
-      change = await source.changes(w.id, w.window);
+      change = await source.changes(w.id, window);
     } catch (error) {
       // An unqueryable historical window cannot prove an edit was cosmetic.
       // Refetch the current evidence instead of retrying an expired range.
-      if (!permanentRangeStatus(error?.status) || w.window.startDate >= now.slice(0, 10)) throw error;
+      if (!permanentRangeStatus(error?.status) || window.startDate >= now.slice(0, 10)) throw error;
     }
   }
   const date = Date.parse(change.changedAt);
@@ -302,7 +329,7 @@ async function checkChange(ctx, w, current) {
   // After downtime an incorrect future timestamp can already look historical.
   const trustedWatermark = watermark <= watermarkObserved && watermarkObserved <= observed;
   const dated = Number.isFinite(date) && date <= observed;
-  const seen = dated && trustedWatermark && date <= watermark;
+  const seen = dated && (date <= parkedAt || (trustedWatermark && date <= watermark));
   const relevant = change.relevant && !seen;
   const fields = {window: null};
   if (!trustedWatermark && (w.lastChangeAt != null || w.lastChangeObservedAt != null)) {
@@ -318,16 +345,18 @@ async function checkChange(ctx, w, current) {
     } else {
       fields.stage = null;
     }
-    fields.forceSeasonRefresh = true;
+    fields.forceSeasonRefresh = Boolean(w.forceSeasonRefresh) || !Array.isArray(change.affectedSeasons);
+    fields.dirtySeasons = [...new Set([...(w.dirtySeasons || []), ...(change.affectedSeasons || [])])];
     fields.dueAt = now;
     fields.refreshDueAt = now;
     if (dated) {
       fields.lastChangeAt = iso(date);
       fields.lastChangeObservedAt = now;
     }
-    if (current?.readiness && (current.readiness.label || current.readiness.fullSeasonCount != null)) updates.push([showPath(w.id), {readiness: invalidate(current.readiness, now)}]);
+    const invalid = invalidateSummaries(current, now);
+    if (Object.keys(invalid).length) updates.push([showPath(w.id), invalid]);
   } else {
-    fields.dueAt = w.refreshDueAt ?? (current?.readiness?.fullSeries ? null : now);
+    fields.dueAt = Object.hasOwn(w, "refreshDueAt") ? w.refreshDueAt : (parkedDay || current?.readiness?.fullSeries ? null : now);
   }
   Object.assign(w, fields);
   updates.push([workPath(w.id), fields]);
@@ -345,37 +374,30 @@ function regularSeasonsForFetch(detail, reference) {
     && next?.season_number !== season.season_number).map((s) => s.season_number))];
 }
 
-async function readSeason(store, id, number, {slot, count}) {
+async function readSeason(store, id, number, {slot, count, seasonID}) {
   const episodes = [];
   for (let i = 0; i < count; i++) {
     const chunk = await store.readEvidence(id, slot, number + "-" + i);
     if (!Array.isArray(chunk?.episodes)) throw new Error("Missing staged season evidence");
     episodes.push(...chunk.episodes);
   }
-  return {season_number: number, episodes};
+  return {id: seasonID, season_number: number, episodes};
 }
 
-function incompleteInventory() {
-  const error = new Error("Inconsistent season inventory");
-  error.code = "INCOMPLETE_INVENTORY";
-  return error;
-}
-
-async function stageSeason(ctx, work, stage, expected) {
+async function stageSeason(ctx, work, stage, detail, expected) {
   const number = expected.season_number;
   const raw = await ctx.source.season(work.id, number);
-  if (raw?.season_number !== number || (raw.show_id != null && raw.show_id !== work.id) ||
-      (raw.id != null && expected.id != null && raw.id !== expected.id) ||
-      !Array.isArray(raw.episodes) || raw.episodes.length !== expected.episode_count) throw incompleteInventory();
-  const numbers = new Set();
-  const episodes = raw.episodes.map((e) => {
-    if (!e || (e.show_id != null && e.show_id !== work.id) || e.season_number !== number ||
-        !validID(e.episode_number) || e.episode_number > expected.episode_count || numbers.has(e.episode_number)) {
-      throw incompleteInventory();
-    }
-    numbers.add(e.episode_number);
-    return pick(e, ["id", "show_id", "season_number", "episode_number", "air_date", "episode_type"]);
-  });
+  const inventory = inspectSeasonInventory(detail, expected, raw);
+  if (inventory.reason) {
+    // Discard the entire malformed response. Independently verified neighbors
+    // remain usable, and this zero-count part is retried on a relevant edit.
+    const parts = {...stage.parts, [number]: {count: 0, observedAt: ctx.now, reason: inventory.reason}};
+    await ctx.store.apply(ctx.token, [[workPath(work.id), {stage: {...stage, parts}}]]);
+    stage.parts = parts;
+    return;
+  }
+  const episodes = raw.episodes.map(episode =>
+    pick(episode, ["id", "show_id", "season_number", "episode_number", "air_date", "episode_type"]));
   const slot = work.active?.parts[number]?.slot === "a" ? "b" : "a";
   const count = Math.max(1, Math.ceil(episodes.length / EPISODES_PER_CHUNK));
   const updates = [];
@@ -387,7 +409,9 @@ async function stageSeason(ctx, work, stage, expected) {
   }
   // The progress pointer is written last. An interrupted chunk group can
   // safely be overwritten when this season is retried.
-  const parts = {...stage.parts, [number]: {slot, count, observedAt: ctx.now}};
+  const part = {slot, count, observedAt: ctx.now};
+  if (validID(raw.id)) part.seasonID = raw.id;
+  const parts = {...stage.parts, [number]: part};
   while (updates.length > 300) await ctx.store.apply(ctx.token, updates.splice(0, 300));
   updates.push([workPath(work.id), {stage: {...stage, parts}}]);
   await ctx.store.apply(ctx.token, updates);
@@ -398,7 +422,8 @@ async function refreshTitle(ctx, w) {
   const {store, source, token, now, stats} = ctx;
   const current = await store.readShow(w.id);
   const cutoff = latestGapCutoff(ctx.control.lastChangeGap);
-  if (w.stage && cutoff && !w.stage.repairThrough && !evidenceCovers(w.stage, cutoff)) {
+  const dueFinale = w.finaleCheck && w.refreshDueAt && w.refreshDueAt <= now ? w.finaleCheck.season : null;
+  if (w.stage && (w.stage.proofVersion !== 2 || (cutoff && !w.stage.repairThrough && !evidenceCovers(w.stage, cutoff)))) {
     // A first-generation title has no published show for the recovery scan to
     // find. Reject any pre-gap stage here before it can become a durable claim.
     const reset = {stage: null, forceSeasonRefresh: true, dueAt: now, refreshDueAt: now};
@@ -412,7 +437,7 @@ async function refreshTitle(ctx, w) {
   let detail;
   if (!stage) {
     detail = compactDetail(await source.show(w.id), w.id);
-    stage = {slot: w.active?.slot === "a" ? "b" : "a", observedAt: now, parts: {}};
+    stage = {slot: w.active?.slot === "a" ? "b" : "a", observedAt: now, proofVersion: 2, parts: {}};
     if (cutoff && (w.forceSeasonRefresh || !evidenceCovers(w.active, cutoff))) stage.repairThrough = cutoff;
     await store.apply(token, [[evidencePath(w.id, stage.slot, "show"), {detail}],
       [workPath(w.id), {stage}]]);
@@ -427,18 +452,18 @@ async function refreshTitle(ctx, w) {
   const oldDetail = w.active && (await store.readEvidence(w.id, w.active.slot, "show"))?.detail;
   const legacyRows = new Map((oldDetail?.seasons || []).map((s) => [s.season_number, s]));
   const headers = new Map(detail.seasons.map((s) => [s.season_number, s]));
-  const evidenceLife = detail.status === "Ended" && detail.next_episode_to_air === null ? 7 * DAY : DAY;
+  const dirty = new Set(w.dirtySeasons || []);
+  if (dueFinale) dirty.add(dueFinale);
   let fetched = 0;
   const numbers = regularSeasonsForFetch(detail, stage.observedAt);
   for (const number of numbers) {
     if (Object.hasOwn(stage.parts, number)) continue;
     const oldPart = w.active?.parts[number];
-    if (!w.forceSeasonRefresh && oldPart && (!cutoff || oldPart.observedAt >= cutoff) &&
-        current?.readiness?.fullSeasons?.includes(number) &&
-        isDeepStrictEqual(legacyRows.get(number), headers.get(number)) &&
-        Date.parse(now) < Date.parse(oldPart.observedAt) + evidenceLife) {
-      // Point at this season's active slot. New data for a future generation
-      // is written to the other slot for this specific season.
+    if (!w.forceSeasonRefresh && !dirty.has(number) && w.active?.proofVersion === 2 &&
+        oldPart && Number.isSafeInteger(oldPart.count) && oldPart.count >= 0 && (!cutoff || oldPart.observedAt >= cutoff) &&
+        isDeepStrictEqual(legacyRows.get(number), headers.get(number))) {
+      // A scoped change preserves unrelated seasons, including earlier zero-
+      // chunk rejections. A matching dirty season, new header, or gap retries it.
       stage.parts[number] = oldPart;
       continue;
     }
@@ -448,7 +473,7 @@ async function refreshTitle(ctx, w) {
       stats.deferred++;
       return;
     }
-    await stageSeason(ctx, w, stage, headers.get(number));
+    await stageSeason(ctx, w, stage, detail, headers.get(number));
     fetched++;
   }
   const seasons = [];
@@ -463,11 +488,14 @@ async function refreshTitle(ctx, w) {
   // A first-seen edit arrived after this generation started. Equal upstream
   // timestamps cannot prove the already-fetched episodes include the edit.
   const owesRepair = Boolean(stage.recheckThrough) || (cutoff && !evidenceCovers(stage, cutoff));
-  if (owesRepair) readiness = invalidate(readiness, now);
+  let readinessV2 = evaluateSeasonProofs({show: detail, seasons}, stage.observedAt, now, stage.parts);
+  if (owesRepair) {
+    readiness = invalidate(readiness, now);
+    readinessV2 = {...invalidate(readinessV2, now), verifiedAt: null, seasonProofs: []};
+  }
   readiness.sourceObservedAt = stage.observedAt;
-  const {dueAt, unconfirmedChecks} = owesRepair ? {dueAt: now, unconfirmedChecks: 0} :
-      nextCatalogCheck({show: detail, readiness, observedAt: stage.observedAt,
-    now, unconfirmedChecks: w.unconfirmedChecks || 0});
+  const {dueAt, unconfirmedChecks, finaleCheck} = owesRepair ? {dueAt: now, unconfirmedChecks: 0, finaleCheck: null} :
+    nextCatalogCheck({show: detail, readiness: readinessV2, now, unconfirmedChecks: w.unconfirmedChecks || 0, finaleCheck: w.finaleCheck});
   const observation = new Date(stage.observedAt);
   const legacyWrites = [];
   for (const season of detail.seasons) {
@@ -479,8 +507,8 @@ async function refreshTitle(ctx, w) {
   while (legacyWrites.length > 300) {
     if (!await store.apply(token, legacyWrites.splice(0, 300), publication)) break;
   }
-  legacyWrites.push([showPath(w.id), {...mapShowDocument(w.id, detail, observation), readiness}],
-      [workPath(w.id), {stage: null, active: stage, dueAt, refreshDueAt: dueAt, failures: 0, unconfirmedChecks, forceSeasonRefresh: Boolean(owesRepair)}]);
+  legacyWrites.push([showPath(w.id), {...mapShowDocument(w.id, detail, observation), readiness, readinessV2}],
+      [workPath(w.id), {stage: null, active: stage, dueAt, refreshDueAt: dueAt, failures: 0, unconfirmedChecks, finaleCheck, dirtySeasons: [], forceSeasonRefresh: Boolean(owesRepair)}]);
   if (await store.apply(token, legacyWrites, publication)) {
     stats.published++;
   } else {
@@ -490,10 +518,28 @@ async function refreshTitle(ctx, w) {
   }
 }
 
-async function runCatalogJob({store, source, now = new Date(), titleLimit = MAX_TITLES}) {
+// With a threshold, ranking admissions share the catalog size limit. A count
+// failure admits nothing and is reported, but never hides the new ranking.
+async function admitRanked(ctx, ids, threshold) {
+  const {admitted, refused, skippedReason, workCount, showCount} =
+    await ctx.store.admit(ctx.token, ids, {threshold, now: ctx.now});
+  ctx.stats.admissions = {admitted: admitted.length, refused: refused.length, skippedReason, workCount, showCount};
+}
+
+function browseHeadroom(result, at) {
+  const published = result?.status === "published";
+  return {status: result?.status ?? "failed", pages: published ? result.pages : null,
+    previousPages: published ? result.previousPages : null, totalBytes: published ? result.totalBytes : null, at};
+}
+
+async function runCatalogJob({store, source, now = new Date(), titleLimit = MAX_TITLES, publishBrowse = false,
+  admissionThreshold = null}) {
   const time = new Date(now).toISOString();
   if (!Number.isSafeInteger(titleLimit) || titleLimit < 1 || titleLimit > MAX_TITLES) {
     throw new Error("Catalog titleLimit must be between 1 and 30");
+  }
+  if (admissionThreshold !== null && !(Number.isSafeInteger(admissionThreshold) && admissionThreshold >= 0)) {
+    throw new Error("Catalog admissionThreshold must be null or a non-negative integer");
   }
   const lease = await store.acquire(time);
   if (!lease) return {skipped: true};
@@ -506,15 +552,32 @@ async function runCatalogJob({store, source, now = new Date(), titleLimit = MAX_
   try {
     const priority = new Set();
     try { await collectChanges(ctx, control, priority); }
-    catch { stats.errors.push("Change feed unavailable"); }
-    let ranking;
+    catch {
+      await store.apply(token, [[CONTROL, {feedCurrent: false}]]);
+      stats.errors.push("Change feed unavailable");
+    }
+    // A damaged or unavailable ranking cannot reorder the last page. Its
+    // existing IDs can still be projected against this run's corrected facts.
+    let ranking = null;
+    let rankingMetadata;
     if (remaining(source) >= 2 && ctx.hasTime()) {
       try {
-        const {ids, complete} = source.discoverRanking ? await source.discoverRanking() :
+        const {ids, complete, metadata} = source.discoverRanking ? await source.discoverRanking() :
           {ids: await source.discover(), complete: true};
-        await enqueueNew(ctx, ids);
-        if (complete) ranking = ids;
-        else stats.errors.push("Discovery unavailable");
+        if (admissionThreshold === null) await enqueueNew(ctx, ids);
+        else {
+          // Under the size limit, an admission failure never hides the new
+          // ranking. A lost lease still surfaces at the next lease-checked write.
+          try { await admitRanked(ctx, ids, admissionThreshold); }
+          catch {
+            stats.admissions = {admitted: 0, refused: 0, skippedReason: "admit_failed", workCount: null, showCount: null};
+            stats.errors.push("Ranking admissions failed");
+          }
+        }
+        if (complete) {
+          ranking = ids;
+          rankingMetadata = metadata;
+        } else stats.errors.push("Discovery unavailable");
       } catch { stats.errors.push("Discovery unavailable"); }
     }
     await seedLegacy(ctx, control);
@@ -554,9 +617,21 @@ async function runCatalogJob({store, source, now = new Date(), titleLimit = MAX_
         await store.apply(token, [[workPath(row.id), retry]]);
       }
     }
-    if (ranking && ctx.hasTime()) {
-      try { stats.discoverPage = await store.publishDiscoverPage(token, ranking, time); }
+    if (ctx.hasTime()) {
+      try { stats.discoverPage = await store.publishDiscoverPage(token, ranking, time, rankingMetadata); }
       catch { stats.errors.push("Discover page publication failed"); }
+    }
+    if (publishBrowse && ctx.hasTime()) {
+      try {
+        stats.browseCatalog = await store.publishBrowseCatalog(token, time);
+        if (!["published", "newer_page"].includes(stats.browseCatalog.status)) {
+          stats.errors.push("Browse catalog was not published");
+        }
+      } catch { stats.errors.push("Browse catalog publication failed"); }
+      // Record worst-case publish size so a later intake can check headroom.
+      // Anything other than a fresh publish clears the figures.
+      try { await store.apply(token, [[CONTROL, {browseHeadroom: browseHeadroom(stats.browseCatalog, time)}]]); }
+      catch { stats.errors.push("Browse headroom not recorded"); }
     }
     await store.apply(token, [[CONTROL, {lastRun: time, token: null, leaseUntil: null}]]);
     return stats;
@@ -568,4 +643,4 @@ async function runCatalogJob({store, source, now = new Date(), titleLimit = MAX_
   }
 }
 
-module.exports = {runCatalogJob};
+module.exports = {runCatalogJob, refreshTitle};

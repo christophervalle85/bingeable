@@ -114,3 +114,145 @@ test("two HTTP clients share Severance and see a later Firestore correction", {
   assert.equal(unknown.readiness, undefined);
   assert.ok((await fixture.db.doc("catalogReadinessWork/99001").get()).exists);
 });
+
+// Shared catalog size limit (genre-discovery-intake phase 1). Each scenario
+// uses its own demo project, because the limit counts whole collections.
+test("Search admissions respect the shared catalog size limit in the local Firestore emulator", {
+  skip: offline ? false : "Set FIRESTORE_EMULATOR_HOST to a loopback Firestore emulator",
+}, async t => {
+  const {createSearchHandler} = require("../search-catalog");
+  const databases = [];
+  t.after(() => Promise.all(databases.map(db => db.terminate())));
+  const ids = (from, count) => Array.from({length: count}, (_, i) => from + i);
+  async function catalog(workIDs, showIDs = []) {
+    const db = new Firestore({projectId: "demo-limit-" + randomBytes(5).toString("hex")});
+    databases.push(db);
+    const writes = [...workIDs.map(id => ["catalogReadinessWork/" + id, {dueAt: null, active: "settled"}]),
+      ...showIDs.map(id => ["shows/" + id, {showID: id, name: "Show " + id}])];
+    for (let i = 0; i < writes.length; i += 400) {
+      const batch = db.batch();
+      for (const [path, data] of writes.slice(i, i + 400)) batch.set(db.doc(path), data);
+      await batch.commit();
+    }
+    return db;
+  }
+  const work = (db, id) => db.doc("catalogReadinessWork/" + id).get();
+  const workSize = async db => (await db.collection("catalogReadinessWork").count().get()).data().count;
+
+  await t.test("at 950 a cold admission creates no work records and spends no budget", async () => {
+    const db = await catalog(ids(1, 950));
+    const store = createSearchStore(db, {admissionThreshold: 950});
+    const result = await store.admitMissing(ids(5001, 4), start);
+    assert.equal(result.status, "catalog_full");
+    assert.equal(result.admitted, 0);
+    assert.equal(result.refused, 4);
+    assert.equal(await workSize(db), 950);
+    assert.equal((await db.doc("catalogSearchBudgets/newTitles").get()).exists, false);
+  });
+
+  await t.test("a cold search at 950 still returns its results without an admission warning", async () => {
+    const db = await catalog([], ids(1, 950));
+    let warnings = 0;
+    const handler = createSearchHandler({store: createSearchStore(db, {admissionThreshold: 950}),
+      now: () => start, onAdmissionFailure: () => warnings++,
+      searchTMDB: async ({page}) => ({page, total_pages: 1, total_results: 2,
+        results: [{id: 7001, name: "Unknown One", overview: ""}, {id: 7002, name: "Unknown Two", overview: ""}]})});
+    let status;
+    let body;
+    const res = {set() {}, status(code) {
+      status = code;
+      return {json(value) { body = value; }};
+    }};
+    await handler({method: "POST", headers: {"content-type": "application/json"}, body: {query: "unknown"},
+      socket: {remoteAddress: "127.0.0.1"}}, res);
+    assert.equal(status, 200);
+    assert.deepEqual(body.cards.map(card => [card.showID, card.readiness]), [[7001, undefined], [7002, undefined]]);
+    assert.equal(warnings, 0);
+    assert.equal(await workSize(db), 0);
+  });
+
+  await t.test("at 946 all 4 missing titles are created; at 948 only 2", async () => {
+    const roomy = await catalog(ids(1, 946));
+    const store = createSearchStore(roomy, {admissionThreshold: 950});
+    assert.deepEqual(await store.admitMissing(ids(5001, 4), start), {status: "admitted", admitted: 4, refused: 0});
+    for (const id of ids(5001, 4)) {
+      assert.deepEqual((await work(roomy, id)).data(), {dueAt: new Date(start).toISOString()});
+    }
+    assert.equal(await workSize(roomy), 950);
+    assert.equal((await roomy.doc("catalogSearchBudgets/newTitles").get()).data().count, 4);
+
+    // The larger of the two counts decides, here the shows collection.
+    const tight = await catalog(ids(1, 10), ids(1, 948));
+    const partial = await createSearchStore(tight, {admissionThreshold: 950}).admitMissing(ids(5001, 4), start);
+    assert.equal(partial.status, "admitted");
+    assert.equal(partial.admitted, 2);
+    assert.equal(partial.refused, 2);
+    assert.equal(await workSize(tight), 12);
+    assert.equal((await tight.doc("catalogSearchBudgets/newTitles").get()).data().count, 2);
+  });
+
+  await t.test("titles known only as show documents are not re-admitted under a threshold", async () => {
+    const db = await catalog([], [5001]);
+    const result = await createSearchStore(db, {admissionThreshold: 950}).admitMissing([5001, 5002], start);
+    assert.equal(result.admitted, 1);
+    assert.equal((await work(db, 5001)).exists, false);
+    assert.equal((await work(db, 5002)).exists, true);
+  });
+
+  await t.test("without a threshold Search admits above any size, as before", async () => {
+    const db = await catalog(ids(1, 960));
+    const store = createSearchStore(db);
+    await store.admitMissing([...ids(5001, 4), 5], start);
+    for (const id of ids(5001, 4)) assert.equal((await work(db, id)).exists, true);
+    assert.deepEqual((await work(db, 5)).data(), {dueAt: null, active: "settled"});
+    assert.equal(await workSize(db), 964);
+  });
+
+  await t.test("the 12-per-6h budget still caps admissions when the catalog has room", async () => {
+    const db = await catalog(ids(1, 10));
+    const store = createSearchStore(db, {admissionThreshold: 950});
+    const results = [];
+    for (const batch of [ids(5001, 4), ids(5005, 4), ids(5009, 4), ids(5013, 4)]) {
+      results.push(await store.admitMissing(batch, start));
+    }
+    assert.deepEqual(results.map(r => r.status), ["admitted", "admitted", "admitted", "budget_exhausted"]);
+    assert.equal(await workSize(db), 22);
+    for (const id of ids(5013, 4)) assert.equal((await work(db, id)).exists, false);
+    // The next window has budget again.
+    assert.equal((await store.admitMissing([5013], start + 6 * 3600000)).admitted, 1);
+  });
+
+  await t.test("concurrent admissions with room for 4 add at most 4 titles", async () => {
+    const db = await catalog(ids(1, 946));
+    const a = createSearchStore(db, {admissionThreshold: 950});
+    const b = createSearchStore(db, {admissionThreshold: 950});
+    const results = await Promise.all([a.admitMissing(ids(5001, 4), start), b.admitMissing(ids(6001, 4), start)]);
+    assert.equal(results.reduce((sum, r) => sum + r.admitted, 0), 4);
+    assert.equal(await workSize(db), 950);
+  });
+
+  await t.test("a failing count admits nothing and returns quietly", async () => {
+    const real = await catalog(ids(1, 10));
+    // Only the work collection's aggregate fails; document reads use the real database.
+    const db = new Proxy(real, {get(target, key) {
+      if (key === "collection") {
+        return name => {
+          const collection = target.collection(name);
+          if (name !== "catalogReadinessWork") return collection;
+          return new Proxy(collection, {get(inner, prop) {
+            if (prop === "count") return () => { throw new Error("count unavailable"); };
+            const value = Reflect.get(inner, prop);
+            return typeof value === "function" ? value.bind(inner) : value;
+          }});
+        };
+      }
+      const value = Reflect.get(target, key);
+      return typeof value === "function" ? value.bind(target) : value;
+    }});
+    const result = await createSearchStore(db, {admissionThreshold: 950}).admitMissing(ids(5001, 4), start);
+    assert.equal(result.status, "count_failed");
+    assert.equal(result.admitted, 0);
+    assert.equal(await workSize(real), 10);
+    assert.equal((await real.doc("catalogSearchBudgets/newTitles").get()).exists, false);
+  });
+});

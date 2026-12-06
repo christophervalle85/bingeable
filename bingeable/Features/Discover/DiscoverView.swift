@@ -7,6 +7,7 @@ struct DiscoverView: View {
     @Environment(\.dynamicTypeSize) private var typeSize
     @Environment(\.scenePhase) private var scenePhase
     @StateObject private var viewModel = DiscoverViewModel()
+    @StateObject private var browseModel = DiscoverBrowseViewModel()
     @State private var pendingUndo: BookmarkChange?
 
     private struct BookmarkChange {
@@ -21,9 +22,12 @@ struct DiscoverView: View {
         let catalog = viewModel.guideCatalog
         let usesSharedCatalog = appContainer.discoverCatalogRepository != nil
         let observesCatalogNetwork = usesSharedCatalog && scenePhase == .active
-        let hasCachedCatalog = usesSharedCatalog && viewModel.cachedDiscoverPage != nil
+        let usesBrowse = appContainer.discoverBrowseRepository != nil && !browseModel.fallsBackToLegacy
+        let hasCachedCatalog = usesBrowse ? browseModel.entry != nil : usesSharedCatalog && viewModel.cachedDiscoverPage != nil
+        let errorMessage = usesBrowse ? browseModel.errorMessage : viewModel.errorMessage
+        let offlineCatalog = usesBrowse ? hasCachedCatalog && viewModel.catalogIsOffline : viewModel.showsOfflineCatalogStatus
         let deadlines = usesSharedCatalog
-            ? viewModel.catalogDeadlines
+            ? browseModel.deadlines.union(usesBrowse ? [] : viewModel.catalogDeadlines)
             : Set(catalog.shows.compactMap { WatchGuideRelease.evidenceExpiry($0) })
         let shelves = Dictionary(libraryStore.items.map { ($0.showID, $0.shelf) }, uniquingKeysWith: { first, _ in first })
 
@@ -42,9 +46,9 @@ struct DiscoverView: View {
                         .padding(.horizontal, edge)
                 }
 
-                if let message = viewModel.errorMessage {
+                if let message = errorMessage {
                     errorBanner(message: message, showingSavedCatalog: hasCachedCatalog)
-                } else if usesSharedCatalog, viewModel.showsOfflineCatalogStatus {
+                } else if usesSharedCatalog, offlineCatalog {
                     Label("Offline. Showing the saved Discover catalog.", systemImage: "wifi.slash")
                         .font(.subheadline)
                         .foregroundStyle(WatchGuide.muted)
@@ -52,7 +56,9 @@ struct DiscoverView: View {
                         .accessibilityIdentifier("discover-catalog-offline")
                 }
 
-                if catalog.shows.isEmpty {
+                if usesBrowse {
+                    browseContent(shelves: shelves)
+                } else if catalog.shows.isEmpty {
                     if !hasCachedCatalog, viewModel.isLoading || (usesSharedCatalog && viewModel.errorMessage == nil) {
                         ProgressView("Loading Discover")
                             .padding(.horizontal, edge)
@@ -132,6 +138,10 @@ struct DiscoverView: View {
 
     private func loadDiscover(force: Bool = false) async {
         guard !AppConfiguration.isRunningInPreviewHost || AppConfiguration.discoverPreviewDataLoadingEnabled else { return }
+        if let browse = appContainer.discoverBrowseRepository {
+            await browseModel.loadManifest(using: browse, force: force)
+            guard browseModel.fallsBackToLegacy else { return }
+        }
         if let repository = appContainer.discoverCatalogRepository {
             await viewModel.loadCatalog(using: repository, force: force)
         } else if force {
@@ -142,11 +152,65 @@ struct DiscoverView: View {
     }
 
     private func checkCatalogDeadline() async {
-        if let repository = appContainer.discoverCatalogRepository {
+        if let browse = appContainer.discoverBrowseRepository {
+            await browseModel.deadlineReached(using: browse)
+            guard browseModel.fallsBackToLegacy else { return }
+            if let repository = appContainer.discoverCatalogRepository {
+                await viewModel.loadCatalog(using: repository)
+            }
+        } else if let repository = appContainer.discoverCatalogRepository {
             await viewModel.catalogDeadlineReached(using: repository)
         } else {
             await loadDiscover()
         }
+    }
+
+    @ViewBuilder
+    private func browseContent(shelves: [Int: LibraryShelf]) -> some View {
+        if let manifest = browseModel.entry?.manifest, let repository = appContainer.discoverBrowseRepository {
+            if !manifest.featured.isEmpty {
+                browseFeatured(manifest.featured, shelves: shelves)
+            }
+            let rows = manifest.rows.filter(browseModel.shouldShow)
+            let width: CGFloat = typeSize.isAccessibilitySize ? 188 : 136
+            ForEach(rows) { row in
+                DiscoverBrowseRail(row: row, generation: browseModel.generation, progress: browseModel.rowProgress(row.id),
+                                   cards: browseModel.cards(in: row), width: width, edge: edge,
+                                   load: { retry in
+                                       await browseModel.loadNextPage(in: row.id, using: repository, retry: retry)
+                                       if retry, browseModel.fallsBackToLegacy { await loadDiscover() }
+                                   }) { card in
+                    posterCard(card.show, fact: browseModel.fact(for: card), shelf: shelves[card.show.id],
+                               posterWidth: width, uniformRailCaption: true, idPrefix: "discover-\(row.id)")
+                }
+            }
+            if manifest.featured.isEmpty, rows.isEmpty {
+                Text("No shows are available.")
+                    .foregroundStyle(WatchGuide.muted)
+                    .padding(.horizontal, edge)
+                    .accessibilityIdentifier("discover-catalog-empty")
+            }
+        } else if browseModel.errorMessage == nil {
+            ProgressView("Loading Discover")
+                .padding(.horizontal, edge)
+        }
+    }
+
+    private func browseFeatured(_ cards: [DiscoverCatalogCard], shelves: [Int: LibraryShelf]) -> some View {
+        let columns = Array(repeating: GridItem(.flexible(maximum: 320), spacing: 12, alignment: .top),
+                            count: typeSize.isAccessibilitySize ? 1 : cards.count)
+        return VStack(alignment: .leading, spacing: 10) {
+            sectionTitle("Featured")
+            LazyVGrid(columns: columns, alignment: .leading, spacing: 12) {
+                ForEach(cards, id: \.show.id) { card in
+                    posterCard(card.show, fact: browseModel.fact(for: card), shelf: shelves[card.show.id],
+                               compactFeature: true)
+                }
+            }
+            .padding(.horizontal, edge)
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("discover-featured")
     }
 
     private var sampleCatalogLabel: String {
@@ -273,8 +337,10 @@ struct DiscoverView: View {
         shelf: LibraryShelf?,
         feature: Bool = false,
         wide: Bool = false,
+        compactFeature: Bool = false,
         posterWidth: CGFloat? = nil,
         factIsVerified: Bool = true,
+        uniformRailCaption: Bool = false,
         idPrefix: String = "discover"
     ) -> some View {
         ZStack(alignment: .topTrailing) {
@@ -287,22 +353,21 @@ struct DiscoverView: View {
                             PosterImageView(posterPath: show.posterPath, width: posterWidth, height: posterWidth * 1.5)
                         } else {
                             GeometryReader { bounds in
-                                PosterImageView(posterPath: show.posterPath, width: bounds.size.width, height: bounds.size.height)
+                                if compactFeature, let backdrop = show.backdropPath {
+                                    WatchGuideArtwork(path: backdrop, wide: true)
+                                        .frame(width: bounds.size.width, height: bounds.size.height)
+                                        .clipShape(.rect(cornerRadius: 6))
+                                        .accessibilityHidden(true)
+                                } else {
+                                    PosterImageView(posterPath: show.posterPath, width: bounds.size.width, height: bounds.size.height)
+                                }
                             }
-                            .aspectRatio(feature ? 4.0 / 5 : 2.0 / 3, contentMode: .fit)
+                            .aspectRatio(compactFeature ? 4.0 / 3 : feature ? 4.0 / 5 : 2.0 / 3, contentMode: .fit)
                         }
 
-                        Text(show.name)
-                            .font(.system(feature ? .title3 : .body, design: .serif).weight(.medium))
-                            .foregroundStyle(WatchGuide.ink)
-                            .fixedSize(horizontal: false, vertical: true)
-
-                        if let fact {
-                            Text(fact)
-                                .font(.footnote.weight(.semibold))
-                                .foregroundStyle(factIsVerified ? WatchGuide.green : WatchGuide.muted)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
+                        posterCaption(show.name, fact: fact, isVerified: factIsVerified,
+                                      titleFont: .system(feature ? .title3 : .body, design: .serif).weight(.medium),
+                                      compactFeature: compactFeature, uniformRailCaption: uniformRailCaption)
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .contentShape(Rectangle())
@@ -317,6 +382,51 @@ struct DiscoverView: View {
             }
             .padding(6)
             .accessibilityIdentifier("\(idPrefix)-save-\(show.id)")
+        }
+    }
+
+    private func posterCaption(
+        _ title: String, fact: String?, isVerified: Bool, titleFont: Font,
+        compactFeature: Bool, uniformRailCaption: Bool
+    ) -> some View {
+        let railLines = typeSize.isAccessibilitySize ? 3 : 2
+        let titleLines = uniformRailCaption ? railLines : (compactFeature && !typeSize.isAccessibilitySize ? 2 : nil)
+        let factFont = Font.footnote.weight(.semibold)
+
+        return ZStack(alignment: .topLeading) {
+            if uniformRailCaption {
+                // A LazyHStack can size its height from the first card. Measure a common caption
+                // separately so each visible fact can still sit immediately after its own title.
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(verbatim: "M")
+                        .font(titleFont)
+                        .lineLimit(railLines, reservesSpace: true)
+                    ZStack(alignment: .topLeading) {
+                        Text(verbatim: "No full seasons yet")
+                        Text(verbatim: "888888 full seasons")
+                    }
+                    .font(factFont)
+                    .fixedSize(horizontal: false, vertical: true)
+                }
+                .hidden()
+                .accessibilityHidden(true)
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text(title)
+                    .font(titleFont)
+                    .foregroundStyle(WatchGuide.ink)
+                    .lineLimit(titleLines)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityLabel(title)
+
+                if let fact {
+                    Text(fact)
+                        .font(factFont)
+                        .foregroundStyle(isVerified ? WatchGuide.green : WatchGuide.muted)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
         }
     }
 

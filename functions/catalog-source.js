@@ -18,11 +18,21 @@ function classifyChanges(data) {
   const relevant = data.changes.filter(change => !COSMETIC_KEYS.has(change?.key));
   if (!relevant.length) return {relevant: false, changedAt: null};
   let latest = -Infinity;
+  const affected = new Set();
+  let completeScope = true;
   for (const group of relevant) {
     if (!Array.isArray(group?.items) || !group.items.length) {
       return {relevant: true, changedAt: null};
     }
     for (const item of group.items) {
+      if (!["status", "in_production"].includes(group.key)) {
+        // Only explicit regular-season identities narrow the refresh. Do not
+        // infer a season from an episode ID, array index or an opaque history key.
+        const values = [item?.value, item?.original_value].filter(value => value != null);
+        if (!["season", "episode"].includes(group.key) || !values.length ||
+            values.some(value => !Number.isSafeInteger(value.season_number) || value.season_number < 1)) completeScope = false;
+        else for (const value of values) affected.add(value.season_number);
+      }
       // TMDB timestamps can have a space before the UTC suffix.
       const time = typeof item?.time === "string" ?
         Date.parse(item.time.replace(" ", "T").replace(/ UTC$/, "Z")) : NaN;
@@ -30,11 +40,12 @@ function classifyChanges(data) {
       latest = Math.max(latest, time);
     }
   }
-  return {relevant: true, changedAt: new Date(latest).toISOString()};
+  return {relevant: true, changedAt: new Date(latest).toISOString(),
+    ...(completeScope ? {affectedSeasons: [...affected].sort((a, b) => a - b)} : {})};
 }
 
 function createCatalogSource({apiKey, language = "en-US", fetchImpl = globalThis.fetch,
-  requestLimit = MAX_REQUESTS}) {
+  requestLimit = MAX_REQUESTS, beforeRequest, afterRequest}) {
   if (!apiKey || typeof apiKey !== "string") throw new Error("TMDB_API_KEY is missing");
   if (!Number.isInteger(requestLimit) || requestLimit < 0 || requestLimit > MAX_REQUESTS) {
     throw new Error("Invalid catalog request budget");
@@ -47,8 +58,14 @@ function createCatalogSource({apiKey, language = "en-US", fetchImpl = globalThis
     const url = new URL(`https://api.themoviedb.org/3${path}`);
     for (const [key, value] of Object.entries(params)) url.searchParams.set(key, String(value));
     url.searchParams.set("api_key", apiKey);
+    if (beforeRequest) await beforeRequest();
     requests++;
-    const response = await fetchImpl(url, {signal: AbortSignal.timeout(12000), redirect: "error"});
+    let response;
+    try {
+      response = await fetchImpl(url, {signal: AbortSignal.timeout(12000), redirect: "error"});
+    } finally {
+      if (afterRequest) await afterRequest();
+    }
     if (response.status === 429) throttled = true;
     if (!response.ok) {
       const error = new Error(`TMDB returned HTTP ${response.status}`);
@@ -63,16 +80,24 @@ function createCatalogSource({apiKey, language = "en-US", fetchImpl = globalThis
   }
   async function discoverRanking() {
     const ids = new Set();
+    const metadata = [];
     let complete = true;
     for (const path of ["/trending/tv/week", "/tv/popular"]) {
       const data = await get(path, {language, page: 1});
       if (!Array.isArray(data?.results)) throw new Error("Missing discovery results");
       for (const row of data.results) {
-        if (Number.isSafeInteger(row?.id) && row.id > 0) ids.add(row.id);
-        else complete = false;
+        if (!Number.isSafeInteger(row?.id) || row.id <= 0) {
+          complete = false;
+          continue;
+        }
+        if (ids.has(row.id)) continue;
+        ids.add(row.id);
+        if (ids.size <= 24) metadata.push({showID: row.id, name: row.name, overview: row.overview,
+          posterPath: row.poster_path, backdropPath: row.backdrop_path,
+          voteAverage: row.vote_average, voteCount: row.vote_count});
       }
     }
-    return {ids: [...ids], complete};
+    return {ids: [...ids], complete, metadata};
   }
 
   return {

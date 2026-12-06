@@ -119,6 +119,15 @@ service cloud.firestore {
       allow get: if true;
     }
 
+    match /catalogPages/discover-v2 {
+      allow get: if true;
+    }
+
+    // The development publisher serves up to 42 pages of public cards per shelf.
+    match /catalogPages/{pageId} {
+      allow get: if pageId.matches('^browse-v2-(ready|other|genre-[1-9][0-9]{0,5})-(0|[1-9]|[1-3][0-9]|4[01])$');
+    }
+
     match /users/{userId} {
       allow get: if isOwner(userId);
       allow list: if false;

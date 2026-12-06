@@ -10,7 +10,7 @@ A successful response uses Discover’s version 1 envelope and contains up to 20
 
 ## Cache, costs and verification
 
-- A nonempty match list is fresh for 15 minutes and an empty list for two. Serving a fresh hit reads one private cache document. A separate batch reads one current show document per match, up to 20. It makes zero TMDB requests. Reading the shows again lets a readiness correction reach a cached search.
+- A nonempty match list is fresh for 15 minutes and an empty list for two. A fresh empty hit reads only the private cache document. A nonempty hit also reads one catalog control document and one show document plus one worker record per match, all in a single additional batch. With 20 matches that is 42 document reads in total. These reads pick up readiness corrections. Both kinds of cache hit make zero TMDB requests.
 - On a miss, a Firestore transaction checks two budget counters and claims the lookup for ten seconds. Concurrent requests wait briefly for the owner’s result. A successful lookup writes the matches. An upstream failure sets a five-second retry delay and returns an error. Misses, polling and transaction retries can add document reads and writes.
 - The pilot admits six upstream misses per minute per hashed peer bucket and 100 per hour globally. Fresh hits still incur Firestore reads. A cold result can submit up to four missing titles for verification, with a shared cap of 12 new titles per six hours. The scheduled worker verifies seasons. A queue failure still leaves the search results usable. [Search store](../../functions/search-store.js) · [Scheduled worker](../../functions/catalog-job.js)
 

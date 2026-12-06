@@ -233,6 +233,135 @@ struct DiscoverCatalogPageTests {
         #expect(model.guideCatalog.bingeWorthyShows.map(\.id) == [1396])
     }
 
+    @Test("A v2 claim uses per-season evidence around the header and expires even for a whole series")
+    func v2ProofsAndLease() throws {
+        var whole = card(1396, "Breaking Bad", lifecycle: "ended", seasons: [1, 2], whole: true, declared: 2, exactCount: 2)
+        whole["readinessV2"] = v2(
+            lifecycle: "ended", seasons: [1, 2],
+            observations: [verified.addingTimeInterval(-15), verified.addingTimeInterval(15)],
+            exactCount: 2, whole: true
+        )
+        var sparse = card(95396, "Severance", lifecycle: "ongoing", seasons: [1])
+        sparse["readinessV2"] = v2(
+            lifecycle: "ongoing", seasons: [1, 3],
+            observations: [verified.addingTimeInterval(5), verified.addingTimeInterval(25)]
+        )
+
+        let publication = verified.addingTimeInterval(30)
+        let expiry = verified.addingTimeInterval(expiryInterval)
+        let decoded = try DiscoverCatalogPage.decode(encodedPage([whole, sparse], publishedAt: publication.ISO8601Format()))
+        #expect(decoded.cards.map(\.expiresAt) == [expiry, expiry])
+        #expect(decoded.cards.map { $0.readinessLabel(asOf: publication) } == ["Full series", "2 full seasons"])
+        #expect(decoded.cards[1].verifiedSeasons(asOf: publication) == [1, 3])
+        #expect(decoded.cards[0].isFullSeries(asOf: expiry.addingTimeInterval(-1)))
+        #expect(decoded.cards.allSatisfy { $0.readinessLabel(asOf: expiry) == nil })
+        #expect(!decoded.cards[0].isFullSeries(asOf: expiry))
+    }
+
+    @Test("An explicit, malformed, withdrawn, or excessive v2 claim never revives v1")
+    func v2WithdrawalAndMalformedProofs() throws {
+        let original = card(1396, "Breaking Bad", lifecycle: "ended", seasons: [1, 2], whole: true, declared: 2, exactCount: 2)
+        let valid = v2(lifecycle: "ended", seasons: [1, 2], observations: [verified, verified], exactCount: 2, whole: true)
+        let publication = verified.addingTimeInterval(30)
+        let future = verified.addingTimeInterval(60)
+        let proofCount = 257
+        let tooMany = Array(1...proofCount)
+        let changes: [(String, Any)] = [
+            ("null sibling", NSNull()),
+            ("unknown version", valid.merging(["ruleVersion": 3]) { _, new in new }),
+            ("missing expiry", valid.filter { $0.key != "expiresAt" }),
+            ("invalidated", valid.merging(["invalidatedAt": verified.ISO8601Format()]) { _, new in new }),
+            ("unmatched proofs", valid.merging(["seasonProofs": [
+                ["seasonNumber": 1, "observedAt": verified.ISO8601Format()],
+                ["seasonNumber": 3, "observedAt": verified.ISO8601Format()]
+            ]]) { _, new in new }),
+            ("out-of-order seasons and proofs", valid.merging([
+                "fullSeasons": [2, 1],
+                "seasonProofs": [2, 1].map { ["seasonNumber": $0, "observedAt": verified.ISO8601Format()] as [String: Any] }
+            ]) { _, new in new }),
+            ("future proof", v2(lifecycle: "ended", seasons: [1, 2], observations: [verified, future], exactCount: 2, whole: true)),
+            ("future header", valid.merging(["sourceObservedAt": future.ISO8601Format()]) { _, new in new }),
+            ("incorrect oldest observation", valid.merging(["verifiedAt": verified.addingTimeInterval(1).ISO8601Format()]) { _, new in new }),
+            ("lease beyond 48 hours", valid.merging([
+                "expiresAt": publication.addingTimeInterval(48 * 3_600 + 1).ISO8601Format()
+            ]) { _, new in new }),
+            ("excessive proofs", v2(
+                lifecycle: "ended", seasons: tooMany, observations: Array(repeating: verified, count: proofCount),
+                exactCount: proofCount, whole: true
+            ))
+        ]
+        for (reason, evidence) in changes {
+            var example = original
+            example["readinessV2"] = evidence
+            if reason == "excessive proofs" { example["seasonCount"] = proofCount }
+            let decoded = try DiscoverCatalogPage.decode(encodedPage([example], publishedAt: publication.ISO8601Format()))
+            let card = try #require(decoded.cards.first)
+            #expect(card.show.name == "Breaking Bad")
+            #expect(card.readinessLabel(asOf: future) == nil, "\(reason)")
+            #expect(card.verifiedSeasons(asOf: future).isEmpty, "\(reason)")
+        }
+    }
+
+    @Test("V2 distinguishes a proved zero from an unconfirmed claim")
+    func v2ZeroAndUnknown() throws {
+        var zero = card(41, "Zero", lifecycle: "ongoing", seasons: [1])
+        zero["readinessV2"] = v2(lifecycle: "ongoing", seasons: [], observations: [], exactCount: 0)
+        var unknown = card(42, "Unknown", lifecycle: "ongoing", seasons: [1])
+        unknown["readinessV2"] = v2(lifecycle: "ongoing", seasons: [], observations: [])
+        let publication = verified.addingTimeInterval(30)
+        let decoded = try DiscoverCatalogPage.decode(encodedPage([zero, unknown], publishedAt: publication.ISO8601Format()))
+        #expect(decoded.cards.map { $0.readinessLabel(asOf: publication) } == ["No full seasons yet", nil])
+    }
+
+    @Test("An offline v2 whole-series lease expires locally without fetching")
+    func v2OfflineExpiry() async throws {
+        var show = card(1396, "Breaking Bad", lifecycle: "ended", seasons: [1, 2], whole: true, declared: 2, exactCount: 2)
+        show["readinessV2"] = v2(lifecycle: "ended", seasons: [1, 2], observations: [verified, verified], exactCount: 2, whole: true)
+        let publication = verified.addingTimeInterval(30)
+        let page = try DiscoverCatalogPage.decode(encodedPage([show], publishedAt: publication.ISO8601Format()))
+        let store = PageSource(next: CachedDiscoverPage(page: page, lastCheckedAt: publication))
+        store.cached = store.next
+        let clock = CatalogClock(now: publication)
+        let model = DiscoverViewModel(now: { clock.now })
+        model.updateCatalogNetworkPath(isOffline: true)
+        await model.loadCatalog(using: store)
+        let expiry = verified.addingTimeInterval(expiryInterval)
+        #expect(model.showsOfflineCatalogStatus)
+        #expect(model.catalogDeadlines.contains(expiry))
+        #expect(model.guideCatalog.genreRows.first?.shows.map(\.id) == [1396])
+
+        clock.now = expiry
+        await model.catalogDeadlineReached(using: store)
+        #expect(model.guideCatalog.genreRows.isEmpty)
+        let cachedShow = try #require(model.guideCatalog.shows.first)
+        #expect(model.guideCatalog.fact(for: cachedShow) == "Readiness unconfirmed")
+        #expect(store.checks == 0)
+    }
+
+    private func v2(
+        lifecycle: String, seasons: [Int], observations: [Date], exactCount: Int? = nil, whole: Bool = false
+    ) -> [String: Any] {
+        let through = seasons.enumerated().prefix { $0.offset + 1 == $0.element }.count
+        let label: String?
+        if whole {
+            label = "Full series"
+        } else if through > 1 && through == seasons.count {
+            label = "\(through) full seasons"
+        } else {
+            label = seasons.last.map { "Season \($0) complete" }
+        }
+        let stamps = zip(seasons, observations).map { season, observed in
+            ["seasonNumber": season, "observedAt": observed.ISO8601Format()] as [String: Any]
+        }
+        let verification = observations.min() ?? (exactCount == 0 ? verified : nil)
+        return [
+            "ruleVersion": 2, "lifecycle": lifecycle, "fullSeasons": seasons, "verifiedSeasonCount": seasons.count,
+            "watchThroughSeason": through, "fullSeries": whole, "fullSeasonCount": exactCount as Any,
+            "sourceObservedAt": verified.ISO8601Format(), "verifiedAt": verification?.ISO8601Format() as Any,
+            "expiresAt": verified.addingTimeInterval(expiryInterval).ISO8601Format(), "seasonProofs": stamps, "label": label as Any
+        ]
+    }
+
     private final class CatalogClock {
         var now: Date
         init(now: Date) { self.now = now }

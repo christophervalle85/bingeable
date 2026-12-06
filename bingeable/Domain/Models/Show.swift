@@ -10,6 +10,15 @@ struct ShowSeason: Codable, Hashable, Identifiable {
     let name: String
     let airDate: Date?
     let episodeCount: Int?
+    let sourceSeasonID: Int?
+
+    nonisolated init(seasonNumber: Int, name: String, airDate: Date?, episodeCount: Int?, sourceSeasonID: Int? = nil) {
+        self.seasonNumber = seasonNumber
+        self.name = name
+        self.airDate = airDate
+        self.episodeCount = episodeCount
+        self.sourceSeasonID = sourceSeasonID
+    }
 
     var id: Int {
         seasonNumber
@@ -25,10 +34,14 @@ struct ShowEpisode: Codable, Hashable, Identifiable {
     let stillPath: String?
     let seasonNumber: Int?
     let episodeType: String?
+    let sourceEpisodeID: Int?
+    let sourceShowID: Int?
+    let sourceSeasonID: Int?
 
     nonisolated init(
         episodeNumber: Int, name: String, airDate: Date?, overview: String, runtimeMinutes: Int?,
-        stillPath: String? = nil, seasonNumber: Int? = nil, episodeType: String? = nil
+        stillPath: String? = nil, seasonNumber: Int? = nil, episodeType: String? = nil,
+        sourceEpisodeID: Int? = nil, sourceShowID: Int? = nil, sourceSeasonID: Int? = nil
     ) {
         self.episodeNumber = episodeNumber
         self.name = name
@@ -38,6 +51,9 @@ struct ShowEpisode: Codable, Hashable, Identifiable {
         self.stillPath = stillPath
         self.seasonNumber = seasonNumber
         self.episodeType = episodeType
+        self.sourceEpisodeID = sourceEpisodeID
+        self.sourceShowID = sourceShowID
+        self.sourceSeasonID = sourceSeasonID
     }
 
     var id: Int {

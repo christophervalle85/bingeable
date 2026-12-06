@@ -187,6 +187,29 @@ test("a cold fill admits at most four missing titles and returns results if admi
   assert.equal(warnings.length, 1);
 });
 
+test("a full catalog reports only the refusal outcome and still returns results", async () => {
+  for (const outcome of [
+    {status: "catalog_full", admitted: 0, refused: 3, workCount: 950, showCount: 940},
+    {status: "count_failed", admitted: 0, refused: 3},
+    {status: "admitted", admitted: 2, refused: 1},
+  ]) {
+    const store = memoryStore();
+    store.admitMissing = async () => outcome;
+    const refusals = [];
+    const failures = [];
+    const handler = createSearchHandler({store, now: () => instant,
+      onAdmissionFailure: () => failures.push(true),
+      onAdmissionsRefused: (...args) => refusals.push(args),
+      searchTMDB: async () => response([result(1, "Title"), result(2, "Title"), result(3, "Title")])});
+    const res = await request(handler, {query: "Catalog"});
+    assert.equal(res.code, 200);
+    assert.equal(res.body.cards.length, 3);
+    assert.deepEqual(failures, []);
+    assert.deepEqual(refusals, outcome.status === "admitted" ? [] :
+      [[{status: outcome.status, admissionsRefused: 3}]]);
+  }
+});
+
 test("fixed upstream route bounds response size and transport time with no redirects", async () => {
   const seen = [];
   const search = createTMDBSearch({apiKey:"dummy", fetchImpl: async (url, options) => {
@@ -233,4 +256,39 @@ test("empty Search pages honor advertised pagination before caching a negative r
     assert.equal(Array.isArray(entry.matches), expected === 200);
     if (expected === 200) assert.deepEqual(got.body.cards, []);
   }
+});
+
+test("warm Search checks current work and change coverage in the same batch as the public summaries", async () => {
+  const {createSearchStore} = require("../search-store");
+  const {CONTROL, workPath, showPath} = require("../catalog-store");
+  const row = known(1396, "ended");
+  const before = new Date(instant - 60 * 3600000).toISOString();
+  row.readinessV2 = {...row.readiness, ruleVersion: 2, sourceObservedAt: before, verifiedAt: before,
+    seasonProofs: row.readiness.fullSeasons.map(seasonNumber => ({seasonNumber, observedAt: before}))};
+  const docs = new Map([[CONTROL, {feedCurrent:true, feedHealthyThrough:time}], [showPath(1396), row],
+    [workPath(1396), {active:{proofVersion:2}}]]);
+  let reads = 0, upstream = 0;
+  const db = {doc: path => path, getAll: async (...paths) => {
+    assert.deepEqual(paths, [CONTROL, showPath(1396), workPath(1396)]);
+    reads++;
+    return paths.map(path => ({data: () => docs.get(path)}));
+  }};
+  const store = memoryStore();
+  store.readShows = createSearchStore(db).readShows;
+  const handler = createSearchHandler({store, now: () => instant, searchTMDB: async () => {
+    upstream++;
+    return response([result(1396, "Localized")]);
+  }});
+  const run = async () => (await request(handler, {query: "test"})).body.cards[0];
+  assert.equal((await run()).readinessV2.label, "Full series");
+  docs.get(workPath(1396)).window = {startDate:"2026-12-04",endDate:"2026-12-04"};
+  const held = await run();
+  assert.equal(held.name, "Localized");
+  assert.equal(held.readinessV2, null);
+  assert.equal(held.readiness, undefined);
+  delete docs.get(workPath(1396)).window;
+  docs.get(CONTROL).feedCurrent = false;
+  assert.equal((await run()).readinessV2, null);
+  assert.equal(reads, 3);
+  assert.equal(upstream, 1);
 });

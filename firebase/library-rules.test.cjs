@@ -113,7 +113,7 @@ test('signed-out clients and other accounts cannot read or mutate private shelve
   }
 });
 
-test('guests and accounts can get only the published catalog page and cannot modify it', async () => {
+test('guests and accounts can get the published catalog and cannot modify it', async () => {
   const page = '/catalogPages/discover-v1';
   const response = await fetch(documents + page, { headers: { Authorization: 'Bearer owner' } });
   if (response.status === 404) {
@@ -124,13 +124,30 @@ test('guests and accounts can get only the published catalog page and cannot mod
     });
     assert.equal(seed.status, 200);
   } else assert.equal(response.status, 200);
+  const browse = ['discover-v2', 'browse-v2-ready-0', 'browse-v2-genre-35-1',
+    'browse-v2-genre-10765-41', 'browse-v2-other-0'].map(id => '/catalogPages/' + id);
+  for (const path of browse) {
+    const seed = await fetch(documents + path, {
+      method: 'PATCH', headers: {Authorization: 'Bearer owner', 'Content-Type': 'application/json'},
+      body: JSON.stringify({fields: {schemaVersion: version}}),
+    });
+    assert.equal(seed.status, 200);
+  }
   for (const viewer of [null, owner]) {
     const headers = {'Content-Type': 'application/json'};
     if (viewer) headers.Authorization = 'Bearer ' + viewer.idToken;
     const read = await fetch(documents + page, {headers});
     assert.equal(read.status, 200);
     assert.equal((await read.json()).fields.schemaVersion.integerValue, '1');
+    for (const path of browse) {
+      assert.equal((await fetch(documents + path, {headers})).status, 200, path);
+    }
     for (const privatePath of ['/catalogPages/other', '/catalogPages/discover-v1/private/record',
+      '/catalogPages/discover-v2/private/record', '/catalogPages/browse-v2-genre-35-1/private/record',
+      '/catalogPages/browse-v2-genre-35-42', '/catalogPages/browse-v2-ready-01',
+      '/catalogPages/browse-v2-genre-0-0', '/catalogPages/browse-v2-genre-1000000-0',
+      '/catalogPages/browse-v2-private-0', '/catalogPages/browse-v2-ready-0-backup',
+      '/catalogSearchCache/query', '/catalogReadinessWork/1396',
       '/shows/1396', '/catalogReadinessWork/1396/evidence/a-show', '/catalogJobs/sixHour']) {
       const denied = await fetch(documents + privatePath, {headers});
       assert.equal(denied.status, 403, privatePath);
@@ -138,7 +155,7 @@ test('guests and accounts can get only the published catalog page and cannot mod
     const list = await fetch(documents + ':runQuery', {headers, method: 'POST',
       body: JSON.stringify({structuredQuery: {from: [{collectionId: 'catalogPages'}]}})});
     assert.equal(list.status, 403);
-    for (const path of [page, '/catalogPages/other']) {
+    for (const path of [page, ...browse, '/catalogPages/other']) {
       const put = await fetch(documents + path, {headers, method: 'PATCH', body: JSON.stringify({fields: {schemaVersion: version}})});
       assert.equal(put.status, 403);
       const remove = await fetch(documents + path, {headers, method: 'DELETE'});

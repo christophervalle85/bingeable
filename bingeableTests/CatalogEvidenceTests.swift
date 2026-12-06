@@ -238,3 +238,63 @@ extension CatalogEvidenceTests {
         #expect(await cache.value(for: 1)?.name == "current")
     }
 }
+
+private final class ShowDetailIdentityProtocol: URLProtocol, @unchecked Sendable {
+    nonisolated override class func canInit(with request: URLRequest) -> Bool { true }
+    nonisolated override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    nonisolated override func stopLoading() {}
+    nonisolated override func startLoading() {
+        guard let url = request.url,
+              let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)
+        else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badURL))
+            return
+        }
+        let identity = url.lastPathComponent == "3" ? "" : #""id":2,"#
+        let payload = #"{\#(identity)"name":"Fixture show","overview":"","genres":[],"next_episode_to_air":null,"season/2":{"season_number":2,"episodes":[{"season_number":2,"episode_number":1}]}}"#
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data(payload.utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+}
+
+extension CatalogEvidenceTests {
+    @Test func mismatchedShowDetailNeverReturnsOrCachesTheWrongShow() async throws {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [ShowDetailIdentityProtocol.self]
+        let origin = try #require(URL(string: "https://catalog-fixture.invalid"))
+        let client = TMDBClient(apiKey: "fixture", baseURL: origin, session: URLSession(configuration: config))
+        let cache = ShowDetailCache(fileManager: IsolatedCacheDirectory())
+        let repository = TMDBShowRepository(client: client, detailCache: cache, regionProvider: DeviceRegionProvider())
+
+        let error = await #expect(throws: TMDBError.self) {
+            try await repository.showDetail(showID: 1)
+        }
+        let rejected = if case .invalidResponse? = error { true } else { false }
+        #expect(rejected)
+        #expect(await cache.value(for: 1) == nil)
+        #expect(await cache.value(for: 2) == nil)
+
+        let saved = try mapped()
+        await cache.set(saved)
+        #expect(try await repository.showDetail(showID: 1) == saved)
+        #expect(await cache.value(for: 1) == saved)
+        #expect(await cache.value(for: 2) == nil)
+    }
+}
+
+extension CatalogEvidenceTests {
+    // Fixture responses supply ID 2 for requests 1 and 2, and omit it for request 3.
+    @Test(arguments: [(1, false), (2, true), (3, true)])
+    func batchRejectsOnlyExplicitlyMismatchedShowIDs(_ showID: Int, _ accepted: Bool) async throws {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [ShowDetailIdentityProtocol.self]
+        let origin = try #require(URL(string: "https://catalog-fixture.invalid"))
+        let client = TMDBClient(apiKey: "fixture", baseURL: origin, session: URLSession(configuration: config))
+        let repository = TMDBShowRepository(client: client, detailCache: ShowDetailCache(fileManager: IsolatedCacheDirectory()),
+                                            regionProvider: DeviceRegionProvider())
+
+        let rows = await repository.seasonEpisodes(showID: showID, seasonNumbers: [2])
+        #expect(rows[2]?.map(\.episodeNumber) == (accepted ? [1] : nil))
+    }
+}

@@ -114,7 +114,8 @@ async function loadMatches(store, searchTMDB, input, key, clientKey, now, sleep)
   }
 }
 
-function createSearchHandler({store, searchTMDB, now = Date.now, sleep = sleepFor, onAdmissionFailure = () => {}}) {
+function createSearchHandler({store, searchTMDB, now = Date.now, sleep = sleepFor, onAdmissionFailure = () => {},
+  onAdmissionsRefused = () => {}}) {
   return async function searchCatalog(req, res) {
     res.set("Cache-Control", "no-store");
     try {
@@ -133,13 +134,18 @@ function createSearchHandler({store, searchTMDB, now = Date.now, sleep = sleepFo
         const known = rows[i]?.showID === match.showID ? rows[i] : null;
         // Search supplies the localized title and art. Only a matching catalog
         // row can contribute counts, genre names, lifecycle and readiness.
-        return makeCard(match.showID, {...known, ...match, genres: known?.genres}, publishedAt);
+        return makeCard(match.showID, {...known, ...match, genres: known?.genres}, publishedAt, known?.servingContext);
       });
       if (cold) {
         const missing = ids.filter((_, i) => rows[i] == null).slice(0, 4);
         if (missing.length) {
           // Search results remain usable if the optional verification queue is unavailable.
-          try { await store.admitMissing(missing, now()); } catch { onAdmissionFailure(); }
+          let admission;
+          try { admission = await store.admitMissing(missing, now()); } catch { onAdmissionFailure(); }
+          // Report only the outcome and a count: no IDs, titles or query text.
+          if (["catalog_full", "count_failed"].includes(admission?.status)) {
+            onAdmissionsRefused({status: admission.status, admissionsRefused: admission.refused});
+          }
         }
       }
       return res.status(200).json({schemaVersion: 1, publishedAt, cards});

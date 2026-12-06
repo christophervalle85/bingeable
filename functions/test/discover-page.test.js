@@ -135,3 +135,27 @@ test("mixed ranking rows queue the valid titles from both lists and preserve the
   assert.equal(await store.readWork(-1), undefined);
   assert.deepEqual(await store.readDiscoverPage(), firstPage);
 });
+
+test("a failed ranking retains order while a pending change withdraws the old full-series label", async () => {
+  const store = createMemoryCatalogStore({shows: [{...show(1), seasonCount: 2, readiness: ended}, show(2)]});
+  const {token} = await store.acquire(at);
+  await store.publishDiscoverPage(token, [2, 1], at);
+  assert.equal((await store.readDiscoverPage()).cards[1].readiness.label, "Full series");
+  await store.apply(token, [[CONTROL, {token: null, leaseUntil: null, scanDone: true}]]);
+  const calls = [];
+  const source = createCatalogSource({apiKey: "offline", requestLimit: 3, fetchImpl: async url => {
+    calls.push(url.pathname);
+    if (url.pathname === "/3/tv/changes") {
+      return {ok: true, json: () => ({page: 1, total_pages: 1, results: [{id: 1}]})};
+    }
+    if (url.pathname === "/3/tv/popular") return {ok: false, status: 503};
+    return {ok: true, json: () => ({results: [{id: 99, name: "Incomplete rank"}]})};
+  }});
+  const report = await runCatalogJob({store, source, now: later});
+  assert.deepEqual(report.errors, ["Discovery unavailable"]);
+  assert.equal(calls.length, 3);
+  const page = await store.readDiscoverPage();
+  assert.deepEqual(page.cards.map(card => card.showID), [2, 1]);
+  assert.equal(page.cards[1].readiness, undefined);
+  assert.equal(page.publishedAt, later);
+});
