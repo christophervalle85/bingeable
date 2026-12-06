@@ -99,6 +99,21 @@ function createCatalogSource({apiKey, language = "en-US", fetchImpl = globalThis
     }
     return {ids: [...ids], complete, metadata};
   }
+  // One page of TMDB's TV discovery for a genre, most popular first. A page
+  // past the last one comes back with empty results, so it resolves to no IDs.
+  async function discoverGenre(genreID, page) {
+    if (!Number.isSafeInteger(genreID) || genreID <= 0) throw new Error("Invalid TMDB genre");
+    if (!Number.isSafeInteger(page) || page <= 0) throw new Error("Invalid discovery page");
+    const data = await get("/discover/tv", {with_genres: genreID, sort_by: "popularity.desc",
+      include_adult: false, "vote_count.gte": 20, language, page});
+    if (!Array.isArray(data?.results)) throw new Error("Missing genre discovery results");
+    const ids = new Set();
+    for (const row of data.results) {
+      if (Number.isSafeInteger(row?.id) && row.id > 0) ids.add(row.id);
+    }
+    const totalPages = Number.isSafeInteger(data.total_pages) && data.total_pages > 0 ? data.total_pages : null;
+    return {ids: [...ids], totalPages, page};
+  }
 
   return {
     get remainingRequests() { return throttled ? 0 : requestLimit - requests; },
@@ -110,6 +125,7 @@ function createCatalogSource({apiKey, language = "en-US", fetchImpl = globalThis
       return classifyChanges(await get(`/tv/${positiveID(id)}/changes`, dates(window)));
     },
     discoverRanking,
+    discoverGenre,
     async discover() { return (await discoverRanking()).ids; },
     show(id) { return get(`/tv/${positiveID(id)}`, {language}); },
     season(id, number) {

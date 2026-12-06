@@ -1,6 +1,6 @@
 # Genre discovery intake
 
-**Proposed for development only. Not implemented. Revised after two architecture reviews.**
+**Development only. Phases 1 and 1b are merged and deployed to development. Phases 2–4 are built on `feature/genre-intake`, behind `CATALOG_GENRE_INTAKE` (off).**
 
 The development catalog grows only from TMDB's Trending This Week and Popular lists, legacy rows and Search admissions. Shows that are never trending stay out of Discover unless someone searches for them. This step lets the daily worker find a few new titles from TMDB's TV discovery, one genre per run. It runs only on days when the worker has capacity left after its due work. New titles join the existing work queue and go through the normal season verification.
 
@@ -30,8 +30,9 @@ As a viewer browsing a genre shelf in development Discover, I see shows beyond t
    - `index.js` passed intake settings to the job, which it does only in the development project with `CATALOG_GENRE_INTAKE` true;
    - `store.due(time, titleLimit)` returned fewer rows than `titleLimit`;
    - every selected title was attempted, and `stats.deferred` is 0;
-   - at least 1 request remains and `ctx.hasTime()` is true;
-   - the headroom checks below pass.
+   - at least 1 request remains, and at least 60 seconds remain before the job's 480-second deadline (`INTAKE_TIME_RESERVE_MS`), so a slow intake request can't push the publishes out;
+   - the headroom checks below pass;
+   - this run's ranking admission didn't already count 900 or more shows. If it did, intake reports `catalog_full` without making a request.
 
    Intake only uses capacity that due work left over. A 429 on the intake request can't cost that day's refreshes, because they've already run. Admitted titles get `dueAt = now` and are refreshed in the next run.
 2. **What it requests.** One call per run through a new `source.discoverGenre(genreID, page)`. This is `GET /discover/tv` with `with_genres`, `sort_by=popularity.desc`, `include_adult=false`, `vote_count.gte=20`, `language` and `page`, sent through the existing `get()` and budget. It doesn't change `discoverRanking`, so the Discover ranking stays as it is.
@@ -82,7 +83,7 @@ Every path that adds a new show to the development catalog checks one limit befo
 | --- | --- |
 | Ranking | Unknown trending and popular shows aren't queued. They still appear on the Discover page through the ranking metadata fallback that already exists (`publishDiscoverPage` in `catalog-store.js`), without a readiness label. This covers only the first 24 ranked shows, and the fallback metadata has no genres. They don't enter genre shelves, but one can still fill one of Browse's two Featured slots as a blocked card (`featureCards` in `discover-browse.js`). |
 | Search | Results come back as usual. Missing titles aren't queued, so they show "Readiness unconfirmed", the same as when the Search admission budget runs out today. |
-| Intake | Skipped, with `skippedReason: "catalog_full"`. |
+| Intake | Skipped with `skippedReason: "catalog_full"`. If this run's ranking admission already counted 900 or more, no request is made and the cursor stays put. If the counts weren't available, the request is made and the in-transaction check refuses the titles, but the cursor still moves. |
 
 The run report's `admissions: {admitted, refused, skippedReason, workCount, showCount}` records ranking refusals. Search logs `{status, admissionsRefused}` at info level when the catalog is full or a count fails, with no IDs, titles or query text. The run report includes `workCount` and `showCount` separately, and the worker logs a warning once size reaches 900. Work records for shows that never get a show document, such as titles TMDB returns 404 for, count toward the size forever. Reporting both counts makes that gap visible.
 
@@ -98,7 +99,7 @@ No new trust boundary. The TMDB key stays a bound function secret. IDs go throug
 
 ## Observability
 
-Add `intake` to the run report: `{ran, skippedReason, genre, page, returned, totalPages, alreadyKnown, admitted, workCount}`. Also report the oldest due `dueAt` (queue age) and, for each title on its first pass, the requests it used. For the first two weeks, watch admissions per day, queue age, how long admitted titles wait for their first refresh, how many reach verified, requests per run, and Browse writes and bytes.
+Add `intake` to the run report: `{ran, skippedReason, genre, page, returned, totalPages, alreadyKnown, admitted, workCount}`. `ran` means a TMDB request was attempted. Also report the oldest due `dueAt` (`oldestDueAt`, the queue age). For titles on their first pass, report the total requests they used (`firstPassRequests`) and how many there were (`firstPassTitles`), without IDs. For the first two weeks, watch admissions per day, queue age, how long admitted titles wait for their first refresh, how many reach verified, requests per run, and Browse writes and bytes.
 
 Queue age matters because unconfirmed finale checks give up after 3 days (`catalog-schedule.js`). If the queue falls more than about 3 days behind, airing shows lose finale confirmation. The spare-capacity gate is meant to prevent that, and queue age shows whether it does.
 
@@ -109,9 +110,10 @@ Queue age matters because unconfirmed finale checks give up after 3 days (`catal
 | HTTP error, timeout or malformed body | Admit nothing, count a failure and keep the cursor. After two failures in a row, move to the next genre. The run's refreshes are already done. |
 | 429 | Same as above. The rest of the run makes no more TMDB requests, as today. Only publishing remains, and it doesn't call TMDB. |
 | Valid empty page or past the last page | Reset that genre to page 1 and move to the next genre. |
+| Admission transaction throws (not a lost lease) | Intake reports `admit_failed`, counts a cursor failure, and the publishes still run. |
 | Lost lease | The token check rejects admissions and the cursor together. The next run repeats the same genre and page. |
 | Above a headroom limit, or publish stats missing | No request. Report `skippedReason`. |
-| A count query fails | Admit nothing and don't throw. Ranking reports `count_failed` and still publishes. Search results still return. |
+| A count query fails | Admit nothing and don't throw. Ranking reports `count_failed` and still publishes. Search results still return. Intake reports `count_failed` and counts it as a cursor failure, so the same page is retried and the genre moves on after two failures in a row. |
 | The ranking admission transaction throws (not a count error) | Under the size limit, ranking reports `admit_failed` and still publishes the new ranking. A lost lease still fails the run at the next lease-checked write. Without a limit, behavior is unchanged. |
 | Verification campaign configured | The regular job doesn't run, so intake doesn't either. |
 
@@ -133,7 +135,7 @@ Each test below should fail if the behavior were wrong. No network access in any
   - Recorded worst-case Browse writes above 360, or a last publish that overflowed, stop intake.
   - No intake settings passed (flag off or not development): no request.
   - No threshold passed: ranking admissions behave as they do today.
-- Before deploying, replay one run against the development export with a fake source and record total requests.
+- Before deploying, replay one run against the development export with a fake source and record total requests. **Pending:** there's no export in the repository. Read `tmdbRequests` from the first scheduled runs instead, before turning intake on.
 
 ## Phases
 
@@ -149,7 +151,7 @@ Each test below should fail if the behavior were wrong. No network access in any
 ## Rollout
 
 1. Deploy phases 1 and 1b to development first, with separate approval. Check that `workCount` and `showCount` in the run report match the stored counts, that Browse still publishes, and that worst-case publish stats are recorded.
-2. Define `CATALOG_GENRE_INTAKE` with `defineBoolean(..., {default: false})` so deploys to other projects don't ask for it. Set it to true only in `.env.bingeable-b8e5e`. Keep the `DEV_PROJECT` check as well.
+2. Define `CATALOG_GENRE_INTAKE` with `defineBoolean(..., {default: false})`. firebase-tools 15.6.0 still demands a dotenv value in non-interactive deploys, whatever the default, so `.env.bingeable-b8e5e` carries `CATALOG_GENRE_INTAKE=false` until intake is turned on. A deploy to any other project needs its own value too. `index.js` also requires the `DEV_PROJECT` check, so the flag has no effect elsewhere.
 3. Turn intake on in development with separate approval. Watch five scheduled runs: request totals, admissions, queue age, catalog size, and that Browse still publishes.
 4. Rollback: set the intake flag to false. Admitted titles stay as ordinary catalog entries. Rolling back the size limit restores today's unlimited ranking and Search admissions.
 
@@ -163,5 +165,5 @@ Each test below should fail if the behavior were wrong. No network access in any
 ## Open questions
 
 - **Removal.** Once the development catalog reaches 950 it stops growing. At up to 48 Search admissions a day plus trending churn, that could happen within weeks of intake starting. A way to remove shows will be needed eventually.
-- **The three-show cap.** The handoff mentions a three-show verification cap. Nothing in the code, env files or specs implements one. The closest are the three-check limit on unconfirmed finales, the Search admission caps, and the 18-title verification campaign. If it's a setting on the hosted project, intake should probably admit 1 title per run instead of 4.
+- **The three-show cap (resolved December 5).** No such cap exists. The scheduled runs on December 4 and 5 reported `attempted: 3` because only 3 titles had due work. Verified titles park until the change feed marks them, so the daily backlog is small. Intake keeps 4 titles per run.
 - **Rate.** Whether 4 per run is sustainable depends on real requests per run. No scheduled run has been observed since the deploy. The spare-capacity gate limits the risk, but the first runs' `tmdbRequests` should be read before turning intake on.

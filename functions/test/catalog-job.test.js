@@ -891,3 +891,572 @@ test("Browse headroom keeps null figures after overflow, newer_page and no_publi
       totalBytes: null, at: LIMIT_TIME}, status);
   }
 });
+
+// ---- Genre discovery intake (genre-discovery-intake phase 4) ----
+// Written from the spec's "Proposed behavior", "Errors" and "Tests" sections.
+// Every source is a local fake; the network block at the top of this file
+// fails the run if anything reaches real transport.
+const INTAKE_GENRES_IN_ORDER = [10759, 16, 35, 80, 99, 18, 10751, 10762, 9648, 10765, 10768, 37];
+const arcane = 94605;
+const houseOfTheDragon = 94997;
+const MiB = 1024 * 1024;
+const intakeCursor = ({next = 0, failures = 0, pages = {}} = {}) =>
+  ({next, pages: Object.fromEntries(INTAKE_GENRES_IN_ORDER.map(genre => [genre, pages[genre] ?? 1])), failures});
+const freshHeadroom = (at = hoursAfterCapture(-1).toISOString()) =>
+  ({status: "published", pages: 20, previousPages: 20, totalBytes: 200000, at});
+
+// Pilot-backed source with a recorded discoverGenre. `genreResults` maps
+// "genre:page" to a result or an Error to throw; anything else is empty.
+class IntakeSource extends RecordedSource {
+  constructor(ranked, genreResults = {}) {
+    super(ranked);
+    this.genreResults = genreResults;
+    this.genreCalls = [];
+  }
+  async discoverGenre(genreID, page) {
+    this.record("discoverGenre");
+    this.genreCalls.push({genreID, page});
+    const result = this.genreResults[genreID + ":" + page];
+    if (result instanceof Error) throw result;
+    return structuredClone(result ?? {ids: [], totalPages: 1, page});
+  }
+  nextRun() {
+    super.nextRun();
+    this.genreCalls.length = 0;
+  }
+}
+
+// The ranking spends the whole budget, as in RankingSource.
+class SpentIntakeSource extends RankingSource {
+  constructor(ids) {
+    super(ids);
+    this.genreCalls = [];
+  }
+  async discoverGenre(genreID, page) {
+    this.genreCalls.push({genreID, page});
+    return {ids: [], totalPages: 1, page};
+  }
+}
+
+// `headroom: null` leaves browseHeadroom unrecorded.
+async function intakeStore({headroom = freshHeadroom(), control = {}, writes = [], shows, countError = null} = {}) {
+  const store = createMemoryCatalogStore({shows, countError});
+  const fields = {scanDone: true, ...control};
+  if (headroom !== null) fields.browseHeadroom = headroom;
+  await seedCatalog(store, [...writes, [CONTROL, fields]]);
+  return store;
+}
+const intakeRun = (store, source, options = {}) =>
+  runCatalogJob({store, source, now: capturedAt, admissionThreshold: 950, genreIntake: true, ...options});
+
+test("intake is off by default and with genreIntake false: no discover request and no intake report", async () => {
+  for (const options of [{}, {genreIntake: false}]) {
+    const store = await intakeStore();
+    const source = new IntakeSource([breakingBad], {"10759:1": {ids: [arcane], totalPages: 1, page: 1}});
+    const run = await runCatalogJob({store, source, now: capturedAt, admissionThreshold: 950, ...options});
+    assert.deepEqual(source.genreCalls, []);
+    assert.ok(!source.calls.some(call => call.type === "discoverGenre"));
+    assert.ok(!("intake" in run), JSON.stringify(run.intake));
+    assert.equal(run.published, 1);
+    assert.equal(await store.readWork(arcane), undefined);
+    assert.equal((await store.readCampaign(CONTROL)).genreIntake, undefined);
+  }
+});
+
+test("with 30 due titles intake is skipped as backlog, makes no request and keeps the cursor", async () => {
+  const oldest = "2026-11-01T00:00:00.000Z";
+  // Unknown IDs: each refresh fails after one request, which still counts as attempted.
+  const writes = range(7001, 30).map((id, i) =>
+    [workPath(id), {dueAt: new Date(Date.parse(oldest) + i * 60 * 60 * 1000).toISOString()}]);
+  const cursor = intakeCursor({next: 4, pages: {99: 3}});
+  const store = await intakeStore({writes, control: {genreIntake: cursor}});
+  const source = new IntakeSource([], {"99:3": {ids: [arcane], totalPages: 5, page: 3}});
+  const run = await intakeRun(store, source);
+  assert.equal(run.attempted, 30);
+  assert.deepEqual(source.genreCalls, []);
+  assert.equal(run.intake.ran, false);
+  assert.equal(run.intake.skippedReason, "backlog");
+  assert.equal(run.oldestDueAt, oldest);
+  assert.deepEqual((await store.readCampaign(CONTROL)).genreIntake, cursor);
+  assert.equal(await store.readWork(arcane), undefined);
+});
+
+test("with 29 due titles, all attempted, intake runs", async () => {
+  const writes = range(7001, 29).map(id => [workPath(id), {dueAt: "2026-11-01T00:00:00.000Z"}]);
+  const store = await intakeStore({writes});
+  const source = new IntakeSource([], {"10759:1": {ids: [arcane], totalPages: 1, page: 1}});
+  const run = await intakeRun(store, source);
+  assert.equal(run.attempted, 29);
+  assert.equal(run.deferred, 0);
+  assert.deepEqual(source.genreCalls, [{genreID: 10759, page: 1}]);
+  assert.equal(run.intake.ran, true);
+  assert.equal((await store.readWork(arcane))?.dueAt, capturedAt.toISOString());
+});
+
+test("a short backlog admits up to 4 titles from one genre page and refreshes them in the next run", async () => {
+  const store = await intakeStore();
+  const page = {ids: [breakingBad, arcane, houseOfTheDragon, severance, 5001, 5002], totalPages: 3, page: 1};
+  const source = new IntakeSource([breakingBad], {"10759:1": page});
+  const admits = [];
+  const admit = store.admit.bind(store);
+  store.admit = async (token, ids, options) => {
+    admits.push({ids, options});
+    return admit(token, ids, options);
+  };
+  const publishDiscover = store.publishDiscoverPage.bind(store);
+  let intakeCallsBeforePublish;
+  store.publishDiscoverPage = async (...args) => {
+    intakeCallsBeforePublish = source.genreCalls.length;
+    return publishDiscover(...args);
+  };
+
+  const first = await intakeRun(store, source);
+  assert.deepEqual(first.errors, []);
+  assert.equal(first.published, 1, "Breaking Bad is refreshed before intake");
+  assert.deepEqual(source.genreCalls, [{genreID: 10759, page: 1}]);
+  assert.equal(intakeCallsBeforePublish, 1, "intake runs before the Discover publish");
+  const intakeAdmits = admits.filter(call => call.options?.threshold === 900);
+  assert.equal(intakeAdmits.length, 1);
+  assert.equal(intakeAdmits[0].options.limit, 4);
+  assert.equal(intakeAdmits[0].options.now, capturedAt.toISOString());
+  assert.deepEqual(first.intake, {ran: true, skippedReason: null, genre: 10759, page: 1, returned: 6, totalPages: 3,
+    alreadyKnown: 1, admitted: 4, workCount: 1});
+  const admitted = [arcane, houseOfTheDragon, severance, 5001];
+  for (const id of admitted) assert.equal((await store.readWork(id))?.dueAt, capturedAt.toISOString(), "show " + id);
+  assert.equal(await store.readWork(5002), undefined, "the fifth unknown title is refused");
+  assert.ok(!source.calls.some(call => call.type === "show" && admitted.includes(call.id)),
+    "admitted titles wait for the next run");
+  // 5 unknown, 4 admitted: the genre stays on page 1 and the rotation moves on.
+  assert.deepEqual((await store.readCampaign(CONTROL)).genreIntake, intakeCursor({next: 1}));
+
+  source.nextRun();
+  const second = await intakeRun(store, source, {now: hoursAfterCapture(6)});
+  for (const id of admitted) {
+    assert.ok(source.calls.some(call => call.type === "show" && call.id === id), "show " + id + " refreshed");
+  }
+  for (const id of [arcane, houseOfTheDragon, severance]) {
+    assert.ok((await store.readShow(id))?.readiness, "show " + id + " has a show document");
+  }
+  assert.equal(second.published, 3);
+  // The next genre comes up; its empty page resets it and advances again.
+  assert.deepEqual(source.genreCalls, [{genreID: 16, page: 1}]);
+  assert.deepEqual((await store.readCampaign(CONTROL)).genreIntake, intakeCursor({next: 2}));
+});
+
+test("the job advances a fully admitted page and resets an empty one", async () => {
+  const full = await intakeStore({control: {genreIntake: intakeCursor({next: 2, pages: {35: 2}})}});
+  const source = new IntakeSource([], {"35:2": {ids: [arcane, houseOfTheDragon], totalPages: 4, page: 2}});
+  const run = await intakeRun(full, source);
+  assert.deepEqual(source.genreCalls, [{genreID: 35, page: 2}]);
+  assert.equal(run.intake.admitted, 2);
+  assert.deepEqual((await full.readCampaign(CONTROL)).genreIntake, intakeCursor({next: 3, pages: {35: 3}}));
+
+  const empty = await intakeStore({control: {genreIntake: intakeCursor({next: 5, pages: {18: 4}})}});
+  const emptySource = new IntakeSource([], {"18:4": {ids: [], totalPages: 3, page: 4}});
+  await intakeRun(empty, emptySource);
+  assert.deepEqual(emptySource.genreCalls, [{genreID: 18, page: 4}]);
+  assert.deepEqual((await empty.readCampaign(CONTROL)).genreIntake, intakeCursor({next: 6}));
+});
+
+test("a malformed stored cursor is normalized before choosing the genre", async () => {
+  const store = await intakeStore({control: {genreIntake: {next: 99, pages: {10759: 7}, failures: "x"}}});
+  const source = new IntakeSource([]);
+  await intakeRun(store, source);
+  assert.deepEqual(source.genreCalls, [{genreID: 10759, page: 1}]);
+});
+
+// Production source adapter over the pilot fixture. `discoverTv` answers
+// /3/discover/tv; every other URL is served from local JSON.
+function pilotFetchSource(records, discoverTv) {
+  const requests = [];
+  const source = createCatalogSource({apiKey: "offline-fixture", fetchImpl: async (url) => {
+    requests.push(url);
+    const path = url.pathname;
+    if (path === "/3/discover/tv") return discoverTv(url);
+    let body;
+    if (path === "/3/tv/changes") body = {page: Number(url.searchParams.get("page")), total_pages: 1, results: []};
+    else if (["/3/trending/tv/week", "/3/tv/popular"].includes(path)) {
+      body = {results: records.discovered.map(id => ({id}))};
+    } else {
+      const route = /^\/3\/tv\/(\d+)(?:\/season\/(\d+))?$/.exec(path);
+      assert.ok(route, `Unexpected catalog URL: ${path}`);
+      const [, id, season] = route;
+      body = season ? await records.season(Number(id), Number(season)) : await records.show(Number(id));
+    }
+    return {ok: true, status: 200, json: async () => body};
+  }});
+  return {source, requests};
+}
+
+test("a failed intake request keeps the run's refreshes and publishes, and counts a failure on the cursor", async () => {
+  const failures = {
+    "HTTP 429": async () => ({ok: false, status: 429, json: async () => ({})}),
+    "HTTP 503": async () => ({ok: false, status: 503, json: async () => ({})}),
+    "transport": async () => { throw new TypeError("fetch failed"); },
+    "malformed body": async () => ({ok: true, status: 200, json: async () => ({page: 1, results: "none"})}),
+  };
+  for (const [name, fail] of Object.entries(failures)) {
+    const store = await intakeStore();
+    const records = new RecordedSource([breakingBad]);
+    const {source, requests} = pilotFetchSource(records, fail);
+    const run = await intakeRun(store, source, {publishBrowse: true});
+    const paths = requests.map(url => url.pathname);
+    assert.equal(paths.filter(path => path === "/3/discover/tv").length, 1, name);
+    assert.equal(paths.at(-1), "/3/discover/tv", name + ": no TMDB request after intake");
+    if (name === "HTTP 429") assert.equal(source.remainingRequests, 0);
+    // The refresh that ran before intake is kept.
+    assert.equal(run.attempted, 1, name);
+    assert.equal(run.published, 1, name);
+    assert.equal(run.failed, 0, name);
+    assert.equal((await store.readShow(breakingBad)).readiness.label, "Full series", name);
+    // Breaking Bad's first pass: 1 show request and 5 season requests.
+    assert.equal(run.firstPassTitles, 1, name);
+    assert.equal(run.firstPassRequests, 6, name);
+    // Discover and Browse still publish.
+    assert.equal(run.discoverPage, "published", name);
+    assert.equal(run.browseCatalog?.status, "published", name);
+    assert.equal(run.intake.skippedReason, "request_failed", name);
+    assert.ok(!run.intake.admitted, name);
+    assert.equal(run.errors.length, 1, name + ": " + run.errors.join("; "));
+    const control = await store.readCampaign(CONTROL);
+    assert.deepEqual(control.genreIntake, intakeCursor({failures: 1}), name);
+    assert.equal(control.browseHeadroom.status, "published", name);
+    assert.equal(control.lastRun, capturedAt.toISOString(), name);
+    assert.equal(control.token, null, name);
+
+    // The same genre and page are retried; a second failure in a row moves on.
+    const retry = pilotFetchSource(new RecordedSource([breakingBad]), fail);
+    const retried = await intakeRun(store, retry.source, {now: hoursAfterCapture(6), publishBrowse: true});
+    // Nothing was due on its first pass in the retry run.
+    assert.equal(retried.firstPassTitles, 0, name);
+    assert.equal(retried.firstPassRequests, 0, name);
+    const asked = retry.requests.filter(url => url.pathname === "/3/discover/tv");
+    assert.equal(asked.length, 1, name);
+    assert.equal(asked[0].searchParams.get("with_genres"), "10759", name);
+    assert.equal(asked[0].searchParams.get("page"), "1", name);
+    assert.deepEqual((await store.readCampaign(CONTROL)).genreIntake, intakeCursor({next: 1}), name);
+  }
+});
+
+test("a thrown intake request from a fake source is reported as request_failed and admits nothing", async () => {
+  const error = Object.assign(new Error("TMDB returned HTTP 429"), {status: 429});
+  const store = await intakeStore({control: {genreIntake: intakeCursor({next: 3, failures: 1, pages: {80: 2}})}});
+  const source = new IntakeSource([], {"80:2": error});
+  const run = await intakeRun(store, source);
+  assert.equal(run.intake.skippedReason, "request_failed");
+  assert.equal(run.discoverPage, "published");
+  // Second failure in a row for genre 80, page 2: advance, reset failures, keep the page.
+  assert.deepEqual((await store.readCampaign(CONTROL)).genreIntake, intakeCursor({next: 4, pages: {80: 2}}));
+});
+
+test("Browse headroom outside the limits, or stats not recorded, stop intake before any request", async () => {
+  const stale = hoursAfterCapture(-37).toISOString();
+  const cases = [
+    ["browse_writes", freshHeadroom(), {pages: 180, previousPages: 181}],
+    ["browse_bytes", freshHeadroom(), {totalBytes: 4 * MiB + 1}],
+    ["browse_stats_stale", freshHeadroom(stale), {}],
+    ["browse_not_published", freshHeadroom(), {status: "no_publishable_cards"}],
+    ["browse_stats_missing", null, {}],
+  ];
+  for (const [reason, base, overrides] of cases) {
+    const cursor = intakeCursor({next: 7, failures: 1});
+    const store = await intakeStore({headroom: base && {...base, ...overrides}, control: {genreIntake: cursor}});
+    const source = new IntakeSource([], {"10762:1": {ids: [arcane], totalPages: 1, page: 1}});
+    const run = await intakeRun(store, source);
+    assert.deepEqual(source.genreCalls, [], reason);
+    assert.equal(run.intake.ran, false, reason);
+    assert.equal(run.intake.skippedReason, reason);
+    assert.deepEqual((await store.readCampaign(CONTROL)).genreIntake, cursor, reason);
+    assert.equal(await store.readWork(arcane), undefined, reason);
+  }
+});
+
+test("a last publish that overflowed stops intake", async () => {
+  // The shape the worker records after a refused publish.
+  const headroom = {status: "overflow", pages: null, previousPages: null, totalBytes: null,
+    at: hoursAfterCapture(-1).toISOString()};
+  const store = await intakeStore({headroom});
+  const source = new IntakeSource([], {"10759:1": {ids: [arcane], totalPages: 1, page: 1}});
+  const run = await intakeRun(store, source);
+  assert.deepEqual(source.genreCalls, []);
+  assert.equal(run.intake.ran, false);
+  assert.ok(["browse_not_published", "browse_stats_missing"].includes(run.intake.skippedReason),
+    run.intake.skippedReason);
+  assert.equal((await store.readCampaign(CONTROL)).genreIntake, undefined);
+});
+
+test("worst-case Browse writes of exactly 360 still allow intake", async () => {
+  const store = await intakeStore({headroom: {...freshHeadroom(), pages: 180, previousPages: 179, totalBytes: 4 * MiB}});
+  const source = new IntakeSource([]);
+  const run = await intakeRun(store, source);
+  assert.equal(run.intake.ran, true);
+  assert.deepEqual(source.genreCalls, [{genreID: 10759, page: 1}]);
+});
+
+test("intake is skipped as no_requests when the budget is spent", async () => {
+  const store = await intakeStore();
+  const source = new SpentIntakeSource([]);
+  const run = await intakeRun(store, source);
+  assert.deepEqual(source.genreCalls, []);
+  assert.equal(run.intake.ran, false);
+  assert.equal(run.intake.skippedReason, "no_requests");
+  assert.equal((await store.readCampaign(CONTROL)).genreIntake, undefined);
+});
+
+test("intake is skipped as no_time when the run is out of time", async (t) => {
+  const start = performance.now();
+  let late = false;
+  t.mock.method(performance, "now", () => start + (late ? 481000 : 0));
+  const store = await intakeStore();
+  const source = new SpentIntakeSource([]);
+  // Keep the budget; only the clock runs out, after the ranking.
+  source.discoverRanking = async () => {
+    late = true;
+    return {ids: [], complete: true, metadata: []};
+  };
+  const run = await intakeRun(store, source);
+  assert.deepEqual(source.genreCalls, []);
+  assert.equal(run.intake.ran, false);
+  assert.equal(run.intake.skippedReason, "no_time");
+  assert.equal((await store.readCampaign(CONTROL)).genreIntake, undefined);
+});
+
+test("a catalog at 900 counted by this run's ranking skips intake before the request", async () => {
+  // 900 parked titles: under the 950 ranking threshold, at the 900 intake threshold.
+  for (const [writes, shows, size] of [[parkedWork(range(1, 900)), undefined, 900],
+    [[], range(1, 905).map(id => ({showID: id, name: "Show " + id})), 905]]) {
+    const cursor = intakeCursor({next: 2, failures: 1, pages: {35: 3}});
+    const store = await intakeStore({writes, shows, control: {genreIntake: cursor}});
+    const source = new IntakeSource([], {"35:3": {ids: [5001, 5002], totalPages: 4, page: 3}});
+    const run = await intakeRun(store, source);
+    assert.equal(Math.max(run.admissions.workCount, run.admissions.showCount), size, "precondition: ranking counted");
+    assert.deepEqual(source.genreCalls, [], String(size));
+    assert.equal(run.intake.ran, false);
+    assert.equal(run.intake.skippedReason, "catalog_full");
+    assert.equal(run.intake.workCount, size);
+    for (const id of [5001, 5002]) assert.equal(await store.readWork(id), undefined);
+    assert.deepEqual((await store.readCampaign(CONTROL)).genreIntake, cursor);
+    assert.equal(run.discoverPage, "published");
+  }
+});
+
+test("at 899 counted by the ranking, intake still requests and admits one title", async () => {
+  const store = await intakeStore({writes: parkedWork(range(1, 899))});
+  const source = new IntakeSource([], {"10759:1": {ids: [5001, 5002], totalPages: 4, page: 1}});
+  const run = await intakeRun(store, source);
+  assert.deepEqual(source.genreCalls, [{genreID: 10759, page: 1}]);
+  assert.equal(run.intake.admitted, 1);
+  assert.equal(run.intake.skippedReason, null);
+});
+
+test("without ranking counts, a full catalog is caught inside admit and the cursor is still written", async () => {
+  // The ranking request fails, so this run has no ranking counts.
+  const store = await intakeStore({writes: parkedWork(range(1, 900))});
+  const source = new IntakeSource([], {"10759:1": {ids: [5001, 5002], totalPages: 2, page: 1}});
+  source.discover = async () => {
+    source.record("discover");
+    throw Object.assign(new Error("TMDB returned HTTP 503"), {status: 503});
+  };
+  const run = await intakeRun(store, source);
+  assert.ok(run.errors.includes("Discovery unavailable"), "precondition: ranking unavailable");
+  assert.ok(run.admissions === undefined || run.admissions.workCount == null, "precondition: no ranking counts");
+  assert.deepEqual(source.genreCalls, [{genreID: 10759, page: 1}]);
+  assert.equal(run.intake.skippedReason, "catalog_full");
+  assert.equal(run.intake.admitted, 0);
+  assert.equal(run.intake.returned, 2);
+  assert.equal(run.intake.alreadyKnown, 0);
+  assert.equal(run.intake.workCount, 900);
+  for (const id of [5001, 5002]) assert.equal(await store.readWork(id), undefined);
+  // Unknown titles were left over, so the page stays and the rotation moves on.
+  assert.deepEqual((await store.readCampaign(CONTROL)).genreIntake, intakeCursor({next: 1}));
+  // With no ranking this run, the Discover publish still runs and reports its status.
+  assert.ok(run.discoverPage, "the Discover publish ran");
+});
+
+test("a lease lost before admission writes neither admissions nor the cursor, and the next run repeats the page",
+  async () => {
+    const store = await intakeStore();
+    const source = new IntakeSource([], {"10759:1": {ids: [arcane, 5001], totalPages: 1, page: 1}});
+    const admit = store.admit.bind(store);
+    const apply = store.apply.bind(store);
+    let stolen = false;
+    store.admit = async (token, ids, options) => {
+      if (options?.threshold === 900 && !stolen) {
+        stolen = true;
+        await apply(token, [[CONTROL, {token: "successor", leaseUntil: LATER}]]);
+      }
+      return admit(token, ids, options);
+    };
+    await assert.rejects(intakeRun(store, source), /lease lost/i);
+    assert.ok(stolen, "intake reached store.admit");
+    for (const id of [arcane, 5001]) assert.equal(await store.readWork(id), undefined);
+    const control = await store.readCampaign(CONTROL);
+    assert.equal(control.genreIntake, undefined);
+    assert.equal(control.token, "successor");
+
+    // The successor releases the lease; the next run asks for the same genre and page.
+    await apply("successor", [[CONTROL, {token: null, leaseUntil: null}]]);
+    source.nextRun();
+    const run = await intakeRun(store, source, {now: hoursAfterCapture(1)});
+    assert.deepEqual(source.genreCalls, [{genreID: 10759, page: 1}]);
+    assert.equal(run.intake.admitted, 2);
+    // Page 1 of 1, fully admitted: the last-page rule resets it.
+    assert.deepEqual((await store.readCampaign(CONTROL)).genreIntake, intakeCursor({next: 1}));
+  });
+
+test("a deferred title stops intake even when requests and time remain", async () => {
+  // A synthetic 21-season series: one turn fetches at most 20 seasons, so the
+  // title is deferred to the next run with most of the budget unused.
+  const longRunning = 880001;
+  const source = new IntakeSource([], {"10759:1": {ids: [arcane], totalPages: 1, page: 1}});
+  const template = source.catalog.get(breakingBad);
+  const seasons = range(1, 21).map(number => {
+    const season = structuredClone(template.seasons[0]);
+    season.season_number = number;
+    for (const episode of season.episodes) {
+      episode.season_number = number;
+      if ("show_id" in episode) episode.show_id = longRunning;
+    }
+    return season;
+  });
+  const show = structuredClone(template.show);
+  Object.assign(show, {id: longRunning, status: "Returning Series", number_of_seasons: 21,
+    seasons: seasons.map(season => ({...structuredClone(template.show.seasons.find(row => row.season_number === 1)),
+      season_number: season.season_number, episode_count: season.episodes.length}))});
+  source.catalog.set(longRunning, {show, seasons});
+  const store = await intakeStore({writes: [[workPath(longRunning), {dueAt: "2026-11-01T00:00:00.000Z"}]]});
+  const run = await intakeRun(store, source);
+  assert.equal(run.attempted, 1);
+  assert.equal(run.failed, 0, run.errors.join("; "));
+  assert.equal(run.deferred, 1, "precondition: the long series is deferred");
+  assert.ok(source.remainingRequests > 1, "precondition: requests remain");
+  assert.deepEqual(source.genreCalls, []);
+  assert.equal(run.intake.ran, false);
+  assert.equal(run.intake.skippedReason, "backlog");
+  assert.equal(await store.readWork(arcane), undefined);
+  assert.equal((await store.readCampaign(CONTROL)).genreIntake, undefined);
+});
+
+// ---- Review fixes (genre-discovery-intake phase 4, second pass) ----
+
+const comedyShows = range(1, 3).map(id => ({showID: id, name: "Show " + id, voteCount: 100 + id,
+  genres: [{id: 35, name: "Comedy"}], posterPath: "/poster.jpg"}));
+
+// Fakes performance.now so the clock jumps forward by `elapsed` ms once the
+// ranking has run. The job's deadline is 480 s after its start.
+async function runWithElapsed(t, elapsed) {
+  const start = performance.now();
+  let jumped = false;
+  t.mock.method(performance, "now", () => start + (jumped ? elapsed : 0));
+  const store = await intakeStore({shows: comedyShows});
+  const source = new SpentIntakeSource([]);
+  source.discoverRanking = async () => {
+    jumped = true;
+    return {ids: [], complete: true, metadata: []};
+  };
+  const run = await intakeRun(store, source, {publishBrowse: true});
+  return {run, source, store};
+}
+
+test("with about 30 s left, intake is skipped as no_time and both publishes still run", async (t) => {
+  const {run, source, store} = await runWithElapsed(t, 450000);
+  assert.deepEqual(source.genreCalls, []);
+  assert.equal(run.intake.ran, false);
+  assert.equal(run.intake.skippedReason, "no_time");
+  assert.equal((await store.readCampaign(CONTROL)).genreIntake, undefined);
+  assert.equal(run.discoverPage, "published");
+  assert.equal(run.browseCatalog?.status, "published");
+});
+
+test("with comfortably more than 60 s left, intake runs", async (t) => {
+  const {run, source, store} = await runWithElapsed(t, 390000);
+  assert.deepEqual(source.genreCalls, [{genreID: 10759, page: 1}]);
+  assert.equal(run.intake.ran, true);
+  assert.deepEqual((await store.readCampaign(CONTROL)).genreIntake, intakeCursor({next: 1}));
+  assert.equal(run.browseCatalog?.status, "published");
+});
+
+test("the job resets a genre after its last page is fully admitted", async () => {
+  const store = await intakeStore({control: {genreIntake: intakeCursor({next: 3, pages: {80: 2}})}});
+  const source = new IntakeSource([], {"80:2": {ids: [arcane, houseOfTheDragon], totalPages: 2, page: 2}});
+  const run = await intakeRun(store, source);
+  assert.equal(run.intake.admitted, 2);
+  assert.equal(run.intake.totalPages, 2);
+  assert.deepEqual((await store.readCampaign(CONTROL)).genreIntake, intakeCursor({next: 4}));
+});
+
+test("a non-lease admit failure reports admit_failed, records a failure on the cursor and still publishes", async () => {
+  const cursor = intakeCursor({next: 1, pages: {16: 2}});
+  const store = await intakeStore({shows: comedyShows, control: {genreIntake: cursor}});
+  const admit = store.admit.bind(store);
+  let thrown = 0;
+  store.admit = async (token, ids, options) => {
+    if (options?.threshold === 900 && thrown === 0) {
+      thrown++;
+      throw new Error("transaction aborted");
+    }
+    return admit(token, ids, options);
+  };
+  const source = new IntakeSource([], {"16:2": {ids: [arcane], totalPages: 4, page: 2}});
+  const run = await intakeRun(store, source, {publishBrowse: true});
+  assert.equal(thrown, 1, "precondition: intake reached admit");
+  assert.equal(run.intake.skippedReason, "admit_failed");
+  assert.ok(!run.intake.admitted);
+  assert.ok(run.errors.length >= 1);
+  assert.equal(await store.readWork(arcane), undefined);
+  assert.deepEqual((await store.readCampaign(CONTROL)).genreIntake, {...cursor, failures: 1});
+  assert.equal(run.discoverPage, "published");
+  assert.equal(run.browseCatalog?.status, "published");
+  assert.equal((await store.readCampaign(CONTROL)).token, null);
+});
+
+test("a lease lost while recording a failed intake request propagates and writes nothing", async () => {
+  const store = await intakeStore();
+  const apply = store.apply.bind(store);
+  let stolen = false;
+  store.apply = async (token, writes) => {
+    if (!stolen && writes.some(([path, fields]) => path === CONTROL && fields && "genreIntake" in fields)) {
+      stolen = true;
+      await apply(token, [[CONTROL, {token: "successor", leaseUntil: LATER}]]);
+    }
+    return apply(token, writes);
+  };
+  const source = new IntakeSource([], {"10759:1": Object.assign(new Error("TMDB returned HTTP 503"), {status: 503})});
+  await assert.rejects(intakeRun(store, source, {publishBrowse: true}), /lease lost/i);
+  assert.ok(stolen, "precondition: the cursor write was attempted");
+  const control = await store.readCampaign(CONTROL);
+  assert.equal(control.genreIntake, undefined);
+  assert.equal(control.token, "successor");
+  assert.equal(control.lastRun, undefined);
+  assert.equal(await store.readDiscoverPage(), undefined, "no publish after the lost lease");
+});
+
+test("a failed count during intake admits nothing, reports count_failed and retries the page", async () => {
+  // Every count fails, so the ranking has no counts either and intake requests.
+  const store = await intakeStore({countError: new Error("aggregate unavailable")});
+  const source = new IntakeSource([], {"10759:1": {ids: [arcane, 5001], totalPages: 5, page: 1}});
+  const run = await intakeRun(store, source);
+  assert.equal(run.admissions?.skippedReason, "count_failed", "precondition");
+  assert.deepEqual(source.genreCalls, [{genreID: 10759, page: 1}]);
+  assert.equal(run.intake.skippedReason, "count_failed");
+  assert.equal(run.intake.admitted, 0);
+  for (const id of [arcane, 5001]) assert.equal(await store.readWork(id), undefined);
+  // The page was never evaluated, so it counts as a failure: same genre and page, failures 1.
+  assert.deepEqual((await store.readCampaign(CONTROL)).genreIntake, intakeCursor({next: 0, pages: {10759: 1}, failures: 1}));
+  assert.equal(run.discoverPage, "published");
+});
+
+test("the flag-off report has no intake key and otherwise the same keys as before", async () => {
+  const observability = ["oldestDueAt", "firstPassRequests", "firstPassTitles"];
+  const before = ["attempted", "published", "deferred", "failed", "changePages", "changeGaps", "recoveryQueued",
+    "errors", "admissions", "discoverPage", "browseCatalog"].sort();
+  const keys = run => Object.keys(run).filter(key => !observability.includes(key)).sort();
+  for (const genreIntake of [false, true]) {
+    const store = await intakeStore();
+    const source = new IntakeSource([breakingBad]);
+    const run = await runCatalogJob({store, source, now: capturedAt, admissionThreshold: 950, publishBrowse: true,
+      genreIntake});
+    assert.deepEqual(keys(run), genreIntake ? [...before, "intake"].sort() : before, String(genreIntake));
+    for (const key of observability) assert.ok(key in run, key);
+  }
+});

@@ -6,6 +6,8 @@ const {mapShowDocument, mapSeasonDocument} = require("./catalog-metadata");
 const {inspectSeasonInventory} = require("./season-inventory");
 const {nextCatalogCheck} = require("./catalog-schedule");
 const {CONTROL, showPath, workPath, evidencePath} = require("./catalog-store");
+const {INTAKE_GENRES, INTAKE_THRESHOLD, INTAKE_MAX_ADMISSIONS, INTAKE_TIME_RESERVE_MS, normalizeGenreCursor,
+  nextGenreCursor, intakeHeadroom} = require("./genre-intake");
 
 const HOUR = 3600000;
 const DAY = 24 * HOUR;
@@ -526,6 +528,72 @@ async function admitRanked(ctx, ids, threshold) {
   ctx.stats.admissions = {admitted: admitted.length, refused: refused.length, skippedReason, workCount, showCount};
 }
 
+// Spends only capacity the due work left over: one TMDB request, at most four
+// admissions, and the cursor written in the same transaction as the admissions.
+// The report carries counts only, never IDs or titles.
+async function runGenreIntake(ctx, {backlog}) {
+  const {store, source, token, now, stats, control} = ctx;
+  const report = {ran: false, skippedReason: null, genre: null, page: null, returned: null, totalPages: null,
+    alreadyKnown: null, admitted: null, workCount: null};
+  if (backlog) return {...report, skippedReason: "backlog"};
+  if (remaining(source) < 1) return {...report, skippedReason: "no_requests"};
+  if (!ctx.hasTime(INTAKE_TIME_RESERVE_MS)) return {...report, skippedReason: "no_time"};
+  const headroom = intakeHeadroom(control.browseHeadroom, now);
+  if (!headroom.ok) return {...report, skippedReason: headroom.reason};
+  // This run's ranking admission already counted the catalog. A full catalog
+  // needs no request; without counts, the check inside admit decides.
+  const {workCount: rankedWork, showCount: rankedShows} = stats.admissions ?? {};
+  if (Number.isSafeInteger(rankedWork) && Number.isSafeInteger(rankedShows) &&
+      Math.max(rankedWork, rankedShows) >= INTAKE_THRESHOLD) {
+    return {...report, skippedReason: "catalog_full", workCount: Math.max(rankedWork, rankedShows)};
+  }
+
+  const cursor = normalizeGenreCursor(control.genreIntake);
+  const genre = INTAKE_GENRES[cursor.next];
+  const page = cursor.pages[genre];
+  Object.assign(report, {ran: true, genre, page});
+  // Counts a failed step so two in a row move the rotation on. A lost lease
+  // still fails the run, as at any other lease-checked write.
+  async function recordFailure() {
+    try { await store.apply(token, [[CONTROL, {genreIntake: nextGenreCursor(cursor, {ok: false})}]]); }
+    catch (error) {
+      if (error?.message === "Catalog worker lease lost") throw error;
+      stats.errors.push("Genre intake cursor not recorded");
+    }
+  }
+  let result;
+  try {
+    result = await source.discoverGenre(genre, page);
+    if (!Array.isArray(result?.ids)) throw new Error("Malformed genre discovery result");
+  } catch {
+    // The run's refreshes are done; a failed page only costs this cursor step.
+    stats.errors.push("Genre intake request failed");
+    await recordFailure();
+    return {...report, skippedReason: "request_failed", admitted: 0};
+  }
+  const ids = result.ids;
+  const totalPages = Number.isSafeInteger(result.totalPages) && result.totalPages > 0 ? result.totalPages : null;
+  const returned = new Set(ids.filter(validID)).size;
+  Object.assign(report, {returned, totalPages});
+  try {
+    const admission = await store.admit(token, ids, {threshold: INTAKE_THRESHOLD, now, limit: INTAKE_MAX_ADMISSIONS,
+      // A failed count means the page was never evaluated: retry it like a failed request.
+      extraWrites: outcome => [[CONTROL, {genreIntake: nextGenreCursor(cursor, outcome.skippedReason === "count_failed" ?
+        {ok: false} : {ok: true, empty: ids.length === 0, unknown: outcome.admitted.length + outcome.refused.length,
+          admitted: outcome.admitted.length, totalPages})}]]});
+    const unknown = admission.admitted.length + admission.refused.length;
+    return {...report, skippedReason: admission.skippedReason, alreadyKnown: returned - unknown,
+      admitted: admission.admitted.length, workCount: admission.workCount};
+  } catch (error) {
+    if (error?.message === "Catalog worker lease lost") throw error;
+    // Admissions and the cursor share one transaction, so neither was written.
+    // Count it as a failure so a persistent error cannot pin the rotation.
+    stats.errors.push("Genre intake admissions failed");
+    await recordFailure();
+    return {...report, skippedReason: "admit_failed", admitted: 0};
+  }
+}
+
 function browseHeadroom(result, at) {
   const published = result?.status === "published";
   return {status: result?.status ?? "failed", pages: published ? result.pages : null,
@@ -533,7 +601,7 @@ function browseHeadroom(result, at) {
 }
 
 async function runCatalogJob({store, source, now = new Date(), titleLimit = MAX_TITLES, publishBrowse = false,
-  admissionThreshold = null}) {
+  admissionThreshold = null, genreIntake = false}) {
   const time = new Date(now).toISOString();
   if (!Number.isSafeInteger(titleLimit) || titleLimit < 1 || titleLimit > MAX_TITLES) {
     throw new Error("Catalog titleLimit must be between 1 and 30");
@@ -541,13 +609,14 @@ async function runCatalogJob({store, source, now = new Date(), titleLimit = MAX_
   if (admissionThreshold !== null && !(Number.isSafeInteger(admissionThreshold) && admissionThreshold >= 0)) {
     throw new Error("Catalog admissionThreshold must be null or a non-negative integer");
   }
+  if (typeof genreIntake !== "boolean") throw new Error("Catalog genreIntake must be a boolean");
   const lease = await store.acquire(time);
   if (!lease) return {skipped: true};
   const stats = {attempted: 0, published: 0, deferred: 0, failed: 0, changePages: 0, changeGaps: 0, recoveryQueued: 0, errors: []};
   // Leave a minute within the function timeout to persist progress and release
   // the lease. Wall time for execution is separate from the evidence clock.
   const deadline = performance.now() + 480000;
-  const ctx = {...lease, store, source, now: time, stats, hasTime: () => performance.now() < deadline};
+  const ctx = {...lease, store, source, now: time, stats, hasTime: (reserveMs = 0) => performance.now() < deadline - reserveMs};
   const {token, control} = lease;
   try {
     const priority = new Set();
@@ -583,6 +652,16 @@ async function runCatalogJob({store, source, now = new Date(), titleLimit = MAX_
     await seedLegacy(ctx, control);
     await reconcileGap(ctx);
     const due = await store.due(time, titleLimit);
+    // Captured before selection consumes the list. A full list means a backlog.
+    const dueCount = due.length;
+    // Queue age: unconfirmed finale checks give up after 3 days of delay.
+    stats.oldestDueAt = due.reduce((oldest, row) => typeof row?.dueAt === "string" &&
+      (oldest === null || row.dueAt < oldest) ? row.dueAt : oldest, null);
+    // Requests spent this run on titles that have never completed a refresh.
+    // Null when the source cannot count its own requests.
+    const requestCount = () => Number.isSafeInteger(source.requestCount) ? source.requestCount : null;
+    stats.firstPassRequests = requestCount() === null ? null : 0;
+    stats.firstPassTitles = 0;
     // Give the oldest due title first access to the request budget. Mix in
     // recent changes while retaining most of the slots for chronological work.
     const selection = new Map();
@@ -603,9 +682,13 @@ async function runCatalogJob({store, source, now = new Date(), titleLimit = MAX_
       select(due.shift());
     }
     for (const row of due) select(row);
+    let attempted = 0;
     for (const row of selection.values()) {
       if (remaining(source) <= 0 || !ctx.hasTime()) break;
       stats.attempted++;
+      attempted++;
+      const firstPass = !row.active;
+      const before = requestCount();
       try { await refreshTitle(ctx, row); }
       catch (error) {
         stats.failed++;
@@ -616,6 +699,13 @@ async function runCatalogJob({store, source, now = new Date(), titleLimit = MAX_
         if (error.code === "INCOMPLETE_INVENTORY") retry.stage = null;
         await store.apply(token, [[workPath(row.id), retry]]);
       }
+      const after = requestCount();
+      if (firstPass) stats.firstPassTitles++;
+      if (firstPass && before !== null && after !== null) stats.firstPassRequests += after - before;
+    }
+    if (genreIntake) {
+      stats.intake = await runGenreIntake(ctx, {
+        backlog: dueCount >= titleLimit || attempted < selection.size || stats.deferred !== 0});
     }
     if (ctx.hasTime()) {
       try { stats.discoverPage = await store.publishDiscoverPage(token, ranking, time, rankingMetadata); }
