@@ -1,7 +1,4 @@
 import Foundation
-#if canImport(FirebaseCore)
-import FirebaseCore
-#endif
 
 @MainActor
 protocol SearchCatalogServing {
@@ -47,59 +44,25 @@ final class SearchCatalogRepository: SearchCatalogServing {
     private let endpoint: URL?
     private let send: SendRequest
 
-    private static let session: URLSession = {
-        let configuration = URLSessionConfiguration.ephemeral
-        configuration.httpShouldSetCookies = false
-        configuration.httpCookieStorage = nil
-        configuration.urlCredentialStorage = nil
-        configuration.urlCache = nil
-        return URLSession(configuration: configuration)
-    }()
-
-    init(endpoint: URL?, send: @escaping SendRequest = SearchCatalogRepository.sendRequest) {
+    init(endpoint: URL?, send: @escaping SendRequest = CatalogFunctionEndpoint.send) {
         self.endpoint = endpoint
         self.send = send
     }
 
     convenience init() {
-#if canImport(FirebaseCore)
-        let projectID = FirebaseApp.app()?.options.projectID
-#else
-        let projectID: String? = nil
-#endif
-        let port = AppConfiguration.functionsUseEmulator ? AppConfiguration.functionsEmulatorPort : nil
-        self.init(endpoint: Self.endpoint(projectID: projectID, emulatorPort: port))
+        self.init(endpoint: CatalogFunctionEndpoint.configuredURL(function: "searchCatalog"))
     }
 
     static func endpoint(projectID: String?, emulatorPort: Int?) -> URL? {
-        guard let projectID, !projectID.isEmpty, projectID.utf8.count <= 50,
-              projectID.first != "-", projectID.last != "-",
-              projectID.utf8.allSatisfy({ (97...122).contains($0) || (48...57).contains($0) || $0 == 45 })
-        else { return nil }
-
-        var components = URLComponents()
-        if let emulatorPort {
-            guard (1...65_535).contains(emulatorPort) else { return nil }
-            components.scheme = "http"
-            components.host = "127.0.0.1"
-            components.port = emulatorPort
-            components.path = "/\(projectID)/us-central1/searchCatalog"
-        } else {
-            components.scheme = "https"
-            components.host = "us-central1-\(projectID).cloudfunctions.net"
-            components.path = "/searchCatalog"
-        }
-        return components.url
+        CatalogFunctionEndpoint.url(function: "searchCatalog", projectID: projectID, emulatorPort: emulatorPort)
     }
 
     func search(query: String) async throws -> [DiscoverCatalogCard] {
         guard let endpoint else { throw SearchCatalogError.notConfigured }
 
-        var request = URLRequest(url: endpoint, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20)
-        request.httpMethod = "POST"
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.setValue("application/json", forHTTPHeaderField: "Accept")
-        request.httpBody = try JSONEncoder().encode(SearchBody(query: query))
+        let request = CatalogFunctionEndpoint.jsonRequest(
+            to: endpoint, body: try JSONEncoder().encode(SearchBody(query: query))
+        )
 
         let data: Data
         let response: URLResponse
@@ -130,21 +93,5 @@ final class SearchCatalogRepository: SearchCatalogServing {
         default:
             throw SearchCatalogError.unavailable
         }
-    }
-
-    private static func sendRequest(_ request: URLRequest) async throws -> (Data, URLResponse) {
-        try await session.data(for: request, delegate: SearchRedirectPolicy())
-    }
-}
-
-private final class SearchRedirectPolicy: NSObject, URLSessionTaskDelegate {
-    nonisolated func urlSession(
-        _ session: URLSession,
-        task: URLSessionTask,
-        willPerformHTTPRedirection response: HTTPURLResponse,
-        newRequest request: URLRequest,
-        completionHandler: @escaping @Sendable (URLRequest?) -> Void
-    ) {
-        completionHandler(nil)
     }
 }
