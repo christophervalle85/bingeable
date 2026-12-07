@@ -76,4 +76,17 @@ function clientPeer(req) {
   return {network: null, source: "unknown", entries: entries.length};
 }
 
-module.exports = {clientPeer, callerNetwork, forwardedEntries, TRUSTED_FORWARD_INDEX_FROM_END};
+/**
+ * The /48 holding an IPv6 network from callerNetwork ("2001:db8:1::/48" for
+ * "2001:db8:1:2::/64"), or null for IPv4 and anything else. One site or
+ * provider customer usually holds a whole /48, so it is a wider limit tier
+ * for callers who rotate through /64s.
+ */
+function wideNetwork(network) {
+  if (typeof network !== "string" || !network.endsWith("::/64")) return null;
+  const groups = network.slice(0, -"::/64".length).split(":");
+  if (groups.length !== 4 || !groups.every(group => /^[0-9a-f]{1,4}$/.test(group))) return null;
+  return groups.slice(0, 3).join(":") + "::/48";
+}
+
+module.exports = {clientPeer, callerNetwork, forwardedEntries, wideNetwork, TRUSTED_FORWARD_INDEX_FROM_END};

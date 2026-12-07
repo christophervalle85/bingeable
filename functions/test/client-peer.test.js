@@ -2,7 +2,7 @@
 
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const {clientPeer, callerNetwork, forwardedEntries, TRUSTED_FORWARD_INDEX_FROM_END} = require("../client-peer");
+const {clientPeer, callerNetwork, forwardedEntries, TRUSTED_FORWARD_INDEX_FROM_END, wideNetwork} = require("../client-peer");
 
 test("Google's appended X-Forwarded-For entry is the last one", () => {
   assert.equal(TRUSTED_FORWARD_INDEX_FROM_END, 0);
@@ -62,4 +62,13 @@ test("a caller can't choose their network by adding entries in front", () => {
     {network: "2001:db8:1:2::/64", source: "forwarded", entries: 2});
   assert.deepEqual(clientPeer(req("[2001:db8:1:2::5]")), {network: "2001:db8:1:2::/64", source: "forwarded", entries: 1});
   assert.deepEqual(clientPeer(req("[1.2.3.4]:80, [bad")), {network: "169.254.8.1", source: "socket", entries: 2});
+});
+
+test("wideNetwork maps an IPv6 /64 to its /48 and leaves IPv4 alone", () => {
+  assert.equal(wideNetwork("2001:db8:1:2::/64"), "2001:db8:1::/48");
+  assert.equal(wideNetwork(callerNetwork("2001:db8:abcd:12:ffff::9")), "2001:db8:abcd::/48");
+  assert.equal(wideNetwork(callerNetwork("::ffff:198.51.100.7")), null);
+  for (const value of ["198.51.100.20", null, undefined, "", "unknown-peer", "2001:db8::/48", "x:y:z:w::/64"]) {
+    assert.equal(wideNetwork(value), null, String(value));
+  }
 });
