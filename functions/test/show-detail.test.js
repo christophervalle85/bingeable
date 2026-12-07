@@ -80,7 +80,8 @@ function memoryStore({limited, claimError, coverage = null} = {}) {
       if (!needed.length) return {state: "hit", entries: view, index: shown};
       if (needed.some(r => view.get(r.key)?.leaseUntil > now)) return {state: "wait"};
       if (needed.some(r => view.get(r.key)?.retryAt > now)) return {state: "unavailable", entries: view, index: shown};
-      if (limited) return {state: "limited", ...limited};
+      const refusal = this.limited ?? limited;
+      if (refusal) return {state: "limited", ...refusal, entries: view, index: shown};
       const token = "token-" + this.claims;
       const owned = needed.map(r => r.key);
       for (const key of companions) if (!owned.includes(key) && !(view.get(key)?.leaseUntil > now)) owned.push(key);
@@ -704,6 +705,105 @@ test("the peer bucket comes from the socket address only, hashed into 4,096 buck
   assert.deepEqual(buckets, [expected("203.0.113.7"), expected("203.0.113.7"), expected("2001:db8::1"),
     expected("unknown-peer"), expected("unknown-peer")]);
   for (const bucket of buckets) assert.match(bucket, /^[0-9a-f]{3}$/);
+});
+
+test("a refused detail miss serves a stale copy inside its stale window, else 429", async () => {
+  const clock = {now: instant};
+  const {handler, store, tmdb, logs} = harness({clock});
+  await call(handler, detailBody());
+  store.limited = {reason: "day", retryAfterMs: 5000};
+  clock.now = instant + 6 * HOUR + 1;
+  const stale = await call(handler, detailBody());
+  assert.equal(stale.code, 200);
+  assert.equal(stale.body.stale, true);
+  assert.equal(stale.body.fetchedAt, new Date(instant).toISOString());
+  assert.equal(stale.body.payload.id, 1399);
+  assert.deepEqual(logs.refused, [{kind: "detail", reason: "day"}]);
+  assert.deepEqual(logs.info.at(-1), {kind: "detail", cache: "stale", status: 200});
+  assert.equal(tmdb.calls.detail.length, 1);
+  // Past purge, the refusal is a 429 again.
+  clock.now = instant + limits.PURGE_AFTER + 1;
+  const refused = await call(handler, detailBody());
+  assert.equal(refused.code, 429);
+  assert.equal(refused.headers["Retry-After"], "5");
+  // A show never cached has nothing to serve.
+  clock.now = instant + 6 * HOUR + 1;
+  assert.equal((await call(handler, detailBody({showID: 1400}))).code, 429);
+  assert.equal(tmdb.calls.detail.length, 1);
+});
+
+test("a refused providers refresh keeps the fresh detail's checkedAt", async () => {
+  const clock = {now: instant};
+  const {handler, store, tmdb} = harness({store: healthyFeed(), clock, tmdb: fakeTMDB({detail: () => finishedDetail()})});
+  await call(handler, detailBody());
+  // Day 8: the finished detail is fresh and vouched; only providers (7 days) are due.
+  clock.now = instant + 8 * DAY;
+  store.limited = {reason: "window", retryAfterMs: 60000};
+  const refused = await call(handler, detailBody());
+  assert.equal(refused.code, 200);
+  assert.equal(refused.body.stale, true);
+  assert.equal(refused.body.checkedAt, new Date(instant + 8 * DAY).toISOString());
+  assert.equal(refused.body.providersFetchedAt, new Date(instant).toISOString());
+  assert.equal(tmdb.calls.providers.length, 0);
+});
+
+test("a refused detail miss is a 429 when any requested key has nothing servable", async () => {
+  const clock = {now: instant};
+  const {handler, store} = harness({clock});
+  await call(handler, detailBody());
+  store.entries.delete(providersKey(1399));
+  store.limited = {reason: "hour", retryAfterMs: 1000};
+  clock.now = instant + 6 * HOUR + 1;
+  assert.equal((await call(handler, detailBody())).code, 429);
+});
+
+test("a refused detail phase ends a seasons request with one 429, claiming no season", async () => {
+  const clock = {now: instant};
+  const {handler, store, tmdb, logs} = harness({clock});
+  await call(handler, seasonsBody([1]));
+  store.limited = {reason: "burst", retryAfterMs: 400};
+  clock.now = instant + 6 * HOUR + 1;
+  const response = await call(handler, seasonsBody([1]));
+  assert.equal(response.code, 429);
+  assert.equal(response.headers["Retry-After"], "1");
+  assert.deepEqual(logs.refused, [{kind: "seasons", reason: "burst"}]);
+  assert.deepEqual(logs.info.at(-1), {kind: "seasons", cache: "none", status: 429});
+  assert.equal(tmdb.calls.seasons.length, 1);
+});
+
+test("a season missing from a stale listing is unavailable, not missing", async () => {
+  let fail = false;
+  const clock = {now: instant};
+  const tmdb = fakeTMDB({detail: () => { if (fail) throw new UpstreamError("Detail provider unavailable"); return rawDetail(); }});
+  const {handler} = harness({clock, tmdb});
+  await call(handler, detailBody());
+  fail = true;
+  clock.now = instant + 6 * HOUR + 1;
+  const response = await call(handler, seasonsBody([99]));
+  assert.equal(response.code, 503);
+  assert.deepEqual(response.body, {error: "Show detail temporarily unavailable"});
+});
+
+test("a refused seasons miss serves stale seasons only when every season has a copy", async () => {
+  const clock = {now: instant};
+  const tmdb = fakeTMDB({detail: () => endedUnknownNext()});
+  const {handler, store, logs} = harness({clock, tmdb});
+  await call(handler, seasonsBody([1, 2]));
+  // Keep the detail fresh so only the seasons phase is refused.
+  clock.now = instant + 25 * HOUR;
+  await call(handler, detailBody());
+  const seasonsBefore = tmdb.calls.seasons.length;
+  store.limited = {reason: "hour", retryAfterMs: 1000};
+  const stale = await call(handler, seasonsBody([1, 2]));
+  assert.equal(stale.code, 200);
+  assert.equal(stale.body.stale, true);
+  assert.deepEqual(Object.keys(stale.body.payload), ["season/1", "season/2"]);
+  assert.equal(stale.body.checkedAt, new Date(instant).toISOString());
+  assert.deepEqual(logs.info.at(-1), {kind: "seasons", cache: "stale", status: 200});
+  assert.equal((await call(handler, seasonsBody([1, 3]))).code, 429);
+  assert.deepEqual(logs.info.at(-1), {kind: "seasons", cache: "none", status: 429});
+  assert.deepEqual(logs.refused, [{kind: "seasons", reason: "hour"}, {kind: "seasons", reason: "hour"}]);
+  assert.equal(tmdb.calls.seasons.length, seasonsBefore);
 });
 
 // ---- QA hardening: cache keys and freshness --------------------------------

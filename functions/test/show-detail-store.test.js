@@ -15,6 +15,13 @@ const hash = text => createHash("sha256").update(text).digest("hex");
 const start = Date.parse("2026-12-05T00:00:00Z");
 const MINUTE = 60000;
 const always = () => true;
+// A refusal also carries the entries it read, so the caller can serve stale.
+const refusalOf = result => {
+  const {state, reason, retryAfterMs, entries} = result;
+  assert.ok(entries instanceof Map);
+  assert.ok(Object.hasOwn(result, "index"));
+  return {state, reason, retryAfterMs};
+};
 const claimOf = (name, now = start, peerBucket = "abc") =>
   ({requests: [{key: hash(name), fresh: always}], peerBucket, now});
 const fields = (now, extra = {}) => ({v: 1, payload: {id: 1}, fetchedAt: now, expiresAt: now + 3600000, ...extra});
@@ -103,7 +110,7 @@ test("Show Detail storage against the local Firestore emulator", {
     }
     const refused = claimOf("peer-over", now + 12000, "0f0");
     const result = await second.claim(refused);
-    assert.deepEqual(result, {state: "limited", reason: "peer", retryAfterMs: MINUTE - 12000});
+    assert.deepEqual(refusalOf(result), {state: "limited", reason: "peer", retryAfterMs: MINUTE - 12000});
     assert.equal((await docs.doc(refused.requests[0].key).get()).exists, false);
     assert.equal((await budgets.doc("hour").get()).data().count, LIMITS.peerPerMinute);
     assert.equal((await second.claim(claimOf("other-peer", now + 12000, "0f1"))).state, "owner");
@@ -137,13 +144,13 @@ test("Show Detail storage against the local Firestore emulator", {
     await first.finish({token: seed.token, writes: [{key, fields: fields(now, {expiresAt: now + 2 * 86400000})}], now});
     await first.tripBreaker({now});
     const tripped = await second.claim(claimOf("after-429", now + 1000));
-    assert.deepEqual(tripped, {state: "limited", reason: "breaker", retryAfterMs: BREAKER_MS - 1000});
+    assert.deepEqual(refusalOf(tripped), {state: "limited", reason: "breaker", retryAfterMs: BREAKER_MS - 1000});
     assert.equal((await second.claim({requests: [{key, fresh: always}], peerBucket: "abc", now: now + 1000})).state, "hit");
     assert.equal((await second.claim(claimOf("after-breaker", now + BREAKER_MS))).state, "owner");
 
     const noon = Date.parse("2026-12-06T12:00:00Z");
     const windowed = await second.claim(claimOf("noon", noon));
-    assert.deepEqual(windowed, {state: "limited", reason: "window", retryAfterMs: 15 * MINUTE});
+    assert.deepEqual(refusalOf(windowed), {state: "limited", reason: "window", retryAfterMs: 15 * MINUTE});
     assert.equal((await docs.doc(hash("noon")).get()).exists, false);
     assert.equal((await second.claim({requests: [{key, fresh: always}], peerBucket: "abc", now: noon})).state, "hit");
     assert.equal((await second.claim(claimOf("after-noon", Date.parse("2026-12-06T12:15:00Z")))).state, "owner");
@@ -273,7 +280,7 @@ test("Show Detail storage against the local Firestore emulator", {
     await budgets.doc("peer-eee").set({window: Math.floor(now / MINUTE), count: LIMITS.peerPerMinute});
     await budgets.doc("hour").set({window: Math.floor(now / 3600000), count: LIMITS.perHour});
     const refused = await first.claim(claimOf("both", now, "eee"));
-    assert.deepEqual(refused, {state: "limited", reason: "hour", retryAfterMs: 3600000 - 30 * 1000});
+    assert.deepEqual(refusalOf(refused), {state: "limited", reason: "hour", retryAfterMs: 3600000 - 30 * 1000});
     await resetBudgets();
   });
 

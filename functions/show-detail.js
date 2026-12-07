@@ -429,8 +429,8 @@ const vouched = (entry, index, coverage, now) => entry?.finished !== true ||
   now - checkedAtFor(entry, index, coverage, now) <= VOUCH_WINDOW;
 const retryAfterSeconds = ms => (Number.isFinite(ms) ? Math.max(1, Math.ceil(ms / 1000)) : 60);
 
-// Stale entries are served only after an upstream failure: up to 7 days past
-// their fresh window, and never past purgeAt. TTL deletion can lag a day, so
+// Stale entries are served when TMDB fails or a limit refuses the miss: up to
+// 7 days past their fresh window, and never past purgeAt. TTL deletion can lag a day, so
 // both bounds are checked here.
 function servableStale(entry, at) {
   if (!hasPayload(entry) || entry.fetchedAt > at || !Number.isFinite(entry.expiresAt)) return false;
@@ -481,6 +481,15 @@ async function loadEntries(ctx, {requests, companions = [], fetchTimeoutMs}, fet
     if (claim.state === "hit") return {entries: claim.entries, cache: "hit", index: claim.index};
     if (claim.state === "limited") {
       log.refused({kind, reason: claim.reason});
+      // A refused miss still serves a stale copy when every key has one inside
+      // its stale window, as a TMDB failure would. Otherwise it is a 429.
+      if (claim.entries) {
+        try {
+          return {...serveStale(requests, claim.entries, claim.index, now()), refusedMs: claim.retryAfterMs};
+        } catch (error) {
+          if (!(error instanceof ShowDetailError)) throw error;
+        }
+      }
       throw new ShowDetailError(429, "Show detail limit reached", retryAfterSeconds(claim.retryAfterMs));
     }
     if (claim.state === "unavailable") return serveStale(requests, claim.entries, claim.index, now());
@@ -558,15 +567,20 @@ function indexUpdate(ctx, writes) {
   };
 }
 
+// Serves every requested key that is still current or inside its stale
+// window, or throws a 503. `staleKeys` lists the keys served past their fresh
+// window, so only those report checkedAt = fetchedAt.
 function serveStale(requests, entries, index, at) {
   const result = new Map();
+  const staleKeys = new Set();
   for (const {key, fresh} of requests) {
     const entry = entries?.get(key);
     const current = entry?.expiresAt > at && usable(entry) && fresh(entry, at, index);
     if (!current && !servableStale(entry, at)) throw new ShowDetailError(503, UNAVAILABLE);
+    if (!current) staleKeys.add(key);
     result.set(key, entry);
   }
-  return {entries: result, cache: "stale", index};
+  return {entries: result, cache: "stale", index, staleKeys};
 }
 
 /**
@@ -607,8 +621,11 @@ async function loadShow(ctx, {showID, language}, withProviders, coverage) {
   const detailEntry = loaded.entries.get(dKey);
   const providersEntry = withProviders ? loaded.entries.get(pKey) : null;
   if (detailEntry?.notFound === true || providersEntry?.notFound === true) return {notFound: true, cache: "notFound"};
+  // `detailStale` only when the detail itself was served past its fresh
+  // window; a stale providers entry alone leaves the detail's checkedAt alone.
   return {detail: storedDetail(detailEntry, providersEntry, showID), detailEntry, providersEntry,
-    cache: loaded.cache, index: loaded.index, stale: loaded.cache === "stale"};
+    cache: loaded.cache, index: loaded.index, stale: loaded.cache === "stale",
+    detailStale: loaded.staleKeys?.has(dKey) === true, refusedMs: loaded.refusedMs};
 }
 
 // A failed read leaves checkedAt at fetchedAt for this request. Through
@@ -638,7 +655,8 @@ async function serveDetail(ctx, input) {
   ctx.cache = loaded.cache;
   if (loaded.notFound) throw new ShowDetailError(404, "Show not found");
   const {detailEntry, providersEntry} = loaded;
-  const checkedAt = loaded.stale ? detailEntry.fetchedAt : checkedAtFor(detailEntry, loaded.index, coverage, ctx.now());
+  const checkedAt = loaded.detailStale ? detailEntry.fetchedAt :
+    checkedAtFor(detailEntry, loaded.index, coverage, ctx.now());
   return {schemaVersion: 1, fetchedAt: iso(detailEntry.fetchedAt), checkedAt: iso(checkedAt),
     providersFetchedAt: iso(providersEntry.fetchedAt), stale: loaded.stale, payload: forRegion(loaded.detail, input.region)};
 }
@@ -650,12 +668,21 @@ async function serveSeasons(ctx, input) {
   // The detail decides which seasons exist. It costs a miss of its own when
   // it is not already cached.
   const loaded = await loadShow(ctx, input, false, coverage);
-  // A detail hit alone is not this request's outcome: if the seasons phase is
-  // refused or fails, the log says "none". A detail miss or stale still counts.
+  // A refused detail phase ends a seasons request with the refusal, as before
+  // stale copies were served on refusal: no season miss is claimed against a
+  // stale listing, and the refusal is logged once. The log says "none".
+  if (loaded.refusedMs !== undefined) {
+    throw new ShowDetailError(429, "Show detail limit reached", retryAfterSeconds(loaded.refusedMs));
+  }
+  // A detail hit alone is not this request's outcome: if the seasons phase has
+  // no fresh or stale copy to serve, the log says "none". A detail miss or
+  // stale still counts.
   ctx.cache = loaded.cache === "hit" ? "none" : loaded.cache;
   if (loaded.notFound) throw new ShowDetailError(404, "Show not found");
   const listings = new Map(loaded.detail.seasons.map(season => [season.season_number, season]));
   if (seasonNumbers.some(n => !listings.has(n))) {
+    // A stale listing may predate the season: unavailable, not missing.
+    if (loaded.detailStale) throw new ShowDetailError(503, UNAVAILABLE);
     ctx.cache = "notFound";
     throw new ShowDetailError(404, "Season not found");
   }
@@ -665,7 +692,7 @@ async function serveSeasons(ctx, input) {
     unchanged(entry, index, at) && vouched(entry, index, coverage, at) &&
     (entry.notFound === true ||
       (entry.detailEpisodeCount === listing.episode_count && entry.detailAirDate === listing.air_date))}));
-  const {entries, cache, index} = await loadEntries(ctx, {requests, fetchTimeoutMs: SEASONS_TIMEOUT_MS}, async owned => {
+  const {entries, cache, index, staleKeys} = await loadEntries(ctx, {requests, fetchTimeoutMs: SEASONS_TIMEOUT_MS}, async owned => {
     const wanted = keyed.filter(({key}) => owned.includes(key));
     const at = ctx.now();
     let seasons;
@@ -691,13 +718,15 @@ async function serveSeasons(ctx, input) {
     // Re-project on every read, as Search does for its matches.
     // The listing id also fills seasons cached before the fetch-time fill.
     payload["season/" + n] = projectSeason(entry.payload, showID, n, listings.get(n).id);
-    served.push(entry);
+    served.push({key, entry});
   }
   const stale = cache === "stale";
   const at = ctx.now();
   // The oldest season decides: no season is vouched for past its own check.
-  const fetchedAt = Math.min(...served.map(entry => entry.fetchedAt));
-  const checkedAt = Math.min(...served.map(entry => (stale ? entry.fetchedAt : checkedAtFor(entry, index, coverage, at))));
+  // A season served past its fresh window is vouched for only to its fetch.
+  const fetchedAt = Math.min(...served.map(({entry}) => entry.fetchedAt));
+  const checkedAt = Math.min(...served.map(({key, entry}) => (staleKeys?.has(key) ? entry.fetchedAt :
+    checkedAtFor(entry, index, coverage, at))));
   return {schemaVersion: 1, fetchedAt: iso(fetchedAt), checkedAt: iso(checkedAt), stale, payload};
 }
 

@@ -100,7 +100,8 @@ function createShowDetailStore(db) {
      * - `{state: "hit", entries, index}` when every key is fresh;
      * - `{state: "wait"}` when another caller holds a lease on any key;
      * - `{state: "unavailable", entries, index}` during a recent failure's backoff;
-     * - `{state: "limited", reason, retryAfterMs}` when a limit refuses the miss;
+     * - `{state: "limited", reason, retryAfterMs, entries, index}` when a limit
+     *   refuses the miss (the entries let the caller serve a stale copy);
      * - `{state: "owner", token, owned, entries, index}` for an admitted miss.
      * `entries` maps each key to its stored document, or undefined.
      */
@@ -146,7 +147,7 @@ function createShowDetailStore(db) {
         // A refused miss writes nothing. Report the refusal that clears last.
         if (refusals.length) {
           const longest = refusals.reduce((a, b) => (b.retryAfterMs > a.retryAfterMs ? b : a));
-          return {state: "limited", reason: longest.reason, retryAfterMs: longest.retryAfterMs};
+          return {state: "limited", reason: longest.reason, retryAfterMs: longest.retryAfterMs, entries, index};
         }
 
         const token = randomUUID();
