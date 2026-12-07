@@ -2,6 +2,8 @@
 
 const assert = require("node:assert/strict");
 const test = require("node:test");
+const {allowAll, allowInstall, guardOf} = require("./guard-fixture.cjs");
+const {createMemoryCache} = require("../memory-cache");
 const {artwork} = require("../discover-page");
 const {LANGUAGES} = require("../search-catalog");
 const {
@@ -146,9 +148,9 @@ function fakeTMDB({detail = () => rawDetail(), seasons = ({seasonNumbers}) => ra
   };
 }
 
-function harness({store = memoryStore(), tmdb = fakeTMDB(), clock = {now: instant}, sleep} = {}) {
+function harness({store = memoryStore(), tmdb = fakeTMDB(), clock = {now: instant}, sleep, guard = allowAll, cache = null} = {}) {
   const logs = {info: [], refused: [], storeFailure: []};
-  const handler = createShowDetailHandler({store, tmdb, now: () => clock.now, sleep: sleep ?? (async () => {}),
+  const handler = createShowDetailHandler({guard, cache, store, tmdb, now: () => clock.now, sleep: sleep ?? (async () => {}),
     log: {info: e => logs.info.push(e), refused: e => logs.refused.push(e), storeFailure: e => logs.storeFailure.push(e)}});
   return {store, tmdb, clock, logs, handler};
 }
@@ -695,7 +697,7 @@ test("the peer bucket comes from the last X-Forwarded-For entry, hashed into 4,0
   const buckets = [];
   const claim = store.claim.bind(store);
   store.claim = async input => { buckets.push(input.peerBucket); return claim(input); };
-  const handler = createShowDetailHandler({store, tmdb: fakeTMDB(), now: () => instant, sleep: async () => {}});
+  const handler = createShowDetailHandler({guard: allowAll, store, tmdb: fakeTMDB(), now: () => instant, sleep: async () => {}});
   const expected = network => createHash("sha256").update(network).digest("hex").slice(0, 3);
   const forwarded = (value, socket = {remoteAddress: "169.254.1.1"}) =>
     ({headers: {"content-type": "application/json", "x-forwarded-for": value}, socket});
@@ -1214,7 +1216,7 @@ test("showDetail is a public us-central1 function with the approved scaling, tim
   const endpoint = showDetail.__endpoint;
   assert.deepEqual(endpoint.region, ["us-central1"]);
   assert.deepEqual(endpoint.httpsTrigger.invoker, ["public"]);
-  assert.equal(endpoint.maxInstances, 4);
+  assert.equal(endpoint.maxInstances, 2);
   assert.equal(endpoint.concurrency, 8);
   assert.equal(endpoint.timeoutSeconds, 20);
   assert.deepEqual(endpoint.secretEnvironmentVariables.map(s => s.key), ["TMDB_API_KEY"]);
@@ -1229,8 +1231,12 @@ test("the exported limits match the approved spec values", () => {
 
 test("the store's limits, lease, breaker and purge windows match the approved spec values", () => {
   const store = require("../show-detail-store");
-  assert.deepEqual({...store.LIMITS}, {peerPerMinute: 60, perHour: 1000, perDay: 3000, perSecond: 5});
+  assert.deepEqual({...store.LIMITS}, {peerPerMinute: 60, installPerHour: 60, perHour: 1000, perDay: 3000, perSecond: 5});
   assert.equal(Object.isFrozen(store.LIMITS), true);
+  // New installs may use 25% of each hourly and daily budget; everyone else
+  // is limited only by the totals above.
+  assert.equal(store.NEW_INSTALL_SHARE, 0.25);
+  assert.deepEqual({...store.NEW_INSTALL_LIMITS}, {hour: 250, day: 750});
   assert.equal(store.BREAKER_MS, 10 * 60000);
   assert.equal(store.PURGE_AFTER, 7 * 24 * HOUR);
   assert.equal(store.LEASE_MS, 15000);
@@ -1311,9 +1317,14 @@ test("a failed cache write releases the lease without a backoff, so a waiter ret
   const {handler, logs} = harness({store, tmdb, sleep: async () => {
     if (sleeps++ === 0) { gate.resolve(); await first; }
   }});
+  // Two instances on one store: on one instance the second request would
+  // share the first's in-flight answer instead of reaching the store.
+  const other = createShowDetailHandler({guard: allowAll, store, tmdb, now: () => instant, sleep: async () => {
+    if (sleeps++ === 0) { gate.resolve(); await first; }
+  }, log: {storeFailure: e => logs.storeFailure.push(e)}});
   first = call(handler, detailBody());
   await started.promise;
-  const second = await call(handler, detailBody(), {socket: {remoteAddress: "198.51.100.9"}});
+  const second = await call(other, detailBody(), {socket: {remoteAddress: "198.51.100.9"}});
   assert.equal((await first).code, 200);
   assert.equal(second.code, 200);
   assert.equal(second.body.stale, false);
@@ -2280,4 +2291,333 @@ test("a failed coverage read makes a finished entry fetched more than 7 days ago
   assert.equal(res.code, 200);
   assert.equal(tmdb.calls.detail.length, 2);
   assert.deepEqual(logs.storeFailure.at(-1), {kind: "detail", operation: "coverage"});
+});
+
+// ---- Request guard and in-memory answer cache (spec pipeline steps 0-8) -----
+
+test("the handler factory requires a guard and accepts only a memory cache or null", () => {
+  assert.throws(() => createShowDetailHandler({store: memoryStore(), tmdb: fakeTMDB()}), /request guard/);
+  assert.throws(() => createShowDetailHandler({store: memoryStore(), tmdb: fakeTMDB(), guard: {}}), /request guard/);
+  // A guard without admit() (step 6) is refused too.
+  assert.throws(() => createShowDetailHandler({store: memoryStore(), tmdb: fakeTMDB(), guard: async () => ({ok: true})}),
+    /admit/);
+  assert.throws(() => createShowDetailHandler({store: memoryStore(), tmdb: fakeTMDB(), guard: allowAll, cache: {}}), /cache/);
+  assert.doesNotThrow(() => createShowDetailHandler({store: memoryStore(), tmdb: fakeTMDB(), guard: allowAll, cache: null}));
+});
+
+test("method and size are checked before the guard; the guard runs before the body is parsed", async () => {
+  const seen = [];
+  const guard = guardOf(req => { seen.push(req.body); return {ok: false, status: 401, body: {error: "Unauthorized"}, reason: "unauthorized"}; });
+  const {handler, store, tmdb, logs} = harness({guard});
+  const wrongMethod = await call(handler, detailBody(), {method: "GET"});
+  assert.equal(wrongMethod.code, 405);
+  assert.equal(wrongMethod.headers.Allow, "POST");
+  assert.equal((await call(handler, detailBody(), {rawBody: Buffer.alloc(1025)})).code, 413);
+  assert.equal((await call(handler, detailBody(), {headers: {"content-type": "application/json", "content-length": "2000"}})).code, 413);
+  assert.equal(seen.length, 0);
+  // A malformed body or wrong content type is still refused by the guard first:
+  // a prober without tokens learns nothing about validation.
+  for (const [body, options] of [[detailBody({showID: 0}), {}], [{kind: "other"}, {}], [detailBody(), {headers: {}}]]) {
+    const res = await call(handler, body, options);
+    assert.equal(res.code, 401);
+    assert.deepEqual(res.body, {error: "Unauthorized"});
+    assert.equal(res.headers["Cache-Control"], "no-store");
+    assert.equal(res.headers["Retry-After"], undefined);
+  }
+  assert.equal(seen.length, 3);
+  assert.equal(store.claims, 0);
+  assert.equal(store.coverageReads, 0);
+  assert.equal(tmdb.calls.detail.length, 0);
+  // Refusals are counted by the guard's aggregated stats, not logged per request.
+  assert.deepEqual(logs.info.map(e => e.status), [405, 413, 413]);
+});
+
+test("guard refusals pass through status, body and Retry-After untouched", async () => {
+  for (const decision of [
+    {ok: false, status: 503, body: {error: "Show detail temporarily unavailable"}, reason: "killSwitch"},
+    {ok: false, status: 429, body: {error: "Show detail limit reached"}, retryAfterSeconds: 17, reason: "install"},
+  ]) {
+    const {handler, store} = harness({guard: guardOf(() => decision)});
+    const res = await call(handler, detailBody());
+    assert.equal(res.code, decision.status);
+    assert.deepEqual(res.body, decision.body);
+    assert.equal(res.headers["Retry-After"], decision.retryAfterSeconds === undefined ? undefined : "17");
+    assert.equal(store.claims, 0);
+  }
+  // A guard that throws is a 503, never a crash.
+  const {handler} = harness({guard: guardOf(() => { throw new Error("boom"); })});
+  const res = await call(handler, detailBody());
+  assert.equal(res.code, 503);
+  assert.deepEqual(res.body, {error: "Show detail temporarily unavailable"});
+});
+
+test("the claim carries the guard's peer, the install bucket and the pool", async () => {
+  const {createHash} = require("node:crypto");
+  const sha = value => createHash("sha256").update(value).digest("hex");
+  const installKey = sha("install:uid-1");
+  const claims = [];
+  const run = async (guard, showID) => {
+    const store = memoryStore();
+    const claim = store.claim.bind(store);
+    store.claim = async input => { claims.push(input); return claim(input); };
+    await call(harness({store, guard}).handler, detailBody({showID}));
+  };
+  // The guard's own peer wins over the request's socket.
+  const peer = {network: "198.51.100.20", source: "forwarded", entries: 1};
+  await run(guardOf(() => ({ok: true, mode: "enforce", installKey, authTime: 1, newInstall: true, peer})), 1);
+  await run(allowInstall(installKey, {newInstall: false}), 2);
+  await run(allowAll, 3);
+  // newInstall without a verified uid is not a new install.
+  await run(guardOf(async req => ({...await allowAll(req), newInstall: true})), 4);
+  assert.deepEqual(claims.map(c => [c.peerBucket, c.installBucket, c.pool]), [
+    [sha("198.51.100.20").slice(0, 3), sha("install:" + installKey).slice(0, 3), "new"],
+    [sha("203.0.113.7").slice(0, 3), sha("install:" + installKey).slice(0, 3), "established"],
+    [sha("203.0.113.7").slice(0, 3), null, "established"],
+    [sha("203.0.113.7").slice(0, 3), null, "established"],
+  ]);
+});
+
+test("100 repeated requests for one key cost one claim per 60 s with the memory cache (AC6)", async () => {
+  const clock = {now: instant};
+  const cache = createMemoryCache();
+  const {handler, store, tmdb, logs} = harness({clock, cache});
+  const first = await call(handler, detailBody());
+  assert.equal(first.code, 200);
+  assert.equal(first.body.stale, false);
+  for (let i = 0; i < 99; i++) {
+    clock.now = instant + i * 500;
+    const res = await call(handler, detailBody());
+    assert.equal(res.code, 200);
+    assert.deepEqual(res.body, first.body);
+    assert.equal(res.headers["Cache-Control"], "no-store");
+  }
+  assert.equal(store.claims, 1);
+  assert.equal(store.coverageReads, 1);
+  assert.equal(tmdb.calls.detail.length, 1);
+  assert.equal(logs.info.filter(e => e.cache === "memory").length, 99);
+  // Another region, language or kind is another key.
+  await call(handler, detailBody({region: "GB"}));
+  assert.equal(store.claims, 2);
+  // After the 60 s TTL the next request reads Firestore again (a store hit).
+  clock.now = instant + 60_000;
+  await call(handler, detailBody());
+  assert.equal(store.claims, 3);
+  assert.equal(tmdb.calls.detail.length, 1);
+});
+
+test("season requests are cached by their sorted season numbers", async () => {
+  const cache = createMemoryCache();
+  const {handler, store} = harness({cache});
+  const a = await call(handler, seasonsBody([2, 1]));
+  assert.equal(a.code, 200);
+  const claims = store.claims;
+  const b = await call(handler, seasonsBody([1, 2]));
+  assert.equal(b.code, 200);
+  assert.equal(store.claims, claims);
+  assert.deepEqual(Object.keys(b.body.payload).sort(), ["season/1", "season/2"]);
+});
+
+test("stale copies, 404s, 429s and errors are never cached", async () => {
+  const clock = {now: instant};
+  const cache = createMemoryCache();
+  const {handler, store} = harness({clock, cache});
+  await call(handler, detailBody());
+  // Stale after a refused refresh: served, not cached.
+  clock.now = instant + 6 * HOUR + 1;
+  store.limited = {reason: "day", retryAfterMs: 5000};
+  const stale = await call(handler, detailBody({region: "GB"}));
+  assert.equal(stale.body.stale, true);
+  assert.equal(cache.size, 1);
+  const claims = store.claims;
+  assert.equal((await call(handler, detailBody({region: "GB"}))).body.stale, true);
+  assert.equal(store.claims, claims + 1);
+  // A 429 is not cached.
+  assert.equal((await call(handler, detailBody({showID: 1400}))).code, 429);
+  assert.equal(cache.size, 1);
+  store.limited = undefined;
+
+  const notFound = harness({cache: createMemoryCache(),
+    tmdb: fakeTMDB({detail: () => { throw new UpstreamError("Detail provider has no such show", {notFound: true}); }})});
+  assert.equal((await call(notFound.handler, detailBody())).code, 404);
+  assert.equal((await call(notFound.handler, detailBody())).code, 404);
+  assert.equal(notFound.store.claims, 2);
+
+  const failing = harness({cache: createMemoryCache(), store: memoryStore({claimError: true})});
+  assert.equal((await call(failing.handler, detailBody())).code, 503);
+  assert.equal((await call(failing.handler, detailBody())).code, 503);
+  assert.equal(failing.store.claims, 2);
+});
+
+test("a guard refusal writes no per-request log line", async () => {
+  for (const status of [401, 429, 503]) {
+    const {handler, logs} = harness({guard: guardOf(() => ({ok: false, status, body: {error: "x"}, retryAfterSeconds: 1,
+      reason: "r"}))});
+    await call(handler, detailBody());
+    assert.equal(logs.info.length, 0, String(status));
+  }
+});
+
+test("the per-instance cap (admit) runs only for requests that reach Firestore", async () => {
+  const clock = {now: instant};
+  let open = true;
+  const guard = guardOf(allowAll, () => (open ? {ok: true} :
+    {ok: false, status: 429, body: {error: "Show detail limit reached"}, retryAfterSeconds: 2, reason: "instance"}));
+  const {handler, store, logs} = harness({clock, guard, cache: createMemoryCache()});
+  assert.equal((await call(handler, detailBody())).code, 200);
+  assert.equal(guard.admits, 1);
+  // Cache hits never spend it, even with the cap exhausted.
+  open = false;
+  for (let i = 0; i < 5; i++) assert.equal((await call(handler, detailBody())).code, 200);
+  assert.equal(guard.admits, 1);
+  assert.equal(store.claims, 1);
+  // A miss with the cap exhausted is refused before any claim, without a log line.
+  const infoBefore = logs.info.length;
+  const refused = await call(handler, detailBody({showID: 1400}));
+  assert.equal(refused.code, 429);
+  assert.deepEqual(refused.body, {error: "Show detail limit reached"});
+  assert.equal(refused.headers["Retry-After"], "2");
+  assert.equal(guard.admits, 2);
+  assert.equal(store.claims, 1);
+  assert.equal(logs.info.length, infoBefore);
+});
+
+test("8 concurrent identical requests on one instance share one Firestore claim and one admit", async () => {
+  const gate = Promise.withResolvers();
+  const tmdb = fakeTMDB({detail: async () => { await gate.promise; return rawDetail(); }});
+  const guard = guardOf(allowAll);
+  const {handler, store, logs} = harness({tmdb, guard});
+  const pending = Array.from({length: 8}, () => call(handler, detailBody()));
+  await new Promise(resolve => setImmediate(resolve));
+  gate.resolve();
+  const results = await Promise.all(pending);
+  assert.ok(results.every(res => res.code === 200));
+  assert.ok(results.every(res => JSON.stringify(res.body) === JSON.stringify(results[0].body)));
+  assert.equal(store.claims, 1);
+  assert.equal(guard.admits, 1);
+  assert.equal(tmdb.calls.detail.length, 1);
+  assert.equal(logs.info.filter(e => e.cache === "shared").length, 7);
+  // Different input is a different computation.
+  await Promise.all([call(handler, detailBody({region: "GB"})), call(handler, detailBody({language: "fr-FR"}))]);
+  assert.equal(store.claims, 3);
+});
+
+test("waiters share a leader's 404 or 503, but make their own attempt after its 429", async () => {
+  const gate = Promise.withResolvers();
+  const tmdb = fakeTMDB({detail: async () => {
+    await gate.promise;
+    throw new UpstreamError("Detail provider has no such show", {notFound: true});
+  }});
+  const {handler, store} = harness({tmdb});
+  const pending = Array.from({length: 4}, () => call(handler, detailBody()));
+  await new Promise(resolve => setImmediate(resolve));
+  gate.resolve();
+  assert.deepEqual((await Promise.all(pending)).map(res => res.code), [404, 404, 404, 404]);
+  assert.equal(store.claims, 1);
+
+  // The leader is refused under its own (install) limit; the waiter tries under its own.
+  const limitedOnce = memoryStore();
+  const claim = limitedOnce.claim.bind(limitedOnce);
+  const release = Promise.withResolvers();
+  limitedOnce.claim = async input => {
+    if (limitedOnce.claims === 0) {
+      limitedOnce.claims++;
+      await release.promise;
+      return {state: "limited", reason: "install", retryAfterMs: 1000};
+    }
+    return claim(input);
+  };
+  const second = harness({store: limitedOnce});
+  const leader = call(second.handler, detailBody());
+  await new Promise(resolve => setImmediate(resolve));
+  const waiter = call(second.handler, detailBody());
+  await new Promise(resolve => setImmediate(resolve));
+  release.resolve();
+  assert.equal((await leader).code, 429);
+  assert.equal((await waiter).code, 200);
+  assert.equal(limitedOnce.claims, 2);
+});
+
+test("a stale copy the leader got because ITS limit refused the miss is not shared: the waiter tries itself", async () => {
+  const clock = {now: instant};
+  const {handler, store, tmdb, logs} = harness({clock});
+  assert.equal((await call(handler, detailBody())).code, 200);
+  // Past the 6 h fresh window: the entry is servable stale.
+  clock.now = instant + 6 * HOUR + 1;
+  const release = Promise.withResolvers();
+  const claim = store.claim.bind(store);
+  let first = true;
+  store.claim = async input => {
+    if (!first) return claim(input);
+    first = false;
+    await release.promise;
+    // Only the leader's own (install) limit refuses.
+    store.limited = {reason: "install", retryAfterMs: 1000};
+    try { return await claim(input); } finally { store.limited = undefined; }
+  };
+  const leader = call(handler, detailBody());
+  await new Promise(resolve => setImmediate(resolve));
+  const waiter = call(handler, detailBody());
+  await new Promise(resolve => setImmediate(resolve));
+  release.resolve();
+  const [led, waited] = await Promise.all([leader, waiter]);
+  assert.equal(led.code, 200);
+  assert.equal(led.body.stale, true);
+  // The waiter made its own claim under its own limits and got a fresh copy.
+  assert.equal(waited.code, 200);
+  assert.equal(waited.body.stale, false);
+  assert.equal(tmdb.calls.detail.length, 2);
+  assert.equal(logs.info.filter(e => e.cache === "shared").length, 0);
+  assert.deepEqual(logs.refused, [{kind: "detail", reason: "install"}]);
+});
+
+test("a stale copy from a failed upstream fetch (not a refusal) is still shared", async () => {
+  const clock = {now: instant};
+  let fail = false;
+  const gate = Promise.withResolvers();
+  const tmdb = fakeTMDB({detail: async () => {
+    if (!fail) return rawDetail();
+    await gate.promise;
+    throw new UpstreamError("Detail provider unavailable");
+  }});
+  const {handler, store} = harness({clock, tmdb});
+  await call(handler, detailBody());
+  clock.now = instant + 6 * HOUR + 1;
+  fail = true;
+  const pending = [call(handler, detailBody()), call(handler, detailBody())];
+  await new Promise(resolve => setImmediate(resolve));
+  gate.resolve();
+  const results = await Promise.all(pending);
+  assert.deepEqual(results.map(res => [res.code, res.body.stale]), [[200, true], [200, true]]);
+  assert.equal(store.claims, 2);
+});
+
+test("only an in-flight request younger than 15 s is joined; an older one is bypassed and left to settle", async () => {
+  const clock = {now: instant};
+  const gate = Promise.withResolvers();
+  let calls = 0;
+  const tmdb = fakeTMDB({detail: async () => {
+    if (calls++ === 0) await gate.promise;
+    return rawDetail();
+  }});
+  const {handler, store, logs} = harness({clock, tmdb});
+  const leader = call(handler, detailBody());
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(store.claims, 1);
+  clock.now = instant + 14_999;
+  const joined = call(handler, detailBody());
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(store.claims, 1, "a 14.999 s old request should be joined");
+  clock.now = instant + 15_000;
+  const bypass = await call(handler, detailBody());
+  assert.equal(bypass.code, 200);
+  assert.equal(store.claims, 2, "a 15 s old request should be bypassed");
+  // The old entry stays until it settles: a later request bypasses it too,
+  // rather than replacing it.
+  clock.now = instant + 15_001;
+  await call(handler, detailBody({region: "US"}));
+  assert.equal(store.claims, 3);
+  gate.resolve();
+  assert.equal((await leader).code, 200);
+  assert.equal((await joined).code, 200);
+  assert.equal(logs.info.filter(e => e.cache === "shared").length, 1);
 });

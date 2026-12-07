@@ -4,6 +4,8 @@ const {createHash} = require("node:crypto");
 const {setTimeout: sleepFor} = require("node:timers/promises");
 const {lifecycleOf} = require("./catalog-readiness");
 const {clientPeer} = require("./client-peer");
+const {cacheKey, isCacheable, jsonBytes} = require("./memory-cache");
+const {MESSAGES} = require("./request-guard");
 
 // Search's language allowlist and the Discover page's image path rule.
 const {LANGUAGES} = require("./search-catalog");
@@ -59,7 +61,9 @@ const REQUEST_BUDGET_MS = 15000;
 const ENTRY_VERSION = 2;
 const LINK_HOSTS = new Set(["themoviedb.org", "www.themoviedb.org"]);
 
-const UNAVAILABLE = "Show detail temporarily unavailable";
+// Shared with the request guard, so a refusal from any layer reads the same.
+const UNAVAILABLE = MESSAGES.showDetail.unavailable;
+const LIMITED = MESSAGES.showDetail.limited;
 const INVALID = "Invalid request";
 
 const hash = value => createHash("sha256").update(value).digest("hex");
@@ -97,15 +101,20 @@ class UpstreamError extends Error {
 const DETAIL_FIELDS = ["kind", "showID", "region", "language"];
 const SEASON_FIELDS = ["kind", "showID", "seasonNumbers", "language"];
 
-function parseRequest(req) {
+// Pipeline step 0: what can be refused before the request guard runs.
+function checkEnvelope(req) {
   if (req.method !== "POST") throw new ShowDetailError(405, "Use POST");
+  if (req.rawBody?.length > MAX_BODY_BYTES || Number(req.headers?.["content-length"]) > MAX_BODY_BYTES) {
+    throw new ShowDetailError(413, "Request too large");
+  }
+}
+
+function parseRequest(req) {
+  checkEnvelope(req);
   if (req.originalUrl?.includes("?") || Object.keys(req.query ?? {}).length) throw new ShowDetailError(400, INVALID);
   const contentType = req.headers?.["content-type"];
   if (typeof contentType !== "string" || contentType.split(";")[0].trim().toLowerCase() !== "application/json") {
     throw new ShowDetailError(415, "Use application/json");
-  }
-  if (req.rawBody?.length > MAX_BODY_BYTES || Number(req.headers?.["content-length"]) > MAX_BODY_BYTES) {
-    throw new ShowDetailError(413, "Request too large");
   }
   const body = req.body;
   if (!isObject(body)) throw new ShowDetailError(400, INVALID);
@@ -473,7 +482,8 @@ async function loadEntries(ctx, {requests, companions = [], fetchTimeoutMs}, fet
     if (ctx.deadline - now() < fetchTimeoutMs + PHASE_MARGIN_MS) throw new ShowDetailError(503, UNAVAILABLE);
     let claim;
     try {
-      claim = await store.claim({requests, companions, showID: ctx.showID, peerBucket: ctx.peerBucket, now: now()});
+      claim = await store.claim({requests, companions, showID: ctx.showID, peerBucket: ctx.peerBucket,
+        installBucket: ctx.installBucket, pool: ctx.pool, now: now()});
     } catch {
       // Fail closed: without a working admission check, TMDB is not called.
       throw new ShowDetailError(503, UNAVAILABLE);
@@ -485,12 +495,16 @@ async function loadEntries(ctx, {requests, companions = [], fetchTimeoutMs}, fet
       // its stale window, as a TMDB failure would. Otherwise it is a 429.
       if (claim.entries) {
         try {
-          return {...serveStale(requests, claim.entries, claim.index, now()), refusedMs: claim.retryAfterMs};
+          const stale = serveStale(requests, claim.entries, claim.index, now());
+          // This answer exists because THIS caller's limits refused the miss:
+          // requests waiting on it must not take it (see the handler's shared()).
+          ctx.servedOnRefusal = true;
+          return {...stale, refusedMs: claim.retryAfterMs};
         } catch (error) {
           if (!(error instanceof ShowDetailError)) throw error;
         }
       }
-      throw new ShowDetailError(429, "Show detail limit reached", retryAfterSeconds(claim.retryAfterMs));
+      throw new ShowDetailError(429, LIMITED, retryAfterSeconds(claim.retryAfterMs));
     }
     if (claim.state === "unavailable") return serveStale(requests, claim.entries, claim.index, now());
     if (claim.state === "owner") {
@@ -672,7 +686,7 @@ async function serveSeasons(ctx, input) {
   // stale copies were served on refusal: no season miss is claimed against a
   // stale listing, and the refusal is logged once. The log says "none".
   if (loaded.refusedMs !== undefined) {
-    throw new ShowDetailError(429, "Show detail limit reached", retryAfterSeconds(loaded.refusedMs));
+    throw new ShowDetailError(429, LIMITED, retryAfterSeconds(loaded.refusedMs));
   }
   // A detail hit alone is not this request's outcome: if the seasons phase has
   // no fresh or stale copy to serve, the log says "none". A detail miss or
@@ -731,39 +745,126 @@ async function serveSeasons(ctx, input) {
 }
 
 const noop = () => {};
+// A request joins an identical one in flight only while that one is younger
+// than this; an older one is probably stuck, so a new request runs on its own.
+const JOIN_WINDOW_MS = 15_000;
 
 /**
- * HTTPS handler. `log.info({kind, cache, status})` runs once per request;
+ * HTTPS handler. `log.info({kind, cache, status})` runs once per request the
+ * guard let through (refusals are counted by the guard's aggregated stats);
  * `log.refused({kind, reason})` when a limit, the breaker or the worker window
  * refuses a miss; `log.storeFailure({kind, operation})` when a best-effort
  * store write or read fails. None of them receive IDs, bodies, peers,
- * addresses or errors.
+ * addresses or errors. `cache` is "memory" for an answer from the in-memory
+ * cache and "shared" for one shared with an identical request in flight.
+ *
+ * `guard` is request-guard.js's guard(req) with guard.admit() and is
+ * required: steps 1-5 run before the body is parsed; step 6 (admit) runs only
+ * for a request that will reach Firestore. `cache` (memory-cache.js) is
+ * optional; without one every request reaches Firestore. Only 200 responses
+ * with `stale: false` are cached. Identical requests (same parsed input)
+ * arriving while one is in flight on this instance wait for it and share its
+ * answer, so they cost one Firestore claim between them. Two outcomes are not
+ * shared, because they come from the first caller's own limits: a 429, and a
+ * stale copy served because a limit refused its miss. A waiting request then
+ * makes its own attempt, under its own limits. Only an in-flight request
+ * younger than 15 s is joined; an older one is left to settle on its own.
  */
-function createShowDetailHandler({store, tmdb, now = Date.now, sleep = sleepFor, log = {}}) {
+function createShowDetailHandler({store, tmdb, guard, cache = null, now = Date.now, sleep = sleepFor, log = {}}) {
+  if (typeof guard !== "function" || typeof guard.admit !== "function") {
+    throw new TypeError("createShowDetailHandler needs a request guard with admit()");
+  }
+  if (cache !== null && (typeof cache?.get !== "function" || typeof cache?.set !== "function")) {
+    throw new TypeError("cache must be a memory cache or null");
+  }
   const logger = {info: log.info ?? noop, refused: log.refused ?? noop, storeFailure: log.storeFailure ?? noop};
+  // Parsed-input key -> promise of the response body, while one is computed.
+  const inflight = new Map();
+
+  // The Firestore path for one request: step 6, then the claims.
+  async function load(ctx, decision, req, input, key) {
+    const capacity = guard.admit();
+    if (!capacity?.ok) {
+      ctx.refused = true;
+      throw new ShowDetailError(capacity?.status ?? 429, capacity?.body?.error ?? LIMITED, capacity?.retryAfterSeconds);
+    }
+    // Only the X-Forwarded-For entry Google's front end appends is trusted;
+    // see client-peer.js. IPv6 callers are limited by their /64. The guard
+    // already worked it out.
+    const peer = decision.peer ?? clientPeer(req);
+    ctx.peerBucket = hash(peer?.network ?? "unknown-peer").slice(0, 3);
+    const verified = typeof decision.installKey === "string";
+    ctx.installBucket = verified ? hash("install:" + decision.installKey).slice(0, 3) : null;
+    // Callers without a verified uid (monitor mode) aren't installs: they stay
+    // in the established pool, as every caller was before.
+    ctx.pool = verified && decision.newInstall === true ? "new" : "established";
+    ctx.deadline = now() + REQUEST_BUDGET_MS;
+    const body = input.kind === "detail" ? await serveDetail(ctx, input) : await serveSeasons(ctx, input);
+    if (cache && isCacheable(input.kind, 200, body)) cache.set(key, body, jsonBytes(body), now());
+    return {body, refused: ctx.servedOnRefusal === true};
+  }
+
+  // Leads a computation others may join, or joins the one in flight.
+  async function shared(ctx, decision, req, input, key) {
+    const running = inflight.get(key);
+    if (running && now() - running.startedAt < JOIN_WINDOW_MS && now() >= running.startedAt) {
+      try {
+        const result = await running.promise;
+        if (!result.refused) {
+          ctx.cache = "shared";
+          return result.body;
+        }
+      } catch (error) {
+        if (!(error instanceof ShowDetailError && error.status === 429)) throw error;
+      }
+      // The leader was refused under its own limits: try under ours.
+      return (await load(ctx, decision, req, input, key)).body;
+    }
+    // Too old to join (or nothing running): run on our own. A stale entry is
+    // left in place until it settles, so it is never orphaned twice.
+    if (running) return (await load(ctx, decision, req, input, key)).body;
+    const promise = load(ctx, decision, req, input, key);
+    inflight.set(key, {promise, startedAt: now()});
+    try {
+      return (await promise).body;
+    } finally {
+      if (inflight.get(key)?.promise === promise) inflight.delete(key);
+    }
+  }
+
   return async function showDetail(req, res) {
     res.set("Cache-Control", "no-store");
-    const ctx = {store, tmdb, now, sleep, log: logger, kind: "invalid", cache: "none"};
+    const ctx = {store, tmdb, now, sleep, log: logger, kind: "invalid", cache: "none", refused: false};
     let status = 200;
     try {
-      const input = parseRequest(req);
-      ctx.kind = input.kind;
-      ctx.showID = input.showID;
-      ctx.language = input.language;
-      // Only the X-Forwarded-For entry Google's front end appends is trusted;
-      // see client-peer.js. IPv6 callers are limited by their /64.
-      const peer = clientPeer(req);
-      ctx.peerBucket = hash(peer.network ?? "unknown-peer").slice(0, 3);
-      ctx.deadline = now() + REQUEST_BUDGET_MS;
-      const body = input.kind === "detail" ? await serveDetail(ctx, input) : await serveSeasons(ctx, input);
-      res.status(200).json(body);
+      checkEnvelope(req);
+      const decision = await guard(req);
+      if (!decision?.ok) {
+        ctx.refused = true;
+        status = decision?.status ?? 503;
+        if (status === 429 && decision.retryAfterSeconds) res.set("Retry-After", String(decision.retryAfterSeconds));
+        res.status(status).json(decision?.body ?? {error: UNAVAILABLE});
+      } else {
+        const input = parseRequest(req);
+        ctx.kind = input.kind;
+        ctx.showID = input.showID;
+        ctx.language = input.language;
+        const key = cacheKey(input);
+        const cached = cache ? cache.get(key, now()) : undefined;
+        if (cached !== undefined) {
+          ctx.cache = "memory";
+          res.status(200).json(cached);
+        } else {
+          res.status(200).json(await shared(ctx, decision, req, input, key));
+        }
+      }
     } catch (error) {
       status = error instanceof ShowDetailError ? error.status : 503;
       if (status === 405) res.set("Allow", "POST");
       if (status === 429) res.set("Retry-After", String(error.retryAfterSeconds ?? 60));
       res.status(status).json({error: error instanceof ShowDetailError ? error.message : UNAVAILABLE});
     }
-    logger.info({kind: ctx.kind, cache: ctx.cache, status});
+    if (!ctx.refused) logger.info({kind: ctx.kind, cache: ctx.cache, status});
   };
 }
 

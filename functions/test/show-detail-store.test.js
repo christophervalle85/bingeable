@@ -3,8 +3,9 @@
 const assert = require("node:assert/strict");
 const {createHash, randomBytes} = require("node:crypto");
 const test = require("node:test");
+const {allowAll} = require("./guard-fixture.cjs");
 const {Firestore} = require("firebase-admin/firestore");
-const {createShowDetailStore, LIMITS, LEASE_MS, BREAKER_MS, PURGE_AFTER, SHOWS_INDEX, COVERAGE_CACHE_MS} =
+const {createShowDetailStore, LIMITS, NEW_INSTALL_LIMITS, LEASE_MS, BREAKER_MS, PURGE_AFTER, SHOWS_INDEX, COVERAGE_CACHE_MS} =
   require("../show-detail-store");
 const {createShowDetailHandler, detailKey, providersKey} = require("../show-detail");
 
@@ -171,7 +172,7 @@ test("Show Detail storage against the local Firestore emulator", {
       },
     };
     const now = start + 7 * 3600000;
-    const handler = createShowDetailHandler({store: first, tmdb, now: () => now});
+    const handler = createShowDetailHandler({guard: allowAll, store: first, tmdb, now: () => now});
     async function call(body) {
       const res = {headers: {}, set(k, v) { this.headers[k] = v; }, status(s) { this.code = s; return this; },
         json(value) { this.body = value; }};
@@ -413,7 +414,7 @@ test("Show Detail storage against the local Firestore emulator", {
       async seasons() { calls.push("seasons"); return {id: 88, "season/1": {id: 9, season_number: 1, episodes: []}}; },
     };
     let clock = now;
-    const handler = createShowDetailHandler({store: first, tmdb, now: () => clock});
+    const handler = createShowDetailHandler({guard: allowAll, store: first, tmdb, now: () => clock});
     async function call(body) {
       const res = {headers: {}, set(k, v) { this.headers[k] = v; }, status(s) { this.code = s; return this; },
         json(value) { this.body = value; }};
@@ -539,7 +540,7 @@ test("Show Detail storage against the local Firestore emulator", {
     const now = Date.parse("2026-12-07T12:00:00Z");
     let calls = 0;
     const tmdb = {async detail() { calls++; return {id: 91}; }, async seasons() { calls++; return {id: 91}; }};
-    const handler = createShowDetailHandler({store: first, tmdb, now: () => now});
+    const handler = createShowDetailHandler({guard: allowAll, store: first, tmdb, now: () => now});
     const res = {headers: {}, set(k, v) { this.headers[k] = v; }, status(s) { this.code = s; return this; },
       json(value) { this.body = value; }};
     await handler({method: "POST", headers: {"content-type": "application/json"}, socket: {remoteAddress: "127.0.0.1"},
@@ -549,5 +550,119 @@ test("Show Detail storage against the local Firestore emulator", {
     assert.equal(calls, 0);
     assert.equal((await docs.doc(detailKey(91, "en-US")).get()).exists, false);
     assert.equal((await budgets.get()).size, 0);
+  });
+});
+
+// Spec Layer 3: per-install miss caps and the new-install pool. Each scenario
+// gets its own demo project, because the budgets are global documents.
+test("Show Detail install buckets and the new-install pool against the local Firestore emulator", {
+  skip: offline ? false : "Set FIRESTORE_EMULATOR_HOST to a loopback Firestore emulator",
+}, async t => {
+  const databases = [];
+  t.after(() => Promise.all(databases.map(db => db.terminate())));
+  const fresh = () => {
+    const db = new Firestore({projectId: "demo-pool-" + randomBytes(5).toString("hex")});
+    databases.push(db);
+    return {db, store: createShowDetailStore(db), budgets: db.collection("catalogDetailBudgets"),
+      docs: db.collection("catalogDetailCache")};
+  };
+  const HOUR = 3600000;
+  const DAY = 24 * HOUR;
+  const count = async (budgets, name) => (await budgets.doc(name).get()).data()?.count;
+  const claim = (name, now, {peerBucket = "abc", installBucket = null, pool} = {}) =>
+    ({requests: [{key: hash(name), fresh: always}], peerBucket, installBucket, now, ...(pool ? {pool} : {})});
+
+  await t.test("one install bucket is refused its 61st miss in an hour; other installs and peers are not", async () => {
+    const {store, budgets, docs} = fresh();
+    const now = start + HOUR;
+    for (let i = 0; i < LIMITS.installPerHour; i++) {
+      // A different network each time, spread so the burst limit stays out of the way.
+      const at = now + Math.floor(i / LIMITS.perSecond) * 1000;
+      const peerBucket = i.toString(16).padStart(3, "0");
+      assert.equal((await store.claim(claim("install-" + i, at, {peerBucket, installBucket: "a1a"}))).state, "owner", "miss " + i);
+    }
+    const at = now + 12000;
+    const refused = claim("install-over", at, {peerBucket: "fff", installBucket: "a1a"});
+    assert.deepEqual(refusalOf(await store.claim(refused)), {state: "limited", reason: "install", retryAfterMs: HOUR - 12000});
+    assert.equal((await docs.doc(refused.requests[0].key).get()).exists, false);
+    assert.equal(await count(budgets, "install-a1a"), LIMITS.installPerHour);
+    assert.equal(await count(budgets, "peer-fff"), undefined);
+    assert.equal((await store.claim(claim("other-install", at + 1000, {peerBucket: "ffe", installBucket: "a1b"}))).state, "owner");
+    // Without a verified uid only the network bucket applies.
+    assert.equal((await store.claim(claim("no-install", at + 1000, {peerBucket: "ffd"}))).state, "owner");
+    assert.equal((await budgets.where("count", ">=", 0).get()).docs.filter(d => d.id.startsWith("install-")).length, 2);
+    // The next hour the install has its allowance back.
+    assert.equal((await store.claim(claim("install-next-hour", now + HOUR, {peerBucket: "ffc", installBucket: "a1a"}))).state,
+      "owner");
+  });
+
+  await t.test("established misses may use the whole hour, including the unused new-install share", async () => {
+    const {store, budgets} = fresh();
+    const now = start + 2 * HOUR;
+    const window = Math.floor(now / HOUR);
+    // Past 75% of the hour, an established miss is still admitted...
+    await budgets.doc("hour").set({window, count: LIMITS.perHour - 1});
+    assert.equal((await store.claim(claim("est-last", now))).state, "owner");
+    assert.equal(await count(budgets, "hour"), LIMITS.perHour);
+    // ...and only the total stops it.
+    const refused = await store.claim(claim("est-over", now + 1000));
+    assert.deepEqual(refusalOf(refused), {state: "limited", reason: "hour", retryAfterMs: HOUR - 1000});
+    // An established miss never touches the new-install counters.
+    assert.equal(await count(budgets, "hour-new"), undefined);
+    assert.equal(await count(budgets, "day-new"), undefined);
+  });
+
+  await t.test("new installs stop at 25% of the hour while established installs can reach the total", async () => {
+    const {store, budgets} = fresh();
+    const now = start + 3 * HOUR;
+    const window = Math.floor(now / HOUR);
+    // A new-install miss counts in the total and in the new-install subset.
+    assert.equal((await store.claim(claim("new-first", now, {installBucket: "c0b", pool: "new"}))).state, "owner");
+    assert.equal(await count(budgets, "hour"), 1);
+    assert.equal(await count(budgets, "hour-new"), 1);
+    assert.equal(await count(budgets, "day"), 1);
+    assert.equal(await count(budgets, "day-new"), 1);
+    await budgets.doc("hour").set({window, count: NEW_INSTALL_LIMITS.hour});
+    await budgets.doc("hour-new").set({window, count: NEW_INSTALL_LIMITS.hour});
+    const refused = await store.claim(claim("new-over", now + 1000, {installBucket: "c0c", pool: "new"}));
+    assert.deepEqual(refusalOf(refused), {state: "limited", reason: "newInstallHour", retryAfterMs: HOUR - 1000});
+    assert.equal(await count(budgets, "hour-new"), NEW_INSTALL_LIMITS.hour);
+    // Established misses go on up to the total.
+    assert.equal((await store.claim(claim("est", now + 1000))).state, "owner");
+    await budgets.doc("hour").set({window, count: LIMITS.perHour - 1});
+    assert.equal((await store.claim(claim("est-last", now + 2000))).state, "owner");
+    assert.equal((await store.claim(claim("est-over", now + 3000))).reason, "hour");
+  });
+
+  await t.test("the daily budget is split the same way", async () => {
+    const {store, budgets} = fresh();
+    const now = start + 4 * HOUR;
+    const day = Math.floor(now / DAY);
+    await budgets.doc("day").set({window: day, count: NEW_INSTALL_LIMITS.day});
+    await budgets.doc("day-new").set({window: day, count: NEW_INSTALL_LIMITS.day});
+    const refused = await store.claim(claim("new-day-over", now + 1000, {installBucket: "d0d", pool: "new"}));
+    assert.equal(refused.reason, "newInstallDay");
+    assert.equal(refused.retryAfterMs, DAY - 4 * HOUR - 1000);
+    assert.equal((await store.claim(claim("est-day", now + 1000))).state, "owner");
+    await budgets.doc("day").set({window: day, count: LIMITS.perDay});
+    assert.equal((await store.claim(claim("est-day-over", now + 2000))).reason, "day");
+  });
+
+  await t.test("a new-install counter left from an earlier window counts as empty", async () => {
+    const {store, budgets} = fresh();
+    const now = start + 5 * HOUR;
+    const window = Math.floor(now / HOUR);
+    await budgets.doc("hour").set({window, count: 3});
+    await budgets.doc("hour-new").set({window: window - 1, count: NEW_INSTALL_LIMITS.hour});
+    assert.equal((await store.claim(claim("new-fresh-window", now, {installBucket: "e0e", pool: "new"}))).state, "owner");
+    assert.deepEqual((await budgets.doc("hour-new").get()).data(), {window, count: 1});
+  });
+
+  await t.test("malformed install buckets and pools are rejected, so the handler fails closed", async () => {
+    const {store} = fresh();
+    for (const installBucket of ["ABC", "abcd", "", 12, "../"]) {
+      await assert.rejects(store.claim(claim("bad", start, {installBucket})), /install bucket/);
+    }
+    await assert.rejects(store.claim(claim("bad", start, {pool: "vip"})), /pool/);
   });
 });

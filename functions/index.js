@@ -2,8 +2,14 @@ const {initializeApp} = require("firebase-admin/app");
 const {getFirestore} = require("firebase-admin/firestore");
 const {defineBoolean, defineInt, defineSecret, defineString} = require("firebase-functions/params");
 const {onRequest} = require("firebase-functions/v2/https");
+const {onMessagePublished} = require("firebase-functions/v2/pubsub");
 const {onSchedule} = require("firebase-functions/v2/scheduler");
 const logger = require("firebase-functions/logger");
+const {createBudgetShutoff} = require("./budget-shutoff");
+const {createCallerVerifier, defaultKeyHealth, defaultVerifiers, resolveCallerCheckMode} = require("./caller-identity");
+const {createKillSwitch, readKillSwitchDoc, tripKillSwitch} = require("./kill-switch");
+const {createMemoryCache} = require("./memory-cache");
+const {createRequestGuard} = require("./request-guard");
 const {createCatalogSource} = require("./catalog-source");
 const {createFirestoreCatalogStore} = require("./catalog-store");
 const {runDiscoverVerification} = require("./discover-verification");
@@ -24,6 +30,19 @@ const genreIntake = defineBoolean("CATALOG_GENRE_INTAKE", {default: false});
 // Show Detail change invalidation from TMDB's changes feed. Development only,
 // and only when this is true.
 const detailChangeInvalidation = defineBoolean("DETAIL_CHANGE_INVALIDATION", {default: false});
+
+// Catalog abuse protection (docs/specs/catalog-abuse-protection.md).
+// The iOS app's Firebase app ID; App Check tokens for any other app are
+// refused. No default: an unset value fails every App Check check (closed).
+const appCheckAppId = defineString("APP_CHECK_APP_ID");
+// The Cloud Billing budget whose notifications may trip the kill switch.
+const budgetId = defineString("BUDGET_ID");
+const billingAccountId = defineString("BILLING_ACCOUNT_ID");
+// Cost in the budget's currency for the current month at which both catalog
+// functions are switched off (owner decision Q1: 25).
+const budgetThreshold = defineInt("BUDGET_THRESHOLD_USD", {default: 25});
+// Caller checks: CALLER_CHECK_MODE (enforce | monitor | off) is a plain
+// environment variable read by caller-identity.js; unset means enforce.
 
 // Only development limits catalog growth. Production admits as before.
 const {projectID, admissionThreshold, projectResolved} = catalogAdmissionSettings();
@@ -65,22 +84,111 @@ exports.syncCatalogScheduled = onSchedule({
   else logger.info("Catalog readiness run completed", report);
 });
 
+// ---- Per-instance catalog protection -----------------------------------------
+// Built on the first request, once per instance: params and secrets are only
+// readable at runtime. Each function runs on its own instances, so each gets
+// its own kill switch, verifier, guard and answer cache.
+
+// Guard refusal reasons from request-guard.js, logged as aggregated counts.
+const REJECTION_REASONS = ["killSwitch", "network", "wide", "unauthorized", "verifyFailed", "install", "appCheck",
+  "instance"];
+const REPORT_INTERVAL_MS = 60_000;
+
+let protection;
+function catalogProtection() {
+  if (protection) return protection;
+  const db = getFirestore();
+  // Verifier failures by stage and Firebase error code (never token values).
+  const verifierErrors = new Map();
+  const killSwitch = createKillSwitch({
+    readDoc: () => readKillSwitchDoc(db),
+    log: {readFailed: failure => logger.warn("Catalog kill switch read failed", failure)},
+  });
+  const mode = resolveCallerCheckMode(process.env.CALLER_CHECK_MODE, process.env);
+  const verifyCaller = createCallerVerifier({
+    mode: process.env.CALLER_CHECK_MODE,
+    appId: appCheckAppId.value(),
+    ...defaultVerifiers(),
+    // Tells a public-key fetch outage (503) from a bad token (401).
+    keyHealth: defaultKeyHealth(),
+    onVerifierError: ({stage, code}) => {
+      const key = stage + " " + code;
+      verifierErrors.set(key, (verifierErrors.get(key) ?? 0) + 1);
+    },
+  });
+  logger.info("Catalog caller check mode", {mode});
+  protection = {db, killSwitch, verifyCaller, verifierErrors, lastVerifierReport: Date.now()};
+  return protection;
+}
+
+// At most once a minute per instance, and only when a request arrives: one
+// line per reason with the count since the last report. Never per request,
+// never tokens, addresses or uids.
+function createRejectionReporter(name, guard) {
+  let last = guard.stats().counts;
+  let lastAt = Date.now();
+  return function report() {
+    const at = Date.now();
+    if (at - lastAt < REPORT_INTERVAL_MS && at >= lastAt) return;
+    lastAt = at;
+    const counts = guard.stats().counts;
+    for (const reason of REJECTION_REASONS) {
+      const count = (counts[reason] ?? 0) - (last[reason] ?? 0);
+      if (count > 0) logger.warn("Catalog caller rejected", {function: name, reason, count});
+    }
+    // Served without a verified uid (monitor mode): the rollout signal.
+    const unverified = (counts.unverified ?? 0) - (last.unverified ?? 0);
+    if (unverified > 0) logger.info("Catalog caller unverified", {function: name, count: unverified});
+    last = counts;
+    const shared = catalogProtection();
+    if (at - shared.lastVerifierReport >= REPORT_INTERVAL_MS || at < shared.lastVerifierReport) {
+      shared.lastVerifierReport = at;
+      for (const [key, count] of shared.verifierErrors) {
+        const [stage, code] = key.split(" ");
+        logger.warn("Catalog token verification failed", {function: name, stage, code, count});
+      }
+      shared.verifierErrors.clear();
+    }
+  };
+}
+
+// A function's handler with its guard, cache and reporter, built on first use.
+function protectedCatalogFunction(name, build) {
+  let instance;
+  return async (req, res) => {
+    if (!instance) {
+      const {killSwitch, verifyCaller} = catalogProtection();
+      const guard = createRequestGuard({name, killSwitch, verifyCaller});
+      instance = {handler: build({guard, cache: createMemoryCache()}), report: createRejectionReporter(name, guard)};
+    }
+    try {
+      await instance.handler(req, res);
+    } finally {
+      instance.report();
+    }
+  };
+}
+
+// maxInstances 2 x concurrency 8 is the cost ceiling (spec Layer 5): when all
+// 16 slots are busy, Cloud Run answers 429 itself.
 exports.searchCatalog = onRequest({
   region: "us-central1", invoker: "public", timeoutSeconds: 20,
-  memory: "256MiB", maxInstances: 4, concurrency: 8, secrets: [tmdbKey],
-}, (req, res) => createSearchHandler({
+  memory: "256MiB", maxInstances: 2, concurrency: 8, secrets: [tmdbKey],
+}, protectedCatalogFunction("searchCatalog", ({guard, cache}) => createSearchHandler({
+  guard, cache,
   store: createSearchStore(getFirestore(), {admissionThreshold}),
   searchTMDB: createTMDBSearch({apiKey: tmdbKey.value()}),
   onAdmissionFailure: () => logger.warn("Search catalog title verification queue unavailable"),
   onAdmissionsRefused: outcome => logger.info("Search catalog admissions refused", outcome),
-})(req, res));
+})));
 
 // Show detail, regional providers and season episodes for the app, so the app
 // holds no TMDB key. Logs carry outcomes only: no show IDs, bodies or peers.
 exports.showDetail = onRequest({
   region: "us-central1", invoker: "public", timeoutSeconds: 20,
-  memory: "256MiB", maxInstances: 4, concurrency: 8, secrets: [tmdbKey],
-}, (req, res) => createShowDetailHandler({
+  memory: "256MiB", maxInstances: 2, concurrency: 8, secrets: [tmdbKey],
+}, protectedCatalogFunction("showDetail", ({guard, cache}) => createShowDetailHandler({
+  guard, cache,
   store: createShowDetailStore(getFirestore()),
   tmdb: createTMDBDetail({apiKey: tmdbKey.value()}),
   log: {
@@ -88,4 +196,73 @@ exports.showDetail = onRequest({
     refused: refusal => logger.warn("Show detail miss refused", refusal),
     storeFailure: failure => logger.warn("Show detail store write failed", failure),
   },
-})(req, res));
+})));
+
+// ---- Automatic shutoff from the Cloud Billing budget (spec Layer 5) ----------
+// Only the billing service account publishes to this topic. The handler only
+// ever switches both catalog functions off; an operator clears the switch.
+
+// Bounded copy of a notification's costIntervalStart for logs; it is not
+// sensitive, and operators copy it into clearedForInterval.
+function intervalOf(message) {
+  try {
+    const value = message?.json?.costIntervalStart;
+    return typeof value === "string" && value.length <= 64 ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+let budgetHandler;
+let budgetConfigError = null;
+let otherCurrencyReported = false;
+// The handler, or null when the params are unusable. A misconfiguration is
+// logged once per instance and every message is then acknowledged: retrying
+// can't fix configuration, and endless retries would only add noise.
+function budgetNotificationHandler() {
+  if (budgetHandler || budgetConfigError) return budgetHandler ?? null;
+  const thresholdAmount = budgetThreshold.value();
+  try {
+    budgetHandler = createBudgetShutoff({
+      budgetId: budgetId.value(),
+      billingAccountId: billingAccountId.value(),
+      thresholdAmount,
+      setKillSwitch: async (_on, {costAmount, costIntervalStart}) => {
+        const outcome = await tripKillSwitch(getFirestore(), {costAmount, costIntervalStart}, {thresholdAmount});
+        if (outcome.action === "tripped") {
+          logger.error("Catalog kill switch tripped by budget", {reason: outcome.reason, costAmount, costIntervalStart});
+        } else {
+          logger.info("Catalog kill switch left as is", {reason: outcome.reason, costAmount, costIntervalStart});
+        }
+      },
+    });
+  } catch (error) {
+    // The factory's messages name the missing setting, never its value.
+    budgetConfigError = error instanceof TypeError ? error.message : "invalid configuration";
+    logger.error("Catalog budget shutoff misconfigured; notifications are acknowledged and ignored",
+      {problem: budgetConfigError});
+  }
+  return budgetHandler ?? null;
+}
+
+exports.catalogBudgetShutoff = onMessagePublished({
+  topic: "catalog-budget-alerts", region: "us-central1", retry: true,
+  memory: "256MiB", timeoutSeconds: 60, maxInstances: 1, concurrency: 1,
+}, async event => {
+  const message = event.data.message;
+  const handle = budgetNotificationHandler();
+  if (!handle) return;
+  const result = await handle(message);
+  if (result.action !== "kill_switch_set") {
+    const fields = {reason: result.reason, costAmount: result.costAmount, costIntervalStart: intervalOf(message)};
+    // A budget in another currency means the shutoff cannot work at all, so
+    // the first one an instance sees is an error, like a misconfiguration.
+    // Later ones stay info so one bad budget does not flood error reporting.
+    if (result.reason === "other_currency" && !otherCurrencyReported) {
+      otherCurrencyReported = true;
+      logger.error("Catalog budget notification ignored", fields);
+    } else {
+      logger.info("Catalog budget notification ignored", fields);
+    }
+  }
+});

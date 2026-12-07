@@ -13,6 +13,18 @@ const POSITIVE_TTL = 15 * MINUTE;
 const EMPTY_TTL = 2 * MINUTE;
 const FAILURE_BACKOFF = 5000;
 
+// Misses only. Cache hits never touch these counters.
+const LIMITS = Object.freeze({clientPerMinute: 6, installPerHour: 10, upstreamPerHour: 100});
+// New-install pool, as in show-detail-store.js: `upstream` counts every miss,
+// `upstream-new` the misses from new installs (ID token auth_time under 24 h).
+// New installs may use at most 25% of the hourly upstream budget (rounded
+// down); everyone else is limited only by the total, including any unused
+// part of the new-install share.
+const NEW_INSTALL_SHARE = 0.25;
+const NEW_INSTALL_LIMIT = Math.floor(LIMITS.upstreamPerHour * NEW_INSTALL_SHARE);
+const HEX = /^[a-f0-9]+$/;
+const BUCKET = /^[a-f0-9]{3}$/;
+
 function counterForWindow(snapshot, now, duration) {
   const previous = snapshot.data();
   const window = Math.floor(now / duration);
@@ -40,7 +52,19 @@ function createSearchStore(db, {admissionThreshold = null} = {}) {
   }
 
   return {
-    async claim({key, clientKey, now}) {
+    /**
+     * `clientKey` is a hex hash of the caller's network; its first 3 hex pick
+     * the per-minute client bucket. `installBucket` (3 hex, or null/undefined
+     * without a verified uid) adds the per-install hourly cap. `pool` is "new"
+     * for a new install's miss, "established" (default) otherwise.
+     * A refusal is `{state: "limited", reason}`.
+     */
+    async claim({key, clientKey, installBucket = null, pool = "established", now}) {
+      if (typeof clientKey !== "string" || clientKey.length < 3 || !HEX.test(clientKey)) throw new Error("Invalid client key");
+      if (installBucket !== null && (typeof installBucket !== "string" || !BUCKET.test(installBucket))) {
+        throw new Error("Invalid install bucket");
+      }
+      if (pool !== "new" && pool !== "established") throw new Error("Invalid pool");
       const ref = cacheRef(key);
       return db.runTransaction(async tx => {
         const entry = (await tx.get(ref)).data();
@@ -48,18 +72,31 @@ function createSearchStore(db, {admissionThreshold = null} = {}) {
         if (entry?.leaseUntil > now) return {state: "wait"};
         if (entry?.retryAt > now) return {state: "unavailable"};
 
-        // Use 4096 fixed client buckets to put an upper bound on stored counters.
-        // Clients sharing an address or bucket share its miss allowance.
+        // Use 4096 fixed client and install buckets to put an upper bound on
+        // stored counters. Callers sharing a bucket share its miss allowance.
         const clientRef = budgetRef("client-" + clientKey.slice(0, 3));
+        const installRef = installBucket === null ? null : budgetRef("install-" + installBucket);
         const globalRef = budgetRef("upstream");
-        const [clientSnapshot, globalSnapshot] = await tx.getAll(clientRef, globalRef);
+        const newRef = budgetRef("upstream-new");
+        const [clientSnapshot, globalSnapshot, newSnapshot, installSnapshot] =
+          await tx.getAll(clientRef, globalRef, newRef, ...(installRef ? [installRef] : []));
         const client = counterForWindow(clientSnapshot, now, MINUTE);
         const global = counterForWindow(globalSnapshot, now, HOUR);
-        if (client.count >= 6 || global.count >= 100) return {state: "limited"};
+        const storedNew = counterForWindow(newSnapshot, now, HOUR);
+        // A subset counter from another window than the total counts as empty.
+        const fresh = {window: global.window,
+          count: storedNew.window === global.window ? Math.min(storedNew.count, global.count) : 0};
+        const install = installRef ? counterForWindow(installSnapshot, now, HOUR) : null;
+        if (client.count >= LIMITS.clientPerMinute) return {state: "limited", reason: "client"};
+        if (install && install.count >= LIMITS.installPerHour) return {state: "limited", reason: "install"};
+        if (global.count >= LIMITS.upstreamPerHour) return {state: "limited", reason: "upstream"};
+        if (pool === "new" && fresh.count >= NEW_INSTALL_LIMIT) return {state: "limited", reason: "newInstall"};
 
         const token = randomUUID();
         tx.set(clientRef, {...client, count: client.count + 1});
+        if (installRef) tx.set(installRef, {window: install.window, count: install.count + 1});
         tx.set(globalRef, {...global, count: global.count + 1});
+        if (pool === "new") tx.set(newRef, {window: fresh.window, count: fresh.count + 1});
         tx.set(ref, {token, leaseUntil: now + LEASE_MS, purgeAt: new Date(now + 24 * HOUR)});
         return {state: "owner", token};
       });
@@ -137,4 +174,4 @@ function createSearchStore(db, {admissionThreshold = null} = {}) {
   };
 }
 
-module.exports = {createSearchStore};
+module.exports = {createSearchStore, LIMITS, NEW_INSTALL_LIMIT, NEW_INSTALL_SHARE};
