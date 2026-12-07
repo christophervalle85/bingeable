@@ -133,6 +133,11 @@ struct ProfileViewModelTests {
             notify()
         }
 
+        func signInAnonymously() async throws {
+            current = AuthSessionUser(uid: "uid_anonymous", email: nil, isAnonymous: true)
+            notify()
+        }
+
         func signOut() throws {
             current = nil
             notify()

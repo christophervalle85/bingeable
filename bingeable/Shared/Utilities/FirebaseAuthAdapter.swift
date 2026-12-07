@@ -3,6 +3,15 @@ import Foundation
 struct AuthSessionUser: Equatable, Sendable {
     let uid: String
     let email: String?
+    /// True for a Firebase anonymous account. The app uses one only as a
+    /// catalog identity; it never counts as a signed-in account.
+    let isAnonymous: Bool
+
+    nonisolated init(uid: String, email: String?, isAnonymous: Bool = false) {
+        self.uid = uid
+        self.email = email
+        self.isAnonymous = isAnonymous
+    }
 }
 
 final class AuthStateListenerHandle {
@@ -32,6 +41,10 @@ protocol FirebaseAuthAdapting {
     func listenAuthState(_ handler: @escaping @Sendable (AuthSessionUser?) -> Void) -> AuthStateListenerHandle
     func signIn(email: String, password: String) async throws
     func signUp(email: String, password: String) async throws
+    /// Signs in with a new Firebase anonymous account. Callers must only use
+    /// this when there is no current user; `SessionManager.ensureCatalogIdentity()`
+    /// enforces that.
+    func signInAnonymously() async throws
     func signOut() throws
 }
 
@@ -97,6 +110,13 @@ struct FirebaseAuthAdapter: FirebaseAuthAdapting {
         _ = try await Auth.auth().createUser(withEmail: email, password: password)
     }
 
+    func signInAnonymously() async throws {
+        guard FirebaseBootstrap.isConfigured else {
+            throw FirebaseAuthAdapterError.unavailable
+        }
+        _ = try await Auth.auth().signInAnonymously()
+    }
+
     func signOut() throws {
         guard FirebaseBootstrap.isConfigured else {
             return
@@ -109,7 +129,7 @@ struct FirebaseAuthAdapter: FirebaseAuthAdapting {
             return nil
         }
 
-        return AuthSessionUser(uid: user.uid, email: user.email)
+        return AuthSessionUser(uid: user.uid, email: user.email, isAnonymous: user.isAnonymous)
     }
 
 }
@@ -129,6 +149,10 @@ struct FirebaseAuthAdapter: FirebaseAuthAdapting {
     }
 
     func signUp(email _: String, password _: String) async throws {
+        throw FirebaseAuthAdapterError.unavailable
+    }
+
+    func signInAnonymously() async throws {
         throw FirebaseAuthAdapterError.unavailable
     }
 
