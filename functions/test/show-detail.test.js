@@ -689,21 +689,30 @@ test("error bodies are fixed messages that echo no input", async () => {
 
 // ---- QA hardening: peer bucket --------------------------------------------
 
-test("the peer bucket comes from the socket address only, hashed into 4,096 buckets", async () => {
+test("the peer bucket comes from the last X-Forwarded-For entry, hashed into 4,096 buckets", async () => {
   const {createHash} = require("node:crypto");
   const store = memoryStore();
   const buckets = [];
   const claim = store.claim.bind(store);
   store.claim = async input => { buckets.push(input.peerBucket); return claim(input); };
-  const {handler} = harness({store});
-  const expected = address => createHash("sha256").update(address).digest("hex").slice(0, 3);
-  await call(handler, detailBody({showID: 1}), {headers: {"content-type": "application/json", "x-forwarded-for": "1.2.3.4"}});
-  await call(handler, detailBody({showID: 2}), {headers: {"content-type": "application/json", "x-forwarded-for": "5.6.7.8"}});
-  await call(handler, detailBody({showID: 3}), {socket: {remoteAddress: "2001:db8::1"}});
-  await call(handler, detailBody({showID: 4}), {socket: {remoteAddress: "not-an-ip"}});
-  await call(handler, detailBody({showID: 5}), {socket: undefined});
-  assert.deepEqual(buckets, [expected("203.0.113.7"), expected("203.0.113.7"), expected("2001:db8::1"),
-    expected("unknown-peer"), expected("unknown-peer")]);
+  const handler = createShowDetailHandler({store, tmdb: fakeTMDB(), now: () => instant, sleep: async () => {}});
+  const expected = network => createHash("sha256").update(network).digest("hex").slice(0, 3);
+  const forwarded = (value, socket = {remoteAddress: "169.254.1.1"}) =>
+    ({headers: {"content-type": "application/json", "x-forwarded-for": value}, socket});
+  // Entries a caller adds in front of Google's own are ignored.
+  await call(handler, detailBody({showID: 1}), forwarded("1.2.3.4, 198.51.100.20"));
+  await call(handler, detailBody({showID: 2}), forwarded("5.6.7.8,198.51.100.20"));
+  // IPv6 callers share their /64.
+  await call(handler, detailBody({showID: 3}), forwarded("2001:db8:1:2::1"));
+  await call(handler, detailBody({showID: 4}), forwarded("2001:db8:1:2:ffff::9"));
+  // No usable entry falls back to the socket, then to one shared bucket.
+  await call(handler, detailBody({showID: 5}));
+  await call(handler, detailBody({showID: 6}), forwarded("198.51.100.20, not-an-ip"));
+  await call(handler, detailBody({showID: 7}), {socket: {remoteAddress: "not-an-ip"}});
+  await call(handler, detailBody({showID: 8}), {socket: undefined});
+  assert.deepEqual(buckets, [expected("198.51.100.20"), expected("198.51.100.20"), expected("2001:db8:1:2::/64"),
+    expected("2001:db8:1:2::/64"), expected("203.0.113.7"), expected("169.254.1.1"), expected("unknown-peer"),
+    expected("unknown-peer")]);
   for (const bucket of buckets) assert.match(bucket, /^[0-9a-f]{3}$/);
 });
 

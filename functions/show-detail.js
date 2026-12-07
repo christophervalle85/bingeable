@@ -1,9 +1,9 @@
 "use strict";
 
 const {createHash} = require("node:crypto");
-const {isIP} = require("node:net");
 const {setTimeout: sleepFor} = require("node:timers/promises");
 const {lifecycleOf} = require("./catalog-readiness");
+const {clientPeer} = require("./client-peer");
 
 // Search's language allowlist and the Discover page's image path rule.
 const {LANGUAGES} = require("./search-catalog");
@@ -736,7 +736,8 @@ const noop = () => {};
  * HTTPS handler. `log.info({kind, cache, status})` runs once per request;
  * `log.refused({kind, reason})` when a limit, the breaker or the worker window
  * refuses a miss; `log.storeFailure({kind, operation})` when a best-effort
- * store write or read fails. None of them receive IDs, bodies, peers or errors.
+ * store write or read fails. None of them receive IDs, bodies, peers,
+ * addresses or errors.
  */
 function createShowDetailHandler({store, tmdb, now = Date.now, sleep = sleepFor, log = {}}) {
   const logger = {info: log.info ?? noop, refused: log.refused ?? noop, storeFailure: log.storeFailure ?? noop};
@@ -749,9 +750,10 @@ function createShowDetailHandler({store, tmdb, now = Date.now, sleep = sleepFor,
       ctx.kind = input.kind;
       ctx.showID = input.showID;
       ctx.language = input.language;
-      // Never use client-supplied forwarding headers as an admission identity.
-      const peer = req.socket?.remoteAddress;
-      ctx.peerBucket = hash(isIP(peer ?? "") ? peer : "unknown-peer").slice(0, 3);
+      // Only the X-Forwarded-For entry Google's front end appends is trusted;
+      // see client-peer.js. IPv6 callers are limited by their /64.
+      const peer = clientPeer(req);
+      ctx.peerBucket = hash(peer.network ?? "unknown-peer").slice(0, 3);
       ctx.deadline = now() + REQUEST_BUDGET_MS;
       const body = input.kind === "detail" ? await serveDetail(ctx, input) : await serveSeasons(ctx, input);
       res.status(200).json(body);
