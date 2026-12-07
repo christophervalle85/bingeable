@@ -1,7 +1,8 @@
 {
   "functions": {
     "source": "functions",
-    "ignore": ["node_modules", ".git", ".gitignore", ".secret*", ".env*", ".runtimeconfig.json", "*-debug*.log", "test", "*.test.js"]
+    "ignore": ["node_modules", ".git", ".gitignore", ".secret*", ".env*", ".runtimeconfig.json", "*-debug*.log", "test", "*.test.js"],
+    "predeploy": ["bash \"$PROJECT_DIR/scripts/check-functions-env.sh\" \"$RESOURCE_DIR\""]
   },
   "firestore": {
     "rules": "firebase/firestore.rules",
