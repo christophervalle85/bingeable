@@ -1,5 +1,6 @@
 // Run with firebase emulators:exec --only auth,firestore --project demo-bingeable 'node --test firebase/library-rules.test.cjs'
 const assert = require('node:assert/strict');
+const { randomUUID } = require('node:crypto');
 const { before, test } = require('node:test');
 
 function emulatorOrigin(variable) {
@@ -18,18 +19,34 @@ const savedAt = { timestampValue: '2026-01-01T00:00:00Z' };
 const version = { integerValue: '1' };
 let owner;
 let other;
+let guest;
 
-async function account() {
+async function signUp(body) {
   const response = await fetch(`${auth}/identitytoolkit.googleapis.com/v1/accounts:signUp?key=emulator`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ returnSecureToken: true }),
+    body: JSON.stringify({ ...body, returnSecureToken: true }),
   });
   assert.equal(response.status, 200);
   return response.json();
 }
 
-before(async () => { [owner, other] = await Promise.all([account(), account()]); });
+function signInProvider(user) {
+  const claims = JSON.parse(Buffer.from(user.idToken.split('.')[1], 'base64url').toString());
+  return claims.firebase?.sign_in_provider;
+}
+
+// Email accounts own their profile and Library. Emulator-only throwaway values.
+const account = () => signUp({ email: `qa-${randomUUID()}@example.test`, password: randomUUID() });
+// A sign-up without credentials is an anonymous user, as the app's guests will be.
+const anonymous = () => signUp({});
+
+before(async () => {
+  [owner, other, guest] = await Promise.all([account(), account(), anonymous()]);
+  assert.equal(signInProvider(owner), 'password');
+  assert.equal(signInProvider(other), 'password');
+  assert.equal(signInProvider(guest), 'anonymous');
+});
 
 function entry(id) {
   return {
@@ -133,7 +150,7 @@ test('guests and accounts can get the published catalog and cannot modify it', a
     });
     assert.equal(seed.status, 200);
   }
-  for (const viewer of [null, owner]) {
+  for (const viewer of [null, guest, owner]) {
     const headers = {'Content-Type': 'application/json'};
     if (viewer) headers.Authorization = 'Bearer ' + viewer.idToken;
     const read = await fetch(documents + page, {headers});
@@ -183,8 +200,8 @@ test('Show Detail cache, budget and change index documents are server-only for g
   // A forged changedAt of 0 would make a changed finished show look current.
   const forged = { fields: { count: { integerValue: '0' }, payload: { stringValue: 'forged' },
     changedAt: { integerValue: '0' } } };
-  for (const viewer of [null, owner, other]) {
-    const who = viewer ? 'signed-in' : 'signed-out';
+  for (const viewer of [null, guest, owner, other]) {
+    const who = viewer === null ? 'signed-out' : viewer === guest ? 'anonymous' : 'signed-in';
     const headers = { 'Content-Type': 'application/json' };
     if (viewer) headers.Authorization = `Bearer ${viewer.idToken}`;
     const expect = async (method, path, body, label) => {
@@ -219,9 +236,142 @@ test('Show Detail cache, budget and change index documents are server-only for g
     assert.deepEqual((await current.json()).fields, body.fields, path);
   }
   for (const collection of ['catalogDetailCache', 'catalogDetailBudgets', 'catalogDetailShows']) {
-    for (const who of ['signed-out', 'signed-in']) {
+    for (const who of ['signed-out', 'anonymous', 'signed-in']) {
       for (const id of [`qa-created-${who}`, `qa-upserted-${who}`]) {
         assert.equal((await fetch(`${documents}/${collection}/${id}`, { headers: admin })).status, 404, `${collection}/${id}`);
+      }
+    }
+  }
+});
+
+const admin = { Authorization: 'Bearer owner', 'Content-Type': 'application/json' };
+const profile = { schemaVersion: version, createdAt: savedAt, updatedAt: savedAt, displayName: { stringValue: 'Guest' } };
+
+async function asUser(user, method, path, body) {
+  const headers = { 'Content-Type': 'application/json' };
+  if (user) headers.Authorization = `Bearer ${user.idToken}`;
+  return fetch(documents + path, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
+}
+
+async function seed(path, fields) {
+  const response = await fetch(documents + path, { method: 'PATCH', headers: admin, body: JSON.stringify({ fields }) });
+  assert.equal(response.status, 200, path);
+}
+
+async function current(path) {
+  const response = await fetch(documents + path, { headers: admin });
+  return response.status === 200 ? (await response.json()).fields : response.status;
+}
+
+test('anonymous users are denied every operation on their own profile and Library', async () => {
+  // A second anonymous user has no documents, so its create attempts can't be
+  // mistaken for updates.
+  const fresh = await anonymous();
+  assert.equal(signInProvider(fresh), 'anonymous');
+  const home = `/users/${guest.localId}`;
+  const saved = { ...entry('501'), schemaVersion: version };
+  await seed(home, profile);
+  await seed(`${home}/library/501`, saved);
+
+  const expectDenied = async (user, method, path, body, label) => {
+    const response = await asUser(user, method, path, body);
+    assert.equal(response.status, 403, `anonymous ${label ?? method} ${path}: ${await response.text()}`);
+  };
+  const listLibrary = { structuredQuery: { from: [{ collectionId: 'library' }] } };
+
+  // users/{uid}
+  await expectDenied(guest, 'GET', home);
+  await expectDenied(guest, 'POST', ':runQuery', { structuredQuery: { from: [{ collectionId: 'users' }] } }, 'list users');
+  await expectDenied(fresh, 'POST', `/users?documentId=${fresh.localId}`, { fields: profile }, 'create');
+  await expectDenied(fresh, 'PATCH', `/users/${fresh.localId}`, { fields: profile }, 'upsert');
+  await expectDenied(guest, 'PATCH', `${home}?currentDocument.exists=true`,
+    { fields: { ...profile, displayName: { stringValue: 'Changed' } } }, 'update');
+  await expectDenied(guest, 'DELETE', home);
+
+  // users/{uid}/library
+  await expectDenied(guest, 'GET', `${home}/library/501`);
+  await expectDenied(guest, 'POST', `${home}:runQuery`, listLibrary, 'list library');
+  await expectDenied(guest, 'GET', `${home}/library`, undefined, 'list library (GET)');
+  await expectDenied(guest, 'POST', `${home}/library?documentId=502`, { fields: { ...entry('502'), schemaVersion: version } },
+    'create');
+  await expectDenied(fresh, 'PATCH', `/users/${fresh.localId}/library/503`, { fields: { ...entry('503'), schemaVersion: version } },
+    'upsert');
+  await expectDenied(guest, 'PATCH', `${home}/library/501?currentDocument.exists=true`,
+    { fields: { ...saved, shelf: { stringValue: 'watching' } } }, 'update');
+  await expectDenied(guest, 'DELETE', `${home}/library/501`);
+  await expectDenied(guest, 'POST', ':commit', { writes: [{ delete: `projects/${project}/databases/(default)/documents${home}/library/501` }] },
+    'commit delete');
+
+  // Nothing changed.
+  assert.deepEqual(await current(home), profile);
+  assert.deepEqual(await current(`${home}/library/501`), saved);
+  assert.equal(await current(`${home}/library/502`), 404);
+  assert.equal(await current(`/users/${fresh.localId}`), 404);
+  assert.equal(await current(`/users/${fresh.localId}/library/503`), 404);
+
+  // The same requests from an email account on its own documents succeed, so
+  // the denials above come from the provider check, not the payloads.
+  const member = await account();
+  const memberHome = `/users/${member.localId}`;
+  assert.equal((await asUser(member, 'POST', `/users?documentId=${member.localId}`, { fields: profile })).status, 200);
+  assert.equal((await asUser(member, 'GET', memberHome)).status, 200);
+  assert.equal((await asUser(member, 'PATCH', `${memberHome}/library/503`,
+    { fields: { ...entry('503'), schemaVersion: version } })).status, 200);
+  assert.equal((await asUser(member, 'POST', `${memberHome}:runQuery`, listLibrary)).status, 200);
+  assert.equal((await asUser(member, 'DELETE', `${memberHome}/library/503`)).status, 200);
+});
+
+test('library showID is capped at the server maximum of 10,000,000', async () => {
+  const fields = id => ({ ...entry(id), schemaVersion: version });
+  await write(owner, '10000000', fields('10000000'), 200);
+  await request(owner, 'DELETE', '/library/10000000', undefined, 200);
+  for (const id of ['10000001', '99999999', '9223372036854775807']) {
+    await write(owner, id, fields(id), 403);
+    await write(owner, id, entry(id), 403);
+    await request(owner, 'GET', `/library/${id}`, undefined, 404);
+  }
+  // An existing in-range save can't be moved to an out-of-range showID either.
+  await write(owner, '407', fields('407'), 200);
+  await write(owner, '407', { ...fields('407'), showID: { integerValue: '10000001' } }, 403);
+});
+
+test('the kill switch and Search cache and budget documents are server-only', async () => {
+  const seeded = {
+    '/config/catalogKillSwitch': { showDetail: { booleanValue: false }, searchCatalog: { booleanValue: false } },
+    '/catalogSearchCache/qa-search-entry': { v: version, payload: { stringValue: 'cards' } },
+    '/catalogSearchBudgets/hour': { window: { integerValue: '1' }, count: { integerValue: '1' } },
+  };
+  for (const [path, fields] of Object.entries(seeded)) await seed(path, fields);
+  // A client turning the switch off (or a forged budget) must never land.
+  const forged = { fields: { showDetail: { booleanValue: true }, searchCatalog: { booleanValue: true },
+    count: { integerValue: '0' } } };
+  for (const viewer of [null, guest, owner]) {
+    const who = viewer === null ? 'signed-out' : viewer === guest ? 'anonymous' : 'signed-in';
+    for (const [path] of Object.entries(seeded)) {
+      const collection = path.split('/')[1];
+      const expect = async (method, target, body, label) => {
+        const response = await asUser(viewer, method, target, body);
+        assert.equal(response.status, 403, `${who} ${label ?? method} ${target}`);
+      };
+      await expect('GET', path);
+      await expect('GET', `/${collection}/qa-missing-doc`);
+      await expect('GET', `/${collection}`, undefined, 'list');
+      for (const allDescendants of [false, true]) {
+        await expect('POST', ':runQuery', { structuredQuery: { from: [{ collectionId: collection, allDescendants }] } },
+          `query(allDescendants=${allDescendants})`);
+      }
+      await expect('POST', `/${collection}?documentId=qa-created-${who}`, forged, 'create');
+      await expect('PATCH', `/${collection}/qa-upserted-${who}`, forged, 'upsert');
+      await expect('PATCH', path, forged, 'update');
+      await expect('DELETE', path);
+      await expect('POST', ':batchGet', { documents: [`projects/${project}/databases/(default)/documents${path}`] }, 'batchGet');
+    }
+  }
+  for (const [path, fields] of Object.entries(seeded)) assert.deepEqual(await current(path), fields, path);
+  for (const collection of ['config', 'catalogSearchCache', 'catalogSearchBudgets']) {
+    for (const who of ['signed-out', 'anonymous', 'signed-in']) {
+      for (const id of [`qa-created-${who}`, `qa-upserted-${who}`]) {
+        assert.equal(await current(`/${collection}/${id}`), 404, `${collection}/${id}`);
       }
     }
   }

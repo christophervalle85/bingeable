@@ -6,8 +6,18 @@ service cloud.firestore {
         && request.resource.data.schemaVersion == 1;
     }
 
+    // Anonymous sessions only identify an install to the catalog functions.
+    // A guest's Library stays on the device, so they own nothing here. A token
+    // without a sign-in provider fails the check and is denied.
     function isOwner(userId) {
-      return request.auth != null && request.auth.uid == userId;
+      return request.auth != null
+        && request.auth.uid == userId
+        && request.auth.token.firebase.sign_in_provider != 'anonymous';
+    }
+
+    // Matches MAX_SHOW_ID in functions/show-detail.js.
+    function maxShowID() {
+      return 10000000;
     }
 
     function isValidShowDocumentID(showId) {
@@ -97,6 +107,7 @@ service cloud.firestore {
         && (!("schemaVersion" in request.resource.data) || isSchemaV1())
         && request.resource.data.showID is int
         && request.resource.data.showID > 0
+        && request.resource.data.showID <= maxShowID()
         && request.resource.data.shelf in ["waiting", "watching", "finished"]
         && request.resource.data.addedAt is timestamp
         && request.resource.data.updatedAt is timestamp
