@@ -47,17 +47,56 @@ function fakeFirestore() {
   return db;
 }
 
+// With `recordCatalog`, index.js gets recording wrappers for the catalog
+// source and job. The source is the real one (so its budget is validated) over
+// a fetch that never reaches the network: it fails, or with `throttle` answers
+// HTTP 429. The job validates its options with the real runCatalogJob against
+// a store that never grants the lease; with `throttle` it then makes one
+// request through the source it was given. It returns a fixed report, so the
+// run touches neither Firestore nor TMDB. `calls.created` holds each source
+// returned, so a test can tell which one the job got.
+const RECORDED_REPORT = Object.freeze({attempted: 0, published: 0, deferred: 0, failed: 0, errors: []});
+function catalogRecorder({throttle = false} = {}) {
+  const realSource = require("../catalog-source");
+  const realJob = require("../catalog-job");
+  const calls = {sources: [], created: [], jobs: []};
+  const offline = async () => {
+    if (throttle) return new Response("{}", {status: 429});
+    throw new Error("network disabled in tests");
+  };
+  return {
+    calls,
+    "./catalog-source": {...realSource, createCatalogSource: options => {
+      const {apiKey, ...recorded} = options;
+      calls.sources.push(recorded);
+      const source = realSource.createCatalogSource({...options, fetchImpl: offline});
+      calls.created.push(source);
+      return source;
+    }},
+    "./catalog-job": {...realJob, runCatalogJob: async options => {
+      const {store, ...recorded} = options;
+      calls.jobs.push(recorded);
+      await realJob.runCatalogJob({...options, store: {acquire: async () => null}});
+      if (throttle) await assert.rejects(options.source.show(1), {status: 429});
+      return {...RECORDED_REPORT};
+    }},
+  };
+}
+
 // Requires a fresh copy of index.js with stubs for the modules it loads
 // itself. Its own dependencies (handlers, guard, kill switch) are real.
-function loadIndex({env = {}} = {}) {
+// `recordCatalog` is true or the recorder's options.
+function loadIndex({env = {}, recordCatalog = false} = {}) {
   const db = fakeFirestore();
   const logs = [];
   const log = severity => (message, fields) => logs.push({severity, message, fields});
   const logger = {info: log("info"), warn: log("warn"), error: log("error"), debug: log("debug"), log: log("log")};
+  const recorder = recordCatalog ? catalogRecorder(recordCatalog === true ? {} : recordCatalog) : null;
   const stubs = {
     "firebase-admin/app": {initializeApp: () => ({})},
     "firebase-admin/firestore": {getFirestore: () => db},
     "firebase-functions/logger": logger,
+    ...(recorder ? {"./catalog-source": recorder["./catalog-source"], "./catalog-job": recorder["./catalog-job"]} : {}),
   };
   const saved = {};
   for (const [key, value] of Object.entries({...ENV, ...env})) {
@@ -92,7 +131,7 @@ function loadIndex({env = {}} = {}) {
       else process.env[key] = value;
     }
   };
-  return {exported, db, logs, fetches, restore};
+  return {exported, db, logs, fetches, restore, catalog: recorder?.calls};
 }
 
 function response() {
@@ -385,4 +424,105 @@ test("the 12:00 UTC run proceeds outside development, and development proceeds a
     assert.ok(!logs.some(log => log.message === "Catalog run skipped outside the daily slot"), project + " " + hour);
     restore();
   }
+});
+
+// ---- Per-run caps (docs/specs/catalog-dev-run-caps.md, AC2) ------------------
+
+const runLog = logs => logs.find(log => log.message === "Catalog readiness run completed");
+
+// Loads index.js for one project with the catalog recorder, runs one slot and
+// returns the source and job options it used, the logs, and the error if the
+// run threw.
+async function scheduledRun(t, env, hour = 12, recorder = {}) {
+  const loaded = loadIndex({env: {FIREBASE_CONFIG: undefined, DISCOVER_VERIFICATION_CAMPAIGN: undefined, ...env},
+    recordCatalog: recorder});
+  t.after(loaded.restore);
+  let error = null;
+  try {
+    await loaded.exported.syncCatalogScheduled.run(slotEvent(hour));
+  } catch (thrown) {
+    error = thrown;
+  } finally {
+    loaded.restore();
+  }
+  return {...loaded, error};
+}
+
+function assertRun({catalog, logs, fetches, error}, {titleLimit, requestLimit, throttled = false, requests = 0}, label) {
+  assert.equal(error, null, label);
+  assert.deepEqual(catalog.sources.map(options => options.requestLimit), [requestLimit], label);
+  assert.deepEqual(catalog.jobs.map(options => options.titleLimit), [titleLimit], label);
+  // The job runs on the very source built with that budget.
+  assert.equal(catalog.created.length, 1, label);
+  assert.equal(catalog.jobs[0].source, catalog.created[0], label + ": the job got another source");
+  const report = runLog(logs)?.fields;
+  assert.ok(report, label + ": no run report");
+  assert.equal(report.titleLimit, titleLimit, label);
+  assert.equal(report.requestLimit, requestLimit, label);
+  assert.ok(Number.isSafeInteger(report.durationMs) && report.durationMs >= 0, label + ": " + report.durationMs);
+  assert.equal(report.tmdbThrottled, throttled, label);
+  assert.equal(report.tmdbRequests, requests, label);
+  // The job's own report keys are passed through unchanged.
+  for (const [key, value] of Object.entries(RECORDED_REPORT)) assert.deepEqual(report[key], value, label + " " + key);
+  assert.deepEqual(tmdbFetches(fetches), [], label);
+}
+
+test("AC2: development with CATALOG_SYNC_LIMIT=500 runs 60 shows and 200 requests and logs both", async t => {
+  for (const hour of [6, 12]) {
+    const run = await scheduledRun(t, {GCLOUD_PROJECT: "bingeable-b8e5e", CATALOG_SYNC_LIMIT: "500"}, hour);
+    assertRun(run, {titleLimit: 60, requestLimit: 200}, "dev " + hour);
+  }
+});
+
+test("AC2: a run TMDB throttles is logged with tmdbThrottled true and the request it made", async t => {
+  for (const [project, caps] of [["bingeable-b8e5e", {titleLimit: 60, requestLimit: 200}],
+    ["bingeable-prod", {titleLimit: 30, requestLimit: 100}]]) {
+    const run = await scheduledRun(t, {GCLOUD_PROJECT: project, CATALOG_SYNC_LIMIT: "500"}, 12, {throttle: true});
+    assertRun(run, {...caps, throttled: true, requests: 1}, project + " throttled");
+    assert.equal(run.catalog.created[0].remainingRequests, 0, project);
+  }
+});
+
+test("AC2: development with CATALOG_SYNC_LIMIT=30 runs 30 shows with 200 requests (the .env lowers shows only)", async t => {
+  const run = await scheduledRun(t, {GCLOUD_PROJECT: "bingeable-b8e5e", CATALOG_SYNC_LIMIT: "30"});
+  assertRun(run, {titleLimit: 30, requestLimit: 200}, "dev 30");
+});
+
+test("AC2: production at 12:00 with CATALOG_SYNC_LIMIT=500 keeps 30 shows and 100 requests", async t => {
+  const run = await scheduledRun(t, {GCLOUD_PROJECT: "bingeable-prod", CATALOG_SYNC_LIMIT: "500"});
+  assertRun(run, {titleLimit: 30, requestLimit: 100}, "prod");
+});
+
+test("AC2: an unresolved project at 12:00 keeps 30 shows and 100 requests", async t => {
+  for (const env of [{GCLOUD_PROJECT: undefined}, {GCLOUD_PROJECT: undefined, FIREBASE_CONFIG: "/path/to/config.json"}]) {
+    const run = await scheduledRun(t, {...env, CATALOG_SYNC_LIMIT: "500"});
+    assertRun(run, {titleLimit: 30, requestLimit: 100}, JSON.stringify(env));
+    assert.ok(run.logs.some(log => log.message === "Project ID unresolved; catalog size limit is off"));
+  }
+});
+
+test("AC2: with a verification campaign set in development, the regular job isn't called", async t => {
+  // Both take the campaign path. The known campaign builds its one source with
+  // its own 100-request budget (never the regular run's 200), its refreshes
+  // fail offline, and its Discover publish fails against the fake Firestore.
+  // An unknown campaign is refused before any source is built.
+  const cases = [
+    ["discover-20261204-18-v1", [100], "Campaign Discover page unavailable"],
+    ["not-a-campaign", [], "Unknown development verification campaign"],
+  ];
+  for (const [campaign, budgets, message] of cases) {
+    const run = await scheduledRun(t, {GCLOUD_PROJECT: "bingeable-b8e5e", CATALOG_SYNC_LIMIT: "500",
+      DISCOVER_VERIFICATION_CAMPAIGN: campaign}, 18);
+    assert.deepEqual(run.catalog.jobs, [], campaign);
+    assert.equal(runLog(run.logs), undefined, campaign);
+    assert.deepEqual(run.catalog.sources.map(options => options.requestLimit), budgets, campaign);
+    assert.equal(run.error?.message, message, campaign);
+  }
+});
+
+test("CATALOG_SYNC_LIMIT defaults to 60 at deploy, the development show cap", t => {
+  const {restore} = loadIndex();
+  t.after(restore);
+  const param = require("firebase-functions/params").declaredParams.find(declared => declared.name === "CATALOG_SYNC_LIMIT");
+  assert.equal(param?.options?.default, 60);
 });
