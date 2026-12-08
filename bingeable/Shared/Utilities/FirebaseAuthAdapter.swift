@@ -45,6 +45,9 @@ protocol FirebaseAuthAdapting {
     /// this when there is no current user; `SessionManager.ensureCatalogIdentity()`
     /// enforces that.
     func signInAnonymously() async throws
+    /// The current user's ID token, or nil when there is no user. Errors are the SDK's own,
+    /// unmapped, so callers can tell offline and deleted users apart.
+    func idToken(forceRefresh: Bool) async throws -> String?
     func signOut() throws
 }
 
@@ -117,6 +120,13 @@ struct FirebaseAuthAdapter: FirebaseAuthAdapting {
         _ = try await Auth.auth().signInAnonymously()
     }
 
+    func idToken(forceRefresh: Bool) async throws -> String? {
+        guard FirebaseBootstrap.isConfigured, let user = Auth.auth().currentUser else {
+            return nil
+        }
+        return try await user.getIDToken(forcingRefresh: forceRefresh)
+    }
+
     func signOut() throws {
         guard FirebaseBootstrap.isConfigured else {
             return
@@ -154,6 +164,10 @@ struct FirebaseAuthAdapter: FirebaseAuthAdapting {
 
     func signInAnonymously() async throws {
         throw FirebaseAuthAdapterError.unavailable
+    }
+
+    func idToken(forceRefresh _: Bool) async throws -> String? {
+        nil
     }
 
     func signOut() throws {}

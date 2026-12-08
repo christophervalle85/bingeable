@@ -12,18 +12,39 @@ final class AppContainer: ObservableObject {
     let searchCatalogRepository: (any SearchCatalogServing)?
     let regionCode: String
     let hasTMDBAPIKey: Bool
+    /// Tokens for the catalog functions, shared by Search and Show Detail so a 401 refresh
+    /// is shared too.
+    let catalogCredentials: CatalogRequestCredentials
+    /// Nil when no catalog function is in use, and in previews, UI-test fixture runs and
+    /// unit tests; those send no tokens and never create an anonymous identity.
+    private let firebaseCatalogCredentials: FirebaseCatalogCredentialProvider?
+    private var catalogPrewarm: Task<Void, Never>?
 
     init() {
-        self.discoverCatalogRepository = AppConfiguration.discoverUsesFirestore ? FirestoreDiscoverCatalogRepository() : nil
-        self.discoverBrowseRepository = AppConfiguration.discoverUsesFirestore ? FirestoreDiscoverBrowseRepository() : nil
-        self.searchCatalogRepository = AppConfiguration.searchUsesCatalog ? SearchCatalogRepository() : nil
-        let regionProvider = DeviceRegionProvider()
-        self.regionCode = regionProvider.regionCode
-
-        self.sessionManager = SessionManager()
+        let sessionManager = SessionManager()
+        self.sessionManager = sessionManager
         let environment = ProcessInfo.processInfo.environment
         let useFixtureRepositoryForUITests = environment["UI_TEST_USE_FIXTURE_REPOSITORY"] == "1"
         let useLocalOnlySync = useFixtureRepositoryForUITests || AppConfiguration.isRunningInPreviewHost
+
+        let provider = Self.makeCatalogCredentialProvider(
+            session: sessionManager,
+            searchUsesCatalog: AppConfiguration.searchUsesCatalog,
+            showDetailUsesCatalog: AppConfiguration.showDetailUsesCatalog,
+            localOnly: useLocalOnlySync,
+            runningUnderXCTest: AppConfiguration.isRunningUnderXCTest
+        )
+        self.firebaseCatalogCredentials = provider as? FirebaseCatalogCredentialProvider
+        let catalogCredentials = CatalogRequestCredentials(provider: provider)
+        self.catalogCredentials = catalogCredentials
+
+        self.discoverCatalogRepository = AppConfiguration.discoverUsesFirestore ? FirestoreDiscoverCatalogRepository() : nil
+        self.discoverBrowseRepository = AppConfiguration.discoverUsesFirestore ? FirestoreDiscoverBrowseRepository() : nil
+        self.searchCatalogRepository = AppConfiguration.searchUsesCatalog
+            ? SearchCatalogRepository(credentials: catalogCredentials)
+            : nil
+        let regionProvider = DeviceRegionProvider()
+        self.regionCode = regionProvider.regionCode
         self.librarySyncService = useLocalOnlySync ? NoopLibrarySyncService() : FirestoreLibrarySyncService()
 
         if useFixtureRepositoryForUITests
@@ -39,7 +60,8 @@ final class AppContainer: ObservableObject {
                 client: client,
                 detailSource: Self.makeDetailSource(
                     usesCatalog: AppConfiguration.showDetailUsesCatalog,
-                    regionCode: regionProvider.regionCode
+                    regionCode: regionProvider.regionCode,
+                    credentials: catalogCredentials
                 ),
                 detailCache: detailCache,
                 regionProvider: regionProvider
@@ -49,7 +71,39 @@ final class AppContainer: ObservableObject {
     }
 
     /// The `showDetail` function when the flag is on; nil keeps the repository on its TMDB client.
-    nonisolated static func makeDetailSource(usesCatalog: Bool, regionCode: String) -> (any ShowDetailSource)? {
-        usesCatalog ? CatalogShowDetailClient(region: regionCode) : nil
+    nonisolated static func makeDetailSource(
+        usesCatalog: Bool,
+        regionCode: String,
+        credentials: CatalogRequestCredentials = CatalogRequestCredentials()
+    ) -> (any ShowDetailSource)? {
+        usesCatalog ? CatalogShowDetailClient(region: regionCode, credentials: credentials) : nil
+    }
+
+    /// Firebase tokens (and with them an anonymous identity) only when Search or Show Detail
+    /// actually calls a catalog function, and never in previews, fixture runs or unit tests.
+    static func makeCatalogCredentialProvider(
+        session: SessionManager,
+        searchUsesCatalog: Bool,
+        showDetailUsesCatalog: Bool,
+        localOnly: Bool,
+        runningUnderXCTest: Bool
+    ) -> any CatalogCredentialProviding {
+        guard searchUsesCatalog || showDetailUsesCatalog, !localOnly, !runningUnderXCTest else {
+            return NoCatalogCredentials()
+        }
+        return FirebaseCatalogCredentialProvider(session: session)
+    }
+
+    /// Makes sure the install has a catalog identity and a cached App Check token, in the
+    /// background, when the app becomes active. Skipped whenever no Firebase provider was made
+    /// (catalog flags off, previews, fixture runs, unit tests); the provider
+    /// itself skips the identity while protected data is unavailable.
+    func prewarmCatalogCredentials() {
+        sessionManager.noteProtectedDataAvailability()
+        guard let firebaseCatalogCredentials, catalogPrewarm == nil else { return }
+        catalogPrewarm = Task(priority: .utility) { [weak self] in
+            await firebaseCatalogCredentials.prewarm()
+            self?.catalogPrewarm = nil
+        }
     }
 }

@@ -1,12 +1,16 @@
 import Foundation
 
 /// Failures from the `showDetail` function. 429 and 503 stop season loops
-/// (see `ShowDetailRefusal`); the others are not retried automatically.
+/// (see `ShowDetailRefusal`); a 401 is retried once with refreshed tokens; the others are
+/// not retried automatically.
 nonisolated enum CatalogShowDetailError: LocalizedError, Equatable {
     /// No Firebase project, so no endpoint.
     case notConfigured
     /// 400: the function rejected the request body.
     case badRequest
+    /// 401: the App Check or ID token was missing or rejected (enforce mode). The client
+    /// retries once with refreshed tokens and reports a second 401 as `unavailable`.
+    case unauthorized
     /// 404: TMDB has no such show, or the detail doesn't list the season.
     case notFound
     /// 413: the request body was too large.
@@ -33,7 +37,7 @@ nonisolated enum CatalogShowDetailError: LocalizedError, Equatable {
             String(localized: "This show couldn’t be found.")
         case .rateLimited:
             String(localized: "Too many requests. Wait a moment, then try again.")
-        case .unavailable, .network:
+        case .unauthorized, .unavailable, .network:
             String(localized: "Show details are temporarily unavailable. Try again in a moment.")
         case .offline:
             String(localized: "You’re offline. Connect to the internet and try again.")
@@ -45,6 +49,7 @@ nonisolated enum CatalogShowDetailError: LocalizedError, Equatable {
         switch status {
         case 200: nil
         case 400: .badRequest
+        case 401: .unauthorized
         case 404: .notFound
         case 413: .requestTooLarge
         case 415: .unsupportedMediaType
@@ -127,6 +132,7 @@ nonisolated struct CatalogShowDetailClient: ShowDetailSource {
     /// the repository never asks for providers in that case.
     let detailRegion: String
     private let send: CatalogFunctionEndpoint.SendRequest
+    private let credentials: CatalogRequestCredentials
     private let now: @Sendable () -> Date
     private let exchange: DetailExchange
 
@@ -134,17 +140,23 @@ nonisolated struct CatalogShowDetailClient: ShowDetailSource {
         endpoint: URL?,
         region: String,
         send: @escaping CatalogFunctionEndpoint.SendRequest = CatalogFunctionEndpoint.send,
+        credentials: CatalogRequestCredentials = CatalogRequestCredentials(),
         now: @escaping @Sendable () -> Date = { .now }
     ) {
         self.endpoint = endpoint
         detailRegion = ShowDetailRefusal.validRegion(region) ?? "US"
         self.send = send
+        self.credentials = credentials
         self.now = now
         exchange = DetailExchange()
     }
 
-    init(region: String) {
-        self.init(endpoint: CatalogFunctionEndpoint.configuredURL(function: Self.functionName), region: region)
+    init(region: String, credentials: CatalogRequestCredentials) {
+        self.init(
+            endpoint: CatalogFunctionEndpoint.configuredURL(function: Self.functionName),
+            region: region,
+            credentials: credentials
+        )
     }
 
     var prefersSeasonBatches: Bool { true }
@@ -205,7 +217,7 @@ nonisolated struct CatalogShowDetailClient: ShowDetailSource {
         let data: Data
         let response: URLResponse
         do {
-            (data, response) = try await send(request)
+            (data, response) = try await CatalogFunctionEndpoint.sendAuthorized(request, credentials: credentials, send: send)
         } catch is CancellationError {
             throw CancellationError()
         } catch let error as URLError {
@@ -218,7 +230,9 @@ nonisolated struct CatalogShowDetailClient: ShowDetailSource {
         try Task.checkCancellation()
         guard let http = response as? HTTPURLResponse else { throw CatalogShowDetailError.invalidResponse }
         if let error = CatalogShowDetailError.forStatus(http.statusCode, retryAfter: http.value(forHTTPHeaderField: "Retry-After")) {
-            throw error
+            // sendAuthorized already retried once with refreshed tokens. Reporting the second
+            // 401 as unavailable also stops season loops (ShowDetailRefusal).
+            throw error == .unauthorized ? CatalogShowDetailError.unavailable : error
         }
         let envelope: Envelope<Payload>
         do {

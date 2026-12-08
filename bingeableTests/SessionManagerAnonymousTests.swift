@@ -129,7 +129,7 @@ struct SessionManagerAnonymousTests {
 
         try await session.signIn(email: "first@example.com", password: "secret1")
         await settle { false }
-        try session.signOut()
+        try await session.signOut()
         await settle { false }
         try await session.signIn(email: "second@example.com", password: "secret1")
         await settle { false }
@@ -141,7 +141,7 @@ struct SessionManagerAnonymousTests {
         #expect(session.authState == .signedIn(uid: second.uid, email: second.email))
 
         // With no Firebase user at all, a late real-user event is ignored too.
-        try session.signOut()
+        try await session.signOut()
         await settle { false }
         auth.deliver(second)
         await settle { false }
@@ -156,7 +156,7 @@ struct SessionManagerAnonymousTests {
 
         try await session.signIn(email: "first@example.com", password: "secret1")
         await settle { false }
-        try session.signOut()
+        try await session.signOut()
         await settle { false }
         try await session.signIn(email: "second@example.com", password: "secret1")
         await settle { false }
@@ -181,8 +181,8 @@ struct SessionManagerAnonymousTests {
         await settle { session.authState != .signedOut }
         #expect(session.authState == .signedIn(uid: "uid_viewer@example.com", email: "viewer@example.com"))
 
-        #expect(throws: SessionManager.AuthError.backendUnavailable) {
-            try session.signOut()
+        await #expect(throws: SessionManager.AuthError.backendUnavailable) {
+            try await session.signOut()
         }
         #expect(auth.current?.uid == "uid_viewer@example.com")
         #expect(session.authState == .signedIn(uid: "uid_viewer@example.com", email: "viewer@example.com"))
@@ -201,7 +201,7 @@ struct SessionManagerAnonymousTests {
         }
         await auth.waitForHeldEmailSignIn()
 
-        try session.signOut()
+        let signOut = Task { try await session.signOut() }
         await settle { false }
         // Queued behind the pending sign-in instead of signing out the first account now.
         #expect(auth.signOutCount == 0)
@@ -209,7 +209,8 @@ struct SessionManagerAnonymousTests {
 
         auth.releaseEmailSignIn()
         try await secondSignIn.value
-        await settle { auth.signOutCount == 1 && session.authState == .signedOut }
+        try await signOut.value
+        await settle { session.authState == .signedOut }
 
         #expect(auth.log == ["email.signIn", "email.signIn", "signOut"])
         #expect(auth.signOutCount == 1)
@@ -224,7 +225,7 @@ struct SessionManagerAnonymousTests {
         try await session.signIn(email: "viewer@example.com", password: "secret1")
         await settle { false }
 
-        try session.signOut()
+        try await session.signOut()
 
         #expect(auth.signOutCount == 1)
         #expect(auth.current == nil)
@@ -239,7 +240,7 @@ struct SessionManagerAnonymousTests {
         await settle { false }
         let anonymousUser = try #require(auth.current)
 
-        try session.signOut()
+        try await session.signOut()
         await settle { false }
 
         #expect(session.authState == .signedOut)
@@ -247,7 +248,7 @@ struct SessionManagerAnonymousTests {
         #expect(auth.current == anonymousUser)
 
         // Signing out again from the signed-out state also leaves it alone.
-        try session.signOut()
+        try await session.signOut()
         #expect(auth.signOutCount == 0)
         #expect(auth.current == anonymousUser)
     }
@@ -292,7 +293,7 @@ struct SessionManagerAnonymousTests {
         try await session.signIn(email: "viewer@example.com", password: "secret1")
         await settle { session.authState != .signedOut }
 
-        try session.signOut()
+        try await session.signOut()
         await settle { session.authState == .signedOut }
         #expect(auth.signOutCount == 1)
         #expect(auth.current == nil)
@@ -315,6 +316,292 @@ struct SessionManagerAnonymousTests {
         try await session.ensureCatalogIdentity()
 
         #expect(auth.anonymousSignInCount == 1)
+    }
+
+    @Test("A queued sign-out that fails throws its error to the caller")
+    func queuedSignOutFailureReachesCaller() async throws {
+        let auth = FakeAuthAdapter()
+        let session = SessionManager(defaults: isolatedDefaults(), authAdapter: auth)
+        try await session.signIn(email: "first@example.com", password: "secret1")
+        await settle { session.authState != .signedOut }
+
+        auth.holdsEmailSignIn = true
+        let secondSignIn = Task {
+            try await session.signIn(email: "second@example.com", password: "secret1")
+        }
+        await auth.waitForHeldEmailSignIn()
+
+        auth.signOutError = FirebaseAuthAdapterError.unavailable
+        let signOut = Task { try await session.signOut() }
+        await settle { false }
+        auth.releaseEmailSignIn()
+        try await secondSignIn.value
+
+        await #expect(throws: SessionManager.AuthError.backendUnavailable) {
+            try await signOut.value
+        }
+        await settle { false }
+        #expect(auth.signOutCount == 0)
+        #expect(session.authState == .signedIn(uid: "uid_second@example.com", email: "second@example.com"))
+    }
+
+    // MARK: - Stale anonymous identity
+
+    @Test("Replacing a stale anonymous identity signs in a new anonymous user and keeps guest mode")
+    func staleAnonymousIdentityIsReplaced() async throws {
+        let defaults = isolatedDefaults()
+        let auth = FakeAuthAdapter()
+        let session = SessionManager(defaults: defaults, authAdapter: auth)
+        session.enterGuestLocal()
+        try await session.ensureCatalogIdentity()
+        await settle { false }
+        let stale = try #require(auth.current)
+
+        try await session.replaceStaleAnonymousIdentity(uid: stale.uid)
+        await settle { false }
+
+        #expect(auth.log == ["anonymous.start", "anonymous.end", "signOut", "anonymous.start", "anonymous.end"])
+        #expect(auth.current?.isAnonymous == true)
+        #expect(auth.current?.uid != stale.uid)
+        #expect(session.authState == .guestLocal)
+        let relaunch = SessionManager(defaults: defaults, authAdapter: auth)
+        await settle { false }
+        #expect(relaunch.authState == .guestLocal)
+    }
+
+    @Test("Replacing a stale identity never signs out a real account or a different anonymous user")
+    func staleReplacementLeavesOtherUsersAlone() async throws {
+        let auth = FakeAuthAdapter()
+        let session = SessionManager(defaults: isolatedDefaults(), authAdapter: auth)
+        try await session.ensureCatalogIdentity()
+        await settle { false }
+
+        // A different anonymous uid than the current one: nothing happens.
+        try await session.replaceStaleAnonymousIdentity(uid: "anon-other")
+        #expect(auth.signOutCount == 0)
+        #expect(auth.anonymousSignInCount == 1)
+
+        try await session.signIn(email: "viewer@example.com", password: "secret1")
+        await settle { session.authState != .signedOut }
+
+        // The real account's own uid: still nothing, because it isn't anonymous.
+        try await session.replaceStaleAnonymousIdentity(uid: "uid_viewer@example.com")
+        await settle { false }
+        #expect(auth.signOutCount == 0)
+        #expect(auth.anonymousSignInCount == 1)
+        #expect(session.authState == .signedIn(uid: "uid_viewer@example.com", email: "viewer@example.com"))
+    }
+
+    @Test("Signing in while a stale-identity replacement is in flight ends signed in with the real uid")
+    func signInWaitsForStaleReplacement() async throws {
+        let auth = FakeAuthAdapter()
+        let session = SessionManager(defaults: isolatedDefaults(), authAdapter: auth)
+        try await session.ensureCatalogIdentity()
+        await settle { false }
+        let stale = try #require(auth.current)
+
+        auth.holdsAnonymousSignIn = true
+        let replacement = Task { try await session.replaceStaleAnonymousIdentity(uid: stale.uid) }
+        await auth.waitForHeldAnonymousSignIn()
+
+        let emailSignIn = Task {
+            try await session.signIn(email: "viewer@example.com", password: "secret1")
+        }
+        await settle { false }
+        #expect(auth.log == ["anonymous.start", "anonymous.end", "signOut", "anonymous.start"])
+
+        auth.releaseAnonymousSignIn()
+        try await replacement.value
+        try await emailSignIn.value
+        await settle { session.authState != .signedOut }
+
+        #expect(auth.log.last == "email.signIn")
+        #expect(auth.current == AuthSessionUser(uid: "uid_viewer@example.com", email: "viewer@example.com"))
+        #expect(session.authState == .signedIn(uid: "uid_viewer@example.com", email: "viewer@example.com"))
+    }
+
+    @Test("A stale-identity replacement queued behind an email sign-in leaves the account alone")
+    func staleReplacementQueuedBehindSignIn() async throws {
+        let auth = FakeAuthAdapter()
+        let session = SessionManager(defaults: isolatedDefaults(), authAdapter: auth)
+        try await session.ensureCatalogIdentity()
+        await settle { false }
+        let stale = try #require(auth.current)
+
+        auth.holdsEmailSignIn = true
+        let emailSignIn = Task {
+            try await session.signIn(email: "viewer@example.com", password: "secret1")
+        }
+        await auth.waitForHeldEmailSignIn()
+        let replacement = Task { try await session.replaceStaleAnonymousIdentity(uid: stale.uid) }
+        await settle { false }
+
+        auth.releaseEmailSignIn()
+        try await emailSignIn.value
+        try await replacement.value
+        await settle { false }
+
+        #expect(auth.signOutCount == 0)
+        #expect(auth.anonymousSignInCount == 1)
+        #expect(session.authState == .signedIn(uid: "uid_viewer@example.com", email: "viewer@example.com"))
+    }
+
+    // MARK: - Real-account marker (pre-first-unlock guard)
+
+    @Test("Before first unlock the marker blocks anonymous sign-in; a real user that loads by the protected-data event wins")
+    func realUserLoadingByProtectedDataEventWins() async throws {
+        let defaults = isolatedDefaults()
+        try await markRealAccount(in: defaults)
+
+        // Relaunch before first unlock: Firebase can't read the keychain and reports no user.
+        let auth = FakeAuthAdapter()
+        let protectedData = ProtectedDataFlag(false)
+        let session = SessionManager(defaults: defaults, authAdapter: auth,
+                                     isProtectedDataAvailable: { protectedData.value })
+        await settle { false }
+        #expect(session.authState == .signedOut)
+        try await session.ensureCatalogIdentity()
+        #expect(auth.anonymousSignInCount == 0)
+
+        // Unlock: Firebase's queued keychain reload lands before the re-read of currentUser.
+        protectedData.value = true
+        auth.pendingReload = AuthSessionUser(uid: "uid_viewer@example.com", email: "viewer@example.com")
+        session.noteProtectedDataAvailability()
+        try await session.ensureCatalogIdentity()
+        await settle { session.authState != .signedOut }
+
+        #expect(session.authState == .signedIn(uid: "uid_viewer@example.com", email: "viewer@example.com"))
+        #expect(auth.anonymousSignInCount == 0)
+    }
+
+    @Test("A launch-time nil keeps the marker only until protected data is available")
+    func launchNilKeepsMarkerBeforeFirstUnlock() async throws {
+        let defaults = isolatedDefaults()
+        try await markRealAccount(in: defaults)
+
+        let auth = FakeAuthAdapter()
+        let protectedData = ProtectedDataFlag(false)
+        let session = SessionManager(defaults: defaults, authAdapter: auth,
+                                     isProtectedDataAvailable: { protectedData.value })
+        auth.deliver(nil)
+        await settle { false }
+        try await session.ensureCatalogIdentity()
+        #expect(auth.anonymousSignInCount == 0)
+
+        // First unlock with still no user: the account isn't on this device.
+        protectedData.value = true
+        session.noteProtectedDataAvailability()
+        try await session.ensureCatalogIdentity()
+        #expect(auth.anonymousSignInCount == 1)
+    }
+
+    @Test("After a device migration (marker set, no user, protected data available at launch) an identity is allowed")
+    func migratedMarkerIsCleared() async throws {
+        let defaults = isolatedDefaults()
+        try await markRealAccount(in: defaults)
+
+        let auth = FakeAuthAdapter()
+        let session = SessionManager(defaults: defaults, authAdapter: auth, isProtectedDataAvailable: { true })
+        try await session.ensureCatalogIdentity()
+
+        #expect(auth.anonymousSignInCount == 1)
+        #expect(session.authState == .signedOut)
+        // The marker is gone for later launches too.
+        let relaunchAuth = FakeAuthAdapter()
+        let relaunch = SessionManager(defaults: defaults, authAdapter: relaunchAuth, isProtectedDataAvailable: { false })
+        try await relaunch.ensureCatalogIdentity()
+        #expect(relaunchAuth.anonymousSignInCount == 1)
+    }
+
+    @Test("An explicit sign-out clears the marker, so a later anonymous identity works")
+    func explicitSignOutClearsMarker() async throws {
+        let defaults = isolatedDefaults()
+        let auth = FakeAuthAdapter()
+        let session = SessionManager(defaults: defaults, authAdapter: auth, isProtectedDataAvailable: { true })
+        try await session.signIn(email: "viewer@example.com", password: "secret1")
+        await settle { session.authState != .signedOut }
+
+        try await session.signOut()
+        await settle { session.authState == .signedOut }
+        try await session.ensureCatalogIdentity()
+        #expect(auth.anonymousSignInCount == 1)
+
+        // A relaunch before first unlock sees no marker either.
+        let relaunchAuth = FakeAuthAdapter()
+        let relaunch = SessionManager(defaults: defaults, authAdapter: relaunchAuth, isProtectedDataAvailable: { false })
+        try await relaunch.ensureCatalogIdentity()
+        #expect(relaunchAuth.anonymousSignInCount == 1)
+    }
+
+    @Test("A real user going to nil in-process clears the marker whatever the protected-data state",
+          arguments: [true, false])
+    func realToNilClearsMarker(protectedDataAvailable: Bool) async throws {
+        let auth = FakeAuthAdapter()
+        let defaults = isolatedDefaults()
+        let session = SessionManager(defaults: defaults, authAdapter: auth,
+                                     isProtectedDataAvailable: { protectedDataAvailable })
+        try await session.signIn(email: "viewer@example.com", password: "secret1")
+        await settle { session.authState != .signedOut }
+
+        // Firebase signs out a deleted or disabled account on its own.
+        auth.setCurrentAndNotify(nil)
+        await settle { session.authState == .signedOut }
+        #expect(session.authState == .signedOut)
+
+        try await session.ensureCatalogIdentity()
+        #expect(auth.anonymousSignInCount == 1)
+    }
+
+    // MARK: - Anonymous sign-in backoff
+
+    @Test("A failed anonymous sign-in backs off 60 s, doubling to a 5 min cap, and resets on success")
+    func anonymousSignInBackoff() async throws {
+        let auth = FakeAuthAdapter()
+        let clock = SessionTestClock()
+        let session = SessionManager(defaults: isolatedDefaults(), authAdapter: auth,
+                                     isProtectedDataAvailable: { true }, now: { clock.now })
+        auth.anonymousSignInError = NSError(domain: "FIRAuthErrorDomain", code: 17999)
+
+        await #expect(throws: (any Error).self) { try await session.ensureCatalogIdentity() }
+        var attempts = 1
+        #expect(auth.anonymousSignInCount == attempts)
+
+        // Each window: no attempt a second before it ends, one attempt when it ends.
+        for window: TimeInterval in [60, 120, 240, 300, 300] {
+            clock.advance(window - 1)
+            try await session.ensureCatalogIdentity()
+            #expect(auth.anonymousSignInCount == attempts, "no attempt inside the \(window) s window")
+            clock.advance(1)
+            await #expect(throws: (any Error).self) { try await session.ensureCatalogIdentity() }
+            attempts += 1
+            #expect(auth.anonymousSignInCount == attempts, "one attempt when the \(window) s window ends")
+        }
+
+        // Success resets: the next failure backs off 60 s again, not 5 min.
+        clock.advance(301)
+        auth.anonymousSignInError = nil
+        try await session.ensureCatalogIdentity()
+        #expect(auth.current?.isAnonymous == true)
+        auth.setCurrentAndNotify(nil)
+        auth.anonymousSignInError = NSError(domain: "FIRAuthErrorDomain", code: 17999)
+        await #expect(throws: (any Error).self) { try await session.ensureCatalogIdentity() }
+        let count = auth.anonymousSignInCount
+        clock.advance(61)
+        await #expect(throws: (any Error).self) { try await session.ensureCatalogIdentity() }
+        #expect(auth.anonymousSignInCount == count + 1)
+    }
+
+    @Test("An offline anonymous sign-in failure doesn't back off")
+    func offlineFailureDoesNotBackOff() async throws {
+        let auth = FakeAuthAdapter()
+        let fixed = ContinuousClock.now
+        let session = SessionManager(defaults: isolatedDefaults(), authAdapter: auth,
+                                     isProtectedDataAvailable: { true }, now: { fixed })
+        auth.anonymousSignInError = NSError(domain: "FIRAuthErrorDomain", code: 17020,
+                                            userInfo: [NSUnderlyingErrorKey: URLError(.notConnectedToInternet)])
+        await #expect(throws: (any Error).self) { try await session.ensureCatalogIdentity() }
+        await #expect(throws: (any Error).self) { try await session.ensureCatalogIdentity() }
+        #expect(auth.anonymousSignInCount == 2)
     }
 
     // MARK: - Existing behavior
@@ -340,6 +627,13 @@ struct SessionManagerAnonymousTests {
 
     // MARK: - Helpers
 
+    /// Leaves the real-account marker set in `defaults`, as an earlier launch with a
+    /// signed-in account would.
+    private func markRealAccount(in defaults: UserDefaults) async throws {
+        let earlier = SessionManager(defaults: defaults, authAdapter: FakeAuthAdapter(), isProtectedDataAvailable: { true })
+        try await earlier.signIn(email: "viewer@example.com", password: "secret1")
+    }
+
     private func isolatedDefaults() -> UserDefaults {
         let suiteName = "SessionManagerAnonymousTests.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)!
@@ -360,11 +654,25 @@ struct SessionManagerAnonymousTests {
     }
 }
 
+/// A settable flag the injected protected-data check reads.
+@MainActor
+final class ProtectedDataFlag {
+    var value: Bool
+    init(_ value: Bool) { self.value = value }
+}
+
+/// A clock the tests move by hand.
+@MainActor
+final class SessionTestClock {
+    private(set) var now = ContinuousClock.now
+    func advance(_ seconds: TimeInterval) { now = now.advanced(by: .seconds(seconds)) }
+}
+
 /// Firebase stand-in. Notifies listeners synchronously, like the real SDK on
 /// the main thread, and can hold anonymous or email sign-in open so tests can
-/// interleave them deterministically.
+/// interleave them deterministically. Also used by `CatalogCredentialsTests`.
 @MainActor
-private final class FakeAuthAdapter: FirebaseAuthAdapting {
+final class FakeAuthAdapter: FirebaseAuthAdapting {
     private(set) var current: AuthSessionUser?
     private(set) var log: [String] = []
     private(set) var anonymousSignInCount = 0
@@ -373,6 +681,17 @@ private final class FakeAuthAdapter: FirebaseAuthAdapting {
     var holdsAnonymousSignIn = false
     var signOutError: Error?
     var holdsEmailSignIn = false
+    /// Thrown, in order, by the next `idToken` calls.
+    var idTokenErrors: [Error] = []
+    /// Like Firebase 12.9 (`User.signOutIfTokenIsInvalid`): a stale-user token error signs
+    /// the user out and notifies listeners before the error reaches the caller.
+    var staleTokenErrorsSignOut = true
+    /// Thrown by the next anonymous sign-ins while set.
+    var anonymousSignInError: Error?
+    /// A keychain reload Firebase has queued: it lands on the next `currentUser()` read.
+    var pendingReload: AuthSessionUser?
+    /// `uid` or `uid+forced` for each `idToken` call made with a current user.
+    private(set) var idTokenRequests: [String] = []
 
     private var listeners: [UUID: @Sendable (AuthSessionUser?) -> Void] = [:]
     private var anonymousGate: CheckedContinuation<Void, Never>?
@@ -381,7 +700,12 @@ private final class FakeAuthAdapter: FirebaseAuthAdapting {
     private var emailHeldWaiters: [CheckedContinuation<Void, Never>] = []
 
     func currentUser() -> AuthSessionUser? {
-        current
+        if let pendingReload {
+            self.pendingReload = nil
+            current = pendingReload
+            deliver(pendingReload)
+        }
+        return current
     }
 
     func listenAuthState(_ handler: @escaping @Sendable (AuthSessionUser?) -> Void) -> AuthStateListenerHandle {
@@ -415,6 +739,10 @@ private final class FakeAuthAdapter: FirebaseAuthAdapting {
     func signInAnonymously() async throws {
         anonymousSignInCount += 1
         log.append("anonymous.start")
+        if let anonymousSignInError {
+            log.append("anonymous.failed")
+            throw anonymousSignInError
+        }
         if holdsAnonymousSignIn {
             await withCheckedContinuation { continuation in
                 anonymousGate = continuation
@@ -424,6 +752,19 @@ private final class FakeAuthAdapter: FirebaseAuthAdapting {
         }
         log.append("anonymous.end")
         setCurrentAndNotify(AuthSessionUser(uid: "anon-\(anonymousSignInCount)", email: nil, isAnonymous: true))
+    }
+
+    func idToken(forceRefresh: Bool) async throws -> String? {
+        guard let current else { return nil }
+        idTokenRequests.append(forceRefresh ? "\(current.uid)+forced" : current.uid)
+        if !idTokenErrors.isEmpty {
+            let error = idTokenErrors.removeFirst()
+            if staleTokenErrorsSignOut, CatalogCredentialFailure.isStaleUser(error) {
+                setCurrentAndNotify(nil)
+            }
+            throw error
+        }
+        return "id-\(current.uid)"
     }
 
     func signOut() throws {

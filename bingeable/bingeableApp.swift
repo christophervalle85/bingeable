@@ -26,6 +26,7 @@ struct bingeableApp: App {
     @StateObject private var libraryStore: LibraryStore
     @StateObject private var recentSearchStore: RecentSearchStore
     @StateObject private var profileSettingsStore: ProfileSettingsStore
+    @Environment(\.scenePhase) private var scenePhase
 
     private let modelContainer: ModelContainer
     private let libraryScopeSubscription: AnyCancellable
@@ -79,6 +80,11 @@ struct bingeableApp: App {
                 .environmentObject(libraryStore)
                 .environmentObject(recentSearchStore)
                 .environmentObject(profileSettingsStore)
+                .onChange(of: scenePhase, initial: true) { _, phase in
+                    if phase == .active {
+                        appContainer.prewarmCatalogCredentials()
+                    }
+                }
         }
         .modelContainer(modelContainer)
     }

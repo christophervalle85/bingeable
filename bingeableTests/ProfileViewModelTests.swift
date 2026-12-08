@@ -138,6 +138,10 @@ struct ProfileViewModelTests {
             notify()
         }
 
+        func idToken(forceRefresh _: Bool) async throws -> String? {
+            current.map { "id-\($0.uid)" }
+        }
+
         func signOut() throws {
             current = nil
             notify()

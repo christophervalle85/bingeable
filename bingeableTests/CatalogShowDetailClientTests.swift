@@ -174,6 +174,7 @@ private final class FakeShowDetailFunction: @unchecked Sendable {
     private var checkedAt: Date
     private var schemaVersion: Int? = 1
     private var regionOverride: String?
+    private var acceptedAuthorization: String??
 
     init(_ shows: [FixtureShow], fetchedAt: Date = wholeSecond(.now), checkedAt: Date? = nil) {
         self.shows = Dictionary(uniqueKeysWithValues: shows.map { ($0.id, $0) })
@@ -198,6 +199,8 @@ private final class FakeShowDetailFunction: @unchecked Sendable {
     func setSchemaVersion(_ value: Int?) { locked { schemaVersion = value } }
     /// Answers detail requests with providers keyed under this region instead of the requested one.
     func answerProviders(as region: String) { locked { regionOverride = region } }
+    /// Answers 401 to every request whose `Authorization` header isn't `value`.
+    func requireAuthorization(_ value: String?) { locked { acceptedAuthorization = .some(value) } }
 
     var send: CatalogFunctionEndpoint.SendRequest {
         { [self] request in try self.handle(request) }
@@ -216,6 +219,9 @@ private final class FakeShowDetailFunction: @unchecked Sendable {
         return try locked {
             recorded.append(call)
             recordedRequests.append(request)
+            if let acceptedAuthorization, request.value(forHTTPHeaderField: "Authorization") != acceptedAuthorization {
+                return (Data(#"{"error":"Unauthorized"}"#.utf8), httpResponse(401))
+            }
             if call.kind == "detail", let detailOverride {
                 return (detailOverride.body, httpResponse(detailOverride.status, headers: detailOverride.headers))
             }
@@ -415,7 +421,7 @@ struct CatalogShowDetailErrorTests {
     @Test("HTTP statuses map to CatalogShowDetailError", arguments: [
         (200, nil), (400, .badRequest), (404, .notFound), (413, .requestTooLarge), (415, .unsupportedMediaType),
         (429, .rateLimited(retryAfter: nil)), (500, .unavailable), (503, .unavailable), (599, .unavailable),
-        (201, .invalidResponse), (302, .invalidResponse), (401, .invalidResponse), (405, .invalidResponse)
+        (401, .unauthorized), (201, .invalidResponse), (302, .invalidResponse), (405, .invalidResponse)
     ] as [(Int, CatalogShowDetailError?)])
     func statusMapping(_ status: Int, _ expected: CatalogShowDetailError?) {
         #expect(CatalogShowDetailError.forStatus(status, retryAfter: nil) == expected)
@@ -471,9 +477,117 @@ struct CatalogShowDetailErrorTests {
 
     @Test("Every case has user-facing text")
     func descriptions() {
-        let cases: [CatalogShowDetailError] = [.notConfigured, .badRequest, .notFound, .requestTooLarge, .unsupportedMediaType,
-                                               .rateLimited(retryAfter: 1), .unavailable, .offline, .network, .invalidResponse]
+        let cases: [CatalogShowDetailError] = [.notConfigured, .badRequest, .unauthorized, .notFound, .requestTooLarge,
+                                               .unsupportedMediaType, .rateLimited(retryAfter: 1), .unavailable, .offline,
+                                               .network, .invalidResponse]
         for error in cases { #expect(error.errorDescription?.isEmpty == false) }
+        #expect(CatalogShowDetailError.unauthorized.errorDescription == CatalogShowDetailError.unavailable.errorDescription)
+    }
+}
+
+// MARK: - Caller tokens and 401 (AC15)
+
+@MainActor
+struct CatalogShowDetailAuthorizationTests {
+    @Test("Requests carry both tokens when they exist")
+    func headersAttached() async throws {
+        let function = FakeShowDetailFunction([.regular(id: 1, seasons: 1)])
+        let provider = ScriptedCredentialProvider()
+        let client = CatalogShowDetailClient(endpoint: functionEndpoint, region: "US", send: function.send,
+                                             credentials: CatalogRequestCredentials(provider: provider))
+        _ = try await client.showDetail(id: 1)
+        let request = try #require(function.requests.first)
+        #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer id-0")
+        #expect(request.value(forHTTPHeaderField: "X-Firebase-AppCheck") == "check-0")
+    }
+
+    @Test("Without tokens the request still goes out, with neither header")
+    func headersOmitted() async throws {
+        let function = FakeShowDetailFunction([.regular(id: 1, seasons: 1)])
+        let client = CatalogShowDetailClient(endpoint: functionEndpoint, region: "US", send: function.send)
+        _ = try await client.showDetail(id: 1)
+        let request = try #require(function.requests.first)
+        #expect(request.value(forHTTPHeaderField: "Authorization") == nil)
+        #expect(request.value(forHTTPHeaderField: "X-Firebase-AppCheck") == nil)
+
+        let partial = FakeShowDetailFunction([.regular(id: 1, seasons: 1)])
+        let appCheckOnly = CatalogShowDetailClient(
+            endpoint: functionEndpoint, region: "US", send: partial.send,
+            credentials: CatalogRequestCredentials(provider: ScriptedCredentialProvider(idTokens: false))
+        )
+        _ = try await appCheckOnly.showDetail(id: 1)
+        let sent = try #require(partial.requests.first)
+        #expect(sent.value(forHTTPHeaderField: "Authorization") == nil)
+        #expect(sent.value(forHTTPHeaderField: "X-Firebase-AppCheck") == "check-0")
+    }
+
+    @Test("A 401 is retried once with force-refreshed tokens")
+    func retriedOnce() async throws {
+        let function = FakeShowDetailFunction([.regular(id: 1, seasons: 2)])
+        function.requireAuthorization("Bearer id-1")
+        let provider = ScriptedCredentialProvider()
+        let client = CatalogShowDetailClient(endpoint: functionEndpoint, region: "US", send: function.send,
+                                             credentials: CatalogRequestCredentials(provider: provider))
+
+        let batch = try await client.seasonDetails(showID: 1, seasonNumbers: [1, 2])
+
+        #expect(batch.seasons.keys.sorted() == [1, 2])
+        #expect(function.calls.count == 2)
+        #expect(function.requests.map { $0.value(forHTTPHeaderField: "Authorization") } == ["Bearer id-0", "Bearer id-1"])
+        #expect(function.requests.last?.value(forHTTPHeaderField: "X-Firebase-AppCheck") == "check-1")
+        #expect(await provider.requests == [false, true])
+    }
+
+    @Test("A second 401 is shown as unavailable, with no third request")
+    func secondUnauthorizedIsUnavailable() async throws {
+        let function = FakeShowDetailFunction([.regular(id: 1, seasons: 1)])
+        function.requireAuthorization("Bearer never")
+        let provider = ScriptedCredentialProvider()
+        let client = CatalogShowDetailClient(endpoint: functionEndpoint, region: "US", send: function.send,
+                                             credentials: CatalogRequestCredentials(provider: provider))
+
+        await #expect(throws: CatalogShowDetailError.unavailable) { _ = try await client.showDetail(id: 1) }
+        #expect(function.calls.count == 2)
+        #expect(await provider.forcedCount == 1)
+        // Within the cooldown a later request goes out once and isn't retried.
+        await #expect(throws: CatalogShowDetailError.unavailable) { _ = try await client.seasonDetails(showID: 1, seasonNumbers: [1]) }
+        #expect(function.calls.count == 3)
+        #expect(await provider.forcedCount == 1)
+    }
+
+    @Test("Concurrent season requests that all get a 401 share one forced refresh")
+    func concurrentUnauthorizedShareOneRefresh() async throws {
+        let function = FakeShowDetailFunction([.regular(id: 1, seasons: 3)])
+        function.requireAuthorization("Bearer id-1")
+        let provider = ScriptedCredentialProvider()
+        let gate = ArrivalGate(expected: 3)
+        let send: CatalogFunctionEndpoint.SendRequest = { request in
+            // Hold the first round until all three have their 401 coming, so they overlap.
+            if request.value(forHTTPHeaderField: "Authorization") == "Bearer id-0" { await gate.arrive() }
+            return try await function.send(request)
+        }
+        let client = CatalogShowDetailClient(endpoint: functionEndpoint, region: "US", send: send,
+                                             credentials: CatalogRequestCredentials(provider: provider))
+
+        async let first = client.seasonDetails(showID: 1, seasonNumbers: [1])
+        async let second = client.seasonDetails(showID: 1, seasonNumbers: [2])
+        async let third = client.seasonDetails(showID: 1, seasonNumbers: [3])
+        let batches = try await [first, second, third]
+
+        #expect(batches.map { $0.seasons.keys.sorted() } == [[1], [2], [3]])
+        #expect(await provider.forcedCount == 1)
+        #expect(function.calls.count == 6)
+        #expect(function.requests.filter { $0.value(forHTTPHeaderField: "Authorization") == "Bearer id-1" }.count == 3)
+    }
+
+    @Test("Offline while fetching tokens is offline, with no request")
+    func offlineCredentials() async throws {
+        let function = FakeShowDetailFunction([.regular(id: 1, seasons: 1)])
+        let provider = ScriptedCredentialProvider(offline: true)
+        let client = CatalogShowDetailClient(endpoint: functionEndpoint, region: "US", send: function.send,
+                                             credentials: CatalogRequestCredentials(provider: provider))
+        await #expect(throws: CatalogShowDetailError.offline) { _ = try await client.showDetail(id: 1) }
+        #expect(function.calls.isEmpty)
     }
 }
 

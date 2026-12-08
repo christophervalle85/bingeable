@@ -42,15 +42,21 @@ final class SearchCatalogRepository: SearchCatalogServing {
     typealias SendRequest = (URLRequest) async throws -> (Data, URLResponse)
 
     private let endpoint: URL?
+    private let credentials: CatalogRequestCredentials
     private let send: SendRequest
 
-    init(endpoint: URL?, send: @escaping SendRequest = CatalogFunctionEndpoint.send) {
+    init(
+        endpoint: URL?,
+        credentials: CatalogRequestCredentials = CatalogRequestCredentials(),
+        send: @escaping SendRequest = CatalogFunctionEndpoint.send
+    ) {
         self.endpoint = endpoint
+        self.credentials = credentials
         self.send = send
     }
 
-    convenience init() {
-        self.init(endpoint: CatalogFunctionEndpoint.configuredURL(function: "searchCatalog"))
+    convenience init(credentials: CatalogRequestCredentials) {
+        self.init(endpoint: CatalogFunctionEndpoint.configuredURL(function: "searchCatalog"), credentials: credentials)
     }
 
     static func endpoint(projectID: String?, emulatorPort: Int?) -> URL? {
@@ -67,7 +73,7 @@ final class SearchCatalogRepository: SearchCatalogServing {
         let data: Data
         let response: URLResponse
         do {
-            (data, response) = try await send(request)
+            (data, response) = try await CatalogFunctionEndpoint.sendAuthorized(request, credentials: credentials, send: send)
         } catch is CancellationError {
             throw CancellationError()
         } catch let error as URLError {
@@ -88,6 +94,9 @@ final class SearchCatalogRepository: SearchCatalogServing {
             return page.cards
         case 400, 413:
             throw SearchCatalogError.invalidQuery
+        case 401:
+            // sendAuthorized already retried once with refreshed tokens.
+            throw SearchCatalogError.unavailable
         case 429:
             throw SearchCatalogError.rateLimited
         default:
