@@ -64,7 +64,7 @@ struct DiscoverBrowseCatalogTests {
         await model.loadManifest(using: initial)
         await model.loadNextPage(in: drama, using: initial)
         let rows = try #require(model.entry?.manifest.rows)
-        #expect(model.cards(in: rows[0]).first.flatMap(model.fact) == "Full series")
+        #expect(model.cards(in: rows[0]).first.flatMap(model.fact) == DiscoverCatalogCard.ReadinessFact(label: "Full series", isVerified: true))
 
         source.offline = true
         let offline = source.repository()
@@ -73,7 +73,7 @@ struct DiscoverBrowseCatalogTests {
         await reopened.loadNextPage(in: drama, using: offline)
         #expect(source.reads == ["discover-v2", "browse-v2-genre-18-0"])
         #expect(reopened.cards(in: rows[0]).map(\.show.id) == [60])
-        #expect(reopened.cards(in: rows[0]).first.flatMap(reopened.fact) == "Full series")
+        #expect(reopened.cards(in: rows[0]).first.flatMap(reopened.fact)?.label == "Full series")
 
         source.now = originalPublication.addingTimeInterval(DiscoverBrowseManifest.lease)
         await reopened.deadlineReached(using: offline)
@@ -114,6 +114,30 @@ struct DiscoverBrowseCatalogTests {
         await model.deadlineReached(using: repository)
         #expect(!model.shouldShow(rows[0]))
         #expect(model.shouldShow(rows[1]))
+    }
+
+    @Test func browseFactCarriesTheRunningStatusAndMutesAProvedZeroUntilTheDeadline() async throws {
+        let source = Source(now: originalPublication)
+        defer { source.cleanup() }
+        let expiry = originalPublication.addingTimeInterval(60)
+        let zero = evidence(whole: false, observedAt: originalPublication, expiresAt: expiry)
+            .merging(["fullSeasons": [Int](), "fullSeasonCount": 0, "verifiedSeasonCount": 0, "watchThroughSeason": 0]) { _, new in new }
+        try source.manifest(rows: [row(drama, count: 2, indexes: [1])])
+        try source.page(drama, index: 0, hash: 1, cards: [verifiedCard(1, expiresAt: expiry), card(2).merging(["readiness": zero]) { _, new in new }])
+        let repository = source.repository()
+        let model = DiscoverBrowseViewModel(now: { source.now })
+        await model.loadManifest(using: repository)
+        let row = try #require(model.entry?.manifest.rows.first)
+        await model.loadNextPage(in: drama, using: repository)
+        #expect(model.cards(in: row).map { model.fact(for: $0) } == [
+            DiscoverCatalogCard.ReadinessFact(label: "1 full season", status: "Ongoing", isVerified: true),
+            DiscoverCatalogCard.ReadinessFact(label: "No full seasons yet", status: "Ongoing", isVerified: false)
+        ])
+
+        source.now = expiry
+        await model.deadlineReached(using: repository)
+        #expect(model.cards(in: row).map(\.show.id) == [1, 2])
+        #expect(model.cards(in: row).allSatisfy { model.fact(for: $0)?.status == nil })
     }
 
     @Test func readyPageRejectsALaterVerifiedSeasonWithoutSeasonOne() throws {

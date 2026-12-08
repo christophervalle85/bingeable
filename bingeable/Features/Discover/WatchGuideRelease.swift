@@ -367,16 +367,32 @@ struct DiscoverGuideCatalog {
         ].filter { !$0.shows.isEmpty }
     }
 
+    /// The caption for a card: a published card's label and status come from one summary
+    /// evaluation; unpublished shows get the release label with no status.
+    func readinessFact(
+        for show: Show,
+        featured: Bool = false,
+        fromStart: Bool = false,
+        verifying: Bool = false
+    ) -> DiscoverCatalogCard.ReadinessFact? {
+        if let publishedCardsByID {
+            return publishedCardsByID[show.id]?.readinessFact(asOf: evaluatedAt) ?? .unconfirmed
+        }
+        return unpublishedLabel(for: show, featured: featured, fromStart: fromStart, verifying: verifying)
+            .map { .init(label: $0, isVerified: !verifiedSeasons(for: show).isEmpty) }
+    }
+
+    /// The caption label alone.
     func fact(
         for show: Show,
         featured: Bool = false,
         fromStart: Bool = false,
         verifying: Bool = false
     ) -> String? {
-        if let publishedCardsByID {
-            return publishedCardsByID[show.id]?.readinessLabel(asOf: evaluatedAt) ?? "Readiness unconfirmed"
-        }
+        readinessFact(for: show, featured: featured, fromStart: fromStart, verifying: verifying)?.label
+    }
 
+    private func unpublishedLabel(for show: Show, featured: Bool, fromStart: Bool, verifying: Bool) -> String? {
         if isFullSeries(show) {
             if featured { return "Watch the whole series" }
             if fromStart { return "Full series" }

@@ -80,7 +80,7 @@ struct SearchView: View {
                                 .accessibilityIdentifier("search-recents-clear")
                         }
                     }
-                    LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 12), count: typeSize.isAccessibilitySize ? 1 : 2), alignment: .leading, spacing: 18) {
+                    LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 12, alignment: .top), count: typeSize.isAccessibilitySize ? 1 : 2), alignment: .leading, spacing: 18) {
                         ForEach(recent ? viewModel.recentShows : viewModel.displayedResults) { show in
                             VStack(alignment: .leading, spacing: 6) {
                                 NavigationLink {
@@ -96,9 +96,16 @@ struct SearchView: View {
                                             }
                                         Text(show.name).font(.system(.headline, design: .serif))
                                         if !recent, let readiness = viewModel.readiness(for: show.id) {
-                                            Text(readiness.label)
-                                                .font(.footnote.weight(.semibold))
-                                                .foregroundStyle(readiness.hasFullSeasons ? WatchGuide.green : WatchGuide.muted)
+                                            VStack(alignment: .leading, spacing: 1) {
+                                                Text(readiness.label)
+                                                    .font(.footnote.weight(.semibold))
+                                                    .foregroundStyle(readiness.isVerified ? WatchGuide.green : WatchGuide.muted)
+                                                if let status = readiness.status {
+                                                    Text(status)
+                                                        .font(.footnote)
+                                                        .foregroundStyle(WatchGuide.muted)
+                                                }
+                                            }
                                         }
                                     }
                                 }

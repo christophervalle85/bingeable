@@ -26,8 +26,9 @@ final class DiscoverCatalogUITests: WatchGuideUITestCase {
         if !full.waitForExistence(timeout: 4) { refresh(app) }
         XCTAssertTrue(full.waitForExistence(timeout: 12))
         XCTAssertTrue(full.label.contains("Full series"))
+        XCTAssertFalse(full.label.contains("Ended"), "A full series already means ended")
         let severance = app.buttons["discover-card-95396"].firstMatch
-        XCTAssertTrue(severance.label.contains("2 full seasons"))
+        XCTAssertTrue(severance.label.contains("2 full seasons, Ongoing"), severance.label)
         capture("Catalog guest with whole and running series", app)
 
         let save = app.buttons["discover-save-1396"].firstMatch
