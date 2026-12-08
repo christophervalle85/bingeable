@@ -57,4 +57,44 @@ The daily worker keeps up to 24 ranked shows in `catalogPages/discover-v1`. In d
 
 To try the Firestore reader in a Debug build, start the local emulator as described above and set `DISCOVER_USE_FIRESTORE=1` and `FIRESTORE_USE_EMULATOR=1` in the Xcode Run scheme. Discover checks the manifest every six hours or on pull-to-refresh. It uses `discover-v1` if the manifest is unpublished. On a refresh error it keeps saved content and offers Retry without calling TMDB. Discover hides a readiness label when its evidence expires. At 48 hours after manifest publication, all remaining labels and the “Ready to binge” shelf are hidden until a fresh manifest arrives.
 
-For an approved release, target only `functions:syncCatalogScheduled` in the intended Firebase project. This checkout contains the scheduled function. Other functions already deployed in a project have a separate release lifecycle. Connected runs use the `TMDB_API_KEY` secret.
+## Deploy Cloud Functions
+
+`functions/index.js` defines four functions, all in `us-central1`:
+
+| Function | What it does |
+| --- | --- |
+| `syncCatalogScheduled` | The daily catalog job described above. |
+| `searchCatalog` | Public HTTPS endpoint behind the app's Search. |
+| `showDetail` | Public HTTPS endpoint behind Show Detail, so the app holds no TMDB key. |
+| `catalogBudgetShutoff` | Listens on the Pub/Sub topic `catalog-budget-alerts` and switches off both catalog endpoints when the month's cost reaches the budget threshold. |
+
+Deploy only the functions an approved release includes, by name, to one named project:
+
+```bash
+firebase deploy --only functions:syncCatalogScheduled --project <project-id>
+```
+
+Don't run `firebase deploy --only functions` without names. It creates every function above in the target project, and it offers to delete any function the project runs that this code doesn't define.
+
+### Settings for every functions deploy
+
+The Firebase CLI resolves every setting the code declares, even when you deploy a single function. A non-interactive deploy stops when one has no value. Put the values in `functions/.env.<project-id>`, which Git ignores. Keep the values out of the repository, issues and pull requests.
+
+| Key | Needed | Purpose |
+| --- | --- | --- |
+| `CALLER_CHECK_MODE` | Yes | `monitor` serves callers that fail the token checks and logs them. `enforce` refuses them. |
+| `APP_CHECK_APP_ID` | Yes | The iOS app's Firebase app ID. App Check tokens from any other app are refused, and an empty value fails every App Check check. |
+| `BUDGET_ID`, `BILLING_ACCOUNT_ID` | Yes | The Cloud Billing budget whose alerts can trigger the shutoff. |
+| `DISCOVER_VERIFICATION_CAMPAIGN` | Yes, may be empty | Set it, even to an empty value, or non-interactive deploys can fail. |
+| `BUDGET_THRESHOLD_USD` | No (25) | Monthly cost at which `catalogBudgetShutoff` switches the catalog endpoints off. |
+| `TMDB_LANGUAGE`, `CATALOG_SYNC_LIMIT` | No | Catalog language (`en-US`) and titles per daily run (30). |
+| `CATALOG_GENRE_INTAKE`, `DETAIL_CHANGE_INVALIDATION` | No (false) | Development features. They take effect only in the development project. |
+
+The TMDB key is a secret, not a dotenv setting. Set it with `firebase functions:secrets:set TMDB_API_KEY --project <project-id>`.
+
+Before every functions deploy, `scripts/check-functions-env.sh` checks the dotenv files and prints file and key names only. It stops the deploy when:
+
+- neither `functions/.env` nor `functions/.env.<project-id>` sets `CALLER_CHECK_MODE` to `monitor` or `enforce`;
+- any `functions/.env*` file other than `.env.local` sets `CALLER_CHECK_MODE` to another value, or sets `FUNCTIONS_EMULATOR` or `FIREBASE_AUTH_EMULATOR_HOST`.
+
+Real iPhones send App Check tokens only after App Attest is registered for the app, which needs an Apple Developer Program team. Until then, only Debug builds with a registered App Check debug token send them, so keep `CALLER_CHECK_MODE=monitor` wherever real devices call the endpoints.
