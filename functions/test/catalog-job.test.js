@@ -68,10 +68,35 @@ class RecordedSource {
     return structuredClone(found);
   }
 
+  // The body of one batched `/tv/{id}?append_to_response=season/a,...` request,
+  // built from the recorded per-season captures. Not a `seasons()` method: this
+  // class stays a source without batch support.
+  batchBody(id, numbers) {
+    this.record("seasons", id, numbers);
+    const body = structuredClone(this.catalog.get(id).show);
+    // The pilot capture has no season ids. TMDB's own listing does, and an
+    // appended season without a resolvable id is re-requested on its own.
+    body.seasons = body.seasons.map(row => ({...row, id: id * 1000 + row.season_number}));
+    for (const number of numbers) {
+      const found = this.catalog.get(id).seasons.find((row) => row.season_number === number);
+      assert.ok(found, `unrecorded season ${number} for show ${id}`);
+      body["season/" + number] = structuredClone(found);
+    }
+    return body;
+  }
+
   nextRun() {
     this.calls.length = 0;
     this.remainingRequests = 100;
   }
+}
+
+// A real fetch Response, so batched requests stream their body.
+const fixtureResponse = (body, status = 200) => new Response(JSON.stringify(body), {status});
+// The season numbers of a batched request, or null for any other request.
+function appendedSeasons(url) {
+  const append = url.searchParams.get("append_to_response");
+  return append ? append.split(",").map(key => Number(/^season\/(\d+)$/.exec(key)[1])) : null;
 }
 
 const capturedAt = new Date(pilot.captured_at);
@@ -103,9 +128,11 @@ test("scheduled job publishes Breaking Bad — Full series and Severance — 2 f
       const route = /^\/3\/tv\/(\d+)(?:\/season\/(\d+))?$/.exec(path);
       assert.ok(route, `Unexpected catalog URL: ${path}`);
       const [, id, season] = route;
-      body = season ? await records.season(Number(id), Number(season)) : await records.show(Number(id));
+      const batch = appendedSeasons(url);
+      if (batch) body = records.batchBody(Number(id), batch);
+      else body = season ? await records.season(Number(id), Number(season)) : await records.show(Number(id));
     }
-    return {ok: true, status: 200, json: async () => body};
+    return fixtureResponse(body);
   }});
   const store = createMemoryCatalogStore();
   const run = await runCatalogJob({store, source, now: capturedAt});
@@ -119,6 +146,10 @@ test("scheduled job publishes Breaking Bad — Full series and Severance — 2 f
   assert.equal(requests.filter(path => path === "/3/trending/tv/week").length, 1);
   assert.equal(requests.filter(path => path === "/3/tv/popular").length, 1);
   assert.equal(requests.length, records.calls.length + 2); // The two ranking requests are the only calls outside the recorded catalog.
+  // One batch per show for its aired seasons (was one request per season).
+  assert.equal(run.seasonBatchRequests, 2);
+  assert.equal(run.seasonsFetched, 7);
+  assert.equal(run.missingAppendedSeasons, 0);
 
   const ended = (await store.readShow(breakingBad)).readiness;
   const ongoing = (await store.readShow(severance)).readiness;
@@ -1081,9 +1112,11 @@ function pilotFetchSource(records, discoverTv) {
       const route = /^\/3\/tv\/(\d+)(?:\/season\/(\d+))?$/.exec(path);
       assert.ok(route, `Unexpected catalog URL: ${path}`);
       const [, id, season] = route;
-      body = season ? await records.season(Number(id), Number(season)) : await records.show(Number(id));
+      const batch = appendedSeasons(url);
+      if (batch) body = records.batchBody(Number(id), batch);
+      else body = season ? await records.season(Number(id), Number(season)) : await records.show(Number(id));
     }
-    return {ok: true, status: 200, json: async () => body};
+    return fixtureResponse(body);
   }});
   return {source, requests};
 }
@@ -1109,9 +1142,10 @@ test("a failed intake request keeps the run's refreshes and publishes, and count
     assert.equal(run.published, 1, name);
     assert.equal(run.failed, 0, name);
     assert.equal((await store.readShow(breakingBad)).readiness.label, "Full series", name);
-    // Breaking Bad's first pass: 1 show request and 5 season requests.
+    // Breaking Bad's first pass: 1 show request and 1 batch for its 5 seasons
+    // (was 1 + 5 before seasons were batched).
     assert.equal(run.firstPassTitles, 1, name);
-    assert.equal(run.firstPassRequests, 6, name);
+    assert.equal(run.firstPassRequests, 2, name);
     // Discover and Browse still publish.
     assert.equal(run.discoverPage, "published", name);
     assert.equal(run.browseCatalog?.status, "published", name);
@@ -1305,12 +1339,13 @@ test("a lease lost before admission writes neither admissions nor the cursor, an
   });
 
 test("a deferred title stops intake even when requests and time remain", async () => {
-  // A synthetic 21-season series: one turn fetches at most 20 seasons, so the
-  // title is deferred to the next run with most of the budget unused.
+  // A synthetic 41-season series: one turn fetches at most 2 batches of 20
+  // seasons, so the title is deferred to the next run with budget unused.
+  // (Was 21 seasons when the limit was 20 seasons per turn.)
   const longRunning = 880001;
   const source = new IntakeSource([], {"10759:1": {ids: [arcane], totalPages: 1, page: 1}});
   const template = source.catalog.get(breakingBad);
-  const seasons = range(1, 21).map(number => {
+  const seasons = range(1, 41).map(number => {
     const season = structuredClone(template.seasons[0]);
     season.season_number = number;
     for (const episode of season.episodes) {
@@ -1320,7 +1355,7 @@ test("a deferred title stops intake even when requests and time remain", async (
     return season;
   });
   const show = structuredClone(template.show);
-  Object.assign(show, {id: longRunning, status: "Returning Series", number_of_seasons: 21,
+  Object.assign(show, {id: longRunning, status: "Returning Series", number_of_seasons: 41,
     seasons: seasons.map(season => ({...structuredClone(template.show.seasons.find(row => row.season_number === 1)),
       season_number: season.season_number, episode_count: season.episodes.length}))});
   source.catalog.set(longRunning, {show, seasons});
@@ -1447,7 +1482,8 @@ test("a failed count during intake admits nothing, reports count_failed and retr
 });
 
 test("the flag-off report has no intake key and otherwise the same keys as before", async () => {
-  const observability = ["oldestDueAt", "firstPassRequests", "firstPassTitles"];
+  const observability = ["oldestDueAt", "firstPassRequests", "firstPassTitles", "feedRequests", "recheckRequests",
+    "changeSlotsUsed", "seasonBatchRequests", "seasonsFetched", "batchSplits", "maxBatchBytes", "missingAppendedSeasons"];
   const before = ["attempted", "published", "deferred", "failed", "changePages", "changeGaps", "recoveryQueued",
     "errors", "admissions", "discoverPage", "browseCatalog"].sort();
   const keys = run => Object.keys(run).filter(key => !observability.includes(key)).sort();

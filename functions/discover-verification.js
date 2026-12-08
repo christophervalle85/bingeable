@@ -13,6 +13,24 @@ const LIMIT = 100;
 const IDS = Object.freeze([171802, 294607, 288672, 259909, 84773, 326247, 254630, 247718, 45790,
   153312, 244447, 130853, 37854, 292741, 293607, 218347, 224377, 81723]);
 const terminal = outcome => ["checked", "failed"].includes(outcome?.status);
+// Coded refresh errors. A response that is too large, too slow or never
+// arrived is an upstream failure; one for another show or an unreadable one is
+// invalid data. SEASON_BATCH_INVALID is a local bug and is left unknown, so the
+// campaign aborts.
+const INVALID_CODES = new Set(["INCOMPLETE_INVENTORY", "SEASON_BATCH_MISMATCH", "SEASON_BATCH_MALFORMED",
+  "TMDB_RESPONSE_MALFORMED"]);
+const TRANSPORT_CODES = new Set(["SEASON_BATCH_TOO_LARGE", "SEASON_BATCH_TIMEOUT", "TMDB_RESPONSE_TOO_LARGE",
+  "TMDB_TIMEOUT", "TMDB_TRANSPORT"]);
+
+// Never mistake a Firestore/lease failure for an invalid TMDB title: anything
+// that is neither invalid nor transport is unknown, and the caller aborts.
+function classifyRefreshError(error) {
+  const invalid = INVALID_CODES.has(error?.code) ||
+    /^Invalid |^Missing .*evidence|^Malformed /.test(error?.message ?? "");
+  const transport = !invalid && (TRANSPORT_CODES.has(error?.code) || Number.isInteger(error?.status) ||
+    ["TimeoutError", "TypeError", "AbortError"].includes(error?.name));
+  return {invalid, transport};
+}
 
 function validate(ledger) {
   if (ledger.campaign !== CAMPAIGN || ledger.limit !== LIMIT || !isDeepStrictEqual(ledger.ids, IDS) ||
@@ -42,7 +60,8 @@ async function runDiscoverVerification({projectID, campaign, store, createSource
   if (!lease) return {status: "busy", skipped: true};
   const {token} = lease;
   const deadline = performance.now() + 470000;
-  const hasTime = () => performance.now() < deadline;
+  // The same contract as the catalog job: room for `reserveMs` before the deadline.
+  const hasTime = (reserveMs = 0) => performance.now() < deadline - reserveMs;
   try {
     let ledger = await store.readCampaign(PATH);
     if (!ledger) {
@@ -80,8 +99,7 @@ async function runDiscoverVerification({projectID, campaign, store, createSource
         } catch (error) {
           // Never mistake a Firestore/lease failure for an invalid TMDB title.
           // Unknown errors abort; a retry uses the same persisted request counter.
-          const invalid = error.code === "INCOMPLETE_INVENTORY" || /^Invalid |^Missing .*evidence|^Malformed /.test(error.message);
-          const transport = Number.isInteger(error.status) || ["TimeoutError", "TypeError", "AbortError"].includes(error.name);
+          const {invalid, transport} = classifyRefreshError(error);
           if (!invalid && !transport) throw error;
           const attempts = (outcomes[id]?.failures || 0) + 1;
           const failed = attempts >= 2 || error.status === 404;
@@ -119,4 +137,4 @@ async function runDiscoverVerification({projectID, campaign, store, createSource
     await store.apply(token, [[CONTROL, {token: null, leaseUntil: null}]]);
   }
 }
-module.exports = {runDiscoverVerification, CAMPAIGN, DEV_PROJECT, IDS, LIMIT, PATH};
+module.exports = {runDiscoverVerification, classifyRefreshError, CAMPAIGN, DEV_PROJECT, IDS, LIMIT, PATH};

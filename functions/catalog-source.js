@@ -1,5 +1,15 @@
 // All TMDB traffic for one scheduled run passes through this budget.
 const MAX_REQUESTS = 100;
+// Show and season bodies are read as a stream and capped by decompressed
+// bytes: Content-Length is the compressed size. One show or season keeps the
+// original timeout and a generous cap; a batch of appended seasons gets a
+// longer timeout and a cap that splits it when exceeded.
+const SEASON_TIMEOUT_MS = 12000;
+const SEASON_BATCH_TIMEOUT_MS = 30000;
+const SEASON_BATCH_MAX_BYTES = 8 * 1024 * 1024;
+const RESPONSE_MAX_BYTES = 64 * 1024 * 1024;
+// TMDB's append_to_response limit.
+const SEASON_BATCH_MAX_SEASONS = 20;
 const COSMETIC_KEYS = new Set([
   "poster", "posters", "poster_path", "backdrop", "backdrops", "backdrop_path",
   "images", "overview", "tagline", "name", "original_name",
@@ -9,6 +19,98 @@ function positiveID(id) {
   if (!Number.isSafeInteger(id) || id <= 0) throw new Error("Invalid TMDB ID");
   return id;
 }
+
+// Coded failures carry a fixed message and no cause: never a URL (which holds
+// the key) or any part of the response.
+function batchError(code, message) {
+  const error = new Error(message);
+  error.code = code;
+  return error;
+}
+
+const timedOut = error => ["TimeoutError", "AbortError"].includes(error?.name);
+
+// A failed fetch or body read, without the original error and its text.
+function transportError(error, batch) {
+  if (timedOut(error)) {
+    return batch ? batchError("SEASON_BATCH_TIMEOUT", "TMDB season batch timed out") :
+      batchError("TMDB_TIMEOUT", "TMDB request timed out");
+  }
+  return batchError("TMDB_TRANSPORT", "TMDB request failed");
+}
+
+// Fixed codes and messages for a streamed read, by kind of request.
+const SINGLE_READ = {tooLarge: ["TMDB_RESPONSE_TOO_LARGE", "TMDB response too large"],
+  malformed: ["TMDB_RESPONSE_MALFORMED", "Malformed TMDB response"], batch: false};
+const BATCH_READ = {tooLarge: ["SEASON_BATCH_TOO_LARGE", "TMDB season batch too large"],
+  malformed: ["SEASON_BATCH_MALFORMED", "Malformed TMDB season batch"], batch: true};
+
+const isObject = value => value !== null && typeof value === "object" && !Array.isArray(value);
+
+// An appended key that is absent, null, not an object, or a TMDB error stub
+// ({success: false, status_code, status_message}) is missing, not wrong.
+function appendedSeason(raw) {
+  if (!isObject(raw) || raw.success === false || Object.hasOwn(raw, "status_code")) return null;
+  return raw;
+}
+
+// Appended season/<n> objects can lack a usable id. Only the same response's
+// own seasons[] row may fill it; a valid id on the season itself wins. A
+// season whose id can't be resolved is treated as missing (null), so it is
+// requested on its own, where TMDB returns the season's own id.
+function withSeasonID(season, rows, number) {
+  if (Number.isSafeInteger(season.id) && season.id > 0) return season;
+  const matches = Array.isArray(rows) ? rows.filter(row => row?.season_number === number) : [];
+  const id = matches.length === 1 ? matches[0].id : null;
+  return Number.isSafeInteger(id) && id > 0 ? {...season, id} : null;
+}
+
+async function cancelBody(body) {
+  try {
+    await body?.cancel();
+  } catch {
+    // The response is already rejected; a failed cancel changes nothing.
+  }
+}
+
+// Reads at most maxBytes of decompressed body, stopping as soon as it is exceeded.
+async function readLimitedJSON(response, maxBytes, kind) {
+  const body = response.body;
+  if (!body || typeof body[Symbol.asyncIterator] !== "function") throw batchError(...kind.malformed);
+  const chunks = [];
+  let bytes = 0;
+  let tooLarge = false;
+  try {
+    for await (const chunk of body) {
+      bytes += chunk.byteLength;
+      if (bytes > maxBytes) {
+        tooLarge = true;
+        break;
+      }
+      chunks.push(chunk);
+    }
+  } catch (error) {
+    await cancelBody(body);
+    throw transportError(error, kind.batch);
+  }
+  if (tooLarge) {
+    await cancelBody(body);
+    throw batchError(...kind.tooLarge);
+  }
+  let data;
+  try {
+    data = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+  } catch {
+    throw batchError(...kind.malformed);
+  }
+  return {data, bytes};
+}
+const readJSON = response => Promise.resolve().then(() => response.json()).catch(error => {
+  if (error instanceof SyntaxError) throw error;
+  throw transportError(error, false);
+});
+const readSingle = response => readLimitedJSON(response, RESPONSE_MAX_BYTES, SINGLE_READ)
+  .then(result => result.data);
 
 function classifyChanges(data) {
   // A missing or truncated history cannot establish an exclusively cosmetic edit.
@@ -53,7 +155,10 @@ function createCatalogSource({apiKey, language = "en-US", fetchImpl = globalThis
   let requests = 0;
   let throttled = false;
 
-  async function get(path, params = {}) {
+  // `read` turns an OK response into data. The default is the original JSON
+  // read, kept for the change feed, histories and rankings; their callers
+  // still see a SyntaxError for malformed JSON.
+  async function get(path, params = {}, {timeoutMs = SEASON_TIMEOUT_MS, read = readJSON, batch = false} = {}) {
     if (throttled || requests >= requestLimit) throw new Error("TMDB request budget unavailable");
     const url = new URL(`https://api.themoviedb.org/3${path}`);
     for (const [key, value] of Object.entries(params)) url.searchParams.set(key, String(value));
@@ -62,17 +167,47 @@ function createCatalogSource({apiKey, language = "en-US", fetchImpl = globalThis
     requests++;
     let response;
     try {
-      response = await fetchImpl(url, {signal: AbortSignal.timeout(12000), redirect: "error"});
+      response = await fetchImpl(url, {signal: AbortSignal.timeout(timeoutMs), redirect: "error"});
+    } catch (error) {
+      throw transportError(error, batch);
     } finally {
       if (afterRequest) await afterRequest();
     }
     if (response.status === 429) throttled = true;
     if (!response.ok) {
+      await cancelBody(response.body);
       const error = new Error(`TMDB returned HTTP ${response.status}`);
       error.status = response.status;
       throw error;
     }
-    return response.json();
+    return read(response);
+  }
+
+  // One request for up to 20 regular seasons of one show. Returns each
+  // requested number mapped to its season object, or null when TMDB left it
+  // out, plus the decompressed size of the response.
+  async function seasons(id, numbers) {
+    positiveID(id);
+    if (!Array.isArray(numbers) || numbers.length < 1 || numbers.length > SEASON_BATCH_MAX_SEASONS ||
+        numbers.some(number => !Number.isSafeInteger(number) || number <= 0) ||
+        new Set(numbers).size !== numbers.length) {
+      // A local bug, never a TMDB fault: no message the campaign treats as invalid data.
+      throw batchError("SEASON_BATCH_INVALID", "Season batch request rejected before sending");
+    }
+    const sorted = [...numbers].sort((a, b) => a - b);
+    const {data, bytes} = await get(`/tv/${id}`,
+      {language, append_to_response: sorted.map(n => "season/" + n).join(",")},
+      {timeoutMs: SEASON_BATCH_TIMEOUT_MS, batch: true,
+        read: response => readLimitedJSON(response, SEASON_BATCH_MAX_BYTES, BATCH_READ)});
+    if (!isObject(data) || data.id !== id) {
+      throw batchError("SEASON_BATCH_MISMATCH", "TMDB season batch is for another show");
+    }
+    const found = new Map();
+    for (const number of sorted) {
+      const season = appendedSeason(data["season/" + number]);
+      found.set(number, season && withSeasonID(season, data.seasons, number));
+    }
+    return {seasons: found, bytes};
   }
 
   function dates({startDate, endDate}) {
@@ -127,11 +262,13 @@ function createCatalogSource({apiKey, language = "en-US", fetchImpl = globalThis
     discoverRanking,
     discoverGenre,
     async discover() { return (await discoverRanking()).ids; },
-    show(id) { return get(`/tv/${positiveID(id)}`, {language}); },
+    show(id) { return get(`/tv/${positiveID(id)}`, {language}, {read: readSingle}); },
     season(id, number) {
-      return get(`/tv/${positiveID(id)}/season/${positiveID(number)}`, {language});
+      return get(`/tv/${positiveID(id)}/season/${positiveID(number)}`, {language}, {read: readSingle});
     },
+    seasons,
   };
 }
 
-module.exports = {createCatalogSource};
+module.exports = {createCatalogSource, SEASON_TIMEOUT_MS, SEASON_BATCH_TIMEOUT_MS, SEASON_BATCH_MAX_BYTES,
+  SEASON_BATCH_MAX_SEASONS, RESPONSE_MAX_BYTES};

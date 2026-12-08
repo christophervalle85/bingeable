@@ -12,13 +12,14 @@ const {createCatalogSource} = require("../catalog-source");
 const id = 37854;
 const start = Date.parse("2026-12-04T12:00:00Z");
 const hour = n => new Date(start + n * 3600000).toISOString();
-function fixture(n) {
-  const headers = Array.from({length: n}, (_, i) => ({id: 20 + i, season_number: i + 1, episode_count: 2, air_date: "2025-01-01"}));
-  const show = {id, name: "Synthetic", status: "Returning Series", number_of_seasons: n, number_of_episodes: 2*n,
+// `perSeason` episodes in each season; the last one is the finale.
+function fixture(n, perSeason = 2) {
+  const headers = Array.from({length: n}, (_, i) => ({id: 20 + i, season_number: i + 1, episode_count: perSeason, air_date: "2025-01-01"}));
+  const show = {id, name: "Synthetic", status: "Returning Series", number_of_seasons: n, number_of_episodes: perSeason*n,
     next_episode_to_air: null, last_episode_to_air: null, seasons: headers};
-  const episodes = headers.map(h => ({id: h.id, season_number: h.season_number, episodes: [1,2].map(number => ({
+  const episodes = headers.map(h => ({id: h.id, season_number: h.season_number, episodes: Array.from({length: perSeason}, (_, i) => i + 1).map(number => ({
     show_id:id, season_number:h.season_number, episode_number:number, air_date:"2025-01-02",
-    episode_type:number===2 ? "finale" : "standard",
+    episode_type:number===perSeason ? "finale" : "standard",
   }))}));
   const store = createMemoryCatalogStore();
   async function tick(hours, change) {
@@ -26,9 +27,16 @@ function fixture(n) {
     const calls = [];
     const source = createCatalogSource({apiKey:"offline",fetchImpl: async url => {
       const path = url.pathname;
-      calls.push(path);
+      const append = url.searchParams.get("append_to_response");
+      // A batch is recorded with its appended seasons, e.g. "/3/tv/37854?season/1,season/2".
+      calls.push(append ? path + "?" + append : path);
       let data;
-      if (path === "/3/tv/changes") data = {page:1,total_pages:1,results:change ? [{id}] : []};
+      if (append) {
+        assert.equal(path, "/3/tv/"+id);
+        data = structuredClone(show);
+        for (const key of append.split(",")) data[key] = episodes[Number(/^season\/(\d+)$/.exec(key)[1])-1];
+      }
+      else if (path === "/3/tv/changes") data = {page:1,total_pages:1,results:change ? [{id}] : []};
       else if (path === "/3/tv/popular" || path === "/3/trending/tv/week") data = {results:[{id}]};
       else if (path === "/3/tv/"+id+"/changes") data = history;
       else if (path === "/3/tv/"+id) data = show;
@@ -37,7 +45,7 @@ function fixture(n) {
         assert.ok(season, path);
         data = episodes[Number(season[1])-1];
       }
-      return {ok:true, json: async() => structuredClone(data)};
+      return new Response(JSON.stringify(data));
     }});
     const report = await runCatalogJob({store, source, now:hour(hours)});
     return {report, calls, row:await store.readShow(id), work:await store.readWork(id)};
@@ -46,8 +54,12 @@ function fixture(n) {
 }
 
 test("23-season ongoing generation can finish on a later day without renewing its first 20 episode observations", async () => {
-  const {tick} = fixture(23);
+  // 40 episodes a season makes batches of 10 seasons (400 episodes), so the
+  // two batches a run allows stage 20 seasons and the last 3 wait a day.
+  // (Was 2 episodes a season under the old limit of 20 seasons per run.)
+  const {tick} = fixture(23, 40);
   const first = await tick(0);
+  assert.deepEqual(first.calls.filter(path => path.includes("?")).map(path => path.split(",").length), [10, 10]);
   assert.equal(first.work.stage.parts[20].observedAt,hour(0));
   assert.equal(first.row, undefined);
   const second = await tick(24);
@@ -72,6 +84,17 @@ test("23-season ongoing generation can finish on a later day without renewing it
     assert.equal(blocked.readinessV2,null);
     assert.equal(blocked.readiness,undefined);
   }
+});
+
+test("23 two-episode seasons fit in two batches and verify in one run", async () => {
+  const {tick} = fixture(23);
+  const first = await tick(0);
+  assert.deepEqual(first.calls.filter(path => path.includes("?")).map(path => path.split(",").length), [20, 3]);
+  assert.equal(first.report.published, 1);
+  assert.equal(first.report.deferred, 0);
+  const proof = first.row.readinessV2;
+  assert.equal(proof.label, "23 full seasons");
+  assert.deepEqual(proof.seasonProofs.map(p => p.observedAt), Array(23).fill(hour(0)));
 });
 
 test("header-only and scoped episode changes retain original observations of unaffected seasons", async () => {
@@ -311,7 +334,7 @@ test("a parked title ignores old feed days and old events on the parking day, an
         assert.ok(["/3/trending/tv/week", "/3/tv/popular"].includes(path));
         data = {results: []};
       }
-      return {ok: true, json: () => data};
+      return new Response(JSON.stringify(data));
     }});
     const report = await runCatalogJob({store, source, now: hour(24)});
     assert.deepEqual(report.errors, []);
