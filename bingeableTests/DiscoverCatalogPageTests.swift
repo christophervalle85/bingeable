@@ -63,6 +63,65 @@ struct DiscoverCatalogPageTests {
         #expect(decoded.cards[0].isFullSeries(asOf: boundary.addingTimeInterval(60 * 86_400)))
     }
 
+    @Test("The lifecycle status sits under a verified season label, except for a full series or an unknown lifecycle")
+    func lifecycleStatus() throws {
+        let decoded = try page([
+            card(387, "SpongeBob SquarePants", lifecycle: "ongoing", seasons: Array(1...17), declared: 17),
+            card(34, "Canceled fixture", lifecycle: "canceled", seasons: [1, 2, 3]),
+            card(36, "Ended fixture", lifecycle: "ended", seasons: Array(1...5), declared: 6),
+            card(1396, "Breaking Bad", lifecycle: "ended", seasons: Array(1...5), whole: true, declared: 5, exactCount: 5),
+            card(37, "Unknown fixture", lifecycle: "unknown", seasons: [1, 2]),
+            card(35, "Zero fixture", lifecycle: "ongoing", seasons: [], exactCount: 0)
+        ])
+        typealias Fact = DiscoverCatalogCard.ReadinessFact
+        #expect(decoded.cards.map { $0.readinessFact(asOf: verified) } == [
+            Fact(label: "17 full seasons", status: "Ongoing", isVerified: true),
+            Fact(label: "3 full seasons", status: "Canceled", isVerified: true),
+            Fact(label: "5 full seasons", status: "Ended", isVerified: true),
+            Fact(label: "Full series", status: nil, isVerified: true),
+            Fact(label: "2 full seasons", status: nil, isVerified: true),
+            // A proved zero is a fact, not a verified season, so it takes the muted style.
+            Fact(label: "No full seasons yet", status: "Ongoing", isVerified: false)
+        ])
+        // The status adds a line; the season label itself is unchanged.
+        #expect(decoded.cards.map { $0.readinessLabel(asOf: verified) } == decoded.cards.map { $0.readinessFact(asOf: verified)?.label })
+
+        let catalog = DiscoverGuideCatalog(publishedCards: decoded.cards, asOf: verified)
+        #expect(catalog.readinessFact(for: decoded.cards[0].show) == decoded.cards[0].readinessFact(asOf: verified))
+        #expect(catalog.fact(for: decoded.cards[0].show) == "17 full seasons")
+        #expect(catalog.readinessFact(for: decoded.cards[3].show)?.status == nil)
+        // The expired published card and the unpublished path never carry a status.
+        let expired = DiscoverGuideCatalog(publishedCards: decoded.cards, asOf: verified.addingTimeInterval(expiryInterval))
+        #expect(expired.readinessFact(for: decoded.cards[0].show) == .unconfirmed)
+        #expect(DiscoverGuideCatalog(shows: [decoded.cards[0].show], completedSeasons: [:])
+            .readinessFact(for: decoded.cards[0].show)?.status == nil)
+    }
+
+    @Test("No status appears without a current, valid readiness summary")
+    func lifecycleStatusNeedsCurrentReadiness() throws {
+        let running = card(387, "SpongeBob SquarePants", lifecycle: "ongoing", seasons: [1, 2])
+        var invalidated = running
+        invalidated["showID"] = 388
+        var evidence = try #require(running["readiness"] as? [String: Any])
+        evidence["invalidatedAt"] = verified.ISO8601Format()
+        invalidated["readiness"] = evidence
+        var unsupported = running
+        unsupported["showID"] = 389
+        unsupported["readiness"] = (running["readiness"] as? [String: Any])?.merging(["lifecycle": "upcoming"]) { _, new in new }
+        var unconfirmedCount = card(390, "Unconfirmed", lifecycle: "ongoing", seasons: [1])
+        unconfirmedCount["readinessV2"] = v2(lifecycle: "ongoing", seasons: [], observations: [])
+
+        let publication = verified.addingTimeInterval(30)
+        let decoded = try DiscoverCatalogPage.decode(encodedPage(
+            [running, invalidated, unsupported, unconfirmedCount], publishedAt: publication.ISO8601Format()
+        ))
+        #expect(decoded.cards[0].readinessFact(asOf: verified)?.status == "Ongoing")
+        #expect(decoded.cards[0].readinessFact(asOf: publication)?.status == "Ongoing")
+        let expiry = verified.addingTimeInterval(expiryInterval)
+        #expect(decoded.cards[0].readinessFact(asOf: expiry) == nil)
+        #expect(decoded.cards.dropFirst().allSatisfy { $0.readinessFact(asOf: publication) == nil })
+    }
+
     @Test("Cold Discover checks once, a fresh reopen uses the cache, and manual refresh applies corrections")
     func coldCacheAndCorrection() async throws {
         let published = try page([card(1396, "Breaking Bad", lifecycle: "ended", seasons: [1], whole: true, declared: 1, exactCount: 1)])

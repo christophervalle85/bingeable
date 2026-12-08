@@ -11,11 +11,6 @@ final class SearchViewModel: ObservableObject {
     @Published private(set) var recentShows: [Show] = []
     @Published private var catalogReadinessDate: Date
 
-    struct ResultReadiness {
-        let label: String
-        let hasFullSeasons: Bool
-    }
-
     private let minimumQueryLength: Int
     private let debounceNanoseconds: UInt64
     private let sleeper: @Sendable (UInt64) async throws -> Void
@@ -89,13 +84,9 @@ final class SearchViewModel: ObservableObject {
         }
     }
 
-    func readiness(for showID: Int) -> ResultReadiness? {
+    func readiness(for showID: Int) -> DiscoverCatalogCard.ReadinessFact? {
         guard !isQueryEmpty, let card = catalogCardsByID[showID] else { return nil }
-        let date = max(catalogReadinessDate, now())
-        return ResultReadiness(
-            label: card.readinessLabel(asOf: date) ?? String(localized: "Readiness unconfirmed"),
-            hasFullSeasons: !card.verifiedSeasons(asOf: date).isEmpty
-        )
+        return card.readinessFact(asOf: max(catalogReadinessDate, now())) ?? .unconfirmed
     }
 
     func handleQueryChange(

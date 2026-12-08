@@ -81,11 +81,13 @@ struct SearchCatalogPilotTests {
         #expect(model.displayedResults.map(\.id) == [1, 2])
         #expect(model.totalResultCount == 3)
         #expect(model.readiness(for: 2)?.label == "2 full seasons")
-        #expect(model.readiness(for: 1)?.label == "Readiness unconfirmed")
+        #expect(model.readiness(for: 2)?.status == "Ongoing")
+        #expect(model.readiness(for: 2)?.isVerified == true)
+        #expect(model.readiness(for: 1) == .unconfirmed)
         #expect(model.catalogReadinessDeadlines == [expiry])
         clock = expiry
         model.reevaluateCatalogReadiness()
-        #expect(model.readiness(for: 2)?.label == "Readiness unconfirmed")
+        #expect(model.readiness(for: 2) == .unconfirmed)
         #expect(model.displayedResults.map(\.id) == [1, 2])
 
         model.query = "Files"

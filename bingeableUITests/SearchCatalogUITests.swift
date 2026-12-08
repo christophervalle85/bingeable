@@ -9,7 +9,7 @@ final class SearchCatalogUITests: WatchGuideUITestCase {
         field.typeText("Severance\n")
         let result = app.buttons["search-result-95396"]
         XCTAssertTrue(result.waitForExistence(timeout: 10))
-        XCTAssertTrue(result.label.contains("2 full seasons"))
+        XCTAssertTrue(result.label.contains("2 full seasons, Ongoing"), result.label)
         capture("Shared Search with verified Severance readiness", app)
 
         let bookmark = app.buttons["search-bookmark-95396"]

@@ -87,9 +87,9 @@ final class DiscoverBrowseViewModel: ObservableObject {
         return cards.filter { $0.verifiedSeasons(asOf: date).contains(1) }
     }
 
-    func fact(for card: DiscoverCatalogCard) -> String? {
+    func fact(for card: DiscoverCatalogCard) -> DiscoverCatalogCard.ReadinessFact? {
         guard hasCurrentLease else { return nil }
-        return card.readinessLabel(asOf: max(now(), evaluatedAt))
+        return card.readinessFact(asOf: max(now(), evaluatedAt))
     }
 
     func loadManifest(using repository: any DiscoverBrowseServing, force: Bool = false) async {

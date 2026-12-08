@@ -223,7 +223,8 @@ struct DiscoverView: View {
         let columns = Array(repeating: GridItem(.flexible(), spacing: 14, alignment: .top), count: singleFeature || typeSize.isAccessibilitySize ? 1 : 2)
         return LazyVGrid(columns: columns, alignment: .leading, spacing: 18) {
             ForEach(catalog.features) { show in
-                posterCard(show, fact: catalog.fact(for: show, featured: true), shelf: shelves[show.id], feature: true, wide: singleFeature)
+                posterCard(show, fact: catalog.readinessFact(for: show, featured: true), shelf: shelves[show.id],
+                           feature: true, wide: singleFeature)
             }
         }
         .padding(.horizontal, edge)
@@ -238,7 +239,7 @@ struct DiscoverView: View {
                 posterRail(row.id, shows: row.shows) { show, width in
                     posterCard(
                         show,
-                        fact: catalog.fact(for: show, fromStart: true),
+                        fact: catalog.readinessFact(for: show, fromStart: true),
                         shelf: shelves[show.id],
                         posterWidth: width,
                         idPrefix: "discover-\(row.id)"
@@ -267,7 +268,7 @@ struct DiscoverView: View {
             posterRail("binge-worthy", shows: shows) { show, width in
                 posterCard(
                     show,
-                    fact: catalog.fact(for: show, fromStart: true),
+                    fact: catalog.readinessFact(for: show, fromStart: true),
                     shelf: shelves[show.id],
                     posterWidth: width,
                     idPrefix: "discover-binge-worthy"
@@ -289,10 +290,9 @@ struct DiscoverView: View {
                 posterRail(row.id, shows: row.shows) { show, width in
                     posterCard(
                         show,
-                        fact: catalog.fact(for: show, verifying: viewModel.isLoading || viewModel.isHydratingDetails),
+                        fact: catalog.readinessFact(for: show, verifying: viewModel.isLoading || viewModel.isHydratingDetails),
                         shelf: shelves[show.id],
-                        posterWidth: width,
-                        factIsVerified: !catalog.verifiedSeasons(for: show).isEmpty
+                        posterWidth: width
                     )
                 }
             }
@@ -333,13 +333,12 @@ struct DiscoverView: View {
 
     private func posterCard(
         _ show: Show,
-        fact: String?,
+        fact: DiscoverCatalogCard.ReadinessFact?,
         shelf: LibraryShelf?,
         feature: Bool = false,
         wide: Bool = false,
         compactFeature: Bool = false,
         posterWidth: CGFloat? = nil,
-        factIsVerified: Bool = true,
         uniformRailCaption: Bool = false,
         idPrefix: String = "discover"
     ) -> some View {
@@ -365,7 +364,7 @@ struct DiscoverView: View {
                             .aspectRatio(compactFeature ? 4.0 / 3 : feature ? 4.0 / 5 : 2.0 / 3, contentMode: .fit)
                         }
 
-                        posterCaption(show.name, fact: fact, isVerified: factIsVerified,
+                        posterCaption(show.name, fact: fact,
                                       titleFont: .system(feature ? .title3 : .body, design: .serif).weight(.medium),
                                       compactFeature: compactFeature, uniformRailCaption: uniformRailCaption)
                     }
@@ -386,12 +385,13 @@ struct DiscoverView: View {
     }
 
     private func posterCaption(
-        _ title: String, fact: String?, isVerified: Bool, titleFont: Font,
+        _ title: String, fact: DiscoverCatalogCard.ReadinessFact?, titleFont: Font,
         compactFeature: Bool, uniformRailCaption: Bool
     ) -> some View {
         let railLines = typeSize.isAccessibilitySize ? 3 : 2
         let titleLines = uniformRailCaption ? railLines : (compactFeature && !typeSize.isAccessibilitySize ? 2 : nil)
         let factFont = Font.footnote.weight(.semibold)
+        let statusFont = Font.footnote
 
         return ZStack(alignment: .topLeading) {
             if uniformRailCaption {
@@ -401,11 +401,19 @@ struct DiscoverView: View {
                     Text(verbatim: "M")
                         .font(titleFont)
                         .lineLimit(railLines, reservesSpace: true)
-                    ZStack(alignment: .topLeading) {
-                        Text(verbatim: "No full seasons yet")
-                        Text(verbatim: "888888 full seasons")
+                    VStack(alignment: .leading, spacing: 1) {
+                        ZStack(alignment: .topLeading) {
+                            Text(verbatim: "No full seasons yet")
+                            Text(verbatim: "888888 full seasons")
+                        }
+                        .font(factFont)
+                        // Every card reserves the status line so posters stay level when only some have one.
+                        ZStack(alignment: .topLeading) {
+                            Text(verbatim: "Ongoing")
+                            Text(verbatim: "Canceled")
+                        }
+                        .font(statusFont)
                     }
-                    .font(factFont)
                     .fixedSize(horizontal: false, vertical: true)
                 }
                 .hidden()
@@ -421,22 +429,35 @@ struct DiscoverView: View {
                     .accessibilityLabel(title)
 
                 if let fact {
-                    Text(fact)
-                        .font(factFont)
-                        .foregroundStyle(isVerified ? WatchGuide.green : WatchGuide.muted)
-                        .fixedSize(horizontal: false, vertical: true)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(fact.label)
+                            .font(factFont)
+                            .foregroundStyle(fact.isVerified ? WatchGuide.green : WatchGuide.muted)
+                        if let status = fact.status {
+                            Text(status)
+                                .font(statusFont)
+                                .foregroundStyle(WatchGuide.muted)
+                        }
+                    }
+                    .fixedSize(horizontal: false, vertical: true)
                 }
             }
         }
     }
 
-    private func wideFeature(_ show: Show, fact: String?) -> some View {
+    private func wideFeature(_ show: Show, fact: DiscoverCatalogCard.ReadinessFact?) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             Text(show.name)
                 .font(.system(.largeTitle, design: .serif).weight(.medium))
             if let fact {
-                Text(fact)
-                    .font(.subheadline.weight(.semibold))
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(fact.label)
+                        .font(.subheadline.weight(.semibold))
+                    if let status = fact.status {
+                        Text(status)
+                            .font(.subheadline)
+                    }
+                }
             }
         }
         .foregroundStyle(.white)

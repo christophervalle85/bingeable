@@ -98,14 +98,40 @@ struct DiscoverCatalogCard {
         currentSummary(at: date)?.fullSeries == true
     }
 
-    func readinessLabel(asOf date: Date) -> String? {
-        guard let summary = currentSummary(at: date) else { return nil }
-        if summary.fullSeries { return "Full series" }
-        switch summary.verifiedSeasonCount {
-        case 0: return summary.fullSeasonCount == 0 ? "No full seasons yet" : nil
-        case 1: return "1 full season"
-        default: return "\(summary.verifiedSeasonCount) full seasons"
+    /// A card's readiness caption: the season label and, beneath it, the show's lifecycle.
+    struct ReadinessFact: Equatable {
+        let label: String
+        /// "Ongoing", "Ended" or "Canceled". Nil for a full series, which already implies
+        /// ended, for an unknown lifecycle, and for any label not drawn from a current summary.
+        let status: String?
+        /// True when the label names verified full seasons, shown in the verified green.
+        let isVerified: Bool
+
+        init(label: String, status: String? = nil, isVerified: Bool) {
+            self.label = label
+            self.status = status
+            self.isVerified = isVerified
         }
+
+        static let unconfirmed = ReadinessFact(label: "Readiness unconfirmed", isVerified: false)
+    }
+
+    func readinessFact(asOf date: Date) -> ReadinessFact? {
+        guard let summary = currentSummary(at: date) else { return nil }
+        if summary.fullSeries { return ReadinessFact(label: "Full series", isVerified: true) }
+        let label: String
+        switch summary.verifiedSeasonCount {
+        case 0:
+            guard summary.fullSeasonCount == 0 else { return nil }
+            label = "No full seasons yet"
+        case 1: label = "1 full season"
+        default: label = "\(summary.verifiedSeasonCount) full seasons"
+        }
+        return ReadinessFact(label: label, status: summary.lifecycleStatus, isVerified: !summary.fullSeasons.isEmpty)
+    }
+
+    func readinessLabel(asOf date: Date) -> String? {
+        readinessFact(asOf: date)?.label
     }
 
     private func currentSummary(at date: Date) -> Summary? {
@@ -222,6 +248,16 @@ struct DiscoverCatalogCard {
                 return "\(watchThroughSeason) full seasons"
             }
             return "Season \(last) complete"
+        }
+
+        /// Same words as Show Detail's lifecycle.
+        var lifecycleStatus: String? {
+            switch lifecycle {
+            case "ongoing": "Ongoing"
+            case "ended": "Ended"
+            case "canceled": "Canceled"
+            default: nil
+            }
         }
 
         var showStatus: ShowStatus? {

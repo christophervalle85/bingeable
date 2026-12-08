@@ -32,6 +32,10 @@ struct DiscoverBingeWorthyTests {
         #expect(catalog.fact(for: shows[1], fromStart: true) == "Season 1 complete")
         #expect(catalog.fact(for: shows[3]) == "Series ended · Readiness unconfirmed")
         #expect(catalog.fact(for: shows[3], verifying: true) == nil)
+        // Unpublished captions take the verified green only when the show has verified seasons.
+        #expect(catalog.readinessFact(for: shows[0])?.isVerified == true)
+        #expect(catalog.readinessFact(for: shows[3])?.isVerified == false)
+        #expect(catalog.readinessFact(for: shows[3])?.status == nil)
         let rows = catalog.rows(for: shows)
         #expect(rows.first(where: { $0.id == "full-seasons" })?.shows.map(\.id) == [2, 3])
     }
@@ -79,6 +83,7 @@ struct DiscoverBingeWorthyTests {
         #expect(catalog.bingeWorthyShows.map(\.id) == [20])
         #expect(catalog.fact(for: show, fromStart: true) == "Full series")
         #expect(catalog.fact(for: show) == "2 seasons")
+        #expect(catalog.readinessFact(for: show)?.isVerified == true)
     }
 
     @Test("Genre shelves include each qualifying title once per tagged genre, even without ratings")
