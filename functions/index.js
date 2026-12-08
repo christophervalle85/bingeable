@@ -14,7 +14,7 @@ const {createCatalogSource} = require("./catalog-source");
 const {createFirestoreCatalogStore} = require("./catalog-store");
 const {runDiscoverVerification} = require("./discover-verification");
 const {DEV_PROJECT, catalogAdmissionSettings, nearAdmissionLimit} = require("./catalog-projects");
-const {runCatalogJob} = require("./catalog-job");
+const {runCatalogJob, scheduledRunAllowed} = require("./catalog-job");
 const {createSearchStore} = require("./search-store");
 const {createSearchHandler, createTMDBSearch} = require("./search-catalog");
 const {createShowDetailStore} = require("./show-detail-store");
@@ -48,8 +48,9 @@ const budgetThreshold = defineInt("BUDGET_THRESHOLD_USD", {default: 25});
 const {projectID, admissionThreshold, projectResolved} = catalogAdmissionSettings();
 if (!projectResolved) logger.warn("Project ID unresolved; catalog size limit is off");
 
+// Every 6 hours. Outside development only the 12:00 UTC slot does any work.
 exports.syncCatalogScheduled = onSchedule({
-  schedule: "0 12 * * *",
+  schedule: "0 */6 * * *",
   timeZone: "Etc/UTC",
   region: "us-central1",
   timeoutSeconds: 540,
@@ -57,7 +58,13 @@ exports.syncCatalogScheduled = onSchedule({
   maxInstances: 1,
   concurrency: 1,
   secrets: [tmdbKey],
-}, async () => {
+}, async (event) => {
+  // Before any Firestore or TMDB access.
+  const slot = scheduledRunAllowed({projectID, scheduleTime: event?.scheduleTime, now: new Date()});
+  if (!slot.run) {
+    logger.info("Catalog run skipped outside the daily slot", {slotHour: slot.slotHour});
+    return;
+  }
   const store = createFirestoreCatalogStore(getFirestore());
   const createSource = budget => createCatalogSource({apiKey: tmdbKey.value(), language: language.value(), ...budget});
   if (verificationCampaign.value()) {

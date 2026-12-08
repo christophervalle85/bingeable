@@ -345,3 +345,44 @@ test("a misconfigured budget handler logs one error and acknowledges every messa
     }
   }
 });
+
+// ---- Scheduled catalog run: every 6 hours, only 12:00 UTC outside development ----
+
+const slotEvent = hour => ({scheduleTime: `2026-12-07T${String(hour).padStart(2, "0")}:00:00Z`, jobName: "catalog"});
+const tmdbFetches = fetches => fetches.filter(url => url.startsWith("https://api.themoviedb.org/"));
+
+test("outside development, the 00:00, 06:00 and 18:00 runs return before any Firestore or TMDB access", async t => {
+  // A production project, and an unresolved project ID, behave the same.
+  for (const project of [{GCLOUD_PROJECT: "bingeable-prod"}, {GCLOUD_PROJECT: undefined, FIREBASE_CONFIG: undefined}]) {
+    // With a valid limit, a run that got past the gate would reach Firestore.
+    const env = {...project, CATALOG_SYNC_LIMIT: "30"};
+    const {exported, db, logs, fetches, restore} = loadIndex({env});
+    t.after(restore);
+    for (const hour of [0, 6, 18]) {
+      await exported.syncCatalogScheduled.run(slotEvent(hour));
+    }
+    assert.equal(db.reads, 0, JSON.stringify(env));
+    assert.deepEqual(db.writes, [], JSON.stringify(env));
+    assert.deepEqual(tmdbFetches(fetches), [], JSON.stringify(env));
+    const skipped = logs.filter(log => log.message === "Catalog run skipped outside the daily slot");
+    assert.deepEqual(skipped.map(log => log.fields), [{slotHour: 0}, {slotHour: 6}, {slotHour: 18}]);
+    restore();
+  }
+});
+
+test("the 12:00 UTC run proceeds outside development, and development proceeds at every slot", async t => {
+  const runs = [["bingeable-prod", 12], [undefined, 12], ["bingeable-b8e5e", 6], ["bingeable-b8e5e", 18]];
+  for (const [project, hour] of runs) {
+    // Params are not loaded from .env files here, so the run's limit is set directly.
+    const {exported, db, logs, fetches, restore} = loadIndex({env: {GCLOUD_PROJECT: project, FIREBASE_CONFIG: undefined,
+      CATALOG_SYNC_LIMIT: "30"}});
+    t.after(restore);
+    // The fake Firestore and the disabled network make the run fail after the
+    // gate; reaching the lease transaction and TMDB proves it was let through.
+    await exported.syncCatalogScheduled.run(slotEvent(hour)).catch(() => {});
+    assert.ok(db.writes.length > 0, project + " " + hour);
+    assert.ok(tmdbFetches(fetches).length > 0, project + " " + hour);
+    assert.ok(!logs.some(log => log.message === "Catalog run skipped outside the daily slot"), project + " " + hour);
+    restore();
+  }
+});

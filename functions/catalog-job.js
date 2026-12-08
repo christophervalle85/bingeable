@@ -6,6 +6,7 @@ const {mapShowDocument, mapSeasonDocument} = require("./catalog-metadata");
 const {inspectSeasonInventory} = require("./season-inventory");
 const {nextCatalogCheck} = require("./catalog-schedule");
 const {CONTROL, showPath, workPath, evidencePath} = require("./catalog-store");
+const {DEV_PROJECT} = require("./catalog-projects");
 const {SEASON_TIMEOUT_MS, SEASON_BATCH_TIMEOUT_MS, SEASON_BATCH_MAX_SEASONS} = require("./catalog-source");
 const {INTAKE_GENRES, INTAKE_THRESHOLD, INTAKE_MAX_ADMISSIONS, INTAKE_TIME_RESERVE_MS, normalizeGenreCursor,
   nextGenreCursor, intakeHeadroom} = require("./genre-intake");
@@ -23,6 +24,14 @@ const MAX_EPISODES_PER_BATCH = 400;
 // missing-season re-requests (not counting the show request itself).
 const MAX_SEASON_CALLS_PER_TURN = 25;
 const EPISODES_PER_CHUNK = 250;
+// Legacy show records without a queue entry, queued per run. Reads only.
+const LEGACY_SCAN_SIZE = 100;
+// Concurrent queue-entry reads when queueing IDs.
+const WORK_READ_CHUNK = 30;
+// The job is scheduled every 6 hours. Outside development only the 12:00 UTC
+// slot runs, so production keeps one run a day.
+const SLOT_HOURS = 6;
+const DAILY_SLOT_HOUR = 12;
 const iso = (ms) => new Date(ms).toISOString();
 const validID = (value) => Number.isSafeInteger(value) && value > 0;
 const remaining = (source) => source.remainingRequests ?? Infinity;
@@ -319,20 +328,38 @@ async function collectChanges(ctx, control, priority) {
 }
 
 async function enqueueNew(ctx, ids) {
+  const candidates = [...new Set(ids)].filter(validID);
   const additions = [];
-  for (const id of new Set(ids)) {
-    if (validID(id) && !await ctx.store.readWork(id)) additions.push([workPath(id), {dueAt: ctx.now}]);
+  // Queue entries are read concurrently, a chunk at a time, in ID order.
+  for (let i = 0; i < candidates.length; i += WORK_READ_CHUNK) {
+    const chunk = candidates.slice(i, i + WORK_READ_CHUNK);
+    const rows = await Promise.all(chunk.map(id => ctx.store.readWork(id)));
+    chunk.forEach((id, j) => { if (!rows[j]) additions.push([workPath(id), {dueAt: ctx.now}]); });
   }
   if (additions.length) await ctx.store.apply(ctx.token, additions);
 }
 
 async function seedLegacy(ctx, control) {
   if (control.scanDone) return;
-  // Reserve a small, finite part of each tick for legacy rows without a queue
+  // Reserve a finite part of each tick for legacy rows without a queue
   // entry. Document-ID traversal needs no migration or new compound index.
-  const ids = await ctx.store.scan(control.scanAfter ?? null, 8);
+  const ids = await ctx.store.scan(control.scanAfter ?? null, LEGACY_SCAN_SIZE);
   await enqueueNew(ctx, ids.map(Number));
-  await ctx.store.apply(ctx.token, [[CONTROL, {scanAfter: ids.at(-1) ?? null, scanDone: ids.length < 8}]]);
+  await ctx.store.apply(ctx.token, [[CONTROL, {scanAfter: ids.at(-1) ?? null, scanDone: ids.length < LEGACY_SCAN_SIZE}]]);
+}
+
+// Whether a scheduled invocation may run. Development runs every slot. Any
+// other project, including one whose ID could not be resolved, runs only the
+// 12:00 UTC slot. The slot comes from the event's scheduleTime, else from
+// `now`; either is rounded down to its 6-hour slot, so a late start still
+// belongs to the slot it was scheduled for.
+function scheduledRunAllowed({projectID, scheduleTime, now = new Date()}) {
+  if (projectID === DEV_PROJECT) return {run: true, slotHour: null};
+  const scheduled = typeof scheduleTime === "string" ? Date.parse(scheduleTime) : NaN;
+  const at = Number.isFinite(scheduled) ? scheduled : new Date(now).getTime();
+  if (!Number.isFinite(at)) return {run: false, slotHour: null};
+  const slotHour = Math.floor(new Date(at).getUTCHours() / SLOT_HOURS) * SLOT_HOURS;
+  return {run: slotHour === DAILY_SLOT_HOUR, slotHour};
 }
 
 function evidenceCovers(generation, cutoff) {
@@ -939,4 +966,4 @@ async function runCatalogJob({store, source, now = new Date(), titleLimit = MAX_
 }
 
 module.exports = {runCatalogJob, refreshTitle, nextDetailCoverage, detailChangedAt, planSeasonBatches,
-  MAX_SEASON_BATCHES_PER_TURN, MAX_SEASON_CALLS_PER_TURN, MAX_EPISODES_PER_BATCH};
+  scheduledRunAllowed, MAX_SEASON_BATCHES_PER_TURN, MAX_SEASON_CALLS_PER_TURN, MAX_EPISODES_PER_BATCH, LEGACY_SCAN_SIZE};
