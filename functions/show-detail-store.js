@@ -32,7 +32,10 @@ const NEW_INSTALL_LIMITS = Object.freeze({hour: Math.floor(LIMITS.perHour * NEW_
 const POOLS = new Set(["new", "established"]);
 const BUCKET = /^[a-f0-9]{3}$/;
 
-// The daily catalog worker runs at 12:00 UTC on the same TMDB key.
+// The catalog worker uses the same TMDB key. In production it does work only
+// in its 12:00 UTC slot, which this window covers. In development it also runs
+// at 00:00, 06:00 and 18:00 UTC with no window here; that is accepted for
+// development.
 const WINDOW_START = (11 * 60 + 55) * MINUTE;
 const WINDOW_END = (12 * 60 + 15) * MINUTE;
 
@@ -41,7 +44,8 @@ const BUDGETS = "catalogDetailBudgets";
 // One document per cached finished show, keyed by show ID. The catalog job
 // records `changedAt` on it from TMDB's changes feed.
 const SHOWS_INDEX = "catalogDetailShows";
-// The job's feed coverage changes at most daily; re-read it every 10 minutes.
+// The job's feed coverage changes at most once per catalog run (every 6 hours
+// in development, daily elsewhere); re-read it every 10 minutes.
 const COVERAGE_CACHE_MS = 10 * MINUTE;
 const coverageCache = new WeakMap();
 

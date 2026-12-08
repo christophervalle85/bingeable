@@ -29,14 +29,23 @@ test("a scoped correction publishes a series-numbered season and leaves unrelate
       if (path === "/3/tv/changes") body = {page: 1, total_pages: 1, results: change ? [{id: showID}] : []};
       else if (path === "/3/trending/tv/week" || path === "/3/tv/popular") body = {results: [{id: showID}]};
       else if (path === "/3/tv/" + showID + "/changes") body = {changes: [change]};
-      else if (path === "/3/tv/" + showID) body = show;
+      else if (path === "/3/tv/" + showID && url.searchParams.has("append_to_response")) {
+        // One batch of appended seasons built from the same per-season data.
+        body = structuredClone(show);
+        for (const key of url.searchParams.get("append_to_response").split(",")) {
+          const season = headers.find(row => key === "season/" + row.season_number);
+          assert.ok(season, key);
+          reads.push(season.season_number);
+          body[key] = {id: season.id, season_number: season.season_number, episodes: inventories[season.season_number - 1]};
+        }
+      } else if (path === "/3/tv/" + showID) body = show;
       else {
         const season = headers.find(row => path === "/3/tv/" + showID + "/season/" + row.season_number);
         assert.ok(season, path);
         reads.push(season.season_number);
         body = {id: season.id, season_number: season.season_number, episodes: inventories[season.season_number - 1]};
       }
-      return {ok: true, json: async () => structuredClone(body)};
+      return new Response(JSON.stringify(body));
     }});
     const result = await runCatalogJob({store, source, now: at});
     assert.deepEqual(result.errors, []);

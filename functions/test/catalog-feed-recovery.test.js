@@ -31,7 +31,9 @@ function recordedPage(page) {
   return {page, total_pages: 1, total_results: 8, results: []};
 }
 
-async function fixture(id = 94605) {
+// `dropAppended` makes every batch come back without its appended seasons, so
+// each season is then requested on its own, as when TMDB leaves them out.
+async function fixture(id = 94605, {dropAppended = false} = {}) {
   const title = structuredClone(pilot.titles.find(row => row.show.id === id));
   const store = createMemoryCatalogStore();
   let discoverTitle = true;
@@ -58,6 +60,19 @@ async function fixture(id = 94605) {
         histories.push(url.searchParams.get("start_date"));
         const editTime = url.searchParams.get("end_date") + "T00:00:00Z";
         body = {changes: [{key: "episode", items: [{time: editTime}]}]};
+      } else if (path === "/3/tv/" + id && url.searchParams.has("append_to_response")) {
+        // A batch of appended seasons, built from the same per-season captures.
+        // The pilot capture has no season ids; TMDB's listing does.
+        body = structuredClone(title.show);
+        body.seasons = body.seasons.map(row => ({...row, id: id * 1000 + row.season_number}));
+        for (const key of url.searchParams.get("append_to_response").split(",")) {
+          const number = Number(/^season\/(\d+)$/.exec(key)[1]);
+          const season = title.seasons.find(row => row.season_number === number);
+          assert.ok(season, "Unexpected fixture season: " + number);
+          if (dropAppended) continue;
+          seasons.push(number);
+          body[key] = season;
+        }
       } else if (path === "/3/tv/" + id) {
         body = title.show;
       } else {
@@ -66,7 +81,7 @@ async function fixture(id = 94605) {
         seasons.push(season.season_number);
         body = season;
       }
-      return {ok: status === 200, status, json: async () => structuredClone(body)};
+      return new Response(JSON.stringify(body), {status});
     }});
     const report = await runCatalogJob({store, source, now: new Date(now), titleLimit: 1});
     assert.ok(report.attempted <= 1);
@@ -201,7 +216,9 @@ test("changed totals across invocations trigger recovery even when the requested
 });
 
 test("overlapping gaps let a multi-run season refresh progress and catch edits to already-staged episodes", async () => {
-  const {id, title, tick, store} = await fixture(1396); // Breaking Bad has five regular seasons.
+  // Breaking Bad has five regular seasons. One batch would fetch them all, so
+  // the batches here come back without their seasons and each is fetched alone.
+  const {id, title, tick, store} = await fixture(1396, {dropAppended: true});
   title.seasons[4].episodes.at(-1).episode_type = "standard";
   const fetchedWhileGapsContinued = [];
   let editedStagedSeason = false;
@@ -223,6 +240,38 @@ test("overlapping gaps let a multi-run season refresh progress and catch edits t
   assert.ok(fetchedWhileGapsContinued.includes(5), "New gaps must not continually restart the same first seasons");
   for (const now of ["2026-12-09T10:21:00Z", "2026-12-09T16:21:00Z", "2026-12-09T22:21:00Z"]) {
     await tick(now, (_day, page) => onePage(page), 7);
+  }
+  const readiness = (await store.readShow(id)).readiness;
+  assert.equal(readiness.fullSeries, false);
+  assert.deepEqual(readiness.fullSeasons, [2, 3, 4]);
+});
+
+test("batched: overlapping gaps let a refresh that spans runs progress and catch edits to already-staged seasons", async () => {
+  const {id, title, tick, store} = await fixture(1396); // Breaking Bad: one batch covers its five seasons.
+  title.seasons[4].episodes.at(-1).episode_type = "standard";
+  const fetchedWhileGapsContinued = [];
+  let editedStagedSeason = false;
+  let spannedRuns = false;
+  let gaps = 0;
+  for (const day of ["2026-12-04", "2026-12-05", "2026-12-06", "2026-12-07", "2026-12-08", "2026-12-09"]) {
+    // Each day's first tick finds the previous day unavailable. Four requests
+    // fit the feed, the ranking and either the show or its batch, not both.
+    const before = (await store.readWork(id))?.stage;
+    const run = await tick(day + "T04:21:00Z", (date, page) => date < day ? 410 : onePage(page), 4);
+    if (before && !before.parts?.[1] && run.seasons.length) spannedRuns = true;
+    fetchedWhileGapsContinued.push(...run.seasons);
+    gaps += run.report.changeGaps;
+    if (!editedStagedSeason && run.seasons.includes(1)) {
+      title.seasons[0].episodes.at(-1).episode_type = "standard";
+      editedStagedSeason = true;
+    }
+  }
+  assert.ok(spannedRuns, "a stage started in one run was continued by the batch in a later run");
+  assert.ok(editedStagedSeason);
+  assert.ok(gaps > 1);
+  assert.ok(fetchedWhileGapsContinued.includes(5), "New gaps must not continually restart the same first seasons");
+  for (const now of ["2026-12-09T10:21:00Z", "2026-12-09T16:21:00Z", "2026-12-09T22:21:00Z"]) {
+    await tick(now, (_day, page) => onePage(page), 4);
   }
   const readiness = (await store.readShow(id)).readiness;
   assert.equal(readiness.fullSeries, false);

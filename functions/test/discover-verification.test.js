@@ -22,7 +22,11 @@ const onePiece = 37854;
 const outsideCohort = 103540;
 const hour = n => new Date(Date.UTC(2026, 11, 4, 12) + n * 3600000).toISOString();
 
-async function fixture({counts = new Map(cohort), respond} = {}) {
+// Episodes per season: two, except One Piece's 40, so its 23 seasons need
+// three batches of at most 400 episodes. `dropAppended(id)` makes that show's
+// batches come back without their seasons, as TMDB sometimes does, so each
+// season is then requested on its own.
+async function fixture({counts = new Map(cohort), respond, dropAppended = () => false} = {}) {
   const store = createMemoryCatalogStore();
   // The private cohort and the currently displayed ranking have different jobs.
   const ranking = [outsideCohort, ...ids.toReversed()];
@@ -37,25 +41,31 @@ async function fixture({counts = new Map(cohort), respond} = {}) {
     assert.ok(route, "Unexpected external route: " + url.pathname);
     const id = Number(route[1]);
     const season = route[2] ? Number(route[2]) : null;
+    const append = url.searchParams.get("append_to_response");
+    const batch = append ? append.split(",").map(key => Number(/^season\/(\d+)$/.exec(key)[1])) : null;
     assert.ok(counts.has(id), "Requested a title outside the captured cohort: " + id);
-    requests.push({id, season});
+    // A batch is recorded as {id, batch: [season numbers]}.
+    requests.push(batch ? {id, batch} : {id, season});
     const status = respond?.(id, season) ?? 200;
-    if (status !== 200) return {ok: false, status};
+    if (status !== 200) return new Response("{}", {status});
     const count = counts.get(id);
+    const episodes = id === onePiece ? 40 : 2;
     const seasonID = number => id * 1000 + number;
+    const seasonData = number => ({
+      id: seasonID(number), season_number: number, episodes: Array.from({length: episodes}, (_, i) => i + 1).map(n => ({
+        show_id: id, season_number: number, episode_number: n, air_date: "2025-01-02",
+        episode_type: n === episodes ? "finale" : "standard",
+      })),
+    });
     const data = season === null ? {
       id, name: "Fixture " + id, status: "Returning Series",
-      number_of_seasons: count, number_of_episodes: count * 2, next_episode_to_air: null,
+      number_of_seasons: count, number_of_episodes: count * episodes, next_episode_to_air: null,
       last_episode_to_air: null, seasons: Array.from({length: count}, (_, i) => ({
-        id: seasonID(i + 1), season_number: i + 1, episode_count: 2, air_date: "2025-01-01",
+        id: seasonID(i + 1), season_number: i + 1, episode_count: episodes, air_date: "2025-01-01",
       })),
-    } : {
-      id: seasonID(season), season_number: season, episodes: [1, 2].map(n => ({
-        show_id: id, season_number: season, episode_number: n, air_date: "2025-01-02",
-        episode_type: n === 2 ? "finale" : "standard",
-      })),
-    };
-    return {ok: true, status: 200, json: async () => data};
+    } : seasonData(season);
+    if (batch && !dropAppended(id)) for (const number of batch) data["season/" + number] = seasonData(number);
+    return new Response(JSON.stringify(data));
   }});
   return {store, requests, ranking, run: (h, overrides = {}) => runDiscoverVerification({
     projectID, campaign, store, createSource, now: hour(h), ...overrides,
@@ -86,7 +96,8 @@ test("the frozen cohort publishes independently of page rank and resumes only th
   const first = await run(0);
   assert.equal(first.status, "running");
   assert.deepEqual(requests.filter(r => r.season === null).map(r => r.id), ids);
-  const onePieceSeasons = () => requests.filter(r => r.id === onePiece && r.season !== null).map(r => r.season);
+  const onePieceSeasons = () => requests.filter(r => r.id === onePiece && r.season !== null)
+    .flatMap(r => r.batch ?? [r.season]);
   assert.deepEqual(onePieceSeasons(), Array.from({length: 20}, (_, i) => i + 1));
   const firstPage = await store.readDiscoverPage();
   assert.deepEqual(firstPage.cards.map(c => c.showID), ranking);
@@ -96,8 +107,9 @@ test("the frozen cohort publishes independently of page rank and resumes only th
   const beforeResume = requests.length;
   const second = await run(24);
   assert.equal(second.status, "complete");
-  assert.deepEqual(requests.slice(beforeResume), [21, 22, 23].map(season => ({id: onePiece, season})));
-  assert.equal(requests.length, 18 + 61);
+  assert.deepEqual(requests.slice(beforeResume), [{id: onePiece, batch: [21, 22, 23]}]);
+  // 18 show requests, 8 single seasons, 9 one-batch shows and One Piece's 3 batches.
+  assert.equal(requests.length, 18 + 8 + 9 + 3);
   assert.equal(second.requestsUsed, requests.length);
   assert.equal(second.completedRequests, requests.length);
   const ledger = await store.readCampaign(ledgerPath);
@@ -111,7 +123,7 @@ test("the frozen cohort publishes independently of page rank and resumes only th
   assert.deepEqual(card.readinessV2.seasonProofs.map(p => p.observedAt), [...Array(20).fill(hour(0)), ...Array(3).fill(hour(24))]);
   const terminal = await run(48);
   assert.equal(terminal.skipped, true);
-  assert.equal(requests.length, 79);
+  assert.equal(requests.length, 38);
   assert.deepEqual(await store.readDiscoverPage(), page);
   await checkQuietDailyRun(store, 48);
 });
@@ -149,7 +161,9 @@ test("the 100-request cap survives retries and an older feed gap cannot restart 
   const counts = new Map(cohort);
   counts.set(ids.at(-1), 100);
   let firstTransport = true;
-  const {run, store, requests} = await fixture({counts, respond() {
+  // Its batches come back without seasons, so each of its 100 seasons costs a
+  // request of its own, at most 25 season calls per run.
+  const {run, store, requests} = await fixture({counts, dropAppended: id => id === ids.at(-1), respond() {
     if (firstTransport) { firstTransport = false; return 429; }
   }});
   const parkedID = ids.at(-1);
@@ -161,7 +175,10 @@ test("the 100-request cap survives retries and an older feed gap cannot restart 
   assert.equal((await run(0)).status, "running");
   assert.equal(requests.length, 1);
   assert.equal((await run(1)).status, "running");
-  const capped = await run(2);
+  // The per-show limit of 25 season calls a run spreads the parked title over
+  // one more run before the cap (was capped at the third run, now the fourth).
+  assert.equal((await run(2)).status, "running");
+  const capped = await run(3);
   assert.equal(capped.status, "capped");
   assert.equal(capped.requestsUsed, 100);
   assert.equal(requests.length, 100);
@@ -171,7 +188,7 @@ test("the 100-request cap survives retries and an older feed gap cannot restart 
   assert.equal(ledger.outcomes[parkedID].status, "pending");
   const page = await store.readDiscoverPage();
   assert.equal(page.cards.find(c => c.showID === parkedID).readinessV2?.label ?? null, null);
-  assert.equal((await run(3)).skipped, true);
+  assert.equal((await run(4)).skipped, true);
   assert.equal(requests.length, 100);
   assert.deepEqual(await store.readDiscoverPage(), page);
   // The daily worker is still scanning an older gap. Its next document is the
@@ -195,7 +212,9 @@ test("wrong project or campaign refuses to begin before creating work or touchin
 
 test("a lost acknowledgement keeps its reservation and a capped receipt accounts for never-started titles", async () => {
   const counts = new Map(ids.map(id => [id, 30]));
-  const {run, store, requests} = await fixture({counts});
+  // Batches come back without seasons, so the titles still exhaust the 100
+  // requests in one run, as they did before seasons were batched.
+  const {run, store, requests} = await fixture({counts, dropAppended: () => true});
   const interrupted = {...store, async countCampaignRequest(token, path, completed, limit) {
     if (completed) throw new Error("Injected interruption after transport");
     return store.countCampaignRequest(token, path, completed, limit);
@@ -238,4 +257,22 @@ test("a recent-looking show summary without an active verified generation still 
   await run(0);
   assert.deepEqual(requests.filter(r => r.id === id), [{id, season: null}, {id, season: 1}]);
   assert.deepEqual((await store.readShow(id)).readinessV2.fullSeasons, [1]);
+});
+
+test("with less than a batch timeout left, the campaign never starts a season batch", async t => {
+  const start = performance.now();
+  let jumped = false;
+  // The campaign's deadline is 470 s after it starts. From the first TMDB
+  // request on, 29 s remain: enough for single seasons, not for a batch.
+  t.mock.method(performance, "now", () => start + (jumped ? 470000 - 29000 : 0));
+  const {run, requests, store} = await fixture({respond() { jumped = true; }});
+  const result = await run(0);
+  assert.equal(result.status, "running");
+  assert.deepEqual(requests.filter(r => r.batch), [], "no batch was started");
+  assert.deepEqual(requests.filter(r => r.season === null).map(r => r.id), ids);
+  const ledger = await store.readCampaign(ledgerPath);
+  for (const [id, count] of cohort) {
+    if (count === 1) assert.equal(ledger.outcomes[id].status, "checked", String(id));
+    else assert.deepEqual(ledger.outcomes[id], {status: "pending", reason: "staged_inventory", failures: 0}, String(id));
+  }
 });

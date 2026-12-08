@@ -128,3 +128,235 @@ test("discoverGenre rejects a genre or page that is not a positive integer witho
   assert.equal(requests.length, 0);
   assert.equal(source.requestCount, 0);
 });
+
+// ---- Batched seasons (docs/specs/catalog-check-throughput.md, Part 2) ----
+
+const {SEASON_BATCH_MAX_BYTES, SEASON_BATCH_TIMEOUT_MS, SEASON_TIMEOUT_MS, RESPONSE_MAX_BYTES} = require("../catalog-source");
+
+// Each response is a real fetch Response, or a function of the URL that makes one.
+function streamingSource(responses, options = {}) {
+  const requests = [];
+  const source = createCatalogSource({apiKey: "fixture", ...options, fetchImpl: async (url, init) => {
+    requests.push({url: new URL(url), init});
+    assert.ok(responses.length, "Unexpected request " + url);
+    const next = responses.shift();
+    return typeof next === "function" ? next(url, init) : next;
+  }});
+  return {source, requests};
+}
+const json = (body, status = 200) => new Response(JSON.stringify(body), {status});
+const episodes = (season, count) => Array.from({length: count}, (_, i) => ({season_number: season, episode_number: i + 1}));
+// A season with its own id unless `extra` replaces it.
+const season = (number, extra = {}) => ({id: 700 + number, season_number: number, episodes: episodes(number, 2), ...extra});
+// A response body that yields `chunk` bytes per read, `count` times, and records each read.
+function chunkedBody(chunkBytes, count, reads) {
+  let sent = 0;
+  return new ReadableStream({
+    pull(controller) {
+      reads.push(sent);
+      if (sent === count) return controller.close();
+      sent++;
+      controller.enqueue(new Uint8Array(chunkBytes).fill(0x20));
+    },
+  });
+}
+
+test("seasons sends one GET with sorted appended seasons and the language, and counts one request", async () => {
+  const {source, requests} = streamingSource([json({id: 7, seasons: [], "season/2": season(2), "season/10": season(10)})],
+    {language: "de-DE"});
+  const result = await source.seasons(7, [10, 2]);
+  assert.equal(requests.length, 1);
+  const {url, init} = requests[0];
+  assert.equal(url.origin + url.pathname, "https://api.themoviedb.org/3/tv/7");
+  assert.equal(url.searchParams.get("append_to_response"), "season/2,season/10");
+  assert.equal(url.searchParams.get("language"), "de-DE");
+  assert.equal(url.searchParams.get("api_key"), "fixture");
+  assert.equal(init.redirect, "error");
+  assert.equal(source.requestCount, 1);
+  assert.deepEqual([...result.seasons.keys()], [2, 10]);
+  assert.deepEqual(result.seasons.get(10), season(10));
+  assert.ok(result.bytes > 0);
+});
+
+test("seasons rejects invalid shows and season lists without a request", async () => {
+  const {source, requests} = streamingSource([]);
+  const invalid = [[], Array.from({length: 21}, (_, i) => i + 1), [0], [-1], [1.5], ["2"], [1, 1], [null], "1,2", null];
+  for (const numbers of invalid) {
+    await assert.rejects(source.seasons(7, numbers), error => error.code === "SEASON_BATCH_INVALID",
+      JSON.stringify(numbers));
+  }
+  await assert.rejects(source.seasons(0, [1, 2]), /Invalid TMDB ID/);
+  // Twenty is TMDB's limit and is allowed.
+  assert.equal(requests.length, 0);
+  assert.equal(source.requestCount, 0);
+});
+
+test("twenty seasons fit in one batch", async () => {
+  const numbers = Array.from({length: 20}, (_, i) => i + 1);
+  const body = {id: 7, seasons: []};
+  for (const n of numbers) body["season/" + n] = season(n);
+  const {source, requests} = streamingSource([json(body)]);
+  assert.equal((await source.seasons(7, numbers)).seasons.size, 20);
+  assert.equal(requests[0].url.searchParams.get("append_to_response").split(",").length, 20);
+});
+
+test("a batch for another show, or no show at all, is rejected with a code", async () => {
+  for (const body of [{id: 8, "season/1": season(1), "season/2": season(2)}, {"season/1": season(1)}, [], null, "7"]) {
+    const {source} = streamingSource([json(body)]);
+    await assert.rejects(source.seasons(7, [1, 2]), error => error.code === "SEASON_BATCH_MISMATCH" &&
+      error.message === "TMDB season batch is for another show", JSON.stringify(body));
+    assert.equal(source.requestCount, 1);
+  }
+});
+
+test("absent, null, non-object and error-stub appended seasons come back as missing", async () => {
+  const stub = {success: false, status_code: 34, status_message: "The resource you requested could not be found."};
+  const {source} = streamingSource([json({id: 7, seasons: [], "season/1": season(1), "season/3": null, "season/4": "x",
+    "season/5": [season(5)], "season/6": stub, "season/7": {status_code: 34}})]);
+  const {seasons} = await source.seasons(7, [1, 2, 3, 4, 5, 6, 7]);
+  assert.deepEqual(Object.fromEntries(seasons), {1: season(1), 2: null, 3: null, 4: null, 5: null, 6: null, 7: null});
+});
+
+test("a season id comes from the season itself, else only from the same response's listing, else it is missing", async () => {
+  const listing = [{season_number: 1, id: 101}, {season_number: 2, id: 102}, {season_number: 3, id: 103},
+    {season_number: 5, id: 105}, {season_number: 5, id: 155}, {season_number: 6, id: "106"}];
+  const {source} = streamingSource([json({id: 7, seasons: listing,
+    "season/1": season(1, {id: 901}), "season/2": season(2, {id: undefined}), "season/3": season(3, {id: 0}),
+    "season/4": season(4, {id: undefined}), "season/5": season(5, {id: undefined}), "season/6": season(6, {id: null})})]);
+  const {seasons} = await source.seasons(7, [1, 2, 3, 4, 5, 6]);
+  assert.equal(seasons.get(1).id, 901, "a valid raw id wins over the listing");
+  assert.equal(seasons.get(2).id, 102, "a missing id is filled from the listing");
+  assert.equal(seasons.get(3).id, 103, "an invalid id is filled from the listing");
+  // An id that can't be resolved makes the season missing, so it is requested on its own.
+  assert.equal(seasons.get(4), null, "no listing row");
+  assert.equal(seasons.get(5), null, "an ambiguous listing");
+  assert.equal(seasons.get(6), null, "an invalid listing id");
+});
+
+test("the batch byte limit counts decompressed bytes while streaming and stops reading past 8 MiB", async () => {
+  const chunk = 1024 * 1024;
+  const reads = [];
+  // The compressed Content-Length is small and must not be trusted.
+  const {source} = streamingSource([new Response(chunkedBody(chunk, 64, reads),
+    {headers: {"content-length": "100"}})]);
+  await assert.rejects(source.seasons(7, [1, 2]), error => error.code === "SEASON_BATCH_TOO_LARGE" &&
+    error.message === "TMDB season batch too large");
+  assert.equal(SEASON_BATCH_MAX_BYTES, 8 * chunk);
+  // Nine chunks exceed the limit. A stream may pull ahead a little, never the whole body.
+  assert.ok(reads.length <= 11, "reads: " + reads.length);
+  assert.equal(source.requestCount, 1);
+});
+
+test("a batch of exactly 8 MiB is read, one more byte is not", async () => {
+  const body = JSON.stringify({id: 7, seasons: [], "season/1": season(1), "season/2": season(2)});
+  const exact = body.padEnd(SEASON_BATCH_MAX_BYTES, " ");
+  const {source} = streamingSource([new Response(exact), new Response(exact + " ")]);
+  const result = await source.seasons(7, [1, 2]);
+  assert.equal(result.bytes, SEASON_BATCH_MAX_BYTES);
+  assert.deepEqual(result.seasons.get(2), season(2));
+  await assert.rejects(source.seasons(7, [1, 2]), error => error.code === "SEASON_BATCH_TOO_LARGE");
+});
+
+test("a single season or show is capped at 64 MiB: 9 MiB succeeds, 65 MiB fails with a code", async () => {
+  assert.equal(RESPONSE_MAX_BYTES, 64 * 1024 * 1024);
+  const big = JSON.stringify(season(1)).padEnd(9 * 1024 * 1024, " ");
+  const reads = [];
+  const {source} = streamingSource([new Response(big), new Response(chunkedBody(1024 * 1024, 65, reads)),
+    new Response(chunkedBody(1024 * 1024, 65, [])), new Response(JSON.stringify({id: 7}).padEnd(RESPONSE_MAX_BYTES, " "))]);
+  assert.deepEqual(await source.season(7, 1), season(1));
+  await assert.rejects(source.season(7, 1), error => error.code === "TMDB_RESPONSE_TOO_LARGE" &&
+    error.message === "TMDB response too large");
+  assert.ok(reads.length <= 67, "reads: " + reads.length);
+  await assert.rejects(source.show(7), error => error.code === "TMDB_RESPONSE_TOO_LARGE");
+  assert.deepEqual(await source.show(7), {id: 7}, "exactly 64 MiB is read");
+});
+
+test("a single season or show that is unreadable is TMDB_RESPONSE_MALFORMED", async () => {
+  const {source} = streamingSource([new Response("{\"id\": 7,"), {ok: true, status: 200, json: async () => ({id: 7})}]);
+  await assert.rejects(source.show(7), error => error.code === "TMDB_RESPONSE_MALFORMED" &&
+    error.message === "Malformed TMDB response");
+  await assert.rejects(source.season(7, 1), error => error.code === "TMDB_RESPONSE_MALFORMED");
+});
+
+test("no thrown error carries the request URL or key, whatever failed", async () => {
+  const key = "k3y-s3cret";
+  const leak = new TypeError("fetch failed for https://api.themoviedb.org/3/tv/7?api_key=" + key);
+  const timeout = () => new DOMException("The operation was aborted due to timeout", "TimeoutError");
+  const brokenBody = () => new Response(new ReadableStream({pull(controller) { controller.error(leak); }}));
+  const failures = [
+    ["show", () => { throw leak; }, "TMDB_TRANSPORT"],
+    ["season", () => { throw timeout(); }, "TMDB_TIMEOUT"],
+    ["season", brokenBody, "TMDB_TRANSPORT"],
+    ["batch", () => { throw leak; }, "TMDB_TRANSPORT"],
+    ["batch", () => { throw timeout(); }, "SEASON_BATCH_TIMEOUT"],
+    ["batch", brokenBody, "TMDB_TRANSPORT"],
+    ["batch", () => json({}, 503), undefined],
+    ["batch", () => json({id: 8}), "SEASON_BATCH_MISMATCH"],
+    ["changes", () => { throw leak; }, "TMDB_TRANSPORT"],
+    ["discover", () => { throw leak; }, "TMDB_TRANSPORT"],
+  ];
+  for (const [kind, respond, code] of failures) {
+    const source = createCatalogSource({apiKey: key, fetchImpl: async () => respond()});
+    const call = {show: () => source.show(7), season: () => source.season(7, 1), batch: () => source.seasons(7, [1, 2]),
+      changes: () => source.changes(7, {startDate: "2026-12-01", endDate: "2026-12-02"}),
+      discover: () => source.discoverGenre(18, 1)}[kind];
+    const error = await call().then(() => assert.fail(kind + " should fail"), e => e);
+    assert.equal(error.code, code, kind + " " + code);
+    assert.equal(error.cause, undefined, kind);
+    const text = String(error.message) + "\n" + String(error.stack);
+    for (const secret of [key, "api_key", "themoviedb", "/3/tv"]) assert.ok(!text.includes(secret), kind + " leaks " + secret);
+  }
+});
+
+test("a batch gets a 30 s timeout and everything else keeps 12 s", async (t) => {
+  const timeouts = [];
+  const original = AbortSignal.timeout;
+  t.mock.method(AbortSignal, "timeout", ms => {
+    timeouts.push(ms);
+    return original.call(AbortSignal, ms);
+  });
+  const {source} = streamingSource([json({id: 7, seasons: []}), json(season(1)), json({id: 7})]);
+  await source.seasons(7, [1, 2]);
+  await source.season(7, 1);
+  await source.show(7);
+  assert.equal(SEASON_BATCH_TIMEOUT_MS, 30000);
+  assert.equal(SEASON_TIMEOUT_MS, 12000);
+  assert.deepEqual(timeouts, [30000, 12000, 12000]);
+});
+
+test("a batch that times out before or while streaming is reported as SEASON_BATCH_TIMEOUT; a single one as TMDB_TIMEOUT", async () => {
+  const timeout = () => new DOMException("The operation was aborted due to timeout", "TimeoutError");
+  const failingBody = new ReadableStream({
+    start(controller) { controller.enqueue(new TextEncoder().encode("{\"id\":")); },
+    pull(controller) { controller.error(timeout()); },
+  });
+  const {source} = streamingSource([() => { throw timeout(); }, new Response(failingBody)]);
+  for (let i = 0; i < 2; i++) {
+    await assert.rejects(source.seasons(7, [1, 2]), error => error.code === "SEASON_BATCH_TIMEOUT" &&
+      error.message === "TMDB season batch timed out");
+  }
+  assert.equal(source.requestCount, 2);
+  assert.ok(source.remainingRequests > 0, "a timeout does not throttle the run");
+  const single = streamingSource([() => { throw timeout(); }]).source;
+  await assert.rejects(single.season(7, 1), error => error.code === "TMDB_TIMEOUT" &&
+    error.message === "TMDB request timed out");
+});
+
+test("an unreadable batch is SEASON_BATCH_MALFORMED and leaks nothing from the body or URL", async () => {
+  const {source} = streamingSource([new Response("{\"id\": 7, secret"), {ok: true, status: 200, json: async () => ({id: 7})}]);
+  for (let i = 0; i < 2; i++) {
+    await assert.rejects(source.seasons(7, [1, 2]), error => error.code === "SEASON_BATCH_MALFORMED" &&
+      error.message === "Malformed TMDB season batch" && !/secret|fixture|api_key/.test(error.message));
+  }
+});
+
+test("a batch shares the run budget: HTTP errors keep their status and a 429 stops the run", async () => {
+  const {source, requests} = streamingSource([json({}, 503), json({}, 429)], {requestLimit: 3});
+  await assert.rejects(source.seasons(7, [1, 2]), error => error.status === 503 && !error.code);
+  assert.equal(source.remainingRequests, 2);
+  await assert.rejects(source.seasons(7, [1, 2]), error => error.status === 429);
+  assert.equal(source.remainingRequests, 0);
+  await assert.rejects(source.seasons(7, [1, 2]), /budget/);
+  await assert.rejects(source.season(7, 1), /budget/);
+  assert.equal(requests.length, 2);
+});

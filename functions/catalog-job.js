@@ -6,6 +6,8 @@ const {mapShowDocument, mapSeasonDocument} = require("./catalog-metadata");
 const {inspectSeasonInventory} = require("./season-inventory");
 const {nextCatalogCheck} = require("./catalog-schedule");
 const {CONTROL, showPath, workPath, evidencePath} = require("./catalog-store");
+const {DEV_PROJECT} = require("./catalog-projects");
+const {SEASON_TIMEOUT_MS, SEASON_BATCH_TIMEOUT_MS, SEASON_BATCH_MAX_SEASONS} = require("./catalog-source");
 const {INTAKE_GENRES, INTAKE_THRESHOLD, INTAKE_MAX_ADMISSIONS, INTAKE_TIME_RESERVE_MS, normalizeGenreCursor,
   nextGenreCursor, intakeHeadroom} = require("./genre-intake");
 
@@ -14,11 +16,28 @@ const DAY = 24 * HOUR;
 const MAX_TITLES = 30;
 const MAX_FEED_PAGES = 12;
 const MAX_CHANGE_ROWS = 499; // Up to one queued write per row plus the atomic checkpoint.
-const MAX_SEASONS_PER_TURN = 20;
+// Seasons are fetched in batches sized from the staged headers. A show gets at
+// most two planned batches per run; the rest of it waits for the next run.
+const MAX_SEASON_BATCHES_PER_TURN = 2;
+const MAX_EPISODES_PER_BATCH = 400;
+// TMDB calls for one show's seasons per run, across batches, split halves and
+// missing-season re-requests (not counting the show request itself).
+const MAX_SEASON_CALLS_PER_TURN = 25;
 const EPISODES_PER_CHUNK = 250;
+// Legacy show records without a queue entry, queued per run. Reads only.
+const LEGACY_SCAN_SIZE = 100;
+// Concurrent queue-entry reads when queueing IDs.
+const WORK_READ_CHUNK = 30;
+// The job is scheduled every 6 hours. Outside development only the 12:00 UTC
+// slot runs, so production keeps one run a day.
+const SLOT_HOURS = 6;
+const DAILY_SLOT_HOUR = 12;
 const iso = (ms) => new Date(ms).toISOString();
 const validID = (value) => Number.isSafeInteger(value) && value > 0;
 const remaining = (source) => source.remainingRequests ?? Infinity;
+// Run-report counters. A caller's own stats object (the verification campaign)
+// may not have them yet.
+const bump = (stats, key, by = 1) => { stats[key] = (stats[key] ?? 0) + by; };
 
 function pick(source, fields) {
   return Object.fromEntries(fields.filter((key) => source[key] !== undefined).map((key) => [key, source[key]]));
@@ -246,6 +265,7 @@ async function collectChanges(ctx, control, priority) {
   const limit = Math.min(MAX_FEED_PAGES, Math.max(1, Math.floor(remaining(source) / 5)));
   for (let i = 0; i < limit && remaining(source) > 0 && ctx.hasTime(); i++) {
     const {day, page} = cursor;
+    bump(stats, "feedRequests");
     const result = await readChangePage(source, cursor);
     const {data, reason} = result;
     const diagnose = failure => changeFeedDiagnostic(cursor, result, failure);
@@ -308,20 +328,38 @@ async function collectChanges(ctx, control, priority) {
 }
 
 async function enqueueNew(ctx, ids) {
+  const candidates = [...new Set(ids)].filter(validID);
   const additions = [];
-  for (const id of new Set(ids)) {
-    if (validID(id) && !await ctx.store.readWork(id)) additions.push([workPath(id), {dueAt: ctx.now}]);
+  // Queue entries are read concurrently, a chunk at a time, in ID order.
+  for (let i = 0; i < candidates.length; i += WORK_READ_CHUNK) {
+    const chunk = candidates.slice(i, i + WORK_READ_CHUNK);
+    const rows = await Promise.all(chunk.map(id => ctx.store.readWork(id)));
+    chunk.forEach((id, j) => { if (!rows[j]) additions.push([workPath(id), {dueAt: ctx.now}]); });
   }
   if (additions.length) await ctx.store.apply(ctx.token, additions);
 }
 
 async function seedLegacy(ctx, control) {
   if (control.scanDone) return;
-  // Reserve a small, finite part of each tick for legacy rows without a queue
+  // Reserve a finite part of each tick for legacy rows without a queue
   // entry. Document-ID traversal needs no migration or new compound index.
-  const ids = await ctx.store.scan(control.scanAfter ?? null, 8);
+  const ids = await ctx.store.scan(control.scanAfter ?? null, LEGACY_SCAN_SIZE);
   await enqueueNew(ctx, ids.map(Number));
-  await ctx.store.apply(ctx.token, [[CONTROL, {scanAfter: ids.at(-1) ?? null, scanDone: ids.length < 8}]]);
+  await ctx.store.apply(ctx.token, [[CONTROL, {scanAfter: ids.at(-1) ?? null, scanDone: ids.length < LEGACY_SCAN_SIZE}]]);
+}
+
+// Whether a scheduled invocation may run. Development runs every slot. Any
+// other project, including one whose ID could not be resolved, runs only the
+// 12:00 UTC slot. The slot comes from the event's scheduleTime, else from
+// `now`; either is rounded down to its 6-hour slot, so a late start still
+// belongs to the slot it was scheduled for.
+function scheduledRunAllowed({projectID, scheduleTime, now = new Date()}) {
+  if (projectID === DEV_PROJECT) return {run: true, slotHour: null};
+  const scheduled = typeof scheduleTime === "string" ? Date.parse(scheduleTime) : NaN;
+  const at = Number.isFinite(scheduled) ? scheduled : new Date(now).getTime();
+  if (!Number.isFinite(at)) return {run: false, slotHour: null};
+  const slotHour = Math.floor(new Date(at).getUTCHours() / SLOT_HOURS) * SLOT_HOURS;
+  return {run: slotHour === DAILY_SLOT_HOUR, slotHour};
 }
 
 function evidenceCovers(generation, cutoff) {
@@ -390,6 +428,7 @@ async function checkChange(ctx, w, current) {
   let change = {relevant: !beforeParking};
   if (!beforeParking && span < 14 * DAY) {
     try {
+      bump(ctx.stats, "recheckRequests");
       change = await source.changes(w.id, window);
     } catch (error) {
       // An unqueryable historical window cannot prove an edit was cosmetic.
@@ -460,9 +499,119 @@ async function readSeason(store, id, number, {slot, count, seasonID}) {
   return {id: seasonID, season_number: number, episodes};
 }
 
+// Groups the seasons to fetch, in order, into batches of at most 20 seasons
+// and at most 400 episodes by their staged headers. A season over the episode
+// limit is a batch of its own.
+function planSeasonBatches(headers) {
+  const batches = [];
+  let batch = [];
+  let episodes = 0;
+  for (const header of headers) {
+    const count = header.episode_count;
+    if (batch.length && (batch.length === SEASON_BATCH_MAX_SEASONS || episodes + count > MAX_EPISODES_PER_BATCH)) {
+      batches.push(batch);
+      batch = [];
+      episodes = 0;
+    }
+    batch.push(header);
+    episodes += count;
+  }
+  if (batch.length) batches.push(batch);
+  return batches;
+}
+
+// Only an oversized batch is split. A timeout, like a single season's, fails
+// the show on the retry path.
+const splittable = error => error?.code === "SEASON_BATCH_TOO_LARGE";
+
+// One request needs a call left in the run's budget and in this show's season
+// budget, and time for its full timeout. Taking it counts against the show.
+function takeCall(ctx, calls, timeoutMs) {
+  if (calls.used >= MAX_SEASON_CALLS_PER_TURN || remaining(ctx.source) < 1 || !ctx.hasTime(timeoutMs)) return false;
+  calls.used++;
+  return true;
+}
+
+// Fetches one season on its own: today's single-season path. The caller has
+// already taken the call.
 async function stageSeason(ctx, work, stage, detail, expected) {
+  const raw = await ctx.source.season(work.id, expected.season_number);
+  bump(ctx.stats, "seasonsFetched");
+  await stageSeasonData(ctx, work, stage, detail, expected, raw);
+}
+
+// Fetches a group of two or more seasons in one request. Present seasons are
+// staged first; each missing one is then requested on its own. Returns false
+// when the budget or time ran out (the show is deferred), true otherwise.
+async function stageSeasonGroup(ctx, work, stage, detail, group, calls) {
+  const {source, stats} = ctx;
+  if (typeof source.seasons !== "function") {
+    // A source without batch support fetches each season of the group alone.
+    for (const header of group) {
+      if (!takeCall(ctx, calls, SEASON_TIMEOUT_MS)) return false;
+      await stageSeason(ctx, work, stage, detail, header);
+    }
+    return true;
+  }
+  if (!takeCall(ctx, calls, SEASON_BATCH_TIMEOUT_MS)) return false;
+  bump(stats, "seasonBatchRequests");
+  const result = await source.seasons(work.id, group.map(header => header.season_number));
+  if (!(result?.seasons instanceof Map)) {
+    const error = new Error("Malformed TMDB season batch");
+    error.code = "SEASON_BATCH_MALFORMED";
+    throw error;
+  }
+  const {seasons, bytes} = result;
+  if (Number.isSafeInteger(bytes) && bytes > (stats.maxBatchBytes ?? 0)) stats.maxBatchBytes = bytes;
+  const missing = [];
+  for (const header of group) {
+    const raw = seasons.get(header.season_number);
+    if (!raw) {
+      missing.push(header);
+      continue;
+    }
+    bump(stats, "seasonsFetched");
+    await stageSeasonData(ctx, work, stage, detail, header, raw);
+  }
+  bump(stats, "missingAppendedSeasons", missing.length);
+  for (const header of missing) {
+    if (!takeCall(ctx, calls, SEASON_TIMEOUT_MS)) return false;
+    await stageSeason(ctx, work, stage, detail, header);
+  }
+  return true;
+}
+
+// Fetches every planned batch this run allows. An oversized batch is split in
+// half and each half retried (each retry is a call), down to the single-
+// season path. Returns false when the show must be deferred.
+async function stageSeasons(ctx, work, stage, detail, headers) {
+  const batches = planSeasonBatches(headers);
+  const calls = {used: 0};
+  for (let i = 0; i < batches.length; i++) {
+    if (i === MAX_SEASON_BATCHES_PER_TURN) return false;
+    const pending = [batches[i]];
+    while (pending.length) {
+      const group = pending.shift();
+      if (group.length === 1) {
+        if (!takeCall(ctx, calls, SEASON_TIMEOUT_MS)) return false;
+        await stageSeason(ctx, work, stage, detail, group[0]);
+        continue;
+      }
+      try {
+        if (!await stageSeasonGroup(ctx, work, stage, detail, group, calls)) return false;
+      } catch (error) {
+        if (!splittable(error)) throw error;
+        bump(ctx.stats, "batchSplits");
+        const half = Math.ceil(group.length / 2);
+        pending.unshift(group.slice(0, half), group.slice(half));
+      }
+    }
+  }
+  return true;
+}
+
+async function stageSeasonData(ctx, work, stage, detail, expected, raw) {
   const number = expected.season_number;
-  const raw = await ctx.source.season(work.id, number);
   const inventory = inspectSeasonInventory(detail, expected, raw);
   if (inventory.reason) {
     // Discard the entire malformed response. Independently verified neighbors
@@ -530,8 +679,8 @@ async function refreshTitle(ctx, w) {
   const headers = new Map(detail.seasons.map((s) => [s.season_number, s]));
   const dirty = new Set(w.dirtySeasons || []);
   if (dueFinale) dirty.add(dueFinale);
-  let fetched = 0;
   const numbers = regularSeasonsForFetch(detail, stage.observedAt);
+  const toFetch = [];
   for (const number of numbers) {
     if (Object.hasOwn(stage.parts, number)) continue;
     const oldPart = w.active?.parts[number];
@@ -543,14 +692,13 @@ async function refreshTitle(ctx, w) {
       stage.parts[number] = oldPart;
       continue;
     }
-    if (remaining(source) <= 0 || fetched === MAX_SEASONS_PER_TURN || !ctx.hasTime()) {
-      const dueAt = iso(Date.parse(now) + 1);
-      await store.apply(token, [[workPath(w.id), {dueAt, refreshDueAt: dueAt}]]);
-      stats.deferred++;
-      return;
-    }
-    await stageSeason(ctx, w, stage, detail, headers.get(number));
-    fetched++;
+    toFetch.push(headers.get(number));
+  }
+  if (toFetch.length && !await stageSeasons(ctx, w, stage, detail, toFetch)) {
+    const dueAt = iso(Date.parse(now) + 1);
+    await store.apply(token, [[workPath(w.id), {dueAt, refreshDueAt: dueAt}]]);
+    stats.deferred++;
+    return;
   }
   const seasons = [];
   let oldest = stage.observedAt;
@@ -687,7 +835,10 @@ async function runCatalogJob({store, source, now = new Date(), titleLimit = MAX_
   if (typeof detailChangeInvalidation !== "boolean") throw new Error("Catalog detailChangeInvalidation must be a boolean");
   const lease = await store.acquire(time);
   if (!lease) return {skipped: true};
-  const stats = {attempted: 0, published: 0, deferred: 0, failed: 0, changePages: 0, changeGaps: 0, recoveryQueued: 0, errors: []};
+  const stats = {attempted: 0, published: 0, deferred: 0, failed: 0, changePages: 0, changeGaps: 0, recoveryQueued: 0, errors: [],
+    // TMDB work counts for this run. Counts only, never IDs or titles.
+    feedRequests: 0, recheckRequests: 0, changeSlotsUsed: 0, seasonBatchRequests: 0, seasonsFetched: 0, batchSplits: 0,
+    maxBatchBytes: 0, missingAppendedSeasons: 0};
   // Leave a minute within the function timeout to persist progress and release
   // the lease. Wall time for execution is separate from the evidence clock.
   const deadline = performance.now() + 480000;
@@ -758,6 +909,7 @@ async function runCatalogJob({store, source, now = new Date(), titleLimit = MAX_
       if (!row?.dueAt || row.dueAt > time) continue;
       select({id, ...row});
       chosenChanges++;
+      stats.changeSlotsUsed = chosenChanges;
       select(due.shift());
       select(due.shift());
     }
@@ -813,4 +965,5 @@ async function runCatalogJob({store, source, now = new Date(), titleLimit = MAX_
   }
 }
 
-module.exports = {runCatalogJob, refreshTitle, nextDetailCoverage, detailChangedAt};
+module.exports = {runCatalogJob, refreshTitle, nextDetailCoverage, detailChangedAt, planSeasonBatches,
+  scheduledRunAllowed, MAX_SEASON_BATCHES_PER_TURN, MAX_SEASON_CALLS_PER_TURN, MAX_EPISODES_PER_BATCH, LEGACY_SCAN_SIZE};

@@ -68,10 +68,35 @@ class RecordedSource {
     return structuredClone(found);
   }
 
+  // The body of one batched `/tv/{id}?append_to_response=season/a,...` request,
+  // built from the recorded per-season captures. Not a `seasons()` method: this
+  // class stays a source without batch support.
+  batchBody(id, numbers) {
+    this.record("seasons", id, numbers);
+    const body = structuredClone(this.catalog.get(id).show);
+    // The pilot capture has no season ids. TMDB's own listing does, and an
+    // appended season without a resolvable id is re-requested on its own.
+    body.seasons = body.seasons.map(row => ({...row, id: id * 1000 + row.season_number}));
+    for (const number of numbers) {
+      const found = this.catalog.get(id).seasons.find((row) => row.season_number === number);
+      assert.ok(found, `unrecorded season ${number} for show ${id}`);
+      body["season/" + number] = structuredClone(found);
+    }
+    return body;
+  }
+
   nextRun() {
     this.calls.length = 0;
     this.remainingRequests = 100;
   }
+}
+
+// A real fetch Response, so batched requests stream their body.
+const fixtureResponse = (body, status = 200) => new Response(JSON.stringify(body), {status});
+// The season numbers of a batched request, or null for any other request.
+function appendedSeasons(url) {
+  const append = url.searchParams.get("append_to_response");
+  return append ? append.split(",").map(key => Number(/^season\/(\d+)$/.exec(key)[1])) : null;
 }
 
 const capturedAt = new Date(pilot.captured_at);
@@ -79,11 +104,42 @@ function hoursAfterCapture(hours) {
   return new Date(capturedAt.getTime() + hours * 60 * 60 * 1000);
 }
 
-test("Firebase schedules one catalog run per day at noon UTC", () => {
+test("Firebase schedules a catalog run every 6 hours UTC", () => {
   const {syncCatalogScheduled} = require("../index");
   const trigger = syncCatalogScheduled.__endpoint.scheduleTrigger;
-  assert.equal(trigger.schedule, "0 12 * * *");
+  assert.equal(trigger.schedule, "0 */6 * * *");
   assert.equal(trigger.timeZone, "Etc/UTC");
+});
+
+test("development runs every 6-hour slot; every other project runs only the 12:00 UTC slot", () => {
+  const {scheduledRunAllowed} = require("../catalog-job");
+  const {DEV_PROJECT} = require("../catalog-projects");
+  const slot = hour => `2026-12-07T${String(hour).padStart(2, "0")}:00:00Z`;
+  for (const hour of [0, 6, 12, 18]) {
+    assert.equal(scheduledRunAllowed({projectID: DEV_PROJECT, scheduleTime: slot(hour)}).run, true, "dev " + hour);
+    // Production, an unknown project and an unresolved project ID behave alike.
+    for (const projectID of ["bingeable-prod", "demo-bingeable", null, undefined, ""]) {
+      assert.deepEqual(scheduledRunAllowed({projectID, scheduleTime: slot(hour)}), {run: hour === 12, slotHour: hour},
+        projectID + " " + hour);
+    }
+  }
+  // scheduleTime wins over the clock: a late start still belongs to its slot.
+  assert.equal(scheduledRunAllowed({projectID: "bingeable-prod", scheduleTime: slot(6),
+    now: new Date(slot(12))}).run, false);
+  assert.equal(scheduledRunAllowed({projectID: "bingeable-prod", scheduleTime: slot(12),
+    now: new Date("2026-12-07T13:59:00Z")}).run, true);
+  // Without a usable scheduleTime, the clock's 6-hour slot decides.
+  for (const scheduleTime of [undefined, null, "", "not a time", 12]) {
+    assert.equal(scheduledRunAllowed({projectID: "bingeable-prod", scheduleTime,
+      now: new Date("2026-12-07T12:00:30Z")}).run, true, String(scheduleTime));
+    assert.equal(scheduledRunAllowed({projectID: "bingeable-prod", scheduleTime,
+      now: new Date("2026-12-07T17:59:59Z")}).run, true, String(scheduleTime));
+    assert.equal(scheduledRunAllowed({projectID: "bingeable-prod", scheduleTime,
+      now: new Date("2026-12-07T18:00:00Z")}).run, false, String(scheduleTime));
+    assert.equal(scheduledRunAllowed({projectID: "bingeable-prod", scheduleTime,
+      now: new Date("2026-12-07T06:10:00Z")}).run, false, String(scheduleTime));
+  }
+  assert.equal(scheduledRunAllowed({projectID: null, now: new Date(NaN)}).run, false, "no usable time never runs");
 });
 
 test("scheduled job publishes Breaking Bad — Full series and Severance — 2 full seasons", async (t) => {
@@ -103,9 +159,11 @@ test("scheduled job publishes Breaking Bad — Full series and Severance — 2 f
       const route = /^\/3\/tv\/(\d+)(?:\/season\/(\d+))?$/.exec(path);
       assert.ok(route, `Unexpected catalog URL: ${path}`);
       const [, id, season] = route;
-      body = season ? await records.season(Number(id), Number(season)) : await records.show(Number(id));
+      const batch = appendedSeasons(url);
+      if (batch) body = records.batchBody(Number(id), batch);
+      else body = season ? await records.season(Number(id), Number(season)) : await records.show(Number(id));
     }
-    return {ok: true, status: 200, json: async () => body};
+    return fixtureResponse(body);
   }});
   const store = createMemoryCatalogStore();
   const run = await runCatalogJob({store, source, now: capturedAt});
@@ -119,6 +177,10 @@ test("scheduled job publishes Breaking Bad — Full series and Severance — 2 f
   assert.equal(requests.filter(path => path === "/3/trending/tv/week").length, 1);
   assert.equal(requests.filter(path => path === "/3/tv/popular").length, 1);
   assert.equal(requests.length, records.calls.length + 2); // The two ranking requests are the only calls outside the recorded catalog.
+  // One batch per show for its aired seasons (was one request per season).
+  assert.equal(run.seasonBatchRequests, 2);
+  assert.equal(run.seasonsFetched, 7);
+  assert.equal(run.missingAppendedSeasons, 0);
 
   const ended = (await store.readShow(breakingBad)).readiness;
   const ongoing = (await store.readShow(severance)).readiness;
@@ -806,11 +868,56 @@ test("seedLegacy still queues existing legacy shows when the catalog is at 950",
   assert.equal(run.admissions.skippedReason, "catalog_full");
   assert.equal(run.admissions.showCount, 950);
   for (const id of ranked) assert.equal(await store.readWork(id), undefined);
-  // seedLegacy scans eight document IDs in string order.
-  const scanned = range(1, 950).map(String).sort().slice(0, 8).map(Number);
+  // seedLegacy scans 100 document IDs in string order (was 8).
+  const scanned = range(1, 950).map(String).sort().slice(0, 100).map(Number);
   for (const id of scanned) assert.equal((await store.readWork(id))?.dueAt, LIMIT_TIME, "legacy show " + id);
-  // The scan batch size is unchanged: "2" sorts after the first eight.
+  // Only one batch per run: "2" sorts after the first 100.
   assert.equal(await store.readWork(2), undefined);
+});
+
+test("seedLegacy queues up to 100 legacy shows per run, keeps existing queue entries and then stops", async () => {
+  const {LEGACY_SCAN_SIZE} = require("../catalog-job");
+  assert.equal(LEGACY_SCAN_SIZE, 100);
+  const shows = range(1, 250).map(id => ({showID: id, name: "Legacy " + id}));
+  const store = createMemoryCatalogStore({shows});
+  // Already queued or parked shows keep their entries untouched.
+  const existing = [[workPath(5), {dueAt: LATER, marker: "kept"}], [workPath(200), {dueAt: null, marker: "parked"}]];
+  await seedCatalog(store, existing);
+  const order = range(1, 250).map(String).sort();
+  const reports = [];
+  const at = run => new Date(Date.parse(LIMIT_TIME) + run * 6 * 3600000).toISOString();
+  for (let run = 0; run < 4; run++) {
+    const report = await runCatalogJob({store, source: new RankingSource([]), now: at(run)});
+    reports.push(report);
+    const control = await store.readCampaign(CONTROL);
+    if (run < 2) {
+      assert.equal(control.scanDone, false, "run " + run);
+      assert.equal(control.scanAfter, order[(run + 1) * 100 - 1], "run " + run);
+    } else {
+      assert.equal(control.scanDone, true, "run " + run);
+      assert.equal(control.scanAfter, order.at(-1), "run " + run);
+    }
+    const queued = [];
+    for (const id of range(1, 250)) if (!(await store.readWork(id))?.marker && await store.readWork(id)) queued.push(String(id));
+    const expected = order.slice(0, Math.min(250, (run + 1) * 100)).filter(id => !["5", "200"].includes(id));
+    assert.deepEqual(queued.sort(), expected.sort(), "run " + run);
+  }
+  assert.deepEqual(await store.readWork(5), {dueAt: LATER, marker: "kept"});
+  assert.deepEqual(await store.readWork(200), {dueAt: null, marker: "parked"});
+  // Queueing reads Firestore only: no TMDB request beyond the feed and ranking.
+  for (const report of reports) assert.equal(report.attempted, 0);
+});
+
+test("seedLegacy with exactly 100 legacy shows ends on the following run", async () => {
+  const store = createMemoryCatalogStore({shows: range(1, 100).map(id => ({showID: id, name: "Legacy " + id}))});
+  await runCatalogJob({store, source: new RankingSource([]), now: LIMIT_TIME});
+  let control = await store.readCampaign(CONTROL);
+  assert.equal(control.scanDone, false);
+  assert.equal(control.scanAfter, range(1, 100).map(String).sort().at(-1));
+  await runCatalogJob({store, source: new RankingSource([]), now: "2026-12-05T18:00:00.000Z"});
+  control = await store.readCampaign(CONTROL);
+  assert.equal(control.scanDone, true);
+  for (const id of range(1, 100)) assert.equal((await store.readWork(id))?.dueAt, LIMIT_TIME);
 });
 
 test("without a threshold, ranking admissions queue the same titles as before, above any size", async () => {
@@ -1081,9 +1188,11 @@ function pilotFetchSource(records, discoverTv) {
       const route = /^\/3\/tv\/(\d+)(?:\/season\/(\d+))?$/.exec(path);
       assert.ok(route, `Unexpected catalog URL: ${path}`);
       const [, id, season] = route;
-      body = season ? await records.season(Number(id), Number(season)) : await records.show(Number(id));
+      const batch = appendedSeasons(url);
+      if (batch) body = records.batchBody(Number(id), batch);
+      else body = season ? await records.season(Number(id), Number(season)) : await records.show(Number(id));
     }
-    return {ok: true, status: 200, json: async () => body};
+    return fixtureResponse(body);
   }});
   return {source, requests};
 }
@@ -1109,9 +1218,10 @@ test("a failed intake request keeps the run's refreshes and publishes, and count
     assert.equal(run.published, 1, name);
     assert.equal(run.failed, 0, name);
     assert.equal((await store.readShow(breakingBad)).readiness.label, "Full series", name);
-    // Breaking Bad's first pass: 1 show request and 5 season requests.
+    // Breaking Bad's first pass: 1 show request and 1 batch for its 5 seasons
+    // (was 1 + 5 before seasons were batched).
     assert.equal(run.firstPassTitles, 1, name);
-    assert.equal(run.firstPassRequests, 6, name);
+    assert.equal(run.firstPassRequests, 2, name);
     // Discover and Browse still publish.
     assert.equal(run.discoverPage, "published", name);
     assert.equal(run.browseCatalog?.status, "published", name);
@@ -1305,12 +1415,13 @@ test("a lease lost before admission writes neither admissions nor the cursor, an
   });
 
 test("a deferred title stops intake even when requests and time remain", async () => {
-  // A synthetic 21-season series: one turn fetches at most 20 seasons, so the
-  // title is deferred to the next run with most of the budget unused.
+  // A synthetic 41-season series: one turn fetches at most 2 batches of 20
+  // seasons, so the title is deferred to the next run with budget unused.
+  // (Was 21 seasons when the limit was 20 seasons per turn.)
   const longRunning = 880001;
   const source = new IntakeSource([], {"10759:1": {ids: [arcane], totalPages: 1, page: 1}});
   const template = source.catalog.get(breakingBad);
-  const seasons = range(1, 21).map(number => {
+  const seasons = range(1, 41).map(number => {
     const season = structuredClone(template.seasons[0]);
     season.season_number = number;
     for (const episode of season.episodes) {
@@ -1320,7 +1431,7 @@ test("a deferred title stops intake even when requests and time remain", async (
     return season;
   });
   const show = structuredClone(template.show);
-  Object.assign(show, {id: longRunning, status: "Returning Series", number_of_seasons: 21,
+  Object.assign(show, {id: longRunning, status: "Returning Series", number_of_seasons: 41,
     seasons: seasons.map(season => ({...structuredClone(template.show.seasons.find(row => row.season_number === 1)),
       season_number: season.season_number, episode_count: season.episodes.length}))});
   source.catalog.set(longRunning, {show, seasons});
@@ -1447,7 +1558,8 @@ test("a failed count during intake admits nothing, reports count_failed and retr
 });
 
 test("the flag-off report has no intake key and otherwise the same keys as before", async () => {
-  const observability = ["oldestDueAt", "firstPassRequests", "firstPassTitles"];
+  const observability = ["oldestDueAt", "firstPassRequests", "firstPassTitles", "feedRequests", "recheckRequests",
+    "changeSlotsUsed", "seasonBatchRequests", "seasonsFetched", "batchSplits", "maxBatchBytes", "missingAppendedSeasons"];
   const before = ["attempted", "published", "deferred", "failed", "changePages", "changeGaps", "recoveryQueued",
     "errors", "admissions", "discoverPage", "browseCatalog"].sort();
   const keys = run => Object.keys(run).filter(key => !observability.includes(key)).sort();
