@@ -26,9 +26,16 @@ final class ShowDetailViewModel: ObservableObject {
     private var loadWaiters: [UUID: AsyncStream<Void>.Continuation] = [:]
     private var seasonsInFlight: Set<Int> = []
     private var providerTask: Task<Void, Never>?
+    /// When the last detail refresh succeeded. Evidence can stay old after one (see
+    /// `WatchGuideRelease.automaticRefreshDue`), so it gates the next automatic refresh.
+    private var lastRefreshAt: Date?
+    /// After a 429, automatic loads wait until this time. A pull-to-refresh still tries.
+    private var automaticLoadNotBefore: Date?
+    private let now: () -> Date
 
-    init(seedShow: Show) {
+    init(seedShow: Show, now: @escaping () -> Date = { .now }) {
         show = seedShow
+        self.now = now
     }
 
     var releasedSeasons: [ShowSeason] {
@@ -72,6 +79,17 @@ final class ShowDetailViewModel: ObservableObject {
     }
 
     func load(using repository: any ShowRepository, force: Bool = false) async {
+        guard force else {
+            await performLoad(using: repository, force: false)
+            return
+        }
+        // SwiftUI cancels a `.refreshable` action when the view updates mid-refresh (this load
+        // publishes `isLoading` right away), which used to drop the refreshed detail and seasons.
+        // A refresh the person asked for runs to completion in its own task.
+        await Task { await self.performLoad(using: repository, force: true) }.value
+    }
+
+    private func performLoad(using repository: any ShowRepository, force: Bool) async {
         while isLoading, !Task.isCancelled {
             let id = UUID()
             let (completion, waiter) = AsyncStream<Void>.makeStream()
@@ -81,10 +99,13 @@ final class ShowDetailViewModel: ObservableObject {
             loadWaiters.removeValue(forKey: id)
         }
 
-        let expired = show.evidenceFetchedAt != nil && !WatchGuideRelease.hasFreshEvidence(show)
+        let start = now()
+        if !force, let notBefore = automaticLoadNotBefore, start < notBefore { return }
+        let expired = WatchGuideRelease.automaticRefreshDue(show, lastRefresh: lastRefreshAt, asOf: start)
         guard !Task.isCancelled, !hasLoaded || force || expired else { return }
-        if force || expired {
-            seasonEpisodesByNumber.removeAll()
+        // Loaded episodes stay on screen until replacements arrive; a refresh refetches them.
+        let refetch = force || expired
+        if refetch {
             failedSeasons.removeAll()
             hasLoaded = false
         }
@@ -95,33 +116,50 @@ final class ShowDetailViewModel: ObservableObject {
             loadWaiters.removeAll()
         }
         detailLookupFailed = false
+        // The saved copy shown after a failed fetch isn't a refresh: the next activation retries
+        // (after any Retry-After hold), and "couldn't refresh" stays for never-loaded shows only.
+        var servedSavedCopy = false
 
         do {
-            let detail = try await repository.showDetail(showID: show.id)
+            let refresh = try await repository.refreshShowDetail(showID: show.id)
             guard !Task.isCancelled else { return }
-            show = detail
+            show = refresh.show
+            if let fallbackError = refresh.fallbackError {
+                servedSavedCopy = true
+                noteRateLimit(fallbackError)
+            } else {
+                lastRefreshAt = now()
+            }
         } catch {
+            noteRateLimit(error)
             guard !Task.isCancelled else { return }
             detailLookupFailed = true
         }
 
         let seasonNumbers = releasedSeasons.map(\.seasonNumber)
+        // Drop episodes of seasons the refreshed detail no longer lists as released.
+        let released = Set(seasonNumbers)
+        if seasonEpisodesByNumber.keys.contains(where: { !released.contains($0) }) {
+            seasonEpisodesByNumber = seasonEpisodesByNumber.filter { released.contains($0.key) }
+        }
         if !seasonNumbers.contains(selectedSeasonNumber ?? -1) {
             selectedSeasonNumber = seasonNumbers.first
         }
 
         // Fetch the latest season and artwork first. A bounded batch keeps long-running shows responsive.
         let prioritized = Array(Set(seasonNumbers.suffix(3)).union(seasonNumbers.prefix(1))).sorted(by: >)
-        await withTaskGroup(of: Void.self) { group in
+        var refused = await withTaskGroup(of: Bool.self) { group in
             for number in prioritized {
-                group.addTask { await self.loadEpisodes(for: number, using: repository, force: force) }
+                group.addTask { await self.loadEpisodes(for: number, using: repository, force: refetch) }
             }
+            return await group.contains(true)
         }
-        for number in seasonNumbers.reversed() where !prioritized.contains(number) {
+        // After a 429 or 503, stop instead of spending more of the allowance.
+        for number in seasonNumbers.reversed() where !prioritized.contains(number) && !refused {
             guard !Task.isCancelled else { return }
-            await loadEpisodes(for: number, using: repository, force: force)
+            refused = await loadEpisodes(for: number, using: repository, force: refetch)
         }
-        hasLoaded = !Task.isCancelled && !detailLookupFailed && failedSeasons.isEmpty
+        hasLoaded = !Task.isCancelled && !refused && !detailLookupFailed && !servedSavedCopy && failedSeasons.isEmpty
     }
 
     func selectSeason(_ number: Int, using repository: any ShowRepository) async {
@@ -153,17 +191,28 @@ final class ShowDetailViewModel: ObservableObject {
         await lookup.value
     }
 
-    private func loadEpisodes(for number: Int, using repository: any ShowRepository, force: Bool) async {
-        guard (force || seasonEpisodesByNumber[number] == nil), seasonsInFlight.insert(number).inserted else { return }
+    /// Returns true when the source refused (429 or 503), so callers stop loading more seasons.
+    @discardableResult
+    private func loadEpisodes(for number: Int, using repository: any ShowRepository, force: Bool) async -> Bool {
+        guard (force || seasonEpisodesByNumber[number] == nil), seasonsInFlight.insert(number).inserted else { return false }
         defer { seasonsInFlight.remove(number) }
         do {
             let episodes = try await repository.seasonEpisodes(showID: show.id, seasonNumber: number)
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled else { return false }
             seasonEpisodesByNumber[number] = episodes.sorted { $0.episodeNumber < $1.episodeNumber }
             failedSeasons.remove(number)
+            return false
         } catch {
-            guard !Task.isCancelled else { return }
+            noteRateLimit(error)
+            guard !Task.isCancelled else { return false }
             failedSeasons.insert(number)
+            return ShowDetailRefusal.stopsSeasonLoop(error)
         }
+    }
+
+    private func noteRateLimit(_ error: any Error) {
+        guard let delay = ShowDetailRefusal.automaticRetryDelay(after: error) else { return }
+        let until = now().addingTimeInterval(delay)
+        automaticLoadNotBefore = max(automaticLoadNotBefore ?? until, until)
     }
 }

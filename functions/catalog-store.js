@@ -17,6 +17,10 @@ const documentPath = (collection, id) => collection + "/" + String(id);
 const showPath = (id) => documentPath(SHOWS, id);
 const workPath = (id) => documentPath(WORK, id);
 const evidencePath = (id, slot, key) => workPath(id) + "/evidence/" + slot + "-" + key;
+// Show Detail's change index: one document per cached finished show.
+const DETAIL_SHOWS = "catalogDetailShows";
+const detailShowPath = (id) => documentPath(DETAIL_SHOWS, id);
+const DETAIL_LOOKUP_SIZE = 100;
 
 function chunks(values, size) {
   const result = [];
@@ -197,6 +201,31 @@ function catalogStore(driver) {
       }
     },
     readShow: (id) => driver.read(showPath(id)),
+    // Records `changedAt` (milliseconds) on the Show Detail index documents of
+    // these changed IDs, fenced by the worker lease. Reads at most 100 index
+    // documents per getAll; never moves an existing changedAt earlier. Makes no
+    // TMDB request. Returns how many IDs matched a cached finished show.
+    async expireDetailShows(token, ids, changedAt) {
+      if (!Number.isSafeInteger(changedAt) || changedAt < 0) throw new Error("Invalid detail change time");
+      const candidates = [...new Set(Array.isArray(ids) ? ids : [])].filter(id => Number.isSafeInteger(id) && id > 0);
+      if (!candidates.length) return 0;
+      return driver.transaction(async (tx) => {
+        const control = await tx.get(CONTROL);
+        if (control?.token !== token) throw new Error("Catalog worker lease lost");
+        let matched = 0;
+        const updates = [];
+        for (const group of chunks(candidates, DETAIL_LOOKUP_SIZE)) {
+          const documents = await tx.getAll(group.map(detailShowPath));
+          documents.forEach((document, i) => {
+            if (!document) return;
+            matched++;
+            if (!(document.changedAt >= changedAt)) updates.push(detailShowPath(group[i]));
+          });
+        }
+        for (const path of updates) tx.patch(path, {changedAt});
+        return matched;
+      });
+    },
     readWork: (id) => driver.read(workPath(id)),
     readEvidence: (id, slot, key) => driver.read(evidencePath(id, slot, key)),
     // Include newly staged shows, whose first coherent public record may
@@ -299,8 +328,8 @@ function createMemoryCatalogStore({shows = [], countError = null} = {}) {
         .slice(0, limit).map(([key, value]) => ({id: Number(key.split("/")[1]), ...structuredClone(value)})),
     scan: (collection, after, limit) => entries(collection).map(([key]) => key.split("/")[1])
         .filter((id) => !after || id > after).sort().slice(0, limit),
-  }), readDiscoverPage: () => read(DISCOVER_PATH)};
+  }), readDiscoverPage: () => read(DISCOVER_PATH), readDocument: read};
 }
 
 module.exports = {createFirestoreCatalogStore, createMemoryCatalogStore, CONTROL, SHOWS, WORK,
-  showPath, workPath, evidencePath};
+  showPath, workPath, evidencePath, DETAIL_SHOWS, detailShowPath};

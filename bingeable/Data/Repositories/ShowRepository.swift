@@ -5,19 +5,59 @@ nonisolated protocol ShowRepository: Sendable {
     func popularShows() async throws -> [Show]
     func searchShows(query: String) async throws -> [Show]
     func showDetail(showID: Int) async throws -> Show
+    /// Like `showDetail(showID:)`, but says when the show came from the on-disk copy because the
+    /// fetch failed, and why, so callers don't count that as a refresh.
+    func refreshShowDetail(showID: Int) async throws -> ShowDetailRefresh
     func watchProviders(showID: Int) async throws -> [WatchProvider]
     func watchAvailability(showID: Int) async throws -> WatchAvailability
     func seasonEpisodes(showID: Int, seasonNumber: Int) async throws -> [ShowEpisode]
     func seasonEpisodes(showID: Int, seasonNumbers: [Int]) async -> [Int: [ShowEpisode]]
+    /// Like `seasonEpisodes(showID:seasonNumbers:)`, but throws when the source refuses
+    /// (429 or 503, see `ShowDetailRefusal`), so a caller's season loop can stop instead of
+    /// spending more of the allowance. Seasons that fail for other reasons are left out.
+    func seasonEpisodesUnlessRefused(showID: Int, seasonNumbers: [Int]) async throws -> [Int: [ShowEpisode]]
     func clearCache() async
 }
 
+/// A detail load. `fallbackError` is set when the fetch failed and `show` is the saved copy.
+nonisolated struct ShowDetailRefresh: Sendable {
+    let show: Show
+    let fallbackError: (any Error)?
+
+    var isFetched: Bool { fallbackError == nil }
+}
+
 extension ShowRepository {
+    func refreshShowDetail(showID: Int) async throws -> ShowDetailRefresh {
+        ShowDetailRefresh(show: try await showDetail(showID: showID), fallbackError: nil)
+    }
+
     func seasonEpisodes(showID: Int, seasonNumbers: [Int]) async -> [Int: [ShowEpisode]] {
         var result: [Int: [ShowEpisode]] = [:]
         for number in seasonNumbers {
             guard !Task.isCancelled else { break }
-            result[number] = try? await seasonEpisodes(showID: showID, seasonNumber: number)
+            do {
+                result[number] = try await seasonEpisodes(showID: showID, seasonNumber: number)
+            } catch where ShowDetailRefusal.stopsSeasonLoop(error) {
+                break
+            } catch {
+                continue
+            }
+        }
+        return result
+    }
+
+    func seasonEpisodesUnlessRefused(showID: Int, seasonNumbers: [Int]) async throws -> [Int: [ShowEpisode]] {
+        var result: [Int: [ShowEpisode]] = [:]
+        for number in seasonNumbers {
+            guard !Task.isCancelled else { break }
+            do {
+                result[number] = try await seasonEpisodes(showID: showID, seasonNumber: number)
+            } catch where ShowDetailRefusal.stopsSeasonLoop(error) {
+                throw error
+            } catch {
+                continue
+            }
         }
         return result
     }
@@ -59,25 +99,36 @@ actor TMDBShowRepository: ShowRepository {
     }
     private var detailGeneration = UUID()
 
+    /// Lists, search and genres. Always TMDB.
     private let client: TMDBClient
+    /// Detail, providers and seasons: `client` itself, or the `showDetail` function.
+    private let detailSource: any ShowDetailSource
     private let detailCache: ShowDetailCache
     private let regionCode: String
     private let listCacheTTL: TimeInterval
 
     private var listCache: [ListKind: ListCacheEntry] = [:]
-    private var detailTasks: [Int: Request<Show>] = [:]
+    private var detailTasks: [Int: Request<ShowDetailRefresh>] = [:]
     private var providerTasks: [Int: Task<WatchAvailability, Error>] = [:]
     private var seasonEpisodeTasks: [SeasonKey: Request<[ShowEpisode]>] = [:]
     private var genreLookup: [Int: Genre] = [:]
     private var genreLookupTask: Task<[Int: Genre], Error>?
+    /// The latest season inventory per show, so a single-season read can be widened into a batch
+    /// without waiting on the disk cache.
+    private var seasonListings: [Int: [ShowSeason]] = [:]
+    /// Shows whose widened batch failed as a whole in this season generation. Their later reads
+    /// ask for one season at a time, so one bad season doesn't fail batch after batch.
+    private var unwidenedGenerations: [Int: UUID] = [:]
 
     init(
         client: TMDBClient,
+        detailSource: (any ShowDetailSource)? = nil,
         detailCache: ShowDetailCache,
         regionProvider: RegionProviding,
         listCacheTTL: TimeInterval = 300
     ) {
         self.client = client
+        self.detailSource = detailSource ?? client
         self.detailCache = detailCache
         self.regionCode = regionProvider.regionCode
         self.listCacheTTL = listCacheTTL
@@ -120,18 +171,23 @@ actor TMDBShowRepository: ShowRepository {
     }
 
     func showDetail(showID: Int) async throws -> Show {
+        try await refreshShowDetail(showID: showID).show
+    }
+
+    func refreshShowDetail(showID: Int) async throws -> ShowDetailRefresh {
         let generation = detailGeneration
         if let request = detailTasks[showID] {
-            let show = try await request.task.value
+            let refresh = try await request.task.value
             guard generation == detailGeneration else { throw CancellationError() }
-            return show
+            return refresh
         }
 
-        let task = Task<Show, Error> {
+        let task = Task<ShowDetailRefresh, Error> {
             do {
-                let dto = try await client.showDetail(id: showID)
+                let (dto, vouchedAt) = try await detailSource.showDetail(id: showID)
                 guard dto.id == showID else { throw TMDBError.invalidResponse }
-                let mapped = Self.mapDetail(dto)
+                // The server's checkedAt can't make evidence look newer than this device's clock.
+                let mapped = Self.mapDetail(dto, fetchedAt: min(vouchedAt, .now))
                 let previous = await detailCache.value(for: showID)
                 guard generation == detailGeneration else { throw CancellationError() }
                 if let previous,
@@ -142,20 +198,26 @@ actor TMDBShowRepository: ShowRepository {
                     seasonGenerations[showID] = nil
                 }
                 await detailCache.set(mapped)
-                return mapped
+                seasonListings[showID] = mapped.seasons
+                return ShowDetailRefresh(show: mapped, fallbackError: nil)
             } catch TMDBError.missingAPIKey {
+                // Without a key there is nothing better to fetch, so fixtures and the saved copy
+                // count as this build's refresh, as before.
                 if let fixture = PilotCatalog.shows.first(where: { $0.id == showID }) {
-                    return fixture
+                    return ShowDetailRefresh(show: fixture, fallbackError: nil)
                 }
 
                 if let cached = await detailCache.value(for: showID) {
-                    return cached
+                    return ShowDetailRefresh(show: cached, fallbackError: nil)
                 }
 
                 throw TMDBError.missingAPIKey
             } catch {
+                // A show loaded before keeps its on-disk copy; only a never-loaded show fails.
+                // The cause travels with it, so callers don't treat the copy as a refresh.
                 if let cached = await detailCache.value(for: showID) {
-                    return cached
+                    if generation == detailGeneration, seasonListings[showID] == nil { seasonListings[showID] = cached.seasons }
+                    return ShowDetailRefresh(show: cached, fallbackError: error)
                 }
                 throw error
             }
@@ -165,9 +227,9 @@ actor TMDBShowRepository: ShowRepository {
         defer {
             if detailTasks[showID]?.generation == generation { detailTasks[showID] = nil }
         }
-        let show = try await task.value
+        let refresh = try await task.value
         guard generation == detailGeneration else { throw CancellationError() }
-        return show
+        return refresh
     }
 
     func watchProviders(showID: Int) async throws -> [WatchProvider] {
@@ -175,15 +237,16 @@ actor TMDBShowRepository: ShowRepository {
     }
 
     func watchAvailability(showID: Int) async throws -> WatchAvailability {
-        let country = regionCode.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
-        guard !country.isEmpty else { return .unconfirmed }
+        // A region that isn't ISO alpha-2 (such as 419) has no TMDB entry, so don't ask.
+        guard let country = ShowDetailRefusal.validRegion(regionCode) else { return .unconfirmed }
         if let task = providerTasks[showID] {
             return try await task.value
         }
 
         let task = Task<WatchAvailability, Error> {
             do {
-                let response = try await client.watchProviders(id: showID)
+                // The catalog source shares the in-flight detail request for this show.
+                let response = try await detailSource.watchProviders(id: showID, region: country)
                 guard let region = response.results[country] else { return .unconfirmed }
 
                 var seenIDs: Set<Int> = []
@@ -207,6 +270,14 @@ actor TMDBShowRepository: ShowRepository {
     }
 
     func seasonEpisodes(showID: Int, seasonNumber: Int) async throws -> [ShowEpisode] {
+        try await seasonEpisodes(showID: showID, seasonNumber: seasonNumber, widen: true)
+    }
+
+    /// Thrown to a read that joined a widened batch as a read-ahead season when the batch
+    /// failed as a whole. The read re-requests its season alone; callers never see it.
+    private struct ReadAheadDropped: Error {}
+
+    private func seasonEpisodes(showID: Int, seasonNumber: Int, widen: Bool) async throws -> [ShowEpisode] {
         guard seasonNumber > 0 else {
             return []
         }
@@ -215,19 +286,32 @@ actor TMDBShowRepository: ShowRepository {
         if let episodes = cachedEpisodes(key) { return episodes }
         let generation = seasonGeneration(for: showID)
         if let request = seasonEpisodeTasks[key], request.generation == generation {
-            let episodes = try await request.task.value
+            let episodes: [ShowEpisode]
+            do {
+                episodes = try await request.task.value
+            } catch is ReadAheadDropped {
+                // The batch this season rode along with failed for another season's sake.
+                if seasonEpisodeTasks[key]?.task == request.task { seasonEpisodeTasks[key] = nil }
+                guard generation == seasonGenerations[showID] else { throw CancellationError() }
+                return try await seasonEpisodes(showID: showID, seasonNumber: seasonNumber, widen: false)
+            }
             guard generation == seasonGenerations[showID] else { throw CancellationError() }
             return episodes
         }
 
-        let task = Task<[ShowEpisode], Error> {
-            do {
-                let response = try await client.seasonDetail(showID: showID, seasonNumber: seasonNumber)
-                let episodes = try Self.validatedEpisodes(response, for: seasonNumber, showID: showID)
-                storeEpisodes(episodes, for: key, generation: generation)
-                return episodes
-            } catch TMDBError.missingAPIKey {
-                return PilotCatalog.episodes[showID]?[seasonNumber] ?? []
+        let task: Task<[ShowEpisode], Error>
+        if detailSource.prefersSeasonBatches, widen, unwidenedGenerations[showID] != generation {
+            task = startSeasonBatch(showID: showID, requested: seasonNumber, generation: generation)
+        } else {
+            task = Task<[ShowEpisode], Error> {
+                do {
+                    let response = try await detailSource.seasonDetail(showID: showID, seasonNumber: seasonNumber)
+                    let episodes = try Self.validatedEpisodes(response, for: seasonNumber, showID: showID)
+                    storeEpisodes(episodes, for: key, generation: generation)
+                    return episodes
+                } catch TMDBError.missingAPIKey {
+                    return PilotCatalog.episodes[showID]?[seasonNumber] ?? []
+                }
             }
         }
 
@@ -241,28 +325,166 @@ actor TMDBShowRepository: ShowRepository {
     }
 
     func seasonEpisodes(showID: Int, seasonNumbers: [Int]) async -> [Int: [ShowEpisode]] {
+        await loadSeasonRows(showID: showID, seasonNumbers: seasonNumbers).rows
+    }
+
+    func seasonEpisodesUnlessRefused(showID: Int, seasonNumbers: [Int]) async throws -> [Int: [ShowEpisode]] {
+        let loaded = await loadSeasonRows(showID: showID, seasonNumbers: seasonNumbers)
+        if let refusal = loaded.refusal { throw refusal }
+        return loaded.rows
+    }
+
+    /// Cached rows plus one request per batch of up to `maxSeasonsPerBatch` missing seasons.
+    /// Stops at the first refusal (429 or 503) and reports it.
+    private func loadSeasonRows(showID: Int, seasonNumbers: [Int]) async -> (rows: [Int: [ShowEpisode]], refusal: (any Error)?) {
         var result: [Int: [ShowEpisode]] = [:]
         let generation = seasonGeneration(for: showID)
         for number in seasonNumbers {
             result[number] = cachedEpisodes(SeasonKey(showID: showID, seasonNumber: number))
         }
         let missing = seasonNumbers.filter { result[$0] == nil }
-        guard !missing.isEmpty else { return result }
-        do {
-            let response = try await client.seasonDetails(showID: showID, seasonNumbers: missing)
+        // After a batch failed as a whole for this show, ask one season at a time.
+        let batchSize = unwidenedGenerations[showID] == generation ? 1 : max(1, detailSource.maxSeasonsPerBatch)
+        var refusal: (any Error)?
+        batches: for start in stride(from: 0, to: missing.count, by: batchSize) {
+            guard !Task.isCancelled else { break }
+            let batch = Array(missing[start..<min(start + batchSize, missing.count)])
+            do {
+                let response = try await detailSource.seasonDetails(showID: showID, seasonNumbers: batch)
+                guard response.showID == nil || response.showID == showID else { throw TMDBError.invalidResponse }
+                for number in batch {
+                    guard let season = response.seasons[number],
+                          let episodes = try? Self.validatedEpisodes(season, for: number, showID: showID)
+                    else { continue }
+                    storeEpisodes(episodes, for: SeasonKey(showID: showID, seasonNumber: number), generation: generation)
+                    result[number] = episodes
+                }
+            } catch TMDBError.missingAPIKey {
+                result = PilotCatalog.episodes[showID]?.filter { seasonNumbers.contains($0.key) } ?? [:]
+                break
+            } catch where ShowDetailRefusal.stopsSeasonLoop(error) {
+                refusal = error
+                break
+            } catch where ShowDetailRefusal.isolatesSeasonBatch(error) {
+                // One unlisted or not-found season fails the whole request. Load the batch one season
+                // at a time; a season that fails alone comes back with no episodes, so it never
+                // verifies but doesn't ask for a retry on every activation either.
+                if generation == seasonGenerations[showID] { unwidenedGenerations[showID] = generation }
+                // On the catalog a one-season batch already was that season's own request; don't send
+                // it again. (TMDB's single-season read is a different endpoint, so it still gets a try.)
+                if batch.count == 1, detailSource.singleSeasonReadIsBatch {
+                    result[batch[0]] = []
+                    continue batches
+                }
+                for number in batch {
+                    guard !Task.isCancelled else { break batches }
+                    do {
+                        let season = try await detailSource.seasonDetail(showID: showID, seasonNumber: number)
+                        let episodes = try Self.validatedEpisodes(season, for: number, showID: showID)
+                        storeEpisodes(episodes, for: SeasonKey(showID: showID, seasonNumber: number), generation: generation)
+                        result[number] = episodes
+                    } catch where ShowDetailRefusal.stopsSeasonLoop(error) {
+                        refusal = error
+                        break batches
+                    } catch where ShowDetailRefusal.isolatesSeasonBatch(error) {
+                        result[number] = []
+                    } catch {
+                        continue
+                    }
+                }
+            } catch {
+                // Keep successfully cached seasons; unavailable batches provide no new evidence.
+            }
+        }
+        return (generation == seasonGenerations[showID] ? result : [:], refusal)
+    }
+
+    /// Requests `requested` together with the show's other released, uncached seasons
+    /// (nearest first, up to the batch limit), and registers each extra season as in flight
+    /// so concurrent single-season reads join this batch. Runs without suspending, so two
+    /// reads can't build overlapping batches.
+    private func startSeasonBatch(showID: Int, requested: Int, generation: UUID) -> Task<[ShowEpisode], Error> {
+        let numbers = [requested] + readAheadSeasons(showID: showID, requested: requested, generation: generation)
+        let batch = Task<[Int: [ShowEpisode]], Error> {
+            let response = try await detailSource.seasonDetails(showID: showID, seasonNumbers: numbers)
             guard response.showID == nil || response.showID == showID else { throw TMDBError.invalidResponse }
-            for number in missing {
-                guard let season = response.seasons[number], let episodes = try? Self.validatedEpisodes(season, for: number, showID: showID)
+            var rows: [Int: [ShowEpisode]] = [:]
+            // A season that is missing or fails validation fails only its own read.
+            for number in numbers {
+                guard let season = response.seasons[number],
+                      let episodes = try? Self.validatedEpisodes(season, for: number, showID: showID)
                 else { continue }
                 storeEpisodes(episodes, for: SeasonKey(showID: showID, seasonNumber: number), generation: generation)
-                result[number] = episodes
+                rows[number] = episodes
             }
-        } catch TMDBError.missingAPIKey {
-            result = PilotCatalog.episodes[showID]?.filter { seasonNumbers.contains($0.key) } ?? [:]
-        } catch {
-            // Keep successfully cached seasons; unavailable batches provide no new evidence.
+            return rows
         }
-        return generation == seasonGenerations[showID] ? result : [:]
+
+        let readAhead = numbers.dropFirst()
+        var readAheadTasks: [Int: Task<[ShowEpisode], Error>] = [:]
+        for number in readAhead {
+            let season = Task<[ShowEpisode], Error> {
+                let rows: [Int: [ShowEpisode]]
+                do {
+                    rows = try await batch.value
+                } catch where ShowDetailRefusal.isolatesSeasonBatch(error) {
+                    // Fail quietly: a read that joined this entry re-requests the season alone.
+                    throw ReadAheadDropped()
+                }
+                guard let episodes = rows[number] else { throw TMDBError.invalidResponse }
+                return episodes
+            }
+            seasonEpisodeTasks[SeasonKey(showID: showID, seasonNumber: number)] = Request(generation: generation, task: season)
+            readAheadTasks[number] = season
+        }
+        let registered = readAheadTasks
+        if !registered.isEmpty {
+            // Nobody else clears read-ahead entries; the requested season is cleared by its caller.
+            // Only this batch's own entries: a joiner may already have registered a newer request.
+            Task {
+                _ = try? await batch.value
+                for (number, season) in registered {
+                    let key = SeasonKey(showID: showID, seasonNumber: number)
+                    if self.seasonEpisodeTasks[key]?.task == season { self.seasonEpisodeTasks[key] = nil }
+                }
+            }
+        }
+
+        let widened = numbers.count > 1
+        return Task<[ShowEpisode], Error> {
+            let rows: [Int: [ShowEpisode]]
+            do {
+                rows = try await batch.value
+            } catch where widened && ShowDetailRefusal.isolatesSeasonBatch(error) {
+                // One unlisted or not-found read-ahead season fails the whole request, so ask
+                // for the requested season alone. A 429 or 503 is not retried.
+                if generation == seasonGenerations[showID] { unwidenedGenerations[showID] = generation }
+                let season = try await detailSource.seasonDetail(showID: showID, seasonNumber: requested)
+                let episodes = try Self.validatedEpisodes(season, for: requested, showID: showID)
+                storeEpisodes(episodes, for: SeasonKey(showID: showID, seasonNumber: requested), generation: generation)
+                return episodes
+            }
+            guard let episodes = rows[requested] else { throw TMDBError.invalidResponse }
+            return episodes
+        }
+    }
+
+    private func readAheadSeasons(showID: Int, requested: Int, generation: UUID) -> [Int] {
+        let limit = max(1, detailSource.maxSeasonsPerBatch) - 1
+        guard limit > 0, let listing = seasonListings[showID] else { return [] }
+        let now = Date.now
+        let candidates = Set(listing.lazy
+            .filter { $0.seasonNumber > 0 && $0.seasonNumber != requested && $0.airDate.map { $0 <= now } != false }
+            .map(\.seasonNumber))
+            .filter { number in
+                let key = SeasonKey(showID: showID, seasonNumber: number)
+                return cachedEpisodes(key) == nil && seasonEpisodeTasks[key]?.generation != generation
+            }
+        let ordered = candidates.sorted {
+            let lhs = abs($0 - requested), rhs = abs($1 - requested)
+            return lhs == rhs ? $0 > $1 : lhs < rhs
+        }
+        return Array(ordered.prefix(limit))
     }
 
     private func seasonGeneration(for showID: Int) -> UUID {
@@ -308,6 +530,8 @@ actor TMDBShowRepository: ShowRepository {
         genreLookup.removeAll()
         genreLookupTask?.cancel()
         genreLookupTask = nil
+        seasonListings.removeAll()
+        unwidenedGenerations.removeAll()
         await detailCache.clear()
         await client.clearURLCache()
     }

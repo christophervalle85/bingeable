@@ -99,3 +99,99 @@ test("store.admit counts both collections inside a Firestore transaction", {
     assert.equal(control.token, null);
   });
 });
+
+test("store.expireDetailShows flags indexed shows on the Firestore driver", {
+  skip: offline ? false : "Set FIRESTORE_EMULATOR_HOST to a loopback Firestore emulator",
+}, async t => {
+  const {detailShowPath} = require("../catalog-store");
+  const {createShowDetailStore} = require("../show-detail-store");
+  const db = new Firestore({projectId: "demo-detail-index-" + randomBytes(5).toString("hex")});
+  t.after(() => db.terminate());
+  const store = createFirestoreCatalogStore(db);
+  const batch = db.batch();
+  // 150 indexed shows, so the lookup spans two getAll groups of at most 100.
+  for (const id of ids(1, 150)) batch.set(db.doc(detailShowPath(id)), {showID: id, seasons: [1], languages: ["en-US"]});
+  batch.set(db.doc(detailShowPath(500)), {showID: 500, changedAt: 9e12});
+  await batch.commit();
+  const {token} = await store.acquire(NOW);
+
+  await t.test("matches only indexed IDs, sets changedAt and creates nothing", async () => {
+    const changed = Date.parse(NOW);
+    const matched = await store.expireDetailShows(token, [...ids(1, 150), 151, 152, 500, -1, 1.5], changed);
+    assert.equal(matched, 151);
+    assert.equal((await db.doc(detailShowPath(150)).get()).data().changedAt, changed);
+    assert.deepEqual((await db.doc(detailShowPath(1)).get()).data().seasons, [1]);
+    assert.equal((await db.doc(detailShowPath(151)).get()).exists, false);
+    assert.equal((await db.doc(detailShowPath(500)).get()).data().changedAt, 9e12, "never moved earlier");
+    assert.equal(await store.expireDetailShows(token, [], changed), 0);
+  });
+
+  await t.test("a lost lease writes nothing", async () => {
+    await assert.rejects(store.expireDetailShows("stale-token", [1], Date.parse(NOW) + 1), /lease lost/);
+    assert.equal((await db.doc(detailShowPath(1)).get()).data().changedAt, Date.parse(NOW));
+  });
+
+  await t.test("the Show Detail store reads a recorded changedAt and the job's coverage", async () => {
+    const detail = createShowDetailStore(db);
+    const claim = await detail.claim({requests: [{key: "k".repeat(64), fresh: () => true}], showID: 1,
+      peerBucket: "abc", now: Date.parse(NOW) - 6 * 3600000}); // Outside the 11:55-12:15 worker window.
+    assert.equal(claim.state, "owner");
+    assert.equal(claim.index.changedAt, Date.parse(NOW));
+    await store.apply(token, [[CONTROL, {detailCoverageFrom: "2026-12-01T00:00:00.000Z",
+      detailCheckedThrough: "2026-12-05T00:00:00.000Z"}]]);
+    assert.deepEqual(await detail.readCoverage({now: 1}), {from: Date.parse("2026-12-01T00:00:00Z"),
+      through: Date.parse("2026-12-05T00:00:00Z")});
+  });
+});
+
+test("change flags and Show Detail finishes on one index document never lose each other's writes", {
+  skip: offline ? false : "Set FIRESTORE_EMULATOR_HOST to a loopback Firestore emulator",
+}, async t => {
+  const {detailShowPath} = require("../catalog-store");
+  const {createShowDetailStore} = require("../show-detail-store");
+  const db = new Firestore({projectId: "demo-detail-race-" + randomBytes(5).toString("hex")});
+  t.after(() => db.terminate());
+  const store = createFirestoreCatalogStore(db);
+  const detail = createShowDetailStore(db);
+  await db.doc(detailShowPath(700)).set({showID: 700, seasons: [1], languages: ["en-US"]});
+  const {token} = await store.acquire(NOW);
+  const at = Date.parse("2026-12-05T06:00:00Z");
+
+  await t.test("concurrent flags keep the latest changedAt", async () => {
+    // The emulator may reject a losing transaction outright; the job counts
+    // that as a failed lookup. Whatever committed, the latest time wins.
+    const times = [1000, 3000, 2000];
+    const results = await Promise.all(times.map(changedAt => store.expireDetailShows(token, [700], changedAt)
+      .then(matched => matched, () => "rejected")));
+    const committed = times.filter((_, i) => results[i] !== "rejected");
+    assert.ok(committed.length >= 1, JSON.stringify(results));
+    for (const result of results) if (result !== "rejected") assert.equal(result, 1);
+    assert.equal((await db.doc(detailShowPath(700)).get()).data().changedAt, Math.max(...committed));
+    await store.expireDetailShows(token, [700], 3000);
+  });
+
+  await t.test("a flag racing a finish keeps both the change and the new season", async () => {
+    const claim = await detail.claim({requests: [{key: "a".repeat(64), fresh: () => true}], showID: 700,
+      peerBucket: "abc", now: at});
+    assert.equal(claim.state, "owner");
+    // Retry a rejected loser once on its own; neither write may erase the other.
+    const retry = run => run().catch(() => run());
+    await Promise.all([
+      retry(() => store.expireDetailShows(token, [700], 5000)),
+      retry(() => detail.finish({token: claim.token, now: at, writes: [{key: "a".repeat(64),
+        fields: {v: 2, payload: {id: 700}, finished: true, fetchedAt: at, expiresAt: at + 1, purgeAt: at + 9}}],
+      index: {showID: 700, seasons: [4], languages: ["fr-FR"], purgeAt: at + 9}})),
+    ]);
+    const stored = (await db.doc(detailShowPath(700)).get()).data();
+    assert.equal(stored.changedAt, 5000);
+    assert.deepEqual(stored.seasons, [1, 4]);
+    assert.deepEqual(stored.languages, ["en-US", "fr-FR"]);
+  });
+
+  await t.test("an invalid change time is refused before any write", async () => {
+    for (const changedAt of [NaN, -1, 1.5, "1000", undefined]) {
+      await assert.rejects(store.expireDetailShows(token, [700], changedAt), /Invalid detail change time/);
+    }
+    assert.equal((await db.doc(detailShowPath(700)).get()).data().changedAt, 5000);
+  });
+});

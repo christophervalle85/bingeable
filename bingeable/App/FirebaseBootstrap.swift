@@ -3,6 +3,9 @@ import Foundation
 #if canImport(FirebaseCore)
 import FirebaseCore
 #endif
+#if canImport(FirebaseAppCheck)
+import FirebaseAppCheck
+#endif
 
 enum FirebaseBootstrap {
     private static var didAttemptConfigure = false
@@ -15,6 +18,7 @@ enum FirebaseBootstrap {
         didAttemptConfigure = true
 
 #if canImport(FirebaseCore)
+        installAppCheckProvider()
         for candidate in configurationCandidates() {
             guard let path = Bundle.main.path(forResource: candidate, ofType: "plist") else {
                 continue
@@ -36,6 +40,25 @@ enum FirebaseBootstrap {
         }
 
         NSLog("Firebase skipped: no GoogleService-Info plist found in app bundle.")
+#endif
+    }
+
+    /// App Check's provider must be set before `FirebaseApp.configure`.
+    ///
+    /// Debug builds use the debug provider. It prints this install's debug token to the
+    /// console on first use; register it in the Firebase console for the dev project only.
+    /// Never put a debug token in the repository, the scheme, Info.plist or code.
+    ///
+    /// Release builds use App Attest. The App Attest entitlement and a development team are
+    /// added once the owner enrolls in the Apple Developer Program; until then App Attest
+    /// can't issue tokens and catalog requests go out without the App Check header.
+    private static func installAppCheckProvider() {
+#if canImport(FirebaseAppCheck)
+#if DEBUG
+        AppCheck.setAppCheckProviderFactory(AppCheckDebugProviderFactory())
+#else
+        AppCheck.setAppCheckProviderFactory(CatalogAppAttestProviderFactory())
+#endif
 #endif
     }
 
@@ -71,5 +94,14 @@ extension FirebaseBootstrap {
 #endif
         return db
     }()
+}
+#endif
+
+#if canImport(FirebaseAppCheck)
+/// Creates an App Attest provider for each Firebase app (Release builds).
+nonisolated final class CatalogAppAttestProviderFactory: NSObject, AppCheckProviderFactory {
+    func createProvider(with app: FirebaseApp) -> (any AppCheckProvider)? {
+        AppAttestProvider(app: app)
+    }
 }
 #endif

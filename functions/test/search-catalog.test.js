@@ -2,6 +2,8 @@
 
 const assert = require("node:assert/strict");
 const test = require("node:test");
+const {allowAll, allowInstall, guardOf} = require("./guard-fixture.cjs");
+const {createMemoryCache} = require("../memory-cache");
 const {createSearchHandler, createTMDBSearch} = require("../search-catalog");
 
 const instant = Date.parse("2026-12-04T00:00:00Z");
@@ -58,7 +60,7 @@ test("separate concurrent clients coalesce and hash equivalent text without eras
     await release.promise;
     return {page: input.page, results: [result(8, "Café!") ]};
   };
-  const config = {store, searchTMDB, now: () => instant, sleep: async () => { waiter.resolve(); await resumeWaiter.promise; }};
+  const config = {guard: allowAll, store, searchTMDB, now: () => instant, sleep: async () => { waiter.resolve(); await resumeWaiter.promise; }};
   const a = request(createSearchHandler(config), {query: "   CAFE\u0301!  "});
   await started.promise;
   const b = request(createSearchHandler(config), {query: "café!", language: "en-US", page: 1},
@@ -97,7 +99,7 @@ test("fresh title matches reflect current evidence, expiry and corrections witho
   store.known.set(1396, known(1396, "ended"));
   store.known.set(95396, known(95396, "ongoing"));
   let t = instant, calls = 0;
-  const handler = createSearchHandler({store, now: () => t, searchTMDB: async () => {
+  const handler = createSearchHandler({guard: allowAll, store, now: () => t, searchTMDB: async () => {
     calls++;
     return response([result(95396, "Severance"), result(1396, "Breaking Bad"), result(9999, "Unknown"), result(9999, "Dup")]);
   }});
@@ -121,7 +123,7 @@ test("fresh title matches reflect current evidence, expiry and corrections witho
 
 test("request validation rejects invalid input before storage and ignores spoofed client identity", async () => {
   const store = memoryStore();
-  const handler = createSearchHandler({store, searchTMDB: async () => response([])});
+  const handler = createSearchHandler({guard: allowAll, store, searchTMDB: async () => response([])});
   for (const [body, options, expected] of [
     [{query: "x"}, {method: "GET"}, 405], [{query: "x"}, {headers: {}}, 415],
     [{query: "x"}, {originalUrl:"/searchCatalog?raw=value"}, 400], [{query: "x"}, {rawBody: Buffer.alloc(2049)}, 413],
@@ -130,16 +132,19 @@ test("request validation rejects invalid input before storage and ignores spoofe
     [{query:"x",page:"1"}, {},400],[{query:"x",language:"../"}, {},400],
   ]) assert.equal((await request(handler, body, options)).code, expected);
   assert.equal(store.claims.length, 0);
-  for (const value of ["192.0.2.1", "198.51.100.12"]) {
+  // Only the entry Google's front end appends (the last) is trusted; entries a
+  // caller puts in front of it are ignored. See client-peer.js.
+  for (const value of ["192.0.2.1, 198.51.100.12", "203.0.113.99,198.51.100.12", "198.51.100.13"]) {
     assert.equal((await request(handler, {query:"X"}, {headers: {"content-type":"application/json","x-forwarded-for":value}})).code, 200);
   }
   assert.equal(store.claims[0].clientKey, store.claims[1].clientKey);
+  assert.notEqual(store.claims[1].clientKey, store.claims[2].clientKey);
 });
 
 test("only successful empty matches are cached, and failed or rate-limited responses carry no private text", async () => {
   const store = memoryStore();
   let t = instant, calls = 0;
-  const handler = createSearchHandler({store, now: () => t, searchTMDB: async () => {
+  const handler = createSearchHandler({guard: allowAll, store, now: () => t, searchTMDB: async () => {
     calls++;
     if (calls === 1) throw new Error("private query, URL and credential");
     if (calls === 2) return {results: null};
@@ -171,7 +176,7 @@ test("a cold fill admits at most four missing titles and returns results if admi
   const warnings = [];
   store.admitMissing = async missing => { ids = missing; throw new Error("queue unavailable"); };
   store.known.set(1, known(1, "ended"));
-  const handler = createSearchHandler({store, now: () => instant, onAdmissionFailure: (...args) => warnings.push(args),
+  const handler = createSearchHandler({guard: allowAll, store, now: () => instant, onAdmissionFailure: (...args) => warnings.push(args),
     searchTMDB: async () => response(Array.from({length: 27}, (_, i) => result(i + 1, "Title")))});
   const res = await request(handler, {query: "Catalog"});
   assert.equal(res.code, 200);
@@ -197,7 +202,7 @@ test("a full catalog reports only the refusal outcome and still returns results"
     store.admitMissing = async () => outcome;
     const refusals = [];
     const failures = [];
-    const handler = createSearchHandler({store, now: () => instant,
+    const handler = createSearchHandler({guard: allowAll, store, now: () => instant,
       onAdmissionFailure: () => failures.push(true),
       onAdmissionsRefused: (...args) => refusals.push(args),
       searchTMDB: async () => response([result(1, "Title"), result(2, "Title"), result(3, "Title")])});
@@ -228,7 +233,7 @@ test("fixed upstream route bounds response size and transport time with no redir
 });
 
 test("contradictory empty first pages, failed evidence batches and lost leases cannot masquerade as success", async () => {
-  const run = (store, payload) => request(createSearchHandler({store, now: () => instant, searchTMDB: async () => payload}), {query:"x"});
+  const run = (store, payload) => request(createSearchHandler({guard: allowAll, store, now: () => instant, searchTMDB: async () => payload}), {query:"x"});
   const malformed = memoryStore();
   assert.equal((await run(malformed, {page: 1, total_results: 3, total_pages: 1, results: []})).code, 503);
   assert.equal(malformed.failures, 1);
@@ -248,7 +253,7 @@ test("empty Search pages honor advertised pagination before caching a negative r
     [1, 0, 0, 200], [1, 1, 0, 200], [2, 1, 8, 200], [3, 2, 21, 200],
   ]) {
     const store = memoryStore();
-    const handler = createSearchHandler({store, now: () => instant,
+    const handler = createSearchHandler({guard: allowAll, store, now: () => instant,
       searchTMDB: async () => ({page, total_pages, total_results, results: []})});
     const got = await request(handler, {query:"x",page});
     assert.equal(got.code, expected, JSON.stringify({page,total_pages,total_results}));
@@ -275,7 +280,7 @@ test("warm Search checks current work and change coverage in the same batch as t
   }};
   const store = memoryStore();
   store.readShows = createSearchStore(db).readShows;
-  const handler = createSearchHandler({store, now: () => instant, searchTMDB: async () => {
+  const handler = createSearchHandler({guard: allowAll, store, now: () => instant, searchTMDB: async () => {
     upstream++;
     return response([result(1396, "Localized")]);
   }});
@@ -291,4 +296,202 @@ test("warm Search checks current work and change coverage in the same batch as t
   assert.equal((await run()).readinessV2, null);
   assert.equal(reads, 3);
   assert.equal(upstream, 1);
+});
+
+// ---- Request guard and in-memory answer cache (spec pipeline steps 0-8) -----
+
+test("the Search factory requires a guard and accepts only a memory cache or null", () => {
+  const store = memoryStore();
+  assert.throws(() => createSearchHandler({store, searchTMDB: async () => response([])}), /request guard/);
+  assert.throws(() => createSearchHandler({store, searchTMDB: async () => response([]), guard: allowAll, cache: {get() {}}}), /cache/);
+});
+
+test("Search checks method and size, then the guard, before parsing or touching Firestore", async () => {
+  const store = memoryStore();
+  let guarded = 0;
+  const handler = createSearchHandler({store, searchTMDB: async () => response([]), guard: guardOf(() => {
+    guarded++;
+    return {ok: false, status: 401, body: {error: "Unauthorized"}, reason: "unauthorized"};
+  })});
+  const wrongMethod = await request(handler, {query: "x"}, {method: "GET"});
+  assert.equal(wrongMethod.code, 405);
+  assert.equal(wrongMethod.headers.Allow, "POST");
+  assert.equal((await request(handler, {query: "x"}, {rawBody: Buffer.alloc(2049)})).code, 413);
+  assert.equal(guarded, 0);
+  for (const [body, options] of [[{query: ""}, {}], [{query: "x", page: 99}, {}], [{query: "x"}, {headers: {}}]]) {
+    const res = await request(handler, body, options);
+    assert.equal(res.code, 401);
+    assert.deepEqual(res.body, {error: "Unauthorized"});
+    assert.equal(res.headers["Cache-Control"], "no-store");
+  }
+  assert.equal(guarded, 3);
+  assert.equal(store.claims.length, 0);
+});
+
+test("Search passes guard refusals through with Retry-After on 429", async () => {
+  const store = memoryStore();
+  const limited = {ok: false, status: 429, body: {error: "Search limit reached"}, retryAfterSeconds: 9, reason: "network"};
+  const res = await request(createSearchHandler({store, searchTMDB: async () => response([]), guard: guardOf(() => limited)}),
+    {query: "x"});
+  assert.equal(res.code, 429);
+  assert.deepEqual(res.body, {error: "Search limit reached"});
+  assert.equal(res.headers["Retry-After"], "9");
+  const off = await request(createSearchHandler({store, searchTMDB: async () => response([]),
+    guard: guardOf(() => ({ok: false, status: 503, body: {error: "Search temporarily unavailable"}, reason: "killSwitch"}))}),
+  {query: "x"});
+  assert.equal(off.code, 503);
+  assert.equal(off.headers["Retry-After"], undefined);
+  assert.equal(store.claims.length, 0);
+});
+
+test("Search claims carry the client network, the install bucket and the pool", async () => {
+  const {createHash} = require("node:crypto");
+  const sha = value => createHash("sha256").update(value).digest("hex");
+  const installKey = sha("install:uid-2");
+  const store = memoryStore();
+  const run = (guard, query, options) => request(createSearchHandler({store, guard, now: () => instant,
+    searchTMDB: async () => response([])}), {query}, options);
+  const forwarded = {headers: {"content-type": "application/json", "x-forwarded-for": "198.51.100.20"}};
+  await run(allowInstall(installKey, {newInstall: true}), "a", forwarded);
+  await run(allowInstall(installKey), "b", forwarded);
+  await run(allowAll, "c", forwarded);
+  await run(allowAll, "d");
+  assert.deepEqual(store.claims.map(c => [c.clientKey, c.installBucket, c.pool]), [
+    [sha("198.51.100.20"), sha("install:" + installKey).slice(0, 3), "new"],
+    [sha("198.51.100.20"), sha("install:" + installKey).slice(0, 3), "established"],
+    [sha("198.51.100.20"), null, "established"],
+    // No X-Forwarded-For: the socket address, as clientPeer falls back.
+    [sha("127.0.0.1"), null, "established"],
+  ]);
+});
+
+test("Search caches the assembled 200 response after readShows, for 60 s", async () => {
+  const store = memoryStore();
+  store.known.set(1, known(1, "ended"));
+  let t = instant;
+  let upstream = 0;
+  const handler = createSearchHandler({store, guard: allowAll, cache: createMemoryCache(), now: () => t,
+    searchTMDB: async ({page}) => { upstream++; return {page, results: [result(1, "One"), result(2, "Two")]}; }});
+  const first = await request(handler, {query: "one"});
+  assert.equal(first.code, 200);
+  for (let i = 0; i < 99; i++) {
+    t = instant + i * 500;
+    const res = await request(handler, {query: "one"});
+    assert.deepEqual(res.body, first.body);
+  }
+  // 100 requests: one claim, one readShows (2n + 1 reads), one upstream call.
+  assert.equal(store.claims.length, 1);
+  assert.equal(store.reads.length, 1);
+  assert.equal(upstream, 1);
+  // The cache key is the parsed query, language and page.
+  assert.equal((await request(handler, {query: "one", page: 2})).code, 200);
+  assert.equal(store.claims.length, 2);
+  assert.equal(upstream, 2);
+  // After the TTL the next request reads Firestore again (a store hit there).
+  t = instant + 60_000;
+  await request(handler, {query: "one"});
+  assert.equal(store.claims.length, 3);
+  assert.equal(store.reads.length, 3);
+  assert.equal(upstream, 2);
+});
+
+test("Search never caches 429s or errors", async () => {
+  const store = memoryStore();
+  const cache = createMemoryCache();
+  let fail = true;
+  const handler = createSearchHandler({store, guard: allowAll, cache, now: () => instant,
+    searchTMDB: async () => { if (fail) throw new Error("down"); return response([]); }});
+  assert.equal((await request(handler, {query: "q"})).code, 503);
+  assert.equal(cache.size, 0);
+  store.claim = async input => { store.claims.push(input); return {state: "limited", reason: "install"}; };
+  assert.equal((await request(handler, {query: "r"})).code, 429);
+  assert.equal(cache.size, 0);
+  fail = false;
+});
+
+test("Search spends the per-instance cap only on requests that reach Firestore", async () => {
+  const store = memoryStore();
+  let open = true;
+  const guard = guardOf(allowAll, () => (open ? {ok: true} :
+    {ok: false, status: 429, body: {error: "Search limit reached"}, retryAfterSeconds: 3, reason: "instance"}));
+  const handler = createSearchHandler({store, guard, cache: createMemoryCache(), now: () => instant,
+    searchTMDB: async ({page}) => ({page, results: []})});
+  assert.equal((await request(handler, {query: "a"})).code, 200);
+  open = false;
+  assert.equal((await request(handler, {query: "a"})).code, 200);
+  assert.equal(guard.admits, 1);
+  const refused = await request(handler, {query: "b"});
+  assert.equal(refused.code, 429);
+  assert.deepEqual(refused.body, {error: "Search limit reached"});
+  assert.equal(refused.headers["Retry-After"], "3");
+  assert.equal(store.claims.length, 1);
+});
+
+test("8 concurrent identical searches on one instance share one Firestore claim", async () => {
+  const store = memoryStore();
+  const gate = Promise.withResolvers();
+  let upstream = 0;
+  const guard = guardOf(allowAll);
+  const handler = createSearchHandler({store, guard, now: () => instant,
+    searchTMDB: async ({page}) => { upstream++; await gate.promise; return {page, results: [result(1, "One")]}; }});
+  const pending = Array.from({length: 8}, () => request(handler, {query: "one"}));
+  await new Promise(resolve => setImmediate(resolve));
+  gate.resolve();
+  const results = await Promise.all(pending);
+  assert.ok(results.every(res => res.code === 200));
+  assert.ok(results.every(res => JSON.stringify(res.body) === JSON.stringify(results[0].body)));
+  assert.equal(store.claims.length, 1);
+  assert.equal(store.reads.length, 1);
+  assert.equal(guard.admits, 1);
+  assert.equal(upstream, 1);
+});
+
+test("Search waiters make their own attempt after a leader's 429", async () => {
+  const store = memoryStore();
+  const release = Promise.withResolvers();
+  const claim = store.claim.bind(store);
+  store.claim = async input => {
+    if (store.claims.length === 0) {
+      store.claims.push(input);
+      await release.promise;
+      return {state: "limited", reason: "install"};
+    }
+    return claim(input);
+  };
+  const handler = createSearchHandler({store, guard: allowAll, now: () => instant,
+    searchTMDB: async ({page}) => ({page, results: []})});
+  const leader = request(handler, {query: "q"});
+  await new Promise(resolve => setImmediate(resolve));
+  const waiter = request(handler, {query: "q"});
+  await new Promise(resolve => setImmediate(resolve));
+  release.resolve();
+  assert.equal((await leader).code, 429);
+  assert.equal((await waiter).code, 200);
+  assert.equal(store.claims.length, 2);
+});
+
+test("Search joins only an in-flight request younger than 15 s", async () => {
+  const store = memoryStore();
+  let t = instant;
+  const gate = Promise.withResolvers();
+  let upstream = 0;
+  const handler = createSearchHandler({store, guard: allowAll, now: () => t, sleep: async () => {},
+    searchTMDB: async ({page}) => { if (upstream++ === 0) await gate.promise; return {page, results: []}; }});
+  const leader = request(handler, {query: "slow"});
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(store.claims.length, 1);
+  t = instant + 14_999;
+  const joined = request(handler, {query: "slow"});
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(store.claims.length, 1);
+  // At 15 s the new request runs on its own; here it meets the leader's
+  // Firestore lease and waits there, then gives up with a 503.
+  t = instant + 15_000;
+  const bypass = await request(handler, {query: "slow"});
+  assert.equal(bypass.code, 503);
+  assert.ok(store.claims.length > 1);
+  gate.resolve();
+  assert.equal((await leader).code, 200);
+  assert.equal((await joined).code, 200);
+  assert.deepEqual((await joined).body, (await leader).body);
 });

@@ -7,6 +7,9 @@ const express = require("express");
 const {Firestore} = require("firebase-admin/firestore");
 const {createSearchHandler} = require("../search-catalog");
 const {createSearchStore} = require("../search-store");
+// No App Check or ID tokens in the local fixture: every caller is let
+// through as an unverified one, limited by network only.
+const {allowAll} = require("./guard-fixture.cjs");
 
 const titles = [
   {id: 95396, name: "Severance", seasons: 2, ended: false},
@@ -40,7 +43,7 @@ async function startSearchFixture(port = 0) {
   let lookups = 0;
   const app = express();
   app.use(express.json({limit: "2kb"}));
-  const handler = createSearchHandler({store: createSearchStore(db), searchTMDB: async ({query, page}) => {
+  const handler = createSearchHandler({guard: allowAll, store: createSearchStore(db), searchTMDB: async ({query, page}) => {
     lookups++;
     if (query.toLowerCase() === "fixture outage") throw new Error("Fixture unavailable");
     const matches = titles.filter(t => t.name.toLowerCase().includes(query.toLowerCase()));

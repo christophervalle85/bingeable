@@ -3,8 +3,9 @@
 const assert = require("node:assert/strict");
 const {createHash, randomBytes} = require("node:crypto");
 const test = require("node:test");
+const {allowAll} = require("./guard-fixture.cjs");
 const {Firestore} = require("firebase-admin/firestore");
-const {createSearchStore} = require("../search-store");
+const {createSearchStore, LIMITS, NEW_INSTALL_LIMIT} = require("../search-store");
 
 const host = process.env.FIRESTORE_EMULATOR_HOST;
 const offline = /^127\.0\.0\.1:\d+$/.test(host ?? "");
@@ -153,7 +154,7 @@ test("Search admissions respect the shared catalog size limit in the local Fires
   await t.test("a cold search at 950 still returns its results without an admission warning", async () => {
     const db = await catalog([], ids(1, 950));
     let warnings = 0;
-    const handler = createSearchHandler({store: createSearchStore(db, {admissionThreshold: 950}),
+    const handler = createSearchHandler({guard: allowAll, store: createSearchStore(db, {admissionThreshold: 950}),
       now: () => start, onAdmissionFailure: () => warnings++,
       searchTMDB: async ({page}) => ({page, total_pages: 1, total_results: 2,
         results: [{id: 7001, name: "Unknown One", overview: ""}, {id: 7002, name: "Unknown Two", overview: ""}]})});
@@ -254,5 +255,97 @@ test("Search admissions respect the shared catalog size limit in the local Fires
     assert.equal(result.admitted, 0);
     assert.equal(await workSize(real), 10);
     assert.equal((await real.doc("catalogSearchBudgets/newTitles").get()).exists, false);
+  });
+});
+
+// Spec Layer 3: per-install miss caps and the new-install pool. Each scenario
+// gets its own demo project, because the budgets are global documents.
+test("Search install buckets and the new-install pool against the local Firestore emulator", {
+  skip: offline ? false : "Set FIRESTORE_EMULATOR_HOST to a loopback Firestore emulator",
+}, async t => {
+  const databases = [];
+  t.after(() => Promise.all(databases.map(db => db.terminate())));
+  const fresh = () => {
+    const db = new Firestore({projectId: "demo-search-pool-" + randomBytes(5).toString("hex")});
+    databases.push(db);
+    return {db, store: createSearchStore(db), budgets: db.collection("catalogSearchBudgets"),
+      docs: db.collection("catalogSearchCache")};
+  };
+  const HOUR = 3600000;
+  const count = async (budgets, name) => (await budgets.doc(name).get()).data()?.count;
+  // A different network per miss, so the 6-per-minute client bucket stays out of the way.
+  const miss = (name, now, extra = {}) => ({...request(name, now, "net-" + name), ...extra});
+
+  await t.test("the per-install cap refuses the 11th miss in an hour and writes nothing", async () => {
+    const {store, budgets, docs} = fresh();
+    const now = start + HOUR;
+    for (let i = 0; i < LIMITS.installPerHour; i++) {
+      assert.equal((await store.claim(miss("i" + i, now, {installBucket: "a1a"}))).state, "owner", "miss " + i);
+    }
+    const over = miss("i-over", now, {installBucket: "a1a"});
+    assert.deepEqual(await store.claim(over), {state: "limited", reason: "install"});
+    assert.equal((await docs.doc(over.key).get()).exists, false);
+    assert.equal(await count(budgets, "install-a1a"), LIMITS.installPerHour);
+    assert.equal(await count(budgets, "upstream"), LIMITS.installPerHour);
+    assert.equal((await store.claim(miss("other", now, {installBucket: "a1b"}))).state, "owner");
+    assert.equal((await store.claim(miss("unverified", now))).state, "owner");
+    assert.equal((await store.claim(miss("next-hour", now + HOUR, {installBucket: "a1a"}))).state, "owner");
+  });
+
+  await t.test("new installs stop at 25 an hour while established installs can reach the total of 100 (AC5)", async () => {
+    const {store, budgets} = fresh();
+    const now = start + 2 * HOUR;
+    // Many distinct new installs: only 25 of their misses are admitted.
+    for (let i = 0; i < NEW_INSTALL_LIMIT; i++) {
+      const installBucket = i.toString(16).padStart(3, "0");
+      assert.equal((await store.claim(miss("n" + i, now, {installBucket, pool: "new"}))).state, "owner", "new " + i);
+    }
+    assert.deepEqual(await store.claim(miss("n-over", now, {installBucket: "fff", pool: "new"})),
+      {state: "limited", reason: "newInstall"});
+    assert.equal(await count(budgets, "upstream-new"), NEW_INSTALL_LIMIT);
+    // Established installs still get the rest of the hour: 75 more misses.
+    for (let i = 0; i < LIMITS.upstreamPerHour - NEW_INSTALL_LIMIT; i++) {
+      const installBucket = (0x800 + i).toString(16);
+      assert.equal((await store.claim(miss("e" + i, now, {installBucket}))).state, "owner", "established " + i);
+    }
+    assert.equal(await count(budgets, "upstream"), LIMITS.upstreamPerHour);
+    assert.deepEqual(await store.claim(miss("e-over", now, {installBucket: "eee"})), {state: "limited", reason: "upstream"});
+    // The next hour the new-install share is back.
+    assert.equal((await store.claim(miss("n-next", now + HOUR, {installBucket: "fff", pool: "new"}))).state, "owner");
+    assert.deepEqual((await budgets.doc("upstream-new").get()).data(), {window: Math.floor((now + HOUR) / HOUR), count: 1});
+  });
+
+  await t.test("established installs may use the unused new-install share, up to the total", async () => {
+    const {store, budgets} = fresh();
+    const now = start + 3 * HOUR;
+    const window = Math.floor(now / HOUR);
+    // 99 established misses so far, none from new installs: the 100th is admitted.
+    await budgets.doc("upstream").set({window, count: LIMITS.upstreamPerHour - 1});
+    assert.equal((await store.claim(miss("est-100", now))).state, "owner");
+    assert.equal(await count(budgets, "upstream-new"), undefined);
+    assert.deepEqual(await store.claim(miss("est-101", now)), {state: "limited", reason: "upstream"});
+    // Once the total is spent, new installs are refused too, whatever their share.
+    assert.deepEqual(await store.claim(miss("new-after", now, {installBucket: "c0c", pool: "new"})),
+      {state: "limited", reason: "upstream"});
+  });
+
+  await t.test("a new-install counter left from an earlier hour counts as empty", async () => {
+    const {store, budgets} = fresh();
+    const now = start + 4 * HOUR;
+    const window = Math.floor(now / HOUR);
+    await budgets.doc("upstream-new").set({window: window - 1, count: NEW_INSTALL_LIMIT});
+    await budgets.doc("upstream").set({window, count: 1});
+    assert.equal((await store.claim(miss("new-2", now, {installBucket: "c0d", pool: "new"}))).state, "owner");
+    assert.deepEqual((await budgets.doc("upstream-new").get()).data(), {window, count: 1});
+  });
+
+  await t.test("malformed client keys, install buckets and pools are rejected", async () => {
+    const {store} = fresh();
+    await assert.rejects(store.claim({...miss("x", start), clientKey: "not hex"}), /client key/);
+    await assert.rejects(store.claim({...miss("x", start), clientKey: undefined}), /client key/);
+    for (const installBucket of ["ABC", "abcd", "", 7]) {
+      await assert.rejects(store.claim(miss("x", start, {installBucket})), /install bucket/);
+    }
+    await assert.rejects(store.claim(miss("x", start, {pool: "vip"})), /pool/);
   });
 });

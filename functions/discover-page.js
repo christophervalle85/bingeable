@@ -144,4 +144,4 @@ function buildDiscoverPage(ids, rows, publishedAt, contexts = []) {
   return page;
 }
 
-module.exports = {DISCOVER_PATH, rankedIDs, buildDiscoverPage, makeCard, servingContext};
+module.exports = {DISCOVER_PATH, rankedIDs, buildDiscoverPage, makeCard, servingContext, artwork};

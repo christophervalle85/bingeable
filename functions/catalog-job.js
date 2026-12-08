@@ -163,6 +163,72 @@ function nextFeedPage(cursor, data, today) {
   return {day, page: 1, open: day === today};
 }
 
+// ---- Show Detail change invalidation (DETAIL_CHANGE_INVALIDATION) ----------
+//
+// For each feed page read, the IDs on it get `changedAt` on their Show Detail
+// index documents, and the feed's coverage is recorded for checkedAt. Coverage
+// is the contiguous run of whole UTC days [from, through) whose every page was
+// read cleanly AND looked up. A day with any problem (a failed lookup, a
+// contradictory page, lost coverage, or pages missed before tracking began)
+// breaks the run; the next clean day starts a new one. The state rides in the
+// same transaction as the feed cursor, and never changes the cursor itself.
+
+function detailCoverageState(control) {
+  const day = control.detailCoverageDay;
+  return {
+    from: control.detailCoverageFrom ?? null,
+    through: control.detailCheckedThrough ?? null,
+    day: typeof day?.day === "string" ? day.day : null,
+    ok: day?.ok === true,
+    next: Number.isSafeInteger(day?.next) ? day.next : null,
+  };
+}
+
+function nextDetailCoverage(previous, {day, page, restarted, ok, dayDone}) {
+  let {from, through, ok: dayOk} = previous;
+  // A day read from its first page starts clean. A replay of the same day
+  // (`restarted`) keeps any earlier problem: edits may have been lost. Within
+  // a day, only the page after the last one checked continues the run; any
+  // other page (a gap left while tracking was off, a skip) breaks the day.
+  if (previous.day !== day) dayOk = page === 1 && !restarted && ok;
+  else if (page === 1 && !restarted) dayOk = ok;
+  else dayOk = dayOk && ok && page === previous.next;
+  if (dayDone) {
+    const start = iso(Date.parse(day));
+    const end = iso(Date.parse(day) + DAY);
+    if (!dayOk) {
+      from = null;
+      through = null;
+    } else {
+      if (!from || through !== start) from = start;
+      through = end;
+    }
+  }
+  return {from, through, day, ok: dayOk, next: page + 1};
+}
+
+const coverageFields = coverage => ({detailCoverageFrom: coverage.from, detailCheckedThrough: coverage.through,
+  detailCoverageDay: {day: coverage.day, ok: coverage.ok, next: coverage.next}});
+
+// A change listed for `day` happened before that day ended, and before now.
+const detailChangedAt = (day, now) => Math.min(Date.parse(day) + DAY, Date.parse(now));
+
+async function expireDetailPage(ctx, data, day) {
+  const {store, token} = ctx;
+  const report = ctx.stats.detailChanges;
+  if (!Array.isArray(data?.results)) return false;
+  const ids = [...new Set(data.results.slice(0, MAX_CHANGE_ROWS).map(row => row?.id).filter(validID))];
+  try {
+    report.matched += await store.expireDetailShows(token, ids, detailChangedAt(day, ctx.now));
+    report.pagesChecked++;
+    return true;
+  } catch {
+    // Show Detail entries then expire on their own schedule; coverage stops.
+    report.failures++;
+    return false;
+  }
+}
+
 async function collectChanges(ctx, control, priority) {
   const {store, source, token, now, stats} = ctx;
   const today = now.slice(0, 10);
@@ -208,8 +274,16 @@ async function collectChanges(ctx, control, priority) {
       const finishedToday = !reason && day === today && page >= data.total_pages;
       checkpoint.feedCurrent = finishedToday;
       if (finishedToday) checkpoint.feedHealthyThrough = now;
+      let detailCoverage;
+      if (ctx.detailCoverage) {
+        const looked = data ? await expireDetailPage(ctx, data, day) : false;
+        detailCoverage = nextDetailCoverage(ctx.detailCoverage, {day, page, restarted: cursor.restarted === true,
+          ok: looked && !reason && !coverageLost, dayDone: !reason && day < today && page >= data.total_pages});
+        Object.assign(checkpoint, coverageFields(detailCoverage));
+      }
       phase = "checkpoint_failed";
       await store.apply(token, [...writes, [CONTROL, checkpoint]]);
+      if (detailCoverage) ctx.detailCoverage = detailCoverage;
       for (const id of known) priority.add(id);
       if (!reason) stats.changePages++;
       if (coverageLost) stats.changeFeedDiagnostic = diagnose(reason || "prior_range_failure");
@@ -601,7 +675,7 @@ function browseHeadroom(result, at) {
 }
 
 async function runCatalogJob({store, source, now = new Date(), titleLimit = MAX_TITLES, publishBrowse = false,
-  admissionThreshold = null, genreIntake = false}) {
+  admissionThreshold = null, genreIntake = false, detailChangeInvalidation = false}) {
   const time = new Date(now).toISOString();
   if (!Number.isSafeInteger(titleLimit) || titleLimit < 1 || titleLimit > MAX_TITLES) {
     throw new Error("Catalog titleLimit must be between 1 and 30");
@@ -610,6 +684,7 @@ async function runCatalogJob({store, source, now = new Date(), titleLimit = MAX_
     throw new Error("Catalog admissionThreshold must be null or a non-negative integer");
   }
   if (typeof genreIntake !== "boolean") throw new Error("Catalog genreIntake must be a boolean");
+  if (typeof detailChangeInvalidation !== "boolean") throw new Error("Catalog detailChangeInvalidation must be a boolean");
   const lease = await store.acquire(time);
   if (!lease) return {skipped: true};
   const stats = {attempted: 0, published: 0, deferred: 0, failed: 0, changePages: 0, changeGaps: 0, recoveryQueued: 0, errors: []};
@@ -618,6 +693,11 @@ async function runCatalogJob({store, source, now = new Date(), titleLimit = MAX_
   const deadline = performance.now() + 480000;
   const ctx = {...lease, store, source, now: time, stats, hasTime: (reserveMs = 0) => performance.now() < deadline - reserveMs};
   const {token, control} = lease;
+  if (detailChangeInvalidation) {
+    // Counts only: pages looked up, IDs matched, and failed lookups.
+    stats.detailChanges = {pagesChecked: 0, matched: 0, failures: 0};
+    ctx.detailCoverage = detailCoverageState(control);
+  }
   try {
     const priority = new Set();
     try { await collectChanges(ctx, control, priority); }
@@ -733,4 +813,4 @@ async function runCatalogJob({store, source, now = new Date(), titleLimit = MAX_
   }
 }
 
-module.exports = {runCatalogJob, refreshTitle};
+module.exports = {runCatalogJob, refreshTitle, nextDetailCoverage, detailChangedAt};

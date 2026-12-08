@@ -1,14 +1,20 @@
 "use strict";
 
 const {createHash} = require("node:crypto");
-const {isIP} = require("node:net");
 const {setTimeout: sleepFor} = require("node:timers/promises");
 const {makeCard} = require("./discover-page");
+const {clientPeer} = require("./client-peer");
+const {cacheKey, isCacheable, jsonBytes} = require("./memory-cache");
+const {MESSAGES} = require("./request-guard");
 
 const LANGUAGES = new Set(["en-US", "es-ES", "fr-FR", "de-DE", "it-IT", "pt-BR", "ja-JP", "ko-KR"]);
 const MAX_MATCHES = 20;
 const WAIT_MS = [200, 400, 800, 1500, 2000, 2200];
 const MAX_UPSTREAM_BYTES = 256 * 1024;
+const MAX_BODY_BYTES = 2048;
+// Shared with the request guard, so a refusal from any layer reads the same.
+const UNAVAILABLE = MESSAGES.searchCatalog.unavailable;
+const LIMITED = MESSAGES.searchCatalog.limited;
 const hash = value => createHash("sha256").update(value).digest("hex");
 
 class SearchError extends Error {
@@ -18,14 +24,21 @@ class SearchError extends Error {
   }
 }
 
-function parseRequest(req) {
+// Pipeline step 0: what can be refused before the request guard runs.
+function checkEnvelope(req) {
   if (req.method !== "POST") throw new SearchError(405, "Use POST");
+  if (req.rawBody?.length > MAX_BODY_BYTES || Number(req.headers?.["content-length"]) > MAX_BODY_BYTES) {
+    throw new SearchError(413, "Request too large");
+  }
+}
+
+function parseRequest(req) {
+  checkEnvelope(req);
   if (req.originalUrl?.includes("?") || Object.keys(req.query ?? {}).length) throw new SearchError(400, "Invalid search");
   const contentType = req.headers?.["content-type"];
   if (typeof contentType !== "string" || contentType.split(";")[0].trim().toLowerCase() !== "application/json") {
     throw new SearchError(415, "Use application/json");
   }
-  if (req.rawBody?.length > 2048 || Number(req.headers?.["content-length"]) > 2048) throw new SearchError(413, "Request too large");
   const body = req.body;
   if (!body || typeof body !== "object" || Array.isArray(body) ||
       Object.keys(body).some(k => !["query", "language", "page"].includes(k)) ||
@@ -90,9 +103,9 @@ function mapMatches(payload, requestedPage) {
   return [...matches.values()];
 }
 
-async function loadMatches(store, searchTMDB, input, key, clientKey, now, sleep) {
+async function loadMatches(store, searchTMDB, input, key, admission, now, sleep) {
   for (let attempt = 0; ; attempt++) {
-    const claim = await store.claim({key, clientKey, now: now()});
+    const claim = await store.claim({key, ...admission, now: now()});
     if (claim.state === "hit") {
       if (!Array.isArray(claim.matches) || claim.matches.length > MAX_MATCHES) throw new Error("Invalid cached page");
       return {matches: claim.matches.map(matchCard), cold: false};
@@ -108,53 +121,133 @@ async function loadMatches(store, searchTMDB, input, key, clientKey, now, sleep)
         throw error;
       }
     }
-    if (claim.state === "limited") throw new SearchError(429, "Search limit reached");
+    if (claim.state === "limited") throw new SearchError(429, LIMITED);
     if (claim.state !== "wait" || attempt >= WAIT_MS.length) throw new Error("Search unavailable");
     await sleep(WAIT_MS[attempt]);
   }
 }
 
-function createSearchHandler({store, searchTMDB, now = Date.now, sleep = sleepFor, onAdmissionFailure = () => {},
-  onAdmissionsRefused = () => {}}) {
+const noop = () => {};
+// A request joins an identical one in flight only while that one is younger
+// than this; an older one is probably stuck, so a new request runs on its own.
+const JOIN_WINDOW_MS = 15_000;
+
+/**
+ * HTTPS handler. `guard` is request-guard.js's guard(req) with guard.admit()
+ * and is required: steps 1-5 run before the body is parsed; step 6 (admit)
+ * runs only for a request that will reach Firestore. `cache`
+ * (memory-cache.js) is optional; without one every request reaches
+ * Firestore. The assembled 200 response is cached after readShows, keyed by
+ * the parsed query, language and page. Identical requests arriving while one
+ * is in flight on this instance wait for it and share its answer (one
+ * Firestore claim between them). A 429 is not shared: a waiting request then
+ * makes its own attempt, under its own limits. (Search has no stale-on-refusal
+ * path, so a 429 is the only refusal outcome.) Only an in-flight request
+ * younger than 15 s is joined; an older one is left to settle on its own.
+ */
+function createSearchHandler({store, searchTMDB, guard, cache = null, now = Date.now, sleep = sleepFor,
+  onAdmissionFailure = noop, onAdmissionsRefused = noop}) {
+  if (typeof guard !== "function" || typeof guard.admit !== "function") {
+    throw new TypeError("createSearchHandler needs a request guard with admit()");
+  }
+  if (cache !== null && (typeof cache?.get !== "function" || typeof cache?.set !== "function")) {
+    throw new TypeError("cache must be a memory cache or null");
+  }
+  // Parsed-input key -> promise of the response body, while one is computed.
+  const inflight = new Map();
+
+  // The Firestore path for one request: step 6, then the claim and reads.
+  async function load(decision, req, input, memoryKey) {
+    const capacity = guard.admit();
+    if (!capacity?.ok) {
+      throw Object.assign(new SearchError(capacity?.status ?? 429, capacity?.body?.error ?? LIMITED),
+        {retryAfterSeconds: capacity?.retryAfterSeconds});
+    }
+    const key = hash(JSON.stringify([input.query.toLocaleLowerCase(input.language).normalize("NFC"), input.language, input.page]));
+    // Only the X-Forwarded-For entry Google's front end appends is trusted;
+    // see client-peer.js. The guard already worked it out.
+    const peer = decision.peer ?? clientPeer(req);
+    const verified = typeof decision.installKey === "string";
+    const admission = {
+      clientKey: hash(peer?.network ?? "unknown-peer"),
+      installBucket: verified ? hash("install:" + decision.installKey).slice(0, 3) : null,
+      // Callers without a verified uid (monitor mode) aren't installs: they
+      // stay in the established pool, as every caller was before.
+      pool: verified && decision.newInstall === true ? "new" : "established",
+    };
+    const {matches, cold} = await loadMatches(store, searchTMDB, input, key, admission, now, sleep);
+    const ids = matches.map(match => match.showID);
+    const rows = ids.length ? await store.readShows(ids) : [];
+    if (!Array.isArray(rows) || rows.length !== ids.length) throw new Error("Catalog read incomplete");
+
+    const publishedAt = new Date(now()).toISOString();
+    const cards = matches.map((match, i) => {
+      const known = rows[i]?.showID === match.showID ? rows[i] : null;
+      // Search supplies the localized title and art. Only a matching catalog
+      // row can contribute counts, genre names, lifecycle and readiness.
+      return makeCard(match.showID, {...known, ...match, genres: known?.genres}, publishedAt, known?.servingContext);
+    });
+    if (cold) {
+      const missing = ids.filter((_, i) => rows[i] == null).slice(0, 4);
+      if (missing.length) {
+        // Search results remain usable if the optional verification queue is unavailable.
+        let outcome;
+        try { outcome = await store.admitMissing(missing, now()); } catch { onAdmissionFailure(); }
+        // Report only the outcome and a count: no IDs, titles or query text.
+        if (["catalog_full", "count_failed"].includes(outcome?.status)) {
+          onAdmissionsRefused({status: outcome.status, admissionsRefused: outcome.refused});
+        }
+      }
+    }
+    const body = {schemaVersion: 1, publishedAt, cards};
+    if (cache && isCacheable("search", 200, body)) cache.set(memoryKey, body, jsonBytes(body), now());
+    return body;
+  }
+
+  // Leads a computation others may join, or joins the one in flight.
+  async function shared(decision, req, input, memoryKey) {
+    const running = inflight.get(memoryKey);
+    if (running && now() - running.startedAt < JOIN_WINDOW_MS && now() >= running.startedAt) {
+      try {
+        return await running.promise;
+      } catch (error) {
+        if (!(error instanceof SearchError && error.status === 429)) throw error;
+        return load(decision, req, input, memoryKey);
+      }
+    }
+    // Too old to join (or nothing running): run on our own, leaving a stale
+    // entry in place until it settles.
+    if (running) return load(decision, req, input, memoryKey);
+    const promise = load(decision, req, input, memoryKey);
+    inflight.set(memoryKey, {promise, startedAt: now()});
+    try {
+      return await promise;
+    } finally {
+      if (inflight.get(memoryKey)?.promise === promise) inflight.delete(memoryKey);
+    }
+  }
+
   return async function searchCatalog(req, res) {
     res.set("Cache-Control", "no-store");
     try {
-      const input = parseRequest(req);
-      const key = hash(JSON.stringify([input.query.toLocaleLowerCase(input.language).normalize("NFC"), input.language, input.page]));
-      // Never use client-supplied forwarding headers as an admission identity.
-      const peer = req.socket?.remoteAddress;
-      const clientKey = hash(isIP(peer ?? "") ? peer : "unknown-peer");
-      const {matches, cold} = await loadMatches(store, searchTMDB, input, key, clientKey, now, sleep);
-      const ids = matches.map(match => match.showID);
-      const rows = ids.length ? await store.readShows(ids) : [];
-      if (!Array.isArray(rows) || rows.length !== ids.length) throw new Error("Catalog read incomplete");
-
-      const publishedAt = new Date(now()).toISOString();
-      const cards = matches.map((match, i) => {
-        const known = rows[i]?.showID === match.showID ? rows[i] : null;
-        // Search supplies the localized title and art. Only a matching catalog
-        // row can contribute counts, genre names, lifecycle and readiness.
-        return makeCard(match.showID, {...known, ...match, genres: known?.genres}, publishedAt, known?.servingContext);
-      });
-      if (cold) {
-        const missing = ids.filter((_, i) => rows[i] == null).slice(0, 4);
-        if (missing.length) {
-          // Search results remain usable if the optional verification queue is unavailable.
-          let admission;
-          try { admission = await store.admitMissing(missing, now()); } catch { onAdmissionFailure(); }
-          // Report only the outcome and a count: no IDs, titles or query text.
-          if (["catalog_full", "count_failed"].includes(admission?.status)) {
-            onAdmissionsRefused({status: admission.status, admissionsRefused: admission.refused});
-          }
-        }
+      checkEnvelope(req);
+      const decision = await guard(req);
+      if (!decision?.ok) {
+        if (decision?.status === 429 && decision.retryAfterSeconds) res.set("Retry-After", String(decision.retryAfterSeconds));
+        return res.status(decision?.status ?? 503).json(decision?.body ?? {error: UNAVAILABLE});
       }
-      return res.status(200).json({schemaVersion: 1, publishedAt, cards});
+      const input = parseRequest(req);
+      const memoryKey = cacheKey({kind: "search", ...input});
+      const cached = cache ? cache.get(memoryKey, now()) : undefined;
+      if (cached !== undefined) return res.status(200).json(cached);
+      return res.status(200).json(await shared(decision, req, input, memoryKey));
     } catch (error) {
       const status = error instanceof SearchError ? error.status : 503;
       if (status === 405) res.set("Allow", "POST");
-      return res.status(status).json({error: error instanceof SearchError ? error.message : "Search temporarily unavailable"});
+      if (status === 429 && error.retryAfterSeconds) res.set("Retry-After", String(error.retryAfterSeconds));
+      return res.status(status).json({error: error instanceof SearchError ? error.message : UNAVAILABLE});
     }
   };
 }
 
-module.exports = {createSearchHandler, createTMDBSearch};
+module.exports = {createSearchHandler, createTMDBSearch, parseRequest, LANGUAGES};

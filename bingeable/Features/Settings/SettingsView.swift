@@ -5,6 +5,7 @@ struct SettingsView: View {
     @EnvironmentObject private var profileSettingsStore: ProfileSettingsStore
     @Environment(\.dynamicTypeSize) private var typeSize
     @State private var authStatusMessage: String?
+    @State private var isSigningOut = false
 
     private var scope: ProfileScopeKey {
         ProfileScopeKey(identifier: sessionManager.profileScopeIdentifier)
@@ -96,20 +97,32 @@ struct SettingsView: View {
             } else {
                 let guest = sessionManager.authState == .guestLocal
                 Button(role: guest ? nil : .destructive) {
-                    do {
-                        try sessionManager.signOut()
-                        authStatusMessage = nil
-                    } catch {
-                        authStatusMessage = error.localizedDescription
+                    // Sign-out can wait behind another queued auth operation.
+                    isSigningOut = true
+                    Task {
+                        defer { isSigningOut = false }
+                        do {
+                            try await sessionManager.signOut()
+                            authStatusMessage = nil
+                        } catch {
+                            authStatusMessage = error.localizedDescription
+                        }
                     }
                 } label: {
                     HStack(spacing: 12) {
                         Text(guest ? "Sign in" : "Sign out")
                             .font(.body.weight(.semibold))
                         Spacer()
-                        Image(systemName: guest ? "chevron.forward" : "rectangle.portrait.and.arrow.right")
-                            .font(.subheadline.weight(.semibold))
-                            .accessibilityHidden(true)
+                        if isSigningOut {
+                            ProgressView()
+                                .controlSize(.small)
+                                .tint(WatchGuide.ink)
+                                .accessibilityHidden(true)
+                        } else {
+                            Image(systemName: guest ? "chevron.forward" : "rectangle.portrait.and.arrow.right")
+                                .font(.subheadline.weight(.semibold))
+                                .accessibilityHidden(true)
+                        }
                     }
                     .foregroundStyle(guest ? WatchGuide.green : WatchGuide.ink)
                     .padding(.horizontal, 15)
@@ -119,6 +132,8 @@ struct SettingsView: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .disabled(isSigningOut)
+                .accessibilityValue(isSigningOut ? Text("Signing out") : Text(verbatim: ""))
                 .accessibilityIdentifier("profile-sign-out")
             }
 

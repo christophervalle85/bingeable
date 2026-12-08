@@ -5,6 +5,10 @@ enum WatchGuideRelease {
     struct SeasonVerification: Sendable {
         var completed = Set<Int>()
         var needsRetry = false
+        /// The source refused (429 or 503), so verification stopped early.
+        var refused = false
+        /// After a 429, how long automatic reloads should wait (`Retry-After`).
+        var retryAfter: TimeInterval?
     }
 
     static func completeSeasons(for show: Show, using repository: any ShowRepository) async -> Set<Int> {
@@ -25,7 +29,16 @@ enum WatchGuideRelease {
         for start in stride(from: 0, to: candidates.count, by: batchSize) {
             guard !Task.isCancelled else { return SeasonVerification(needsRetry: true) }
             let batch = candidates[start..<min(start + batchSize, candidates.count)]
-            let rows = await repository.seasonEpisodes(showID: show.id, seasonNumbers: batch.map(\.seasonNumber))
+            let rows: [Int: [ShowEpisode]]
+            do {
+                rows = try await repository.seasonEpisodesUnlessRefused(showID: show.id, seasonNumbers: batch.map(\.seasonNumber))
+            } catch {
+                // Stop instead of spending more of the allowance on the remaining batches.
+                result.needsRetry = true
+                result.refused = true
+                result.retryAfter = ShowDetailRefusal.automaticRetryDelay(after: error)
+                return result
+            }
             for season in batch {
                 guard let episodes = rows[season.seasonNumber] else {
                     result.needsRetry = true
@@ -148,9 +161,37 @@ enum WatchGuideRelease {
         return freshnessDeadline(show, fetched: fetched)
     }
 
+    /// Whether an automatic reload should refresh this show's evidence now. Evidence can stay old
+    /// after a successful refresh (the server's change feed is off or behind, or it served a stale
+    /// entry), so a show whose last real refresh already returned old evidence is due again only
+    /// when its evidence expired after that refresh (an air date passed) or after
+    /// `refreshRetryWindow`. `lastRefresh` is the last fetch that actually succeeded.
+    static func automaticRefreshDue(_ show: Show, lastRefresh: Date?, asOf: Date = .now) -> Bool {
+        guard show.evidenceFetchedAt != nil, !hasFreshEvidence(show, asOf: asOf) else { return false }
+        guard let lastRefresh, lastRefresh <= asOf else { return true }
+        if let expiry = evidenceExpiry(show), expiry > lastRefresh { return true }
+        return asOf >= lastRefresh.addingTimeInterval(refreshRetryWindow(show))
+    }
+
+    /// How long to wait before refreshing again when a refresh returned evidence that was already
+    /// expired: 7 days for a settled finished show; otherwise 6 hours, the server's cache time for
+    /// an ongoing show's detail.
+    static func refreshRetryWindow(_ show: Show) -> TimeInterval {
+        isSettled(show) ? 7 * 86400 : 6 * 3600
+    }
+
+    /// 7 days for a settled finished show (ended or canceled, nothing scheduled), otherwise 1 day.
+    static func freshnessWindow(_ show: Show) -> TimeInterval {
+        isSettled(show) ? 7 * 86400 : 86400
+    }
+
+    private static func isSettled(_ show: Show) -> Bool {
+        let finished = show.status == .ended || show.status == .canceled
+        return finished && show.nextEpisodeEvidence == .noneScheduled && show.nextEpisodeAirDate == nil
+    }
+
     private static func freshnessDeadline(_ show: Show, fetched: Date) -> Date {
-        let settled = show.status == .ended && show.nextEpisodeEvidence == .noneScheduled && show.nextEpisodeAirDate == nil
-        let expiry = fetched.addingTimeInterval(settled ? 7 * 86400 : 86400)
+        let expiry = fetched.addingTimeInterval(freshnessWindow(show))
         if let next = show.nextEpisodeAirDate, next > fetched { return min(next, expiry) }
         return expiry
     }
