@@ -2152,3 +2152,139 @@ test("a run that resumes a restarted replay on a new coverage day doesn't extend
   assert.equal(coverage.through, null);
   assert.equal(coverage.from, null);
 });
+
+// ---- Per-run caps (docs/specs/catalog-dev-run-caps.md, AC3 and AC4) ---------
+// These drive the real source adapter over a fake TMDB, with the development
+// caps from catalogRunCaps.
+
+const projects = require("../catalog-projects");
+const devCaps = projects.catalogRunCaps(projects.DEV_PROJECT);
+const showIDOf = url => Number(/^\/3\/tv\/(\d+)/.exec(url.pathname)?.[1]);
+
+// The real createCatalogSource over a fake TMDB. The change feed lists
+// `changed` on one page, the ranking is empty, a genre page lists `genre`, and
+// `route(url)` answers every show, season and per-show history request with a
+// body, or with a number for an HTTP error.
+function fakeTMDB({requestLimit, changed = [], genre = [], route = () => 404}) {
+  const requests = [];
+  const source = createCatalogSource({apiKey: "offline-fixture", requestLimit, fetchImpl: async url => {
+    requests.push(url);
+    const path = url.pathname;
+    let body;
+    if (path === "/3/tv/changes") {
+      body = {page: Number(url.searchParams.get("page")), total_pages: 1, results: changed.map(id => ({id}))};
+    } else if (["/3/trending/tv/week", "/3/tv/popular"].includes(path)) body = {results: []};
+    else if (path === "/3/discover/tv") body = {page: 1, total_pages: 1, results: genre.map(id => ({id}))};
+    else body = route(url);
+    return typeof body === "number" ? fixtureResponse({}, body) : fixtureResponse(body);
+  }});
+  const paths = () => requests.map(url => url.pathname);
+  return {source, requests, paths};
+}
+
+// Queue entries due an hour apart from 2026-11-01, oldest first.
+const HOUR_MS = 60 * 60 * 1000;
+const dueRows = ids => ids.map((id, i) =>
+  [workPath(id), {dueAt: new Date(Date.parse("2026-11-01T00:00:00.000Z") + i * HOUR_MS).toISOString()}]);
+
+test("AC3: with 61 due shows the job attempts 30 by default and 60 with titleLimit 60", async () => {
+  for (const [options, attempted] of [[{}, 30], [{titleLimit: 60}, 60]]) {
+    const store = await intakeStore({writes: dueRows(range(7001, 61))});
+    // Unknown shows: each refresh fails after its one show request.
+    const {source, paths} = fakeTMDB({requestLimit: devCaps.requests});
+    const run = await runCatalogJob({store, source, now: capturedAt, ...options});
+    assert.equal(run.attempted, attempted, JSON.stringify(options));
+    assert.equal(run.failed, attempted);
+    assert.equal(paths().filter(path => /^\/3\/tv\/\d+$/.test(path)).length, attempted);
+  }
+});
+
+test("AC3: titleLimit 61 is rejected with \"between 1 and 60\" before the lease or any request", async () => {
+  const store = await intakeStore({writes: dueRows(range(7001, 61))});
+  const {source, requests} = fakeTMDB({requestLimit: devCaps.requests});
+  for (const titleLimit of [61, 0, 30.5, "60"]) {
+    await assert.rejects(runCatalogJob({store, source, now: capturedAt, titleLimit}),
+      {message: "Catalog titleLimit must be between 1 and 60"}, String(titleLimit));
+  }
+  assert.equal(requests.length, 0);
+  assert.equal((await store.readCampaign(CONTROL)).lastRun, undefined);
+});
+
+// Four aired seasons of two episodes each. The batch comes back without any of
+// them, so each is then requested on its own: 6 requests for a first check.
+const COSTLY_SEASONS = 4;
+function costlyShow(url) {
+  const id = showIDOf(url);
+  const season = /\/season\/(\d+)$/.exec(url.pathname);
+  if (season) {
+    const number = Number(season[1]);
+    return {id: id * 100 + number, season_number: number, episodes: [1, 2].map(episode =>
+      ({id: id * 10000 + number * 100 + episode, show_id: id, season_number: number, episode_number: episode,
+        air_date: "2020-01-0" + episode}))};
+  }
+  return {id, name: "Show " + id, status: "Ended", number_of_seasons: COSTLY_SEASONS,
+    number_of_episodes: COSTLY_SEASONS * 2, next_episode_to_air: null,
+    seasons: range(1, COSTLY_SEASONS).map(number =>
+      ({id: id * 100 + number, season_number: number, episode_count: 2, air_date: "2020-01-01"}))};
+}
+
+test("AC4(a): 60 due shows needing more than 200 requests stop at exactly 200, before all 60 are attempted", async () => {
+  const store = await intakeStore({writes: dueRows(range(7001, 60))});
+  const {source, paths} = fakeTMDB({requestLimit: devCaps.requests, route: costlyShow});
+  const run = await runCatalogJob({store, source, now: capturedAt, titleLimit: devCaps.titles});
+  assert.equal(source.requestCount, 200);
+  assert.ok(source.requestCount > 100);
+  assert.equal(paths().length, 200);
+  assert.equal(source.remainingRequests, 0);
+  assert.ok(run.attempted < 60, String(run.attempted));
+  // Every batch came back without its seasons, so each was then requested on
+  // its own; the last show ran out of budget partway and waits for a later run.
+  assert.ok(run.published > 0);
+  assert.equal(run.missingAppendedSeasons, run.seasonBatchRequests * COSTLY_SEASONS);
+  assert.equal(run.deferred, 1);
+});
+
+test("AC4(b): 25 changed shows and 65 backlog rows fill 20 change places and 40 backlog places", async () => {
+  const changed = range(9001, 25);
+  const backlog = range(7001, 65);
+  // Changed shows are known but not yet due; the feed makes them due now.
+  const store = await intakeStore({writes: [...parkedWork(changed), ...dueRows(backlog)]});
+  const {source, paths} = fakeTMDB({requestLimit: devCaps.requests, changed});
+  const run = await runCatalogJob({store, source, now: capturedAt, titleLimit: devCaps.titles});
+  assert.equal(run.changeSlotsUsed, 20);
+  assert.equal(run.attempted, 60);
+  // A changed show starts with its history request, a backlog show with its
+  // show request; each then fails on the fake's 404.
+  const historyIDs = paths().filter(path => /^\/3\/tv\/\d+\/changes$/.test(path)).map(path => Number(path.split("/")[3]));
+  const showIDs = paths().filter(path => /^\/3\/tv\/\d+$/.test(path)).map(path => Number(path.split("/")[3]));
+  assert.deepEqual(historyIDs, range(9001, 20));
+  // The 40 oldest backlog rows, in due order.
+  assert.deepEqual([...showIDs].sort((a, b) => a - b), range(7001, 40));
+  assert.equal(new Set(showIDs).size, 40);
+});
+
+test("AC4(c): with 60 due titles intake is skipped as backlog and makes no request", async () => {
+  const cursor = intakeCursor({next: 0});
+  const store = await intakeStore({writes: dueRows(range(7001, 60)), control: {genreIntake: cursor}});
+  const {source, paths} = fakeTMDB({requestLimit: devCaps.requests, genre: [arcane]});
+  const run = await intakeRun(store, source, {titleLimit: devCaps.titles});
+  assert.equal(run.attempted, 60);
+  assert.equal(run.intake.ran, false);
+  assert.equal(run.intake.skippedReason, "backlog");
+  assert.ok(!paths().includes("/3/discover/tv"));
+  assert.deepEqual((await store.readCampaign(CONTROL)).genreIntake, cursor);
+  assert.equal(await store.readWork(arcane), undefined);
+});
+
+test("AC4(c): with 59 due titles, all attempted, intake runs", async () => {
+  const store = await intakeStore({writes: dueRows(range(7001, 59))});
+  const {source, requests} = fakeTMDB({requestLimit: devCaps.requests, genre: [arcane]});
+  const run = await intakeRun(store, source, {titleLimit: devCaps.titles});
+  assert.equal(run.attempted, 59);
+  assert.equal(run.deferred, 0);
+  const genrePages = requests.filter(url => url.pathname === "/3/discover/tv");
+  assert.deepEqual(genrePages.map(url => [url.searchParams.get("with_genres"), url.searchParams.get("page")]),
+    [["10759", "1"]]);
+  assert.equal(run.intake.ran, true);
+  assert.equal((await store.readWork(arcane))?.dueAt, capturedAt.toISOString());
+});

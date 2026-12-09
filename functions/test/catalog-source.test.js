@@ -360,3 +360,49 @@ test("a batch shares the run budget: HTTP errors keep their status and a 429 sto
   await assert.rejects(source.season(7, 1), /budget/);
   assert.equal(requests.length, 2);
 });
+
+// ---- Per-run request budget (docs/specs/catalog-dev-run-caps.md, AC3) --------
+
+test("AC3: the request budget defaults to 100, accepts up to 200 and rejects 201", async () => {
+  const {source} = recordedSource([]);
+  assert.equal(source.remainingRequests, 100);
+  const {source: dev} = recordedSource([], {requestLimit: 200});
+  assert.equal(dev.remainingRequests, 200);
+  for (const requestLimit of [201, -1, 1.5, "200", null]) {
+    assert.throws(() => createCatalogSource({apiKey: "fixture", requestLimit, fetchImpl: async () => {}}),
+      /Invalid catalog request budget/, String(requestLimit));
+  }
+  // 0 stays a valid, spent budget.
+  assert.equal(recordedSource([], {requestLimit: 0}).source.remainingRequests, 0);
+});
+
+test("AC3: a 200-request source makes exactly 200 requests, then refuses without one", async () => {
+  const pages = Array.from({length: 201}, (_, i) => ({page: 1, total_pages: 1, results: [{id: i + 1}]}));
+  const {source, requests} = recordedSource(pages, {requestLimit: 200});
+  for (let i = 0; i < 200; i++) await source.discoverGenre(18, 1);
+  await assert.rejects(source.discoverGenre(18, 1), /budget/);
+  assert.equal(requests.length, 200);
+  assert.equal(source.requestCount, 200);
+  assert.equal(source.remainingRequests, 0);
+});
+
+test("throttled is false until TMDB answers 429, then true, and can't be set from outside", async () => {
+  const {source} = recordedSource([{page: 1, total_pages: 1, results: []}, {statusCode: 429}]);
+  assert.equal(source.throttled, false);
+  await source.discoverGenre(18, 1);
+  assert.equal(source.throttled, false);
+  await assert.rejects(source.discoverGenre(18, 1), error => error.status === 429);
+  assert.equal(source.throttled, true);
+  assert.equal(source.remainingRequests, 0);
+  // A getter without a setter: assignment fails in strict mode and changes nothing.
+  assert.throws(() => { "use strict"; source.throttled = false; }, TypeError);
+  assert.equal(source.throttled, true);
+});
+
+test("an HTTP error other than 429 doesn't mark the source throttled", async () => {
+  const {source} = recordedSource([{statusCode: 503}, {statusCode: 404}]);
+  await assert.rejects(source.discoverGenre(18, 1), error => error.status === 503);
+  await assert.rejects(source.discoverGenre(18, 1), error => error.status === 404);
+  assert.equal(source.throttled, false);
+  assert.equal(source.remainingRequests, 98);
+});

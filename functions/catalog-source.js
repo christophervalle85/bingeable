@@ -1,5 +1,8 @@
-// All TMDB traffic for one scheduled run passes through this budget.
-const MAX_REQUESTS = 100;
+// All TMDB traffic for one scheduled run passes through this budget. The
+// default is production's per-run budget; a caller may ask for up to
+// MAX_REQUESTS (development's cap, from catalogRunCaps).
+const DEFAULT_REQUESTS = 100;
+const MAX_REQUESTS = 200;
 // Show and season bodies are read as a stream and capped by decompressed
 // bytes: Content-Length is the compressed size. One show or season keeps the
 // original timeout and a generous cap; a batch of appended seasons gets a
@@ -147,7 +150,7 @@ function classifyChanges(data) {
 }
 
 function createCatalogSource({apiKey, language = "en-US", fetchImpl = globalThis.fetch,
-  requestLimit = MAX_REQUESTS, beforeRequest, afterRequest}) {
+  requestLimit = DEFAULT_REQUESTS, beforeRequest, afterRequest}) {
   if (!apiKey || typeof apiKey !== "string") throw new Error("TMDB_API_KEY is missing");
   if (!Number.isInteger(requestLimit) || requestLimit < 0 || requestLimit > MAX_REQUESTS) {
     throw new Error("Invalid catalog request budget");
@@ -253,6 +256,8 @@ function createCatalogSource({apiKey, language = "en-US", fetchImpl = globalThis
   return {
     get remainingRequests() { return throttled ? 0 : requestLimit - requests; },
     get requestCount() { return requests; },
+    // True once TMDB answered 429; the rest of the run's requests are refused.
+    get throttled() { return throttled; },
     listChanges(window) {
       return get("/tv/changes", {...dates(window), page: window.page ?? 1});
     },
@@ -270,5 +275,5 @@ function createCatalogSource({apiKey, language = "en-US", fetchImpl = globalThis
   };
 }
 
-module.exports = {createCatalogSource, SEASON_TIMEOUT_MS, SEASON_BATCH_TIMEOUT_MS, SEASON_BATCH_MAX_BYTES,
+module.exports = {createCatalogSource, DEFAULT_REQUESTS, MAX_REQUESTS, SEASON_TIMEOUT_MS, SEASON_BATCH_TIMEOUT_MS, SEASON_BATCH_MAX_BYTES,
   SEASON_BATCH_MAX_SEASONS, RESPONSE_MAX_BYTES};

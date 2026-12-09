@@ -13,7 +13,10 @@ const {INTAKE_GENRES, INTAKE_THRESHOLD, INTAKE_MAX_ADMISSIONS, INTAKE_TIME_RESER
 
 const HOUR = 3600000;
 const DAY = 24 * HOUR;
-const MAX_TITLES = 30;
+// Shows refreshed per run. The default is production's cap; a caller may ask
+// for up to MAX_TITLES (development's cap, from catalogRunCaps).
+const DEFAULT_TITLES = 30;
+const MAX_TITLES = 60;
 const MAX_FEED_PAGES = 12;
 const MAX_CHANGE_ROWS = 499; // Up to one queued write per row plus the atomic checkpoint.
 // Seasons are fetched in batches sized from the staged headers. A show gets at
@@ -822,11 +825,11 @@ function browseHeadroom(result, at) {
     previousPages: published ? result.previousPages : null, totalBytes: published ? result.totalBytes : null, at};
 }
 
-async function runCatalogJob({store, source, now = new Date(), titleLimit = MAX_TITLES, publishBrowse = false,
+async function runCatalogJob({store, source, now = new Date(), titleLimit = DEFAULT_TITLES, publishBrowse = false,
   admissionThreshold = null, genreIntake = false, detailChangeInvalidation = false}) {
   const time = new Date(now).toISOString();
   if (!Number.isSafeInteger(titleLimit) || titleLimit < 1 || titleLimit > MAX_TITLES) {
-    throw new Error("Catalog titleLimit must be between 1 and 30");
+    throw new Error(`Catalog titleLimit must be between 1 and ${MAX_TITLES}`);
   }
   if (admissionThreshold !== null && !(Number.isSafeInteger(admissionThreshold) && admissionThreshold >= 0)) {
     throw new Error("Catalog admissionThreshold must be null or a non-negative integer");
@@ -966,4 +969,4 @@ async function runCatalogJob({store, source, now = new Date(), titleLimit = MAX_
 }
 
 module.exports = {runCatalogJob, refreshTitle, nextDetailCoverage, detailChangedAt, planSeasonBatches,
-  scheduledRunAllowed, MAX_SEASON_BATCHES_PER_TURN, MAX_SEASON_CALLS_PER_TURN, MAX_EPISODES_PER_BATCH, LEGACY_SCAN_SIZE};
+  scheduledRunAllowed, DEFAULT_TITLES, MAX_TITLES, MAX_SEASON_BATCHES_PER_TURN, MAX_SEASON_CALLS_PER_TURN, MAX_EPISODES_PER_BATCH, LEGACY_SCAN_SIZE};

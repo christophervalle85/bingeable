@@ -13,7 +13,8 @@ const {createRequestGuard} = require("./request-guard");
 const {createCatalogSource} = require("./catalog-source");
 const {createFirestoreCatalogStore} = require("./catalog-store");
 const {runDiscoverVerification} = require("./discover-verification");
-const {DEV_PROJECT, catalogAdmissionSettings, nearAdmissionLimit} = require("./catalog-projects");
+const {DEV_PROJECT, CATALOG_SYNC_LIMIT_DEFAULT, catalogAdmissionSettings, catalogRunCaps, nearAdmissionLimit} =
+  require("./catalog-projects");
 const {runCatalogJob, scheduledRunAllowed} = require("./catalog-job");
 const {createSearchStore} = require("./search-store");
 const {createSearchHandler, createTMDBSearch} = require("./search-catalog");
@@ -24,7 +25,8 @@ initializeApp();
 const tmdbKey = defineSecret("TMDB_API_KEY");
 const language = defineString("TMDB_LANGUAGE", {default: "en-US"});
 const verificationCampaign = defineString("DISCOVER_VERIFICATION_CAMPAIGN", {default: ""});
-const catalogLimit = defineInt("CATALOG_SYNC_LIMIT", {default: 30});
+// Can only lower the project's show cap (catalogRunCaps), never raise it.
+const catalogLimit = defineInt("CATALOG_SYNC_LIMIT", {default: CATALOG_SYNC_LIMIT_DEFAULT});
 // Genre discovery intake. Runs only in development, and only when this is true.
 const genreIntake = defineBoolean("CATALOG_GENRE_INTAKE", {default: false});
 // Show Detail change invalidation from TMDB's changes feed. Development only,
@@ -47,6 +49,9 @@ const budgetThreshold = defineInt("BUDGET_THRESHOLD_USD", {default: 25});
 // Only development limits catalog growth. Production admits as before.
 const {projectID, admissionThreshold, projectResolved} = catalogAdmissionSettings();
 if (!projectResolved) logger.warn("Project ID unresolved; catalog size limit is off");
+// Per-run shows and TMDB requests: larger in development only. Production and
+// an unresolved project keep 30 shows and 100 requests.
+const runCaps = catalogRunCaps(projectID);
 
 // Every 6 hours. Outside development only the 12:00 UTC slot does any work.
 exports.syncCatalogScheduled = onSchedule({
@@ -59,6 +64,7 @@ exports.syncCatalogScheduled = onSchedule({
   concurrency: 1,
   secrets: [tmdbKey],
 }, async (event) => {
+  const startedAt = performance.now();
   // Before any Firestore or TMDB access.
   const slot = scheduledRunAllowed({projectID, scheduleTime: event?.scheduleTime, now: new Date()});
   if (!slot.run) {
@@ -73,16 +79,21 @@ exports.syncCatalogScheduled = onSchedule({
     logger.info("Discover verification campaign", result);
     return;
   }
-  const source = createSource();
+  const titleLimit = Math.min(catalogLimit.value(), runCaps.titles);
+  const requestLimit = runCaps.requests;
+  const source = createSource({requestLimit});
   const result = await runCatalogJob({
     store, source, now: new Date(),
-    titleLimit: Math.min(catalogLimit.value(), 30),
+    titleLimit,
     publishBrowse: projectID === DEV_PROJECT,
     admissionThreshold,
     genreIntake: projectID === DEV_PROJECT && genreIntake.value(),
     detailChangeInvalidation: projectID === DEV_PROJECT && detailChangeInvalidation.value(),
   });
-  const report = {...result, tmdbRequests: source.requestCount};
+  // The caps used, the handler's elapsed time and whether TMDB throttled the
+  // run. Added here rather than to the job's stats.
+  const report = {...result, tmdbRequests: source.requestCount, titleLimit, requestLimit,
+    durationMs: Math.round(performance.now() - startedAt), tmdbThrottled: source.throttled};
   if (nearAdmissionLimit(result.admissions)) {
     const {workCount, showCount} = result.admissions;
     logger.warn("Catalog is nearing its development size limit", {workCount, showCount, admissionThreshold});
