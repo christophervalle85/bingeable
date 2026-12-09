@@ -31,6 +31,8 @@ final class SearchViewModel: ObservableObject {
     @Published private var catalogReadinessDate: Date
     /// Errors from the legacy `ShowRepository` path, shown as they are.
     @Published private var legacyErrorMessage: String?
+    /// Whether the last query went to the catalog. The legacy path keeps main's layout.
+    @Published private(set) var isCatalogPath = false
 
     private let minimumQueryLength: Int
     private let catalogTypingMinimumLength: Int
@@ -116,8 +118,16 @@ final class SearchViewModel: ObservableObject {
     }
 
     var shouldShowNoResultsState: Bool {
-        errorMessage == nil && notice == nil && !isSearching && !isQueryEmpty
-            && resultsQuery == currentKey && rawResults.isEmpty
+        guard isCatalogPath else {
+            return !isSearching && errorMessage == nil && !isQueryEmpty && rawResults.isEmpty
+        }
+        return notice == nil && !isSearching && resultsQuery == currentKey && rawResults.isEmpty
+    }
+
+    /// Whether the results area is shown. On the catalog path it stays under notices and
+    /// while loading. On the legacy path, as before, the spinner or the error replaces it.
+    var showsResults: Bool {
+        isCatalogPath || (!isSearching && errorMessage == nil)
     }
 
     /// The error line for the current notice. Nil for `keepTyping`, which is a hint.
@@ -184,6 +194,7 @@ final class SearchViewModel: ObservableObject {
         recentSearchStore: any RecentSearchPersisting,
         trigger: SearchTrigger = .typing
     ) {
+        isCatalogPath = catalogRepository != nil
         if let catalogRepository {
             handleCatalogQuery(trigger: trigger, catalogRepository: catalogRepository, recentSearchStore: recentSearchStore)
         } else {
@@ -260,9 +271,11 @@ final class SearchViewModel: ObservableObject {
                     inFlight = (key, false)
                 }
                 let cards = try await catalogRepository.search(query: key)
-                try Task.checkCancellation()
-                guard let self, requestSequence == searchRequestSequence else { return }
+                guard let self else { return }
+                // A 200 is worth keeping even if a newer query replaced this one.
                 resultCache.store(cards, for: key)
+                try Task.checkCancellation()
+                guard requestSequence == searchRequestSequence else { return }
                 applyCatalogResults(cards, key: key)
                 notice = nil
                 finishSearch()
@@ -270,7 +283,12 @@ final class SearchViewModel: ObservableObject {
                 guard let self, requestSequence == searchRequestSequence else { return }
                 finishSearch()
             } catch {
-                guard let self, requestSequence == searchRequestSequence else { return }
+                guard let self else { return }
+                // The server's limit applies even when a newer query replaced this one.
+                if case let .rateLimited(retryAfterSeconds)? = error as? SearchCatalogError {
+                    startCooldown(retryAfterSeconds: retryAfterSeconds)
+                }
+                guard requestSequence == searchRequestSequence else { return }
                 notice = catalogNotice(for: error)
                 finishSearch()
             }
@@ -279,17 +297,21 @@ final class SearchViewModel: ObservableObject {
 
     private func catalogNotice(for error: any Error) -> SearchNotice {
         switch error as? SearchCatalogError {
-        case .rateLimited(let retryAfterSeconds):
-            let seconds = min(max(retryAfterSeconds ?? 10, 1), 300)
-            let until = now().addingTimeInterval(TimeInterval(seconds))
-            cooldownUntil = until
-            return .limited(until: until)
+        case .rateLimited:
+            return .limited(until: cooldownUntil ?? now())
         case .offline: return .offline
         case .invalidQuery: return .invalidQuery
         case .invalidResponse: return .invalidResponse
         case .notConfigured: return .notConfigured
         case .unavailable, nil: return .unavailable
         }
+    }
+
+    /// `Retry-After` clamped to 1…300 seconds, 10 when absent. Never shortens a cooldown.
+    private func startCooldown(retryAfterSeconds: Int?) {
+        let seconds = min(max(retryAfterSeconds ?? 10, 1), 300)
+        let until = now().addingTimeInterval(TimeInterval(seconds))
+        cooldownUntil = max(cooldownUntil ?? until, until)
     }
 
     private func applyCatalogResults(_ cards: [DiscoverCatalogCard], key: String) {
@@ -317,7 +339,7 @@ final class SearchViewModel: ObservableObject {
         isSearching = false
     }
 
-    // MARK: Legacy path (unchanged behavior)
+    // MARK: Legacy path (behavior as on main; the view hides results while loading or failed)
 
     private func handleLegacyQuery(
         trigger: SearchTrigger,

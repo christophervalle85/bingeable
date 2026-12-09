@@ -37,7 +37,7 @@ struct SearchView: View {
                             isEditing = false
                             search(.submit)
                         }
-                    if viewModel.isSearching {
+                    if viewModel.isCatalogPath, viewModel.isSearching {
                         ProgressView()
                             .controlSize(.small)
                             .accessibilityLabel("Searching")
@@ -53,15 +53,26 @@ struct SearchView: View {
                 .frame(minHeight: 48)
                 .glassEffect(.regular, in: Capsule())
 
-                if viewModel.notice == .keepTyping {
-                    Text("Keep typing to search, or press Search.")
-                        .foregroundStyle(WatchGuide.muted)
-                        .accessibilityIdentifier("search-keep-typing")
+                if viewModel.isCatalogPath {
+                    if viewModel.notice == .keepTyping {
+                        Text("Keep typing to search, or press Search.")
+                            .foregroundStyle(WatchGuide.muted)
+                            .accessibilityIdentifier("search-keep-typing")
+                    } else if let error = viewModel.errorMessage {
+                        errorNotice(error)
+                    }
+                } else if viewModel.isSearching {
+                    // Legacy path, as before: the spinner or the error replaces the results.
+                    ProgressView().accessibilityLabel("Searching")
                 } else if let error = viewModel.errorMessage {
-                    errorNotice(error)
+                    Text(error)
+                        .foregroundStyle(WatchGuide.muted)
+                        .accessibilityIdentifier("search-error-message")
                 }
 
-                if viewModel.shouldShowNoResultsState {
+                if !viewModel.showsResults {
+                    EmptyView()
+                } else if viewModel.shouldShowNoResultsState {
                     Text("No shows found").accessibilityIdentifier("search-empty-no-results")
                 } else if !viewModel.shouldShowInitialPrompt {
                     let recent = viewModel.shouldShowRecents
@@ -142,6 +153,7 @@ struct SearchView: View {
         }
         .onAppear { viewModel.loadRecentShows(from: recentSearchStore) }
         .onChange(of: viewModel.query) { _, _ in search() }
+        .onChange(of: viewModel.notice) { _, notice in announce(notice) }
         .refreshReadiness(
             at: viewModel.catalogReadinessDeadlines,
             onActivation: { viewModel.reevaluateCatalogReadiness() },
@@ -156,6 +168,13 @@ struct SearchView: View {
             recentSearchStore: recentSearchStore,
             trigger: trigger
         )
+    }
+
+    /// Reads a new catalog notice aloud; the row appears above results VoiceOver may be in.
+    private func announce(_ notice: SearchNotice?) {
+        guard let notice, notice != .keepTyping, let message = viewModel.errorMessage else { return }
+        let text = [message, viewModel.limitedDetailMessage].compactMap { $0 }.joined(separator: " ")
+        AccessibilityNotification.Announcement(text).post()
     }
 
     /// The error line, the Limited notice's second line, and Retry. The results stay below.
@@ -177,12 +196,13 @@ struct SearchView: View {
         }
     }
 
-    /// Disabled during a 429 cooldown. The timeline redraws it when the cooldown ends;
-    /// nothing is searched until the person presses it.
+    /// Disabled during a 429 cooldown. The timeline redraws it half a second after the
+    /// cooldown ends, so `isCoolingDown` is surely false by then; nothing is searched until
+    /// the person presses it.
     @ViewBuilder
     private var retryButton: some View {
         if case let .limited(until) = viewModel.notice {
-            TimelineView(.explicit([until])) { _ in
+            TimelineView(.explicit([until.addingTimeInterval(0.5)])) { _ in
                 retryButton(disabled: viewModel.isCoolingDown)
             }
         } else {
@@ -195,6 +215,7 @@ struct SearchView: View {
             .buttonStyle(.bordered)
             .frame(minHeight: 44)
             .disabled(disabled)
+            .accessibilityHint(disabled ? Text("Available again in a moment.") : Text(""))
             .accessibilityIdentifier("search-retry")
     }
 

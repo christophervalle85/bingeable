@@ -346,6 +346,7 @@ struct SearchRequestPolicyTests {
     func legacyPathUnchanged() async throws {
         let sleeper = ManualSleeper()
         let legacy = LegacyRepository()
+        legacy.script("b", results: [legacyShow(1, "Breaking Bad")])
         let recents = Recents()
         let model = SearchViewModel(sleeper: sleeper.sleep, now: { start })
 
@@ -354,15 +355,130 @@ struct SearchRequestPolicyTests {
         await sleeper.waitForRequests(1)
         model.handleQueryChange(using: legacy, recentSearchStore: recents, trigger: .submit)
         #expect(await sleeper.pendingCount == 1)
+        #expect(!model.isCatalogPath)
+        #expect(model.notice == nil)
         await sleeper.releaseAll()
         await model.pendingSearch?.value
 
         #expect(legacy.queries == ["b"])
         #expect(await sleeper.requested == [350_000_000])
+        #expect(model.displayedResults.map(\.id) == [1])
+        #expect(model.showsResults)
+    }
+
+    @Test("The legacy path hides results while loading and after an error, as before", .timeLimit(.minutes(1)))
+    func legacyPathHidesResultsAndShowsErrors() async throws {
+        let sleeper = ManualSleeper()
+        let legacy = LegacyRepository()
+        legacy.script("br", results: [legacyShow(1, "Breaking Bad")])
+        legacy.fail("bre")
+        let recents = Recents()
+        let model = SearchViewModel(sleeper: sleeper.sleep, now: { start })
+
+        model.query = "br"
+        model.handleQueryChange(using: legacy, recentSearchStore: recents)
+        await sleeper.waitForRequests(1)
+        await sleeper.releaseAll()
+        await model.pendingSearch?.value
+        #expect(model.showsResults)
+
+        // A new query replaces the results with the spinner.
+        model.query = "bre"
+        model.handleQueryChange(using: legacy, recentSearchStore: recents)
+        #expect(model.isSearching)
+        #expect(!model.showsResults)
+        #expect(!model.shouldShowNoResultsState)
+        await sleeper.waitForRequests(2)
+        await sleeper.releaseAll()
+        await model.pendingSearch?.value
+
+        // The error replaces them too, with the repository's own text and no notice.
+        #expect(model.errorMessage == LegacyFailure().localizedDescription)
         #expect(model.notice == nil)
+        #expect(!model.showsResults)
+        #expect(!model.shouldShowNoResultsState)
+
+        // The next change clears the error at once.
+        model.query = "brea"
+        model.handleQueryChange(using: legacy, recentSearchStore: recents)
+        #expect(model.errorMessage == nil)
+        #expect(model.isSearching)
+        #expect(!model.showsResults)
+
+        model.query = ""
+        model.handleQueryChange(using: legacy, recentSearchStore: recents)
+        #expect(!model.isSearching)
+        #expect(model.displayedResults.isEmpty)
+        #expect(model.showsResults)
+        #expect(legacy.queries == ["br", "bre"])
+    }
+
+    // MARK: Superseded requests
+
+    @Test("A 200 for a superseded request is cached under its own key but not shown", .timeLimit(.minutes(1)))
+    func supersededSuccessIsCached() async throws {
+        let cache = SearchResultCache(now: { start })
+        let harness = Harness(now: { start }, cache: cache)
+        let brGate = ManualSleeper()
+        harness.catalog.results = ["br": [try card(1, "Breaking Bad")], "bre": [try card(2, "Breeders")]]
+        harness.catalog.detachedGates["br"] = brGate
+
+        harness.type("br")
+        await harness.sleeper.waitForRequests(1)
+        await harness.sleeper.releaseAll()
+        await brGate.waitForRequests(1)
+
+        // "bre" replaces "br" while "br" is still on its way back.
+        await harness.typeAndFinish("bre", sleeps: 2)
+        #expect(harness.model.displayedResults.map(\.id) == [2])
+
+        await brGate.releaseAll()
+        await harness.waitForReturn(of: "br")
+        #expect(harness.model.displayedResults.map(\.id) == [2])
+        #expect(harness.model.resultsQuery == "bre")
+        #expect(cache.cards(for: "br")?.map(\.show.id) == [1])
+
+        harness.type("br")
+        #expect(harness.model.pendingSearch == nil)
+        #expect(harness.model.displayedResults.map(\.id) == [1])
+        #expect(harness.catalog.queries == ["br", "bre"])
+    }
+
+    @Test("A 429 for a superseded request still starts the cooldown without changing the screen", .timeLimit(.minutes(1)))
+    func supersededRateLimitStartsCooldown() async throws {
+        let harness = Harness(now: { start })
+        let brGate = ManualSleeper()
+        harness.catalog.results["bre"] = [try card(2, "Breeders")]
+        harness.catalog.errors["br"] = .rateLimited(retryAfterSeconds: 30)
+        harness.catalog.detachedGates["br"] = brGate
+
+        harness.type("br")
+        await harness.sleeper.waitForRequests(1)
+        await harness.sleeper.releaseAll()
+        await brGate.waitForRequests(1)
+        await harness.typeAndFinish("bre", sleeps: 2)
+
+        await brGate.releaseAll()
+        await harness.waitForReturn(of: "br")
+        #expect(harness.model.notice == nil)
+        #expect(harness.model.displayedResults.map(\.id) == [2])
+        #expect(harness.model.isCoolingDown)
+
+        harness.type("brea")
+        #expect(harness.model.pendingSearch == nil)
+        #expect(harness.model.notice == .limited(until: start.addingTimeInterval(30)))
+        #expect(harness.model.displayedResults.map(\.id) == [2])
+        #expect(harness.catalog.queries == ["br", "bre"])
     }
 
     // MARK: Helpers
+
+    private func legacyShow(_ id: Int, _ name: String) -> Show {
+        Show(
+            id: id, name: name, posterPath: nil, overview: "", genres: [], status: .ended,
+            lastAirDate: nil, nextEpisodeAirDate: nil, airedEpisodeCount: 10, voteAverage: 8, voteCount: 100
+        )
+    }
 
     private func card(_ id: Int, _ name: String) throws -> DiscoverCatalogCard {
         let data = try JSONSerialization.data(withJSONObject: [
@@ -403,6 +519,12 @@ fileprivate final class Harness {
         #expect(model.resultsQuery == SearchViewModel.normalizedKey(text))
     }
 
+    /// Returns once the catalog mock has answered `query`. The view model handles that
+    /// answer in the same main-actor turn, before this returns.
+    func waitForReturn(of query: String) async {
+        for await answered in catalog.answered where answered == query { return }
+    }
+
     private func handle(_ trigger: SearchTrigger) {
         model.handleQueryChange(using: legacy, catalogRepository: catalog, recentSearchStore: recents, trigger: trigger)
     }
@@ -414,24 +536,56 @@ fileprivate final class ScriptedCatalog: SearchCatalogServing {
     var errors: [String: SearchCatalogError] = [:]
     /// Holds a query's request until the test releases the gate.
     var gates: [String: ManualSleeper] = [:]
+    /// Like `gates`, but cancelling the caller doesn't end the wait: the response is
+    /// already on its way, as when a superseded request still gets an answer.
+    var detachedGates: [String: ManualSleeper] = [:]
     private(set) var queries: [String] = []
+    /// Each query as it is answered.
+    let answered: AsyncStream<String>
+    private let answeredContinuation: AsyncStream<String>.Continuation
+
+    init() {
+        (answered, answeredContinuation) = AsyncStream.makeStream(of: String.self)
+    }
 
     func search(query: String) async throws -> [DiscoverCatalogCard] {
         queries.append(query)
         if let gate = gates[query] {
             try await gate.sleep(nanoseconds: 0)
         }
+        if let gate = detachedGates[query] {
+            await Task { try? await gate.sleep(nanoseconds: 0) }.value
+        }
+        defer { answeredContinuation.yield(query) }
         if let error = errors[query] { throw error }
         return results[query] ?? []
     }
 }
 
+fileprivate struct LegacyFailure: LocalizedError {
+    var errorDescription: String? { "Legacy search failed." }
+}
+
 fileprivate final class LegacyRepository: ShowRepository {
-    private let recorded = Mutex<[String]>([])
-    var queries: [String] { recorded.withLock { $0 } }
+    private struct State {
+        var queries: [String] = []
+        var results: [String: [Show]] = [:]
+        var failing: Set<String> = []
+    }
+
+    private let state = Mutex(State())
+    var queries: [String] { state.withLock { $0.queries } }
+
+    func script(_ query: String, results: [Show]) { state.withLock { $0.results[query] = results } }
+    func fail(_ query: String) { _ = state.withLock { $0.failing.insert(query) } }
+
     func searchShows(query: String) async throws -> [Show] {
-        recorded.withLock { $0.append(query) }
-        return []
+        let (results, fails) = state.withLock { state in
+            state.queries.append(query)
+            return (state.results[query] ?? [], state.failing.contains(query))
+        }
+        if fails { throw LegacyFailure() }
+        return results
     }
     func trendingShows() async throws -> [Show] { [] }
     func popularShows() async throws -> [Show] { [] }
