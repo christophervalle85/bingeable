@@ -21,13 +21,17 @@ const HEX = /^[a-f0-9]+$/;
 const BUCKET = /^[a-f0-9]{3}$/;
 const POOLS = new Set(["new", "established", "unverified"]);
 const MAX_PROBES = 3;
-// At most 2 SDK attempts per runTransaction call (its default is 5, and it
-// also retries RESOURCE_EXHAUSTED). With the outer loop's 3 attempts that
-// bounds a transaction at 6 attempts, and RESOURCE_EXHAUSTED at 2 (the outer
-// loop never retries it). Two, not one: the SDK backs off about 1 s before
-// its second attempt, which is what separates two transactions that abort
-// each other; with one, both retry together and collide again.
-const TRANSACTION = Object.freeze({maxAttempts: 2});
+// One SDK attempt per runTransaction call. The SDK's own retries (default 5)
+// include RESOURCE_EXHAUSTED, which it backs off for up to 60 s: past the
+// function's 20 s timeout. So the outer loop (withTransientRetry, at most 3
+// attempts within the claim's 3 s) is the only retry policy, and it never
+// retries RESOURCE_EXHAUSTED.
+const TRANSACTION = Object.freeze({maxAttempts: 1});
+// The outer loop's backoff: full jitter up to 500 ms before the second
+// attempt and up to 1 s before the third. Two transactions that abort each
+// other need that spread to stop colliding again (the SDK's own spacing,
+// which used to do this, is gone with maxAttempts 1).
+const RETRY_BACKOFF = Object.freeze({baseMs: 500, maxMs: 1000});
 // After every probed shard refused a pool, the same pool is refused on this
 // instance for this long without probing again (refused claims stay cheap).
 const REFUSAL_MEMORY_MS = 5000;
@@ -82,7 +86,7 @@ function servable(entry, now) {
  * `onFailure({code})` is called when an operation fails for good.
  */
 function createSearchStore(db, {admissionThreshold = null, limits = SEARCH_LIMITS, random = Math.random, sleep, onRetry,
-  onFailure, retryBudget, closedBudgetMs, clock = Date.now} = {}) {
+  onFailure, retryBudget, contentionBudgetMs, clock = Date.now} = {}) {
   if (admissionThreshold !== null && !(Number.isSafeInteger(admissionThreshold) && admissionThreshold >= 0)) {
     throw new Error("Search admissionThreshold must be null or a non-negative integer");
   }
@@ -99,12 +103,12 @@ function createSearchStore(db, {admissionThreshold = null, limits = SEARCH_LIMIT
   };
   const cacheRef = key => db.collection("catalogSearchCache").doc(key);
   const budgetRef = name => db.collection("catalogSearchBudgets").doc(name);
-  if (closedBudgetMs !== undefined && !(Number.isSafeInteger(closedBudgetMs) && closedBudgetMs >= 0)) {
-    throw new TypeError("closedBudgetMs must be a non-negative integer");
+  if (contentionBudgetMs !== undefined && !(Number.isSafeInteger(contentionBudgetMs) && contentionBudgetMs >= 0)) {
+    throw new TypeError("contentionBudgetMs must be a non-negative integer");
   }
-  const retryOptions = {clock,
+  const retryOptions = {clock, ...RETRY_BACKOFF,
     ...(sleep ? {sleep} : {}), ...(onRetry ? {onRetry} : {}), ...(retryBudget !== undefined ? {retryBudget} : {}),
-    ...(closedBudgetMs !== undefined ? {closedBudgetMs} : {}),
+    ...(contentionBudgetMs !== undefined ? {contentionBudgetMs} : {}),
   };
   // The latest breaker `retryAt` this instance has read or written.
   let breakerOpenUntil = null;
@@ -257,7 +261,13 @@ function createSearchStore(db, {admissionThreshold = null, limits = SEARCH_LIMIT
         if (result.state !== "shardFull") return result;
         refusal = result.reason;
       }
-      if (SHARD_REASONS.has(refusal)) refusedPools.set(pool, {reason: refusal, from: now, until: now + REFUSAL_MEMORY_MS});
+      if (SHARD_REASONS.has(refusal)) {
+        // Never past the window that refused: the next hour (or UTC day, for
+        // the daily cap) starts with fresh counts.
+        const period = refusal === "upstreamDay" ? DAY : HOUR;
+        const windowEnd = (Math.floor(now / period) + 1) * period;
+        refusedPools.set(pool, {reason: refusal, from: now, until: Math.min(now + REFUSAL_MEMORY_MS, windowEnd)});
+      }
       return {state: "limited", reason: refusal};
     },
 

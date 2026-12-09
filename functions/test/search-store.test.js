@@ -13,10 +13,10 @@ const host = process.env.FIRESTORE_EMULATOR_HOST;
 const offline = /^127\.0\.0\.1:\d+$/.test(host ?? "");
 const hash = text => createHash("sha256").update(text).digest("hex");
 const start = Date.UTC(2026, 0, 1);
-// The emulator reports a lock conflict as a closed transaction 3-9 s in, after
-// the SDK's own retry; tests against it widen that one window (production
-// keeps the 3 s default, see firestore-retry.js).
-const EMULATOR = Object.freeze({closedBudgetMs: 15000});
+// The emulator reports a lock conflict (ABORTED, or a closed transaction)
+// 2-9 s in, later on a busy host; tests against it widen the contention retry
+// window (production keeps the 3 s default, see firestore-retry.js).
+const EMULATOR = Object.freeze({contentionBudgetMs: 15000});
 const request = (key, now = start, client = "first") => ({key: hash(key), clientKey: hash(client), now});
 
 // ---- In-memory Firestore (no emulator) -----------------------------------------
@@ -210,7 +210,7 @@ test("a retry 11 s late uses the time it commits: by default it gives up, with a
   t = 0;
   const db = fakeFirestore();
   db.inject(info => { if (info.stage === "before") { t += 11000; throw CLOSED(); } });
-  const store = createSearchStore(db, {...noRetryWait, closedBudgetMs: 15000, clock: () => t});
+  const store = createSearchStore(db, {...noRetryWait, contentionBudgetMs: 15000, clock: () => t});
   const query = request("late");
   const claim = await store.claim(query);
   assert.equal(claim.state, "owner");
@@ -225,7 +225,7 @@ test("a retry 11 s late uses the time it commits: by default it gives up, with a
 test("finish and fail also measure the lease against the time of each attempt", async () => {
   let t = 0;
   const db = fakeFirestore();
-  const store = createSearchStore(db, {...noRetryWait, closedBudgetMs: 15000, clock: () => t});
+  const store = createSearchStore(db, {...noRetryWait, contentionBudgetMs: 15000, clock: () => t});
   const query = request("slow finish");
   const claim = await store.claim(query);
   // The first finish attempt is closed 11 s in; by the retry the lease (10 s)
@@ -234,11 +234,11 @@ test("finish and fail also measure the lease against the time of each attempt", 
   assert.equal(await store.finish({...query, token: claim.token, matches: []}), false);
 });
 
-test("each search transaction gets at most 2 SDK attempts: 6 in all for ABORTED, 2 for RESOURCE_EXHAUSTED", async () => {
+test("each search transaction runs once in the SDK: 3 attempts in all for ABORTED, 1 for RESOURCE_EXHAUSTED", async () => {
   // A stub that behaves like the SDK: it retries ABORTED and
   // RESOURCE_EXHAUSTED itself, up to `maxAttempts` (default 5, which would
   // give 15 and 5 here).
-  for (const [error, expected] of [[coded(10, "ABORTED"), 6], [coded(8, "RESOURCE_EXHAUSTED"), 2]]) {
+  for (const [error, expected] of [[coded(10, "ABORTED"), 3], [coded(8, "RESOURCE_EXHAUSTED"), 1]]) {
     const db = fakeFirestore();
     const options = [];
     let bodies = 0;
@@ -251,7 +251,7 @@ test("each search transaction gets at most 2 SDK attempts: 6 in all for ABORTED,
     };
     await assert.rejects(createSearchStore(db, noRetryWait).claim(request("attempts")), thrown => thrown === error);
     assert.equal(bodies, expected, error.message);
-    assert.ok(options.every(opts => opts?.maxAttempts === 2), error.message);
+    assert.ok(options.every(opts => opts?.maxAttempts === 1), error.message);
   }
   // finish, fail, release, admitMissing and the breaker trip too.
   const db = fakeFirestore();
@@ -265,7 +265,31 @@ test("each search transaction gets at most 2 SDK attempts: 6 in all for ABORTED,
   await store.fail({...query, token});
   await store.release({...query, token});
   await store.tripBreaker({now: start});
-  assert.ok(seen.length >= 5 && seen.every(opts => opts?.maxAttempts === 2));
+  assert.ok(seen.length >= 5 && seen.every(opts => opts?.maxAttempts === 1));
+});
+
+test("RESOURCE_EXHAUSTED fails the claim at once instead of waiting on the SDK's backoff", async t => {
+  // Fake timers: any real wait (the SDK's 60 s RESOURCE_EXHAUSTED backoff, or
+  // a retry sleep) would never fire, so the claim would stay pending.
+  t.mock.timers.enable({apis: ["setTimeout"]});
+  const db = fakeFirestore();
+  const exhausted = coded(8, "RESOURCE_EXHAUSTED");
+  let bodies = 0;
+  // Like the SDK: back off before each further attempt it's allowed.
+  db.runTransaction = async (fn, opts) => {
+    for (let attempt = 1; ; attempt++) {
+      bodies++;
+      if (attempt >= (opts?.maxAttempts ?? 5)) throw exhausted;
+      await new Promise(resolve => setTimeout(resolve, 60000));
+    }
+  };
+  const failures = [];
+  const store = createSearchStore(db, {retryBudget: null, clock: () => start, onFailure: f => failures.push(f)});
+  const pending = store.claim(request("exhausted")).then(() => "resolved", error => error);
+  const outcome = await Promise.race([pending, new Promise(resolve => setImmediate(() => resolve("pending")))]);
+  assert.equal(outcome, exhausted);
+  assert.equal(bodies, 1);
+  assert.deepEqual(failures, [{code: 8}]);
 });
 
 test("a released lease (after a TMDB rate refusal) lets the next caller claim at once", async () => {
@@ -347,6 +371,34 @@ test("once every probed shard refuses a pool, the next claims from it cost one r
   // A hit is still served while the pool is remembered as refused.
   db.docs.set("catalogSearchCache/" + unverified("cached", start).key, {matches: [], expiresAt: start + HOUR});
   assert.equal((await store.claim(unverified("cached", start + 5001))).state, "hit");
+});
+
+test("a remembered refusal ends with the hour or UTC day that refused it", async () => {
+  const limits = {...DEV_SEARCH_LIMITS, upstreamPerHour: 40, upstreamPerDay: 400, shards: 2};
+  // Hourly: refused at :59:58, admitted at the top of the next hour.
+  const hourly = fakeFirestore();
+  const late = start + HOUR - 2000;
+  for (let i = 0; i < 2; i++) {
+    hourly.docs.set("catalogSearchBudgets/upstream-shard-" + i,
+      {hourWindow: Math.floor(late / HOUR), hourCount: 20, dayWindow: Math.floor(late / DAY), dayCount: 20});
+  }
+  const store = createSearchStore(hourly, {...noRetryWait, limits});
+  assert.deepEqual(await store.claim(established("h1", 1, late)), {state: "limited", reason: "upstream"});
+  assert.deepEqual(await store.claim(established("h2", 2, late + 1999)), {state: "limited", reason: "upstream"});
+  const transactions = hourly.transactions;
+  assert.equal((await store.claim(established("h3", 3, start + HOUR))).state, "owner");
+  assert.ok(hourly.transactions > transactions);
+  // Daily: refused 2 s before midnight UTC, admitted at midnight.
+  const daily = fakeFirestore();
+  const lateDay = start + DAY - 2000;
+  for (let i = 0; i < 2; i++) {
+    daily.docs.set("catalogSearchBudgets/upstream-shard-" + i,
+      {hourWindow: Math.floor(lateDay / HOUR), hourCount: 0, dayWindow: Math.floor(lateDay / DAY), dayCount: 200});
+  }
+  const dayStore = createSearchStore(daily, {...noRetryWait, limits});
+  assert.deepEqual(await dayStore.claim(established("d1", 1, lateDay)), {state: "limited", reason: "upstreamDay"});
+  assert.deepEqual(await dayStore.claim(established("d2", 2, lateDay + 1999)), {state: "limited", reason: "upstreamDay"});
+  assert.equal((await dayStore.claim(established("d3", 3, start + DAY))).state, "owner");
 });
 
 test("a breaker further out than one opening counts as closed for Search", async () => {

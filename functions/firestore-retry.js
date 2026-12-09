@@ -59,9 +59,11 @@ const sharedRetryBudget = createRetryBudget();
  * jitter (a random delay up to min(maxMs, baseMs * 2^(n-1))), and no new
  * attempt once `budgetMs` has passed since `startedAt` (default: now). Pass
  * one `startedAt` to several calls to give them one shared time limit.
- * The emulator's closed-transaction error (nothing committed) gets
- * `closedBudgetMs` instead; it defaults to `budgetMs`, so production keeps
- * the 3 s limit, and only tests and the local fixture widen it. Each retry
+ * Lock contention (ABORTED, and the emulator's closed-transaction error;
+ * neither committed anything) gets `contentionBudgetMs` instead. It defaults
+ * to `budgetMs`, so production keeps the 3 s limit; only tests and the local
+ * fixture widen it, because the emulator holds a lock conflict for 2-5 s
+ * (longer on a busy host) before it reports one. Each retry
  * spends a token from `retryBudget`; with none left the error is thrown at
  * once. `onRetry({code, attempt})` is called before each retry. The last
  * error is rethrown unchanged.
@@ -70,19 +72,20 @@ const sharedRetryBudget = createRetryBudget();
  * may have gone through (DEADLINE_EXCEEDED, UNAVAILABLE).
  */
 async function withTransientRetry(fn, {attempts = 3, baseMs = 50, maxMs = 400, budgetMs = 3000,
-  closedBudgetMs = budgetMs, startedAt, sleep = sleepFor, random = Math.random, clock = Date.now, onRetry,
+  contentionBudgetMs = budgetMs, startedAt, sleep = sleepFor, random = Math.random, clock = Date.now, onRetry,
   retryBudget = sharedRetryBudget} = {}) {
   if (!Number.isSafeInteger(attempts) || attempts < 1) throw new TypeError("attempts must be a positive integer");
   const origin = Number.isFinite(startedAt) ? startedAt : clock();
   const stopAt = origin + budgetMs;
-  const closedStopAt = origin + Math.max(budgetMs, closedBudgetMs);
+  const contentionStopAt = origin + Math.max(budgetMs, contentionBudgetMs);
   for (let attempt = 1; ; attempt++) {
     try {
       return await fn(attempt);
     } catch (error) {
       if (!isTransientFirestoreError(error) || attempt >= attempts) throw error;
       const delay = Math.floor(random() * Math.min(maxMs, baseMs * 2 ** (attempt - 1)));
-      if (clock() + delay >= (error.code === INVALID_ARGUMENT ? closedStopAt : stopAt)) throw error;
+      const contention = error.code === ABORTED || error.code === INVALID_ARGUMENT;
+      if (clock() + delay >= (contention ? contentionStopAt : stopAt)) throw error;
       if (retryBudget && !retryBudget.take()) throw error;
       onRetry?.({code: error.code, attempt});
       await sleep(delay);

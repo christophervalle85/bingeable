@@ -311,8 +311,9 @@ async function readTMDBBreaker(db) {
 /**
  * Opens the breaker until `now + durationMs` (10 minutes by default). An
  * already longer opening is never shortened. `transaction` is passed to
- * runTransaction as its options (Search uses {maxAttempts: 1}); Show Detail
- * passes none and keeps the SDK default.
+ * runTransaction as its options: Search passes {maxAttempts: 1}, so its own
+ * retry loop is the only one; Show Detail passes none and keeps the SDK
+ * default.
  */
 function tripTMDBBreaker(db, {now, durationMs = BREAKER_MS, transaction}) {
   if (!Number.isFinite(now) || !Number.isSafeInteger(durationMs) || durationMs < 1) {

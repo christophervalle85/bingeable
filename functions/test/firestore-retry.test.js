@@ -112,7 +112,7 @@ test("the retry budget refuses bad settings and ignores a clock moving backwards
   assert.equal(budget.take(), true);
 });
 
-test("the closed-transaction error keeps the 3 s limit unless a wider window is injected", async () => {
+test("lock contention (ABORTED and the closed-transaction error) keeps the 3 s limit unless a wider window is injected", async () => {
   // Production: the default window is the spec's 3 s for every code.
   const strict = fakeTime();
   let strictCalls = 0;
@@ -127,24 +127,42 @@ test("the closed-transaction error keeps the 3 s limit unless a wider window is 
     starts.push(time.now);
     if (attempt === 1) { time.now += 8000; throw CLOSED; }
     return "owner";
-  }, {closedBudgetMs: 15000, sleep: time.sleep, clock: time.clock, random: () => 0, retryBudget: null});
+  }, {contentionBudgetMs: 15000, sleep: time.sleep, clock: time.clock, random: () => 0, retryBudget: null});
   assert.equal(result, "owner");
   assert.deepEqual(starts, [0, 8000]);
+  // ABORTED too: the emulator's lock timeout arrives 4-5 s in.
+  const aborted = fakeTime();
+  const abortedStarts = [];
+  assert.equal(await withTransientRetry(async attempt => {
+    abortedStarts.push(aborted.now);
+    if (attempt === 1) { aborted.now += 5000; throw coded(10); }
+    return "admitted";
+  }, {contentionBudgetMs: 15000, sleep: aborted.sleep, clock: aborted.clock, random: () => 0, retryBudget: null}),
+  "admitted");
+  assert.deepEqual(abortedStarts, [0, 5000]);
+  // Without the injection ABORTED 5 s in is final.
+  const strictAborted = fakeTime();
+  let strictAbortedCalls = 0;
+  await assert.rejects(withTransientRetry(async () => { strictAbortedCalls++; strictAborted.now += 5000; throw coded(10); },
+    {sleep: strictAborted.sleep, clock: strictAborted.clock, random: () => 0, retryBudget: null}), {code: 10});
+  assert.equal(strictAbortedCalls, 1);
   // Past 15 s, or past the attempt cap, it gives up like any other error.
   const late = fakeTime();
   let calls = 0;
   await assert.rejects(withTransientRetry(async () => { calls++; late.now += 16000; throw CLOSED; },
-    {closedBudgetMs: 15000, sleep: late.sleep, clock: late.clock, random: () => 0, retryBudget: null}),
+    {contentionBudgetMs: 15000, sleep: late.sleep, clock: late.clock, random: () => 0, retryBudget: null}),
   thrown => thrown === CLOSED);
   assert.equal(calls, 1);
   calls = 0;
   await assert.rejects(withTransientRetry(async () => { calls++; throw CLOSED; },
     {sleep: async () => {}, random: () => 0, retryBudget: null}));
   assert.equal(calls, 3);
-  // Every other transient code keeps the 3 s window.
-  const slow = fakeTime();
-  calls = 0;
-  await assert.rejects(withTransientRetry(async () => { calls++; slow.now += 8000; throw coded(10); },
-    {closedBudgetMs: 15000, sleep: slow.sleep, clock: slow.clock, random: () => 0, retryBudget: null}), {code: 10});
-  assert.equal(calls, 1);
+  // UNAVAILABLE and DEADLINE_EXCEEDED keep the 3 s window.
+  for (const code of [14, 4]) {
+    const slow = fakeTime();
+    calls = 0;
+    await assert.rejects(withTransientRetry(async () => { calls++; slow.now += 8000; throw coded(code); },
+      {contentionBudgetMs: 15000, sleep: slow.sleep, clock: slow.clock, random: () => 0, retryBudget: null}), {code});
+    assert.equal(calls, 1);
+  }
 });

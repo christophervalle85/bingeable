@@ -122,3 +122,15 @@ test("AC13: no environment variable can change the search limits", () => {
     else process.env.SEARCH_UPSTREAM_PER_HOUR = saved;
   }
 });
+
+test("Show Detail's breaker opening never exceeds Search's, so Search honours its trips", () => {
+  const {searchLimits} = require("../catalog-projects");
+  const {BREAKER_MS} = require("../show-detail-store");
+  // Search counts a retryAt further out than its own breakerMs (plus a minute
+  // of skew) as a bad write and ignores it. Show Detail's trips must stay
+  // inside that, in both profiles.
+  for (const projectID of [DEV_PROJECT, "bingeable-prod"]) {
+    assert.ok(Number.isSafeInteger(BREAKER_MS) && BREAKER_MS > 0);
+    assert.ok(BREAKER_MS <= searchLimits(projectID).breakerMs, projectID);
+  }
+});
