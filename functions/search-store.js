@@ -5,6 +5,7 @@ const {CONTROL, SHOWS, WORK, showPath, workPath} = require("./catalog-store");
 const {allowedAdmissions} = require("./catalog-capacity");
 
 const {servingContext} = require("./discover-page");
+const {withTransientRetry} = require("./firestore-retry");
 
 const MINUTE = 60000;
 const HOUR = 60 * MINUTE;
@@ -32,23 +33,44 @@ function counterForWindow(snapshot, now, duration) {
   return {window, count: 0};
 }
 
-// A null `admissionThreshold` (production) admits as before. With a threshold,
-// Search shares the catalog size limit with the scheduled worker.
-function createSearchStore(db, {admissionThreshold = null} = {}) {
+// What a cache entry alone decides: a fresh result, someone else's lease, or a
+// recent failure's backoff. Anything else (no entry, an expired one) is a miss.
+function servable(entry, now) {
+  if (entry?.expiresAt > now && Array.isArray(entry.matches)) return {state: "hit", matches: entry.matches};
+  if (entry?.leaseUntil > now) return {state: "wait"};
+  if (entry?.retryAt > now) return {state: "unavailable"};
+  return null;
+}
+
+/**
+ * A null `admissionThreshold` (production) admits as before. With a threshold,
+ * Search shares the catalog size limit with the scheduled worker.
+ * Transient Firestore errors are retried (firestore-retry.js); `sleep`,
+ * `onRetry` and `retryBudget` are passed through to withTransientRetry.
+ */
+function createSearchStore(db, {admissionThreshold = null, sleep, onRetry, retryBudget} = {}) {
   if (admissionThreshold !== null && !(Number.isSafeInteger(admissionThreshold) && admissionThreshold >= 0)) {
     throw new Error("Search admissionThreshold must be null or a non-negative integer");
   }
   const cacheRef = key => db.collection("catalogSearchCache").doc(key);
   const budgetRef = name => db.collection("catalogSearchBudgets").doc(name);
+  const retryOptions = {
+    ...(sleep ? {sleep} : {}), ...(onRetry ? {onRetry} : {}), ...(retryBudget !== undefined ? {retryBudget} : {}),
+  };
+  const retry = fn => withTransientRetry(fn, retryOptions);
 
+  // Token-fenced replacement of a lease. `settledBy` records the token that
+  // wrote the result, so a retry after a commit that did go through (an
+  // ambiguous DEADLINE_EXCEEDED) still reports success.
   async function replaceOwned(key, token, now, fields) {
     const ref = cacheRef(key);
-    return db.runTransaction(async tx => {
+    return retry(() => db.runTransaction(async tx => {
       const entry = (await tx.get(ref)).data();
+      if (entry?.settledBy === token) return true;
       if (!entry || entry.token !== token || entry.leaseUntil <= now) return false;
-      tx.set(ref, {...fields, purgeAt: new Date(now + 24 * HOUR)});
+      tx.set(ref, {...fields, settledBy: token, purgeAt: new Date(now + 24 * HOUR)});
       return true;
-    });
+    }));
   }
 
   return {
@@ -66,11 +88,19 @@ function createSearchStore(db, {admissionThreshold = null} = {}) {
       }
       if (pool !== "new" && pool !== "established") throw new Error("Invalid pool");
       const ref = cacheRef(key);
-      return db.runTransaction(async tx => {
+      // Plain read first: hits and wait polls take no transaction or lock.
+      // The handler has already spent its step-6 token (guard.admit()).
+      const seen = servable((await retry(() => ref.get())).data(), now);
+      if (seen) return seen;
+      // One token per claim, made before any retry: a retried transaction
+      // that finds its own lease (the earlier commit went through) carries on
+      // as the owner without counting the miss again.
+      const token = randomUUID();
+      return retry(() => db.runTransaction(async tx => {
         const entry = (await tx.get(ref)).data();
-        if (entry?.expiresAt > now && Array.isArray(entry.matches)) return {state: "hit", matches: entry.matches};
-        if (entry?.leaseUntil > now) return {state: "wait"};
-        if (entry?.retryAt > now) return {state: "unavailable"};
+        if (entry?.token === token && entry.leaseUntil > now) return {state: "owner", token};
+        const settled = servable(entry, now);
+        if (settled) return settled;
 
         // Use 4096 fixed client and install buckets to put an upper bound on
         // stored counters. Callers sharing a bucket share its miss allowance.
@@ -92,14 +122,13 @@ function createSearchStore(db, {admissionThreshold = null} = {}) {
         if (global.count >= LIMITS.upstreamPerHour) return {state: "limited", reason: "upstream"};
         if (pool === "new" && fresh.count >= NEW_INSTALL_LIMIT) return {state: "limited", reason: "newInstall"};
 
-        const token = randomUUID();
         tx.set(clientRef, {...client, count: client.count + 1});
         if (installRef) tx.set(installRef, {window: install.window, count: install.count + 1});
         tx.set(globalRef, {...global, count: global.count + 1});
         if (pool === "new") tx.set(newRef, {window: fresh.window, count: fresh.count + 1});
         tx.set(ref, {token, leaseUntil: now + LEASE_MS, purgeAt: new Date(now + 24 * HOUR)});
         return {state: "owner", token};
-      });
+      }));
     },
 
     finish({key, token, matches, now}) {
@@ -131,7 +160,9 @@ function createSearchStore(db, {admissionThreshold = null} = {}) {
       const candidates = [...new Set(ids)].slice(0, 4);
       if (!candidates.length) return {status: "none", admitted: 0, refused: 0};
       const budget = budgetRef("newTitles");
-      return db.runTransaction(async tx => {
+      // Safe to retry: a retry after a commit finds the work records it made
+      // and admits nothing more.
+      return retry(() => db.runTransaction(async tx => {
         const counter = counterForWindow(await tx.get(budget), now, 6 * HOUR);
         const remaining = 12 - counter.count;
         if (remaining <= 0) return {status: "budget_exhausted", admitted: 0, refused: 0};
@@ -169,7 +200,7 @@ function createSearchStore(db, {admissionThreshold = null} = {}) {
         for (const ref of additions) tx.create(ref, {dueAt: new Date(now).toISOString()});
         tx.set(budget, {window: counter.window, count: counter.count + additions.length});
         return {status: "admitted", admitted: additions.length, refused};
-      });
+      }));
     },
   };
 }

@@ -13,6 +13,152 @@ const hash = text => createHash("sha256").update(text).digest("hex");
 const start = Date.UTC(2026, 0, 1);
 const request = (key, now = start, client = "first") => ({key: hash(key), clientKey: hash(client), now});
 
+// ---- In-memory Firestore (no emulator) -----------------------------------------
+// Only what search-store.js uses. Transactions run one at a time and apply
+// their writes at commit. `db.transactions` counts runTransaction calls;
+// `db.inject(fn)` queues a hook for the next transaction: it gets
+// {stage: "before"|"after"} and may throw, before the body runs or after the
+// commit (an ambiguous error such as DEADLINE_EXCEEDED).
+function fakeFirestore() {
+  const docs = new Map();
+  const hooks = [];
+  let queue = Promise.resolve();
+  const snapshot = path => ({exists: docs.has(path), data: () => (docs.has(path) ? structuredClone(docs.get(path)) : undefined)});
+  const ref = path => ({path, id: path.split("/").pop(), get: async () => { db.reads++; return snapshot(path); }});
+  const db = {
+    docs, transactions: 0, reads: 0,
+    inject: hook => hooks.push(hook),
+    collection: name => ({doc: id => ref(name + "/" + id)}),
+    doc: path => ref(path),
+    getAll: async (...refs) => refs.map(r => { db.reads++; return snapshot(r.path); }),
+    runTransaction(fn) {
+      db.transactions++;
+      const hook = hooks.shift();
+      const run = queue.then(async () => {
+        hook?.({stage: "before"});
+        const writes = [];
+        const tx = {
+          get: async r => { db.reads++; return snapshot(r.path); },
+          getAll: async (...refs) => refs.map(r => { db.reads++; return snapshot(r.path); }),
+          set: (r, data) => writes.push([r.path, data]),
+          create: (r, data) => writes.push([r.path, data]),
+          update: (r, data) => writes.push([r.path, {...docs.get(r.path), ...data}]),
+        };
+        const result = await fn(tx);
+        for (const [path, data] of writes) docs.set(path, structuredClone(data));
+        hook?.({stage: "after"});
+        return result;
+      });
+      queue = run.catch(() => {});
+      return run;
+    },
+  };
+  return db;
+}
+
+const coded = (code, message = "injected") => Object.assign(new Error(message), {code});
+const onceAt = (stage, error) => info => { if (info.stage === stage) throw error; };
+const noRetryWait = {sleep: async () => {}, retryBudget: null};
+
+test("AC7: a fresh hit is a plain read with no transaction; leases and backoffs are never served", async () => {
+  const db = fakeFirestore();
+  const store = createSearchStore(db, noRetryWait);
+  const query = request("plain hit");
+  const path = "catalogSearchCache/" + query.key;
+  db.docs.set(path, {matches: [{showID: 1}], expiresAt: start + 1});
+  assert.deepEqual(await store.claim(query), {state: "hit", matches: [{showID: 1}]});
+  assert.equal(db.transactions, 0);
+  // A valid lease means wait, a backoff means unavailable: still no transaction.
+  db.docs.set(path, {token: "other", leaseUntil: start + 1, matches: [{showID: 2}]});
+  assert.deepEqual(await store.claim(query), {state: "wait"});
+  db.docs.set(path, {retryAt: start + 1, matches: [{showID: 3}]});
+  assert.equal((await store.claim(query)).state, "unavailable");
+  assert.equal(db.transactions, 0);
+  // Malformed or expired entries go on to the transaction, which checks again.
+  for (const entry of [{matches: "nope", expiresAt: start + 1}, {matches: [], expiresAt: start}]) {
+    db.docs.set(path, entry);
+    const before = db.transactions;
+    assert.equal((await store.claim(query)).state, "owner");
+    assert.equal(db.transactions, before + 1);
+    db.docs.set(path, {});
+  }
+});
+
+test("AC7: through the handler, a hit spends one step-6 token and runs no transaction", async () => {
+  const {createSearchHandler} = require("../search-catalog");
+  const {guardOf} = require("./guard-fixture.cjs");
+  const db = fakeFirestore();
+  const guard = guardOf(allowAll);
+  const key = hash(JSON.stringify(["lost", "en-US", 1]));
+  db.docs.set("catalogSearchCache/" + key, {matches: [], expiresAt: start + 1});
+  const res = {headers: {}, set(k, v) { this.headers[k] = v; }, status(code) { this.code = code; return this; },
+    json(body) { this.body = body; }};
+  await createSearchHandler({guard, store: createSearchStore(db, noRetryWait), now: () => start,
+    searchTMDB: async () => assert.fail("a hit calls TMDB")})({method: "POST", headers: {"content-type": "application/json"},
+    socket: {remoteAddress: "127.0.0.1"}, body: {query: "Lost"}}, res);
+  assert.equal(res.code, 200);
+  assert.deepEqual(res.body.cards, []);
+  assert.equal(guard.admits, 1);
+  assert.equal(db.transactions, 0);
+});
+
+test("AC16: a closed or aborted claim transaction is retried and the miss counted once", async () => {
+  for (const error of [coded(3, "3 INVALID_ARGUMENT: Transaction is invalid or closed"), coded(10), coded(14), coded(4)]) {
+    const db = fakeFirestore();
+    const retried = [];
+    const store = createSearchStore(db, {...noRetryWait, onRetry: info => retried.push(info.code)});
+    db.inject(onceAt("before", error));
+    const claim = await store.claim(request("retried " + error.code));
+    assert.equal(claim.state, "owner");
+    assert.deepEqual(retried, [error.code]);
+    assert.equal(db.transactions, 2);
+    const owned = db.docs.get("catalogSearchCache/" + request("retried " + error.code).key);
+    assert.equal(owned.token, claim.token);
+  }
+});
+
+test("AC16: RESOURCE_EXHAUSTED, plain INVALID_ARGUMENT and uncoded errors are not retried", async () => {
+  for (const error of [coded(8, "RESOURCE_EXHAUSTED"), coded(3, "INVALID_ARGUMENT"), new Error("no code")]) {
+    const db = fakeFirestore();
+    const store = createSearchStore(db, noRetryWait);
+    db.inject(onceAt("before", error));
+    await assert.rejects(store.claim(request("fatal")), thrown => thrown === error);
+    assert.equal(db.transactions, 1);
+  }
+  // Three transient failures in a row: the claim fails after 3 attempts.
+  const db = fakeFirestore();
+  for (let i = 0; i < 3; i++) db.inject(onceAt("before", coded(10)));
+  await assert.rejects(createSearchStore(db, noRetryWait).claim(request("down")), {code: 10});
+  assert.equal(db.transactions, 3);
+});
+
+test("AC17: a claim whose commit went through before DEADLINE_EXCEEDED is the owner, counted once", async () => {
+  const db = fakeFirestore();
+  const store = createSearchStore(db, noRetryWait);
+  const query = request("ambiguous");
+  db.inject(onceAt("after", coded(4, "DEADLINE_EXCEEDED")));
+  const claim = await store.claim(query);
+  assert.equal(claim.state, "owner");
+  assert.equal(db.transactions, 2);
+  assert.equal(db.docs.get("catalogSearchCache/" + query.key).token, claim.token);
+  const counters = [...db.docs].filter(([path]) => path.startsWith("catalogSearchBudgets/"));
+  assert.ok(counters.length > 0);
+  for (const [path, data] of counters) {
+    for (const [field, value] of Object.entries(data)) {
+      if (/count$/i.test(field)) assert.equal(value, 1, path + " " + field);
+    }
+  }
+  // finish and fail are safe to retry the same way.
+  db.inject(onceAt("after", coded(4)));
+  assert.equal(await store.finish({...query, token: claim.token, matches: []}), true);
+  assert.equal(db.transactions, 4);
+  assert.deepEqual(await store.claim(query), {state: "hit", matches: []});
+  const other = request("ambiguous fail");
+  const second = await store.claim(other);
+  db.inject(onceAt("after", coded(14)));
+  assert.equal(await store.fail({...other, token: second.token}), true);
+});
+
 test("shared Search storage against the local Firestore emulator", {
   skip: offline ? false : "Set FIRESTORE_EMULATOR_HOST to a loopback Firestore emulator",
 }, async t => {
