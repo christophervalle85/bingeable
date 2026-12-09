@@ -471,6 +471,39 @@ struct SearchRequestPolicyTests {
         #expect(harness.catalog.queries == ["br", "bre"])
     }
 
+    @Test("A request still debouncing when a superseded 429 arrives sends nothing", .timeLimit(.minutes(1)))
+    func cooldownCheckedAfterDebounce() async throws {
+        let harness = Harness(now: { start })
+        let brGate = ManualSleeper()
+        harness.catalog.results["ar"] = [try card(3, "Arcane")]
+        harness.catalog.errors["br"] = .rateLimited(retryAfterSeconds: 30)
+        harness.catalog.detachedGates["br"] = brGate
+        await harness.typeAndFinish("ar", sleeps: 1)
+
+        // "br" is in flight; "bre" replaces it and starts its debounce.
+        harness.type("br")
+        await harness.sleeper.waitForRequests(2)
+        await harness.sleeper.releaseAll()
+        await brGate.waitForRequests(1)
+        harness.type("bre")
+        await harness.sleeper.waitForRequests(3)
+
+        // "br" comes back 429 while "bre" is still debouncing.
+        await brGate.releaseAll()
+        await harness.waitForReturn(of: "br")
+        #expect(harness.model.isCoolingDown)
+        #expect(harness.model.notice == nil)
+
+        await harness.sleeper.releaseAll()
+        await harness.model.pendingSearch?.value
+        #expect(harness.catalog.queries == ["ar", "br"])
+        #expect(harness.model.notice == .limited(until: start.addingTimeInterval(30)))
+        #expect(harness.model.displayedResults.map(\.id) == [3])
+        #expect(harness.model.resultsQuery == "ar")
+        #expect(!harness.model.isSearching)
+        #expect(harness.model.pendingSearch == nil)
+    }
+
     // MARK: Helpers
 
     private func legacyShow(_ id: Int, _ name: String) -> Show {

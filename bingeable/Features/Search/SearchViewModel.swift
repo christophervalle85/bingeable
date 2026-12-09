@@ -268,6 +268,12 @@ final class SearchViewModel: ObservableObject {
                     try await sleeper(debounceNanoseconds)
                     try Task.checkCancellation()
                     guard let self, requestSequence == searchRequestSequence else { return }
+                    // A superseded request's 429 may have started a cooldown meanwhile.
+                    if let cooldownUntil, now() < cooldownUntil {
+                        notice = .limited(until: cooldownUntil)
+                        finishSearch()
+                        return
+                    }
                     inFlight = (key, false)
                 }
                 let cards = try await catalogRepository.search(query: key)
