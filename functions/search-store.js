@@ -59,7 +59,7 @@ function shardCap(total, i, n) {
 function servable(entry, now) {
   if (entry?.expiresAt > now && Array.isArray(entry.matches)) return {state: "hit", matches: entry.matches};
   if (entry?.leaseUntil > now) return {state: "wait"};
-  if (entry?.retryAt > now) return {state: "unavailable"};
+  if (entry?.retryAt > now) return {state: "unavailable", retryAfterMs: entry.retryAt - now};
   return null;
 }
 
@@ -67,10 +67,11 @@ function servable(entry, now) {
  * A null `admissionThreshold` (production) admits as before. With a threshold,
  * Search shares the catalog size limit with the scheduled worker.
  * Transient Firestore errors are retried (firestore-retry.js); `sleep`,
- * `onRetry` and `retryBudget` are passed through to withTransientRetry.
+ * `onRetry` and `retryBudget` are passed through to withTransientRetry, and
+ * `onFailure({code})` is called when an operation fails for good.
  */
 function createSearchStore(db, {admissionThreshold = null, limits = SEARCH_LIMITS, random = Math.random, sleep, onRetry,
-  retryBudget, clock = Date.now} = {}) {
+  onFailure, retryBudget, clock = Date.now} = {}) {
   if (admissionThreshold !== null && !(Number.isSafeInteger(admissionThreshold) && admissionThreshold >= 0)) {
     throw new Error("Search admissionThreshold must be null or a non-negative integer");
   }
@@ -92,7 +93,16 @@ function createSearchStore(db, {admissionThreshold = null, limits = SEARCH_LIMIT
   };
   // The latest breaker `retryAt` this instance has read or written.
   let breakerOpenUntil = null;
-  const retry = (fn, extra) => withTransientRetry(fn, {...retryOptions, ...extra});
+  // `onFailure({code})` hears about every Firestore operation that still
+  // failed after its retries (code is the gRPC code, or "none").
+  const retry = async (fn, extra) => {
+    try {
+      return await withTransientRetry(fn, {...retryOptions, ...extra});
+    } catch (error) {
+      onFailure?.({code: error?.code ?? "none"});
+      throw error;
+    }
+  };
 
   // One claim transaction against one shard. Returns a claim result, or
   // `{state: "shardFull", reason}` when only this shard refuses (commits

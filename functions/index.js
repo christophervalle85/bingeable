@@ -17,7 +17,7 @@ const {DEV_PROJECT, CATALOG_SYNC_LIMIT_DEFAULT, catalogAdmissionSettings, catalo
   searchLimits, searchLimitsProfile} = require("./catalog-projects");
 const {runCatalogJob, scheduledRunAllowed} = require("./catalog-job");
 const {createSearchStore} = require("./search-store");
-const {createSearchHandler, createTMDBSearch} = require("./search-catalog");
+const {createSearchHandler, createSearchReporter, createTMDBSearch} = require("./search-catalog");
 const {createTMDBLimiter} = require("./tmdb-limiter");
 const {createShowDetailStore} = require("./show-detail-store");
 const {createShowDetailHandler, createTMDBDetail} = require("./show-detail");
@@ -197,18 +197,30 @@ function protectedCatalogFunction(name, build) {
 exports.searchCatalog = onRequest({
   region: "us-central1", invoker: "public", timeoutSeconds: 20,
   memory: "256MiB", maxInstances: 2, concurrency: 8, secrets: [tmdbKey],
-}, protectedCatalogFunction("searchCatalog", ({guard, cache}) => createSearchHandler({
-  guard, cache,
-  store: createSearchStore(getFirestore(), {admissionThreshold, limits: searchLimitSet}),
-  searchTMDB: createTMDBSearch({apiKey: tmdbKey.value()}),
-  // Built once per instance, so the TMDB rate holds per instance.
-  tmdbLimiter: createTMDBLimiter({perSecond: searchLimitSet.tmdbPerSecond, inFlight: searchLimitSet.tmdbInFlight}),
-  // At most once per opening (the breaker then stops TMDB calls): a count,
-  // never the query. 0 means the breaker write failed.
-  onBreakerOpened: ({opened}) => logger.warn("Search TMDB breaker", {opened: opened ? 1 : 0}),
-  onAdmissionFailure: () => logger.warn("Search catalog title verification queue unavailable"),
-  onAdmissionsRefused: outcome => logger.info("Search catalog admissions refused", outcome),
-})));
+}, protectedCatalogFunction("searchCatalog", ({guard, cache}) => {
+  // Counts only, logged at most once a minute per instance (spec 4.3.5).
+  const reporter = createSearchReporter({log: logger});
+  const handler = createSearchHandler({
+    guard, cache,
+    store: createSearchStore(getFirestore(), {admissionThreshold, limits: searchLimitSet,
+      onRetry: reporter.retried, onFailure: reporter.failed}),
+    searchTMDB: createTMDBSearch({apiKey: tmdbKey.value()}),
+    // Built once per instance, so the TMDB rate holds per instance.
+    tmdbLimiter: createTMDBLimiter({perSecond: searchLimitSet.tmdbPerSecond, inFlight: searchLimitSet.tmdbInFlight}),
+    onLimited: reporter.refused,
+    onBreakerOpened: reporter.breakerOpened,
+    onCallerNetwork: reporter.networkSource,
+    onAdmissionFailure: () => logger.warn("Search catalog title verification queue unavailable"),
+    onAdmissionsRefused: outcome => logger.info("Search catalog admissions refused", outcome),
+  });
+  return async (req, res) => {
+    try {
+      await handler(req, res);
+    } finally {
+      reporter.flush();
+    }
+  };
+}));
 
 // Show detail, regional providers and season episodes for the app, so the app
 // holds no TMDB key. Logs carry outcomes only: no show IDs, bodies or peers.

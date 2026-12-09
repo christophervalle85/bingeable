@@ -200,7 +200,7 @@ test("shared Search storage against the local Firestore emulator", {
     assert.equal(await first.finish({...later, token, matches: []}), false);
     assert.equal(await first.fail({...later, token}), false);
     assert.equal(await second.fail({...later, token: replacement.token}), true);
-    assert.deepEqual(await second.claim({...later, now: later.now + 4999}), {state: "unavailable"});
+    assert.deepEqual(await second.claim({...later, now: later.now + 4999}), {state: "unavailable", retryAfterMs: 1});
     assert.equal((await second.claim({...later, now: later.now + 5000})).state, "owner");
   });
 
@@ -645,6 +645,50 @@ test("pools must match the caller: unverified has no install bucket, the others 
   for (const installBucket of ["ABC", "abcd", "", 7]) {
     await assert.rejects(store.claim({...unverified("x", start), installBucket}), /install bucket/);
   }
+});
+
+test("AC16: through the handler, Firestore failing after its retries is a 503 with no Retry-After", async () => {
+  const {createSearchHandler} = require("../search-catalog");
+  const {createRetryBudget} = require("../firestore-retry");
+  const run = async (db, storeOptions) => {
+    const failures = [];
+    const retries = [];
+    const handler = createSearchHandler({guard: allowAll, now: () => start, searchTMDB: async () => assert.fail("no TMDB call"),
+      store: createSearchStore(db, {...noRetryWait, onFailure: event => failures.push(event.code),
+        onRetry: event => retries.push(event.code), ...storeOptions})});
+    const res = searchResponse();
+    await handler({method: "POST", headers: {"content-type": "application/json"}, socket: {remoteAddress: "127.0.0.1"},
+      body: {query: "outage"}}, res);
+    return {res, failures, retries};
+  };
+  // Three transient failures: three attempts, then 503.
+  const down = fakeFirestore();
+  for (let i = 0; i < 3; i++) down.inject(onceAt("before", coded(14)));
+  const outage = await run(down);
+  assert.equal(outage.res.code, 503);
+  assert.deepEqual(outage.res.body, {error: "Search temporarily unavailable"});
+  assert.equal(outage.res.headers["Retry-After"], undefined);
+  assert.equal(down.transactions, 3);
+  assert.deepEqual(outage.retries, [14, 14]);
+  assert.deepEqual(outage.failures, [14]);
+  // With the instance's retry budget spent, the first transient error is final.
+  let now = 0;
+  const budget = createRetryBudget({perSecond: 10, clock: () => now});
+  while (budget.take());
+  const spent = fakeFirestore();
+  spent.inject(onceAt("before", coded(10)));
+  const fast = await run(spent, {retryBudget: budget});
+  assert.equal(fast.res.code, 503);
+  assert.equal(fast.res.headers["Retry-After"], undefined);
+  assert.equal(spent.transactions, 1, "no retry without budget");
+  assert.deepEqual(fast.retries, []);
+  // A non-transient error isn't retried either, and is still a plain 503.
+  const fatal = fakeFirestore();
+  fatal.inject(onceAt("before", coded(8, "RESOURCE_EXHAUSTED")));
+  const exhausted = await run(fatal);
+  assert.equal(exhausted.res.code, 503);
+  assert.equal(fatal.transactions, 1);
+  assert.deepEqual(exhausted.failures, [8]);
 });
 
 // ---- Shared TMDB breaker (AC15) ---------------------------------------------

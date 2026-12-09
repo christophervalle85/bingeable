@@ -108,8 +108,42 @@ function mapMatches(payload, requestedPage) {
   return [...matches.values()];
 }
 
-// A 429 refusal. `reason` stays on the server: every refusal reads the same.
-const limitedError = reason => Object.assign(new SearchError(429, LIMITED), {reason});
+// A 429 refusal. `reason` stays on the server: every refusal reads the same,
+// and the jittered Retry-After (retryAfterFor) doesn't say which limit it was.
+const limitedError = reason => Object.assign(new SearchError(429, LIMITED), {reason, budgetRefusal: true});
+
+const SECOND = 1000;
+const MINUTE = 60 * SECOND;
+const HOUR = 60 * MINUTE;
+const DAY = 24 * HOUR;
+// Seconds a refused caller is asked to wait, by tier (spec section 4.3.4).
+const HOURLY_REASONS = new Set(["networkHour", "install", "upstream", "newInstall", "unverified"]);
+const untilBoundary = (now, duration) => Math.ceil((duration - (((now % duration) + duration) % duration)) / SECOND);
+
+/**
+ * Retry-After seconds for a refusal, jittered so it reveals neither the
+ * limit nor when its window resets, and so refused callers don't all come
+ * back at once:
+ * - network (minute): min(real wait, 60) + 1-10 s;
+ * - tmdbRate: 1-5 s;
+ * - hourly and daily tiers, the breaker and anything else: 60-300 s, never
+ *   the exact seconds to the hour (or, for upstreamDay, the UTC day) boundary.
+ */
+function retryAfterFor(reason, now, random) {
+  const between = (low, high) => low + Math.min(high - low, Math.floor(random() * (high - low + 1)));
+  if (reason === "network") return Math.min(untilBoundary(now, MINUTE), 60) + between(1, 10);
+  if (reason === "tmdbRate") return between(1, 5);
+  const value = between(60, 300);
+  const exact = reason === "upstreamDay" ? untilBoundary(now, DAY) : HOURLY_REASONS.has(reason) ? untilBoundary(now, HOUR) : null;
+  if (value !== exact) return value;
+  return value === 300 ? 299 : value + 1;
+}
+
+// A 503 for an outage the caller may retry: `seconds` is clamped to 1-5.
+const unavailableError = seconds => Object.assign(new SearchError(503, UNAVAILABLE),
+  Number.isFinite(seconds) ? {retryAfterSeconds: Math.min(5, Math.max(1, Math.ceil(seconds)))} : {});
+// The lease wait ran out: another request is still filling this page.
+const WAIT_EXHAUSTED_RETRY_SECONDS = 2;
 
 // One TMDB call under the per-instance limiter. A TMDB 429 trips the shared
 // breaker; tripping is best effort, and the request is refused either way.
@@ -156,7 +190,10 @@ async function loadMatches(store, searchTMDB, input, key, admission, now, sleep,
       }
     }
     if (claim.state === "limited") throw limitedError(claim.reason);
-    if (claim.state !== "wait" || attempt >= WAIT_MS.length) throw new Error("Search unavailable");
+    // The 5 s backoff after a failed fill: 503 with what's left of it.
+    if (claim.state === "unavailable") throw unavailableError(claim.retryAfterMs / SECOND);
+    if (claim.state !== "wait") throw new Error("Search unavailable");
+    if (attempt >= WAIT_MS.length) throw unavailableError(WAIT_EXHAUSTED_RETRY_SECONDS);
     await sleep(WAIT_MS[attempt]);
   }
 }
@@ -184,7 +221,8 @@ const JOIN_WINDOW_MS = 15_000;
  * (opened is false if the write failed). Both refusals release the lease.
  */
 function createSearchHandler({store, searchTMDB, guard, cache = null, now = Date.now, sleep = sleepFor,
-  tmdbLimiter = null, onAdmissionFailure = noop, onAdmissionsRefused = noop, onBreakerOpened = noop}) {
+  random = Math.random, tmdbLimiter = null, onAdmissionFailure = noop, onAdmissionsRefused = noop,
+  onBreakerOpened = noop, onLimited = noop, onCallerNetwork = noop}) {
   if (typeof guard !== "function" || typeof guard.admit !== "function") {
     throw new TypeError("createSearchHandler needs a request guard with admit()");
   }
@@ -278,6 +316,10 @@ function createSearchHandler({store, searchTMDB, guard, cache = null, now = Date
         if (decision?.status === 429 && decision.retryAfterSeconds) res.set("Retry-After", String(decision.retryAfterSeconds));
         return res.status(decision?.status ?? 503).json(decision?.body ?? {error: UNAVAILABLE});
       }
+      // Where the caller's network came from (threat model L1): source and
+      // header entry count only, never the address.
+      const peer = decision.peer ?? clientPeer(req);
+      onCallerNetwork({source: peer?.source ?? "unknown", entries: peer?.entries ?? 0});
       const input = parseRequest(req);
       const memoryKey = cacheKey({kind: "search", ...input});
       const cached = cache ? cache.get(memoryKey, now()) : undefined;
@@ -286,10 +328,67 @@ function createSearchHandler({store, searchTMDB, guard, cache = null, now = Date
     } catch (error) {
       const status = error instanceof SearchError ? error.status : 503;
       if (status === 405) res.set("Allow", "POST");
-      if (status === 429 && error.retryAfterSeconds) res.set("Retry-After", String(error.retryAfterSeconds));
+      // A store, limiter or breaker refusal: jittered Retry-After by tier.
+      if (error?.budgetRefusal === true) {
+        error.retryAfterSeconds = retryAfterFor(error.reason, now(), random);
+        onLimited({reason: typeof error.reason === "string" ? error.reason : "unknown"});
+      }
+      if ((status === 429 || status === 503) && error.retryAfterSeconds) {
+        res.set("Retry-After", String(error.retryAfterSeconds));
+      }
       return res.status(status).json({error: error instanceof SearchError ? error.message : UNAVAILABLE});
     }
   };
 }
 
-module.exports = {createSearchHandler, createTMDBSearch, parseRequest, LANGUAGES};
+const REASONS = new Set(["network", "networkHour", "install", "upstream", "upstreamDay", "newInstall", "unverified",
+  "tmdbRate", "breaker"]);
+const SOURCES = new Set(["forwarded", "socket", "unknown"]);
+// X-Forwarded-For entry counts above this are reported together, so a caller
+// can't grow the report by sending long headers.
+const MAX_ENTRIES_REPORTED = 10;
+
+/**
+ * Aggregated, counts-only Search logs (spec section 4.3.5), like index.js's
+ * createRejectionReporter: the hooks only count, and `flush()` (call it after
+ * each request) logs at most once per `intervalMs` per instance, one line per
+ * key with the count since the last report. Nothing personal is logged: no
+ * query, address, token or uid. `log` is `{info, warn}(message, fields)`.
+ */
+function createSearchReporter({log, now = Date.now, intervalMs = 60_000} = {}) {
+  if (typeof log?.info !== "function" || typeof log?.warn !== "function") {
+    throw new TypeError("createSearchReporter needs a log with info and warn");
+  }
+  const counts = {refused: new Map(), retried: new Map(), failed: new Map(), sources: new Map()};
+  let opened = 0;
+  let lastAt = now();
+  const add = (map, key) => map.set(key, (map.get(key) ?? 0) + 1);
+  const code = value => (Number.isSafeInteger(value) ? value : "none");
+  return {
+    refused: ({reason} = {}) => add(counts.refused, REASONS.has(reason) ? reason : "unknown"),
+    retried: ({code: value} = {}) => add(counts.retried, code(value)),
+    failed: ({code: value} = {}) => add(counts.failed, code(value)),
+    breakerOpened: ({opened: wasOpened} = {}) => { if (wasOpened === true) opened++; },
+    networkSource: ({source, entries} = {}) => {
+      const counted = Number.isSafeInteger(entries) && entries >= 0 ? Math.min(entries, MAX_ENTRIES_REPORTED) : 0;
+      add(counts.sources, (SOURCES.has(source) ? source : "unknown") + " " + counted);
+    },
+    flush() {
+      const at = now();
+      if (at - lastAt < intervalMs && at >= lastAt) return;
+      lastAt = at;
+      for (const [reason, count] of counts.refused) log.warn("Search budget refused", {reason, count});
+      for (const [value, count] of counts.retried) log.info("Search store retried", {code: value, count});
+      for (const [value, count] of counts.failed) log.warn("Search store failed", {code: value, count});
+      if (opened > 0) log.warn("Search TMDB breaker", {opened});
+      for (const [key, count] of counts.sources) {
+        const [source, entries] = key.split(" ");
+        log.info("Search caller network source", {source, entries: Number(entries), count});
+      }
+      for (const map of Object.values(counts)) map.clear();
+      opened = 0;
+    },
+  };
+}
+
+module.exports = {createSearchHandler, createSearchReporter, createTMDBSearch, parseRequest, retryAfterFor, LANGUAGES};
