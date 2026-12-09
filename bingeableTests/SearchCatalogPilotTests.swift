@@ -6,7 +6,7 @@ import Testing
 struct SearchCatalogPilotTests {
     private let now = Date(timeIntervalSince1970: 1_800_000_000)
 
-    @Test("Search pilot sends only title, language and page in a JSON POST and preserves match order")
+    @Test("Search pilot sends only title, language and page in a JSON POST and preserves match order", .timeLimit(.minutes(1)))
     func transport() async throws {
         let endpoint = try #require(SearchCatalogRepository.endpoint(projectID: "demo-bingeable", emulatorPort: 45562))
         #expect(endpoint.absoluteString == "http://127.0.0.1:45562/demo-bingeable/us-central1/searchCatalog")
@@ -35,7 +35,7 @@ struct SearchCatalogPilotTests {
         #expect(cards.map(\.show.id) == [2, 1])
     }
 
-    @Test("Search distinguishes rate limits, service errors, invalid responses, and successful empty matches")
+    @Test("Search distinguishes rate limits, service errors, invalid responses, and successful empty matches", .timeLimit(.minutes(1)))
     func responseHandling() async throws {
         let endpoint = try #require(SearchCatalogRepository.endpoint(projectID: "demo-bingeable", emulatorPort: 45562))
         let body = try page([])
@@ -60,7 +60,7 @@ struct SearchCatalogPilotTests {
         await #expect(throws: SearchCatalogError.offline) { try await offline.search(query: "Q") }
     }
 
-    @Test("Pilot keeps single-character relevance, normal query order, and never falls back to legacy Search")
+    @Test("Pilot keeps single-character relevance, normal query order, and never falls back to legacy Search", .timeLimit(.minutes(1)))
     func readinessAndNoFallback() async throws {
         let endpoint = try #require(SearchCatalogRepository.endpoint(projectID: "demo-bingeable", emulatorPort: 45562))
         let expiry = now.addingTimeInterval(60)
@@ -112,12 +112,10 @@ struct SearchCatalogPilotTests {
         #expect(await legacy.searchCount == 0)
     }
 
+    // Waits for the search started by handleQueryChange(debounce: false) to
+    // apply its results or error. The test's time limit catches a hang.
     private func finish(_ model: SearchViewModel) async throws {
-        let clock = ContinuousClock()
-        let deadline = clock.now.advanced(by: .seconds(4))
-        while model.isSearching && clock.now < deadline {
-            try await Task.sleep(for: .milliseconds(10))
-        }
+        await model.waitUntilSearchFinishes()
         #expect(!model.isSearching)
     }
 

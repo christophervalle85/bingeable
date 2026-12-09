@@ -91,9 +91,21 @@ test("shared Search storage against the local Firestore emulator", {
 
 test("two HTTP clients share Severance and see a later Firestore correction", {
   skip: offline ? false : "Requires a loopback Firestore emulator",
+  timeout: 60_000, // A request that never reaches the gate fails instead of hanging.
 }, async t => {
   const {startSearchFixture} = require("./search-fixture.cjs");
-  const fixture = await startSearchFixture();
+  // Request A takes the lease and is held at the lookup gate. Request B finds
+  // the lease and sleeps on the wait path; its first sleep opens the gate and
+  // lets A finish before B polls again, so B's next claim is a cache hit.
+  let first;
+  const waits = [];
+  const fixture = await startSearchFixture({holdLookups: true, onWait: async ms => {
+    waits.push(ms);
+    if (waits.length === 1) {
+      fixture.releaseLookups();
+      await first;
+    }
+  }});
   t.after(() => fixture.close());
   const url = "http://127.0.0.1:" + fixture.port + "/demo-search/us-central1/searchCatalog";
   async function search(query) {
@@ -102,7 +114,15 @@ test("two HTTP clients share Severance and see a later Firestore correction", {
     assert.equal(response.status, 200);
     return (await response.json()).cards;
   }
-  const [one, two] = await Promise.all([search(" Severance "), search("SEVERANCE")]);
+  // Different raw text, so the handler's in-flight join doesn't merge them;
+  // both normalise to the same shared cache key.
+  first = search(" Severance ");
+  first.catch(() => {}); // Asserted below; don't let an early failure go unhandled.
+  await fixture.waitForHeldLookup();
+  const two = await search("SEVERANCE");
+  const one = await first;
+  assert.equal(waits.length, 1, "request B slept on the wait path exactly once");
+  assert.ok(waits[0] > 0);
   assert.deepEqual(one, two);
   assert.equal(one[0].readiness.label, "2 full seasons");
   assert.equal(fixture.lookups(), 1);
