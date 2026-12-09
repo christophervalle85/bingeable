@@ -526,3 +526,41 @@ test("CATALOG_SYNC_LIMIT defaults to 60 at deploy, the development show cap", t 
   const param = require("firebase-functions/params").declaredParams.find(declared => declared.name === "CATALOG_SYNC_LIMIT");
   assert.equal(param?.options?.default, 60);
 });
+
+test("AC13: the startup log names the search limits profile and the shard count", () => {
+  for (const [env, profile] of [[{GCLOUD_PROJECT: "bingeable-b8e5e"}, "development"],
+    [{GCLOUD_PROJECT: "bingeable-prod"}, "production"], [{GCLOUD_PROJECT: "demo-bingeable"}, "production"],
+    [{GCLOUD_PROJECT: undefined}, "production"]]) {
+    const {logs, restore} = loadIndex({env});
+    restore();
+    const lines = logs.filter(l => l.message === "Search limits");
+    assert.deepEqual(lines.map(l => [l.severity, l.fields]), [["info", {profile, shards: 10}]], JSON.stringify(env));
+  }
+});
+
+test("AC24: searchCatalog logs counts-only network sources at most once a minute", async t => {
+  t.mock.timers.enable({apis: ["Date"], now: Date.parse("2026-12-07T10:00:00Z")});
+  const {exported, logs, restore} = loadIndex({env: {CALLER_CHECK_MODE: "monitor"}});
+  t.after(restore);
+  // The fake database has no Search collections, so each request fails
+  // before any Firestore call (no store failure is counted) and gets a 503
+  // without Retry-After.
+  for (let i = 0; i < 2; i++) {
+    const res = await call(exported.searchCatalog, search);
+    assert.equal(res.code, 503);
+    assert.equal(res.headers["Retry-After"], undefined);
+  }
+  const searchLines = () => logs.filter(l => l.message.startsWith("Search ") && l.message !== "Search limits");
+  assert.deepEqual(searchLines(), [], "nothing logged per request");
+  t.mock.timers.tick(60_000);
+  await call(exported.searchCatalog, search);
+  assert.deepEqual(searchLines().map(l => [l.severity, l.message, l.fields]), [
+    ["info", "Search caller network source", {source: "forwarded", entries: 1, count: 3}],
+  ]);
+  const allowed = new Set(["reason", "code", "count", "profile", "shards", "source", "entries", "opened"]);
+  for (const line of logs.filter(l => l.message.startsWith("Search "))) {
+    for (const key of Object.keys(line.fields ?? {})) assert.ok(allowed.has(key), line.message + ": " + key);
+  }
+  assert.equal(JSON.stringify(logs).includes("198.51.100.20"), false);
+  assert.equal(JSON.stringify(logs).includes("lost"), false);
+});

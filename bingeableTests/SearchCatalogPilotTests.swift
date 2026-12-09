@@ -6,7 +6,7 @@ import Testing
 struct SearchCatalogPilotTests {
     private let now = Date(timeIntervalSince1970: 1_800_000_000)
 
-    @Test("Search pilot sends only title, language and page in a JSON POST and preserves match order")
+    @Test("Search pilot sends only title, language and page in a JSON POST and preserves match order", .timeLimit(.minutes(1)))
     func transport() async throws {
         let endpoint = try #require(SearchCatalogRepository.endpoint(projectID: "demo-bingeable", emulatorPort: 45562))
         #expect(endpoint.absoluteString == "http://127.0.0.1:45562/demo-bingeable/us-central1/searchCatalog")
@@ -35,7 +35,7 @@ struct SearchCatalogPilotTests {
         #expect(cards.map(\.show.id) == [2, 1])
     }
 
-    @Test("Search distinguishes rate limits, service errors, invalid responses, and successful empty matches")
+    @Test("Search distinguishes rate limits, service errors, invalid responses, and successful empty matches", .timeLimit(.minutes(1)))
     func responseHandling() async throws {
         let endpoint = try #require(SearchCatalogRepository.endpoint(projectID: "demo-bingeable", emulatorPort: 45562))
         let body = try page([])
@@ -46,7 +46,7 @@ struct SearchCatalogPilotTests {
             (returnedBody, response(status, at: endpoint))
         }
 
-        await #expect(throws: SearchCatalogError.rateLimited) { try await repository.search(query: "Q") }
+        await #expect(throws: SearchCatalogError.rateLimited(retryAfterSeconds: nil)) { try await repository.search(query: "Q") }
         status = 503
         await #expect(throws: SearchCatalogError.unavailable) { try await repository.search(query: "Q") }
         status = 400
@@ -60,7 +60,32 @@ struct SearchCatalogPilotTests {
         await #expect(throws: SearchCatalogError.offline) { try await offline.search(query: "Q") }
     }
 
-    @Test("Pilot keeps single-character relevance, normal query order, and never falls back to legacy Search")
+    @Test("AC6: a 429 carries Retry-After as delta-seconds; no header gives nil", .timeLimit(.minutes(1)))
+    func rateLimitRetryAfter() async throws {
+        let endpoint = try #require(SearchCatalogRepository.endpoint(projectID: "demo-bingeable", emulatorPort: 45562))
+        var headers: [String: String]? = ["Retry-After": "30"]
+        let repository = SearchCatalogRepository(endpoint: endpoint) { _ in
+            (Data(#"{"error":"Search limit reached"}"#.utf8), response(429, at: endpoint, headers: headers))
+        }
+
+        await #expect(throws: SearchCatalogError.rateLimited(retryAfterSeconds: 30)) { try await repository.search(query: "q") }
+        headers = nil
+        await #expect(throws: SearchCatalogError.rateLimited(retryAfterSeconds: nil)) { try await repository.search(query: "q") }
+    }
+
+    @Test(
+        "Retry-After is read as delta-seconds from 0 to 86,400, otherwise nil",
+        arguments: [
+            ("30", 30), ("0", 0), (" 12 ", 12), ("86400", 86_400), ("86401", nil), ("999999", nil),
+            ("-1", nil), ("+5", nil), ("1.5", nil), ("", nil), ("soon", nil),
+            ("Wed, 09 Dec 2026 07:28:00 GMT", nil),
+        ] as [(String, Int?)]
+    )
+    func retryAfterParsing(header: String, expected: Int?) {
+        #expect(SearchCatalogRepository.retryAfterSeconds(header) == expected)
+    }
+
+    @Test("Pilot keeps single-character relevance, normal query order, and never falls back to legacy Search", .timeLimit(.minutes(1)))
     func readinessAndNoFallback() async throws {
         let endpoint = try #require(SearchCatalogRepository.endpoint(projectID: "demo-bingeable", emulatorPort: 45562))
         let expiry = now.addingTimeInterval(60)
@@ -76,7 +101,7 @@ struct SearchCatalogPilotTests {
         let recents = RecentProbe()
         let model = SearchViewModel(now: { clock })
         model.query = "Q"
-        model.handleQueryChange(using: legacy, catalogRepository: repository, recentSearchStore: recents, debounce: false)
+        model.handleQueryChange(using: legacy, catalogRepository: repository, recentSearchStore: recents, trigger: .submit)
         try await finish(model)
         #expect(model.displayedResults.map(\.id) == [1, 2])
         #expect(model.totalResultCount == 3)
@@ -91,7 +116,7 @@ struct SearchCatalogPilotTests {
         #expect(model.displayedResults.map(\.id) == [1, 2])
 
         model.query = "Files"
-        model.handleQueryChange(using: legacy, catalogRepository: repository, recentSearchStore: recents, debounce: false)
+        model.handleQueryChange(using: legacy, catalogRepository: repository, recentSearchStore: recents, trigger: .submit)
         try await finish(model)
         #expect(model.displayedResults.map(\.id) == [2, 1, 3])
 
@@ -105,24 +130,23 @@ struct SearchCatalogPilotTests {
 
         status = 429
         model.query = "Next title"
-        model.handleQueryChange(using: legacy, catalogRepository: repository, recentSearchStore: recents, debounce: false)
+        model.handleQueryChange(using: legacy, catalogRepository: repository, recentSearchStore: recents, trigger: .submit)
         try await finish(model)
-        #expect(model.errorMessage == SearchCatalogError.rateLimited.errorDescription)
+        #expect(model.errorMessage == SearchCatalogError.rateLimited(retryAfterSeconds: nil).errorDescription)
+        #expect(model.notice == .limited(until: clock.addingTimeInterval(10)))
         #expect(!model.shouldShowNoResultsState)
         #expect(await legacy.searchCount == 0)
     }
 
+    // Waits for the search started with trigger .submit to apply its results
+    // or error. The test's time limit catches a hang.
     private func finish(_ model: SearchViewModel) async throws {
-        let clock = ContinuousClock()
-        let deadline = clock.now.advanced(by: .seconds(4))
-        while model.isSearching && clock.now < deadline {
-            try await Task.sleep(for: .milliseconds(10))
-        }
+        await model.pendingSearch?.value
         #expect(!model.isSearching)
     }
 
-    private func response(_ status: Int, at url: URL) -> HTTPURLResponse {
-        HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: nil)!
+    private func response(_ status: Int, at url: URL, headers: [String: String]? = nil) -> HTTPURLResponse {
+        HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: headers)!
     }
 
     private func page(_ cards: [[String: Any]]) throws -> Data {

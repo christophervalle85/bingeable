@@ -13,11 +13,12 @@ const {createRequestGuard} = require("./request-guard");
 const {createCatalogSource} = require("./catalog-source");
 const {createFirestoreCatalogStore} = require("./catalog-store");
 const {runDiscoverVerification} = require("./discover-verification");
-const {DEV_PROJECT, CATALOG_SYNC_LIMIT_DEFAULT, catalogAdmissionSettings, catalogRunCaps, nearAdmissionLimit} =
-  require("./catalog-projects");
+const {DEV_PROJECT, CATALOG_SYNC_LIMIT_DEFAULT, catalogAdmissionSettings, catalogRunCaps, nearAdmissionLimit,
+  searchLimits, searchLimitsProfile} = require("./catalog-projects");
 const {runCatalogJob, scheduledRunAllowed} = require("./catalog-job");
 const {createSearchStore} = require("./search-store");
-const {createSearchHandler, createTMDBSearch} = require("./search-catalog");
+const {createSearchHandler, createSearchReporter, createTMDBSearch} = require("./search-catalog");
+const {createTMDBLimiter} = require("./tmdb-limiter");
 const {createShowDetailStore} = require("./show-detail-store");
 const {createShowDetailHandler, createTMDBDetail} = require("./show-detail");
 
@@ -52,6 +53,10 @@ if (!projectResolved) logger.warn("Project ID unresolved; catalog size limit is 
 // Per-run shows and TMDB requests: larger in development only. Production and
 // an unresolved project keep 30 shows and 100 requests.
 const runCaps = catalogRunCaps(projectID);
+// Search miss limits, chosen by project ID only (never from .env). Production
+// and an unresolved project get the production profile.
+const searchLimitSet = searchLimits(projectID);
+logger.info("Search limits", {profile: searchLimitsProfile(projectID), shards: searchLimitSet.shards});
 
 // Every 6 hours. Outside development only the 12:00 UTC slot does any work.
 exports.syncCatalogScheduled = onSchedule({
@@ -192,13 +197,30 @@ function protectedCatalogFunction(name, build) {
 exports.searchCatalog = onRequest({
   region: "us-central1", invoker: "public", timeoutSeconds: 20,
   memory: "256MiB", maxInstances: 2, concurrency: 8, secrets: [tmdbKey],
-}, protectedCatalogFunction("searchCatalog", ({guard, cache}) => createSearchHandler({
-  guard, cache,
-  store: createSearchStore(getFirestore(), {admissionThreshold}),
-  searchTMDB: createTMDBSearch({apiKey: tmdbKey.value()}),
-  onAdmissionFailure: () => logger.warn("Search catalog title verification queue unavailable"),
-  onAdmissionsRefused: outcome => logger.info("Search catalog admissions refused", outcome),
-})));
+}, protectedCatalogFunction("searchCatalog", ({guard, cache}) => {
+  // Counts only, logged at most once a minute per instance (spec 4.3.5).
+  const reporter = createSearchReporter({log: logger});
+  const handler = createSearchHandler({
+    guard, cache,
+    store: createSearchStore(getFirestore(), {admissionThreshold, limits: searchLimitSet,
+      onRetry: reporter.retried, onFailure: reporter.failed}),
+    searchTMDB: createTMDBSearch({apiKey: tmdbKey.value()}),
+    // Built once per instance, so the TMDB rate holds per instance.
+    tmdbLimiter: createTMDBLimiter({perSecond: searchLimitSet.tmdbPerSecond, inFlight: searchLimitSet.tmdbInFlight}),
+    onLimited: reporter.refused,
+    onBreakerOpened: reporter.breakerOpened,
+    onCallerNetwork: reporter.networkSource,
+    onAdmissionFailure: () => logger.warn("Search catalog title verification queue unavailable"),
+    onAdmissionsRefused: outcome => logger.info("Search catalog admissions refused", outcome),
+  });
+  return async (req, res) => {
+    try {
+      await handler(req, res);
+    } finally {
+      reporter.flush();
+    }
+  };
+}));
 
 // Show detail, regional providers and season episodes for the app, so the app
 // holds no TMDB key. Logs carry outcomes only: no show IDs, bodies or peers.

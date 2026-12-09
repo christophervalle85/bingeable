@@ -4,7 +4,12 @@ import Testing
 
 struct SearchViewModelTests {
 
-    @Test("Search debounce only sends latest request")
+    // These cover the legacy ShowRepository path (no catalog repository); the
+    // catalog rules are in SearchRequestPolicyTests. The debounce runs on a
+    // ManualSleeper and requests are held at gates, so no test depends on
+    // wall-clock timing. A stuck test fails at the limit.
+
+    @Test("Search debounce only sends latest request", .timeLimit(.minutes(1)))
     @MainActor
     func debounceSendsOnlyLatestRequest() async throws {
         let repository = MockSearchRepository(
@@ -12,25 +17,28 @@ struct SearchViewModelTests {
                 "bre": [makeShow(id: 1, name: "Breaking Bad", genres: [Genre(id: 18, name: "Drama")])]
             ]
         )
-        let viewModel = SearchViewModel(debounceMilliseconds: 80)
+        let sleeper = ManualSleeper()
+        let viewModel = SearchViewModel(legacyDebounceMilliseconds: 80, sleeper: sleeper.sleep)
         let recentStore = MockRecentSearchStore()
 
         viewModel.query = "br"
         viewModel.handleQueryChange(using: repository, recentSearchStore: recentStore)
+        await sleeper.waitForRequests(1)
 
-        try await Task.sleep(nanoseconds: 20_000_000)
-
+        // "bre" arrives while "br" is still in its debounce, which cancels it.
         viewModel.query = "bre"
         viewModel.handleQueryChange(using: repository, recentSearchStore: recentStore)
-
-        try await Task.sleep(nanoseconds: 220_000_000)
+        await sleeper.waitForRequests(2)
+        await sleeper.releaseAll()
+        await viewModel.pendingSearch?.value
 
         let searchedQueries = await repository.searchedQueries()
         #expect(searchedQueries == ["bre"])
+        #expect(await sleeper.requested == [80_000_000, 80_000_000])
         #expect(viewModel.displayedResults.map(\.name) == ["Breaking Bad"])
     }
 
-    @Test("Single-character queries trigger suggestions")
+    @Test("Single-character queries trigger suggestions", .timeLimit(.minutes(1)))
     @MainActor
     func singleCharacterQueriesTriggerSearch() async throws {
         let repository = MockSearchRepository(
@@ -38,49 +46,64 @@ struct SearchViewModelTests {
                 "b": [makeShow(id: 1, name: "Breaking Bad", genres: [Genre(id: 18, name: "Drama")])]
             ]
         )
-        let viewModel = SearchViewModel(debounceMilliseconds: 30)
+        let sleeper = ManualSleeper()
+        let viewModel = SearchViewModel(legacyDebounceMilliseconds: 30, sleeper: sleeper.sleep)
         let recentStore = MockRecentSearchStore()
 
         viewModel.query = "b"
         viewModel.handleQueryChange(using: repository, recentSearchStore: recentStore)
-
-        try await Task.sleep(nanoseconds: 120_000_000)
+        await sleeper.waitForRequests(1)
+        await sleeper.releaseAll()
+        await viewModel.pendingSearch?.value
 
         let searchedQueries = await repository.searchedQueries()
         #expect(searchedQueries == ["b"])
         #expect(viewModel.displayedResults.map(\.name) == ["Breaking Bad"])
     }
 
-    @Test("Latest completed search wins when earlier request is slower")
+    @Test("Latest completed search wins when earlier request is slower", .timeLimit(.minutes(1)))
     @MainActor
     func staleResultsAreIgnored() async throws {
+        let breGate = ManualSleeper()
+        let arcGate = ManualSleeper()
         let repository = MockSearchRepository(
             resultsByQuery: [
                 "bre": [makeShow(id: 1, name: "Breaking Bad", genres: [Genre(id: 18, name: "Drama")])],
                 "arc": [makeShow(id: 2, name: "Arcane", genres: [Genre(id: 16, name: "Animation")])]
             ],
-            delaysByQuery: [
-                "bre": 220_000_000,
-                "arc": 20_000_000
+            gatesByQuery: [
+                "bre": breGate,
+                "arc": arcGate
             ]
         )
-        let viewModel = SearchViewModel(debounceMilliseconds: 20)
+        let sleeper = ManualSleeper()
+        let viewModel = SearchViewModel(legacyDebounceMilliseconds: 20, sleeper: sleeper.sleep)
         let recentStore = MockRecentSearchStore()
 
+        // "bre" passes its debounce and is held inside the repository.
         viewModel.query = "bre"
         viewModel.handleQueryChange(using: repository, recentSearchStore: recentStore)
+        await sleeper.waitForRequests(1)
+        await sleeper.releaseAll()
+        await breGate.waitForRequests(1)
 
-        try await Task.sleep(nanoseconds: 60_000_000)
-
+        // "arc" cancels the slow "bre" request, then reaches the repository.
         viewModel.query = "arc"
         viewModel.handleQueryChange(using: repository, recentSearchStore: recentStore)
+        await breGate.waitUntilNoneSleeping()
+        await sleeper.waitForRequests(2)
+        await sleeper.releaseAll()
+        await arcGate.waitForRequests(1)
 
-        try await Task.sleep(nanoseconds: 300_000_000)
+        // "bre" ended before "arc" was let through, so "arc" settles last.
+        await arcGate.releaseAll()
+        await viewModel.pendingSearch?.value
 
+        #expect(await repository.searchedQueries() == ["bre", "arc"])
         #expect(viewModel.displayedResults.map(\.name) == ["Arcane"])
     }
 
-    @Test("Multi-character queries preserve repository relevance order")
+    @Test("Multi-character queries preserve repository relevance order", .timeLimit(.minutes(1)))
     @MainActor
     func multiCharacterQueriesPreserveRepositoryOrder() async throws {
         let alpha = makeShow(id: 1, name: "Alpha", rating: 8.1, votes: 100, genres: [Genre(id: 18, name: "Drama")])
@@ -92,17 +115,20 @@ struct SearchViewModelTests {
                 "show": [beta, alpha, gamma]
             ]
         )
-        let viewModel = SearchViewModel(debounceMilliseconds: 1)
+        let sleeper = ManualSleeper()
+        let viewModel = SearchViewModel(legacyDebounceMilliseconds: 1, sleeper: sleeper.sleep)
         let recentStore = MockRecentSearchStore()
 
         viewModel.query = "show"
         viewModel.handleQueryChange(using: repository, recentSearchStore: recentStore)
-        try await Task.sleep(nanoseconds: 80_000_000)
+        await sleeper.waitForRequests(1)
+        await sleeper.releaseAll()
+        await viewModel.pendingSearch?.value
 
         #expect(viewModel.displayedResults.map(\.name) == ["Beta", "Alpha", "Gamma"])
     }
 
-    @Test("Single-character relevance prefers popular title-prefix matches")
+    @Test("Single-character relevance prefers popular title-prefix matches", .timeLimit(.minutes(1)))
     @MainActor
     func singleCharacterRelevanceRankingUsesPrefixAndPopularity() async throws {
         let breaking = makeShow(id: 1, name: "Breaking Bad", rating: 9.4, votes: 14_000, genres: [Genre(id: 18, name: "Drama")])
@@ -116,20 +142,23 @@ struct SearchViewModelTests {
                 "b": [cobra, better, boys, beta, breaking]
             ]
         )
-        let viewModel = SearchViewModel(debounceMilliseconds: 1)
+        let sleeper = ManualSleeper()
+        let viewModel = SearchViewModel(legacyDebounceMilliseconds: 1, sleeper: sleeper.sleep)
         let recentStore = MockRecentSearchStore()
 
         viewModel.query = "b"
         viewModel.handleQueryChange(using: repository, recentSearchStore: recentStore)
-        try await Task.sleep(nanoseconds: 80_000_000)
+        await sleeper.waitForRequests(1)
+        await sleeper.releaseAll()
+        await viewModel.pendingSearch?.value
 
         #expect(viewModel.displayedResults.map(\.name) == ["Breaking Bad", "Better Call Saul", "Beta Test", "The Boys"])
     }
 
-    @Test("Recently viewed shows are deduped capped and clearable")
+    @Test("Recently viewed shows are deduped capped and clearable", .timeLimit(.minutes(1)))
     @MainActor
     func recentlyViewedPersistWithCapAndDedupe() async throws {
-        let viewModel = SearchViewModel(debounceMilliseconds: 1)
+        let viewModel = SearchViewModel(legacyDebounceMilliseconds: 1)
         let recentStore = MockRecentSearchStore()
 
         for index in 0..<10 {
@@ -161,7 +190,7 @@ struct SearchViewModelTests {
         #expect(viewModel.recentShows.isEmpty)
     }
 
-    @Test("Incremental typing does not auto-save recents until a show is viewed")
+    @Test("Incremental typing does not auto-save recents until a show is viewed", .timeLimit(.minutes(1)))
     @MainActor
     func incrementalTypingDoesNotAutoSaveRecents() async throws {
         let repository = MockSearchRepository(
@@ -171,20 +200,17 @@ struct SearchViewModelTests {
                 "break": [makeShow(id: 1, name: "Breaking Bad", genres: [Genre(id: 18, name: "Drama")])]
             ]
         )
-        let viewModel = SearchViewModel(debounceMilliseconds: 1)
+        let sleeper = ManualSleeper()
+        let viewModel = SearchViewModel(legacyDebounceMilliseconds: 1, sleeper: sleeper.sleep)
         let recentStore = MockRecentSearchStore()
 
-        viewModel.query = "br"
-        viewModel.handleQueryChange(using: repository, recentSearchStore: recentStore)
-        try await Task.sleep(nanoseconds: 40_000_000)
-
-        viewModel.query = "bre"
-        viewModel.handleQueryChange(using: repository, recentSearchStore: recentStore)
-        try await Task.sleep(nanoseconds: 40_000_000)
-
-        viewModel.query = "break"
-        viewModel.handleQueryChange(using: repository, recentSearchStore: recentStore)
-        try await Task.sleep(nanoseconds: 40_000_000)
+        for (index, query) in ["br", "bre", "break"].enumerated() {
+            viewModel.query = query
+            viewModel.handleQueryChange(using: repository, recentSearchStore: recentStore)
+            await sleeper.waitForRequests(index + 1)
+            await sleeper.releaseAll()
+            await viewModel.pendingSearch?.value
+        }
 
         viewModel.loadRecentShows(from: recentStore)
         #expect(viewModel.recentShows.isEmpty)
@@ -218,17 +244,19 @@ struct SearchViewModelTests {
 
     private actor MockSearchRepository: ShowRepository {
         let resultsByQuery: [String: [Show]]
-        let delaysByQuery: [String: UInt64]
+        /// Holds a query's request until the test releases its gate. A
+        /// cancelled request ends at once, as it would with a real sleep.
+        let gatesByQuery: [String: ManualSleeper]
         let defaultResult: [Show]
         var queries: [String] = []
 
         init(
             resultsByQuery: [String: [Show]],
-            delaysByQuery: [String: UInt64] = [:],
+            gatesByQuery: [String: ManualSleeper] = [:],
             defaultResult: [Show] = []
         ) {
             self.resultsByQuery = resultsByQuery
-            self.delaysByQuery = delaysByQuery
+            self.gatesByQuery = gatesByQuery
             self.defaultResult = defaultResult
         }
 
@@ -243,8 +271,8 @@ struct SearchViewModelTests {
         func searchShows(query: String) async throws -> [Show] {
             queries.append(query)
 
-            if let delay = delaysByQuery[query], delay > 0 {
-                try await Task.sleep(nanoseconds: delay)
+            if let gate = gatesByQuery[query] {
+                try await gate.sleep(nanoseconds: 0)
             }
 
             return resultsByQuery[query] ?? defaultResult

@@ -36,7 +36,11 @@ final class SearchCatalogUITests: WatchGuideUITestCase {
         let app = try launchSearchCatalog()
         let field = app.textFields["search-query"]
         field.tap()
-        field.typeText("Q\n")
+        // One letter only searches on Return.
+        field.typeText("Q")
+        XCTAssertTrue(app.staticTexts["search-keep-typing"].waitForExistence(timeout: 6))
+        XCTAssertFalse(app.buttons["search-result-99001"].exists)
+        field.typeText("\n")
         let unknown = app.buttons["search-result-99001"]
         XCTAssertTrue(unknown.waitForExistence(timeout: 10))
         XCTAssertTrue(unknown.label.contains("Readiness unconfirmed"))
