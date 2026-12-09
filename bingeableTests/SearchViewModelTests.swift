@@ -4,8 +4,10 @@ import Testing
 
 struct SearchViewModelTests {
 
-    // The debounce runs on a ManualSleeper and requests are held at gates, so
-    // no test depends on wall-clock timing. A stuck test fails at the limit.
+    // These cover the legacy ShowRepository path (no catalog repository); the
+    // catalog rules are in SearchRequestPolicyTests. The debounce runs on a
+    // ManualSleeper and requests are held at gates, so no test depends on
+    // wall-clock timing. A stuck test fails at the limit.
 
     @Test("Search debounce only sends latest request", .timeLimit(.minutes(1)))
     @MainActor
@@ -16,7 +18,7 @@ struct SearchViewModelTests {
             ]
         )
         let sleeper = ManualSleeper()
-        let viewModel = SearchViewModel(debounceMilliseconds: 80, sleeper: sleeper.sleep)
+        let viewModel = SearchViewModel(legacyDebounceMilliseconds: 80, sleeper: sleeper.sleep)
         let recentStore = MockRecentSearchStore()
 
         viewModel.query = "br"
@@ -28,7 +30,7 @@ struct SearchViewModelTests {
         viewModel.handleQueryChange(using: repository, recentSearchStore: recentStore)
         await sleeper.waitForRequests(2)
         await sleeper.releaseAll()
-        await viewModel.waitUntilSearchFinishes()
+        await viewModel.pendingSearch?.value
 
         let searchedQueries = await repository.searchedQueries()
         #expect(searchedQueries == ["bre"])
@@ -45,14 +47,14 @@ struct SearchViewModelTests {
             ]
         )
         let sleeper = ManualSleeper()
-        let viewModel = SearchViewModel(debounceMilliseconds: 30, sleeper: sleeper.sleep)
+        let viewModel = SearchViewModel(legacyDebounceMilliseconds: 30, sleeper: sleeper.sleep)
         let recentStore = MockRecentSearchStore()
 
         viewModel.query = "b"
         viewModel.handleQueryChange(using: repository, recentSearchStore: recentStore)
         await sleeper.waitForRequests(1)
         await sleeper.releaseAll()
-        await viewModel.waitUntilSearchFinishes()
+        await viewModel.pendingSearch?.value
 
         let searchedQueries = await repository.searchedQueries()
         #expect(searchedQueries == ["b"])
@@ -75,7 +77,7 @@ struct SearchViewModelTests {
             ]
         )
         let sleeper = ManualSleeper()
-        let viewModel = SearchViewModel(debounceMilliseconds: 20, sleeper: sleeper.sleep)
+        let viewModel = SearchViewModel(legacyDebounceMilliseconds: 20, sleeper: sleeper.sleep)
         let recentStore = MockRecentSearchStore()
 
         // "bre" passes its debounce and is held inside the repository.
@@ -95,7 +97,7 @@ struct SearchViewModelTests {
 
         // "bre" ended before "arc" was let through, so "arc" settles last.
         await arcGate.releaseAll()
-        await viewModel.waitUntilSearchFinishes()
+        await viewModel.pendingSearch?.value
 
         #expect(await repository.searchedQueries() == ["bre", "arc"])
         #expect(viewModel.displayedResults.map(\.name) == ["Arcane"])
@@ -114,14 +116,14 @@ struct SearchViewModelTests {
             ]
         )
         let sleeper = ManualSleeper()
-        let viewModel = SearchViewModel(debounceMilliseconds: 1, sleeper: sleeper.sleep)
+        let viewModel = SearchViewModel(legacyDebounceMilliseconds: 1, sleeper: sleeper.sleep)
         let recentStore = MockRecentSearchStore()
 
         viewModel.query = "show"
         viewModel.handleQueryChange(using: repository, recentSearchStore: recentStore)
         await sleeper.waitForRequests(1)
         await sleeper.releaseAll()
-        await viewModel.waitUntilSearchFinishes()
+        await viewModel.pendingSearch?.value
 
         #expect(viewModel.displayedResults.map(\.name) == ["Beta", "Alpha", "Gamma"])
     }
@@ -141,14 +143,14 @@ struct SearchViewModelTests {
             ]
         )
         let sleeper = ManualSleeper()
-        let viewModel = SearchViewModel(debounceMilliseconds: 1, sleeper: sleeper.sleep)
+        let viewModel = SearchViewModel(legacyDebounceMilliseconds: 1, sleeper: sleeper.sleep)
         let recentStore = MockRecentSearchStore()
 
         viewModel.query = "b"
         viewModel.handleQueryChange(using: repository, recentSearchStore: recentStore)
         await sleeper.waitForRequests(1)
         await sleeper.releaseAll()
-        await viewModel.waitUntilSearchFinishes()
+        await viewModel.pendingSearch?.value
 
         #expect(viewModel.displayedResults.map(\.name) == ["Breaking Bad", "Better Call Saul", "Beta Test", "The Boys"])
     }
@@ -156,7 +158,7 @@ struct SearchViewModelTests {
     @Test("Recently viewed shows are deduped capped and clearable", .timeLimit(.minutes(1)))
     @MainActor
     func recentlyViewedPersistWithCapAndDedupe() async throws {
-        let viewModel = SearchViewModel(debounceMilliseconds: 1)
+        let viewModel = SearchViewModel(legacyDebounceMilliseconds: 1)
         let recentStore = MockRecentSearchStore()
 
         for index in 0..<10 {
@@ -199,7 +201,7 @@ struct SearchViewModelTests {
             ]
         )
         let sleeper = ManualSleeper()
-        let viewModel = SearchViewModel(debounceMilliseconds: 1, sleeper: sleeper.sleep)
+        let viewModel = SearchViewModel(legacyDebounceMilliseconds: 1, sleeper: sleeper.sleep)
         let recentStore = MockRecentSearchStore()
 
         for (index, query) in ["br", "bre", "break"].enumerated() {
@@ -207,7 +209,7 @@ struct SearchViewModelTests {
             viewModel.handleQueryChange(using: repository, recentSearchStore: recentStore)
             await sleeper.waitForRequests(index + 1)
             await sleeper.releaseAll()
-            await viewModel.waitUntilSearchFinishes()
+            await viewModel.pendingSearch?.value
         }
 
         viewModel.loadRecentShows(from: recentStore)

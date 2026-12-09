@@ -33,7 +33,15 @@ struct SearchView: View {
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                         .submitLabel(.search)
-                        .onSubmit { isEditing = false }
+                        .onSubmit {
+                            isEditing = false
+                            search(.submit)
+                        }
+                    if viewModel.isSearching {
+                        ProgressView()
+                            .controlSize(.small)
+                            .accessibilityLabel("Searching")
+                    }
                     if !viewModel.query.isEmpty {
                         Button { viewModel.query = "" } label: {
                             Image(systemName: "xmark.circle.fill").frame(minWidth: 44, minHeight: 44)
@@ -45,19 +53,15 @@ struct SearchView: View {
                 .frame(minHeight: 48)
                 .glassEffect(.regular, in: Capsule())
 
-                if viewModel.isSearching {
-                    ProgressView().accessibilityLabel("Searching")
-                } else if let error = viewModel.errorMessage {
-                    Text(error)
+                if viewModel.notice == .keepTyping {
+                    Text("Keep typing to search, or press Search.")
                         .foregroundStyle(WatchGuide.muted)
-                        .accessibilityIdentifier("search-error-message")
-                    if appContainer.searchCatalogRepository != nil {
-                        Button("Retry") { search(debounce: false) }
-                            .buttonStyle(.bordered)
-                            .frame(minHeight: 44)
-                            .accessibilityIdentifier("search-retry")
-                    }
-                } else if viewModel.shouldShowNoResultsState {
+                        .accessibilityIdentifier("search-keep-typing")
+                } else if let error = viewModel.errorMessage {
+                    errorNotice(error)
+                }
+
+                if viewModel.shouldShowNoResultsState {
                     Text("No shows found").accessibilityIdentifier("search-empty-no-results")
                 } else if !viewModel.shouldShowInitialPrompt {
                     let recent = viewModel.shouldShowRecents
@@ -145,13 +149,53 @@ struct SearchView: View {
         )
     }
 
-    private func search(debounce: Bool = true) {
+    private func search(_ trigger: SearchTrigger = .typing) {
         viewModel.handleQueryChange(
             using: appContainer.showRepository,
             catalogRepository: appContainer.searchCatalogRepository,
             recentSearchStore: recentSearchStore,
-            debounce: debounce
+            trigger: trigger
         )
+    }
+
+    /// The error line, the Limited notice's second line, and Retry. The results stay below.
+    private func errorNotice(_ message: String) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(message)
+                    .accessibilityIdentifier("search-error-message")
+                if let detail = viewModel.limitedDetailMessage {
+                    Text(detail)
+                        .font(.footnote)
+                }
+            }
+            .foregroundStyle(WatchGuide.muted)
+
+            if appContainer.searchCatalogRepository != nil {
+                retryButton
+            }
+        }
+    }
+
+    /// Disabled during a 429 cooldown. The timeline redraws it when the cooldown ends;
+    /// nothing is searched until the person presses it.
+    @ViewBuilder
+    private var retryButton: some View {
+        if case let .limited(until) = viewModel.notice {
+            TimelineView(.explicit([until])) { _ in
+                retryButton(disabled: viewModel.isCoolingDown)
+            }
+        } else {
+            retryButton(disabled: false)
+        }
+    }
+
+    private func retryButton(disabled: Bool) -> some View {
+        Button("Retry") { search(.retry) }
+            .buttonStyle(.bordered)
+            .frame(minHeight: 44)
+            .disabled(disabled)
+            .accessibilityIdentifier("search-retry")
     }
 
     private func bookmark(for show: Show) -> some View {

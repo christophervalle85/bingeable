@@ -8,7 +8,9 @@ protocol SearchCatalogServing {
 enum SearchCatalogError: LocalizedError, Equatable {
     case notConfigured
     case invalidQuery
-    case rateLimited
+    /// 429. `retryAfterSeconds` is the `Retry-After` delta-seconds (0–86,400), or nil when
+    /// the header is missing (Cloud Run sends its own 429 without one) or unreadable.
+    case rateLimited(retryAfterSeconds: Int?)
     case offline
     case unavailable
     case invalidResponse
@@ -20,11 +22,11 @@ enum SearchCatalogError: LocalizedError, Equatable {
         case .invalidQuery:
             String(localized: "Try a shorter show title.")
         case .rateLimited:
-            String(localized: "Too many searches. Wait a moment, then try again.")
+            String(localized: "Too many searches right now.")
         case .offline:
             String(localized: "You’re offline. Connect to the internet and try again.")
         case .unavailable:
-            String(localized: "Search is temporarily unavailable. Try again in a moment.")
+            String(localized: "Search is temporarily unavailable.")
         case .invalidResponse:
             String(localized: "Search returned an unreadable response. Try again.")
         }
@@ -98,9 +100,22 @@ final class SearchCatalogRepository: SearchCatalogServing {
             // sendAuthorized already retried once with refreshed tokens.
             throw SearchCatalogError.unavailable
         case 429:
-            throw SearchCatalogError.rateLimited
+            throw SearchCatalogError.rateLimited(
+                retryAfterSeconds: Self.retryAfterSeconds(http.value(forHTTPHeaderField: "Retry-After"))
+            )
         default:
             throw SearchCatalogError.unavailable
         }
+    }
+
+    /// `Retry-After` as whole delta-seconds from 0 to 86,400. HTTP dates, signs, fractions
+    /// and larger values give nil, and the caller falls back to its default cooldown.
+    nonisolated static func retryAfterSeconds(_ value: String?) -> Int? {
+        guard let trimmed = value?.trimmingCharacters(in: .whitespaces),
+              !trimmed.isEmpty, trimmed.utf8.count <= 6,
+              trimmed.utf8.allSatisfy({ (UInt8(ascii: "0")...UInt8(ascii: "9")).contains($0) }),
+              let seconds = Int(trimmed), seconds <= 86_400
+        else { return nil }
+        return seconds
     }
 }

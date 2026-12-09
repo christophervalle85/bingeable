@@ -1,4 +1,3 @@
-import Combine
 import Foundation
 @testable import bingeable
 
@@ -8,6 +7,8 @@ import Foundation
 ///
 /// Pass `sleep` to `SearchViewModel(sleeper:)` to control the debounce, or
 /// call `sleep(nanoseconds: 0)` inside a mock to hold a request at a gate.
+/// To wait for a search to apply its results, await
+/// `SearchViewModel.pendingSearch?.value`.
 actor ManualSleeper {
     private struct Sleeper {
         let id: UUID
@@ -110,23 +111,5 @@ actor ManualSleeper {
             }
         }
         conditions = waiting
-    }
-}
-
-@MainActor
-extension SearchViewModel {
-    /// Returns once `isSearching` is false. `handleQueryChange` sets it to
-    /// true synchronously and the search task clears it only after it has
-    /// applied its results or error, so this waits for the latest search to
-    /// finish. The Combine sink has unlimited demand, so no change is missed;
-    /// a stuck search hangs here until the test's time limit fails it.
-    func waitUntilSearchFinishes() async {
-        var subscription: AnyCancellable?
-        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-            subscription = $isSearching
-                .first(where: { !$0 })
-                .sink { _ in continuation.resume() }
-        }
-        subscription?.cancel()
     }
 }

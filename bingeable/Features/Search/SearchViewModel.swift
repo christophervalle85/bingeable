@@ -1,38 +1,79 @@
 import Foundation
 import Combine
 
+/// What started a search. Typing is debounced and needs a longer query on the
+/// catalog path; Return (`submit`) and Retry search at once.
+enum SearchTrigger { case typing, submit, retry }
+
+/// A short message shown above the results. The results stay on screen under it.
+enum SearchNotice: Equatable {
+    /// The query is too short to search while typing.
+    case keepTyping
+    /// The server refused with 429. Uncached queries send nothing until `until`.
+    case limited(until: Date)
+    case unavailable
+    case offline
+    case invalidQuery
+    case invalidResponse
+    case notConfigured
+}
+
 @MainActor
 final class SearchViewModel: ObservableObject {
     @Published var query = ""
     @Published private(set) var displayedResults: [Show] = []
     @Published private(set) var totalResultCount = 0
     @Published var isSearching = false
-    @Published var errorMessage: String?
+    @Published private(set) var notice: SearchNotice?
+    /// The normalized key of `displayedResults`, or nil when nothing was searched.
+    @Published private(set) var resultsQuery: String?
     @Published private(set) var recentShows: [Show] = []
     @Published private var catalogReadinessDate: Date
+    /// Errors from the legacy `ShowRepository` path, shown as they are.
+    @Published private var legacyErrorMessage: String?
 
     private let minimumQueryLength: Int
+    private let catalogTypingMinimumLength: Int
     private let debounceNanoseconds: UInt64
+    private let legacyDebounceNanoseconds: UInt64
     private let sleeper: @Sendable (UInt64) async throws -> Void
     private let now: () -> Date
+    private let resultCache: SearchResultCache
 
     private var rawResults: [Show] = []
     private var catalogCardsByID: [Int: DiscoverCatalogCard] = [:]
     private var searchTask: Task<Void, Never>?
     private var searchRequestSequence = 0
+    /// The catalog key of `searchTask` and whether it is still in its debounce.
+    private var inFlight: (key: String, debouncing: Bool)?
+    /// After a 429, uncached catalog searches wait until this time.
+    private var cooldownUntil: Date?
 
+    /// - Parameters:
+    ///   - minimumQueryLength: Legacy path only, unchanged.
+    ///   - catalogTypingMinimumLength: Graphemes needed to search while typing on the
+    ///     catalog path. Return and Retry need 1.
+    ///   - debounceMilliseconds: Catalog path typing debounce.
+    ///   - legacyDebounceMilliseconds: Legacy path debounce, kept at its old value.
+    ///   - resultCache: nil creates one that uses `now`.
     init(
         minimumQueryLength: Int = 1,
-        debounceMilliseconds: UInt64 = 350,
+        catalogTypingMinimumLength: Int = 2,
+        debounceMilliseconds: UInt64 = 500,
+        legacyDebounceMilliseconds: UInt64 = 350,
         sleeper: @escaping @Sendable (UInt64) async throws -> Void = { nanoseconds in
             try await Task.sleep(nanoseconds: nanoseconds)
         },
-        now: @escaping () -> Date = { .now }
+        now: @escaping () -> Date = { .now },
+        resultCache: SearchResultCache? = nil
     ) {
         self.minimumQueryLength = minimumQueryLength
+        self.catalogTypingMinimumLength = catalogTypingMinimumLength
         self.debounceNanoseconds = debounceMilliseconds * 1_000_000
+        self.legacyDebounceNanoseconds = legacyDebounceMilliseconds * 1_000_000
         self.sleeper = sleeper
         self.now = now
+        self.resultCache = resultCache ?? SearchResultCache(now: now)
         catalogReadinessDate = now()
     }
 
@@ -40,8 +81,26 @@ final class SearchViewModel: ObservableObject {
         searchTask?.cancel()
     }
 
+    /// The search task that is debouncing or waiting for a response, if any.
+    /// Tests await `pendingSearch?.value` to let it finish.
+    var pendingSearch: Task<Void, Never>? { searchTask }
+
     var trimmedQuery: String {
-        normalizeQuery(query)
+        query.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// The catalog cache and dedupe key: NFC, trimmed, whitespace runs collapsed to one
+    /// space, then lowercased with `en_US`. Mirrors `searchCatalog`'s own normalization.
+    nonisolated static func normalizedKey(_ value: String) -> String {
+        value.precomposedStringWithCanonicalMapping
+            .components(separatedBy: .whitespacesAndNewlines)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+            .lowercased(with: Locale(identifier: "en_US"))
+    }
+
+    var currentKey: String {
+        Self.normalizedKey(query)
     }
 
     var isQueryEmpty: Bool {
@@ -57,7 +116,37 @@ final class SearchViewModel: ObservableObject {
     }
 
     var shouldShowNoResultsState: Bool {
-        !isSearching && errorMessage == nil && !isQueryEmpty && rawResults.isEmpty
+        errorMessage == nil && notice == nil && !isSearching && !isQueryEmpty
+            && resultsQuery == currentKey && rawResults.isEmpty
+    }
+
+    /// The error line for the current notice. Nil for `keepTyping`, which is a hint.
+    var errorMessage: String? {
+        switch notice {
+        case nil: legacyErrorMessage
+        case .keepTyping: nil
+        case .limited: SearchCatalogError.rateLimited(retryAfterSeconds: nil).errorDescription
+        case .unavailable: SearchCatalogError.unavailable.errorDescription
+        case .offline: SearchCatalogError.offline.errorDescription
+        case .invalidQuery: SearchCatalogError.invalidQuery.errorDescription
+        case .invalidResponse: SearchCatalogError.invalidResponse.errorDescription
+        case .notConfigured: SearchCatalogError.notConfigured.errorDescription
+        }
+    }
+
+    /// The second line of the Limited notice.
+    var limitedDetailMessage: String? {
+        guard case .limited = notice else { return nil }
+        if let resultsQuery, !displayedResults.isEmpty {
+            return String(localized: "Showing results for “\(resultsQuery)”.")
+        }
+        return String(localized: "Try again in a moment.")
+    }
+
+    /// True while a 429 cooldown is running. Retry is disabled until it ends.
+    var isCoolingDown: Bool {
+        guard let cooldownUntil else { return false }
+        return now() < cooldownUntil
     }
 
     func loadRecentShows(from store: any RecentSearchPersisting) {
@@ -93,33 +182,170 @@ final class SearchViewModel: ObservableObject {
         using repository: any ShowRepository,
         catalogRepository: (any SearchCatalogServing)? = nil,
         recentSearchStore: any RecentSearchPersisting,
-        debounce: Bool = true
+        trigger: SearchTrigger = .typing
     ) {
-        let trimmed = trimmedQuery
+        if let catalogRepository {
+            handleCatalogQuery(trigger: trigger, catalogRepository: catalogRepository, recentSearchStore: recentSearchStore)
+        } else {
+            handleLegacyQuery(trigger: trigger, repository: repository, recentSearchStore: recentSearchStore)
+        }
+    }
 
-        searchTask?.cancel()
-        searchRequestSequence += 1
-        let requestSequence = searchRequestSequence
-        errorMessage = nil
-        catalogCardsByID.removeAll()
+    // MARK: Catalog path
 
-        guard !trimmed.isEmpty else {
-            isSearching = false
-            applySearchResults([])
+    private func handleCatalogQuery(
+        trigger: SearchTrigger,
+        catalogRepository: any SearchCatalogServing,
+        recentSearchStore: any RecentSearchPersisting
+    ) {
+        let key = currentKey
+
+        guard !key.isEmpty else {
+            cancelPendingSearch()
+            clearResults()
+            notice = nil
             loadRecentShows(from: recentSearchStore)
             return
         }
 
-        guard trimmed.count >= minimumQueryLength else {
-            isSearching = false
+        let minimumLength = trigger == .typing ? catalogTypingMinimumLength : 1
+        guard key.count >= minimumLength else {
+            cancelPendingSearch()
+            clearResults()
+            notice = .keepTyping
+            return
+        }
+
+        if let cards = resultCache.cards(for: key) {
+            cancelPendingSearch()
+            applyCatalogResults(cards, key: key)
+            notice = nil
+            return
+        }
+
+        if let inFlight, inFlight.key == key {
+            // Return during the debounce sends at once; otherwise keep the request.
+            guard trigger == .submit, inFlight.debouncing else { return }
+        } else if notice == nil, resultsQuery == key {
+            // The results on screen already answer this query.
+            cancelPendingSearch()
+            return
+        }
+
+        if let cooldownUntil, now() < cooldownUntil {
+            cancelPendingSearch()
+            notice = .limited(until: cooldownUntil)
+            return
+        }
+
+        startCatalogSearch(key: key, debounce: trigger == .typing, catalogRepository: catalogRepository)
+    }
+
+    private func startCatalogSearch(key: String, debounce: Bool, catalogRepository: any SearchCatalogServing) {
+        cancelPendingSearch()
+        searchRequestSequence += 1
+        let requestSequence = searchRequestSequence
+        notice = nil
+        isSearching = true
+        inFlight = (key, debounce)
+        let debounceNanoseconds = self.debounceNanoseconds
+        let sleeper = self.sleeper
+
+        searchTask = Task { [weak self] in
+            do {
+                if debounce {
+                    try await sleeper(debounceNanoseconds)
+                    try Task.checkCancellation()
+                    guard let self, requestSequence == searchRequestSequence else { return }
+                    inFlight = (key, false)
+                }
+                let cards = try await catalogRepository.search(query: key)
+                try Task.checkCancellation()
+                guard let self, requestSequence == searchRequestSequence else { return }
+                resultCache.store(cards, for: key)
+                applyCatalogResults(cards, key: key)
+                notice = nil
+                finishSearch()
+            } catch is CancellationError {
+                guard let self, requestSequence == searchRequestSequence else { return }
+                finishSearch()
+            } catch {
+                guard let self, requestSequence == searchRequestSequence else { return }
+                notice = catalogNotice(for: error)
+                finishSearch()
+            }
+        }
+    }
+
+    private func catalogNotice(for error: any Error) -> SearchNotice {
+        switch error as? SearchCatalogError {
+        case .rateLimited(let retryAfterSeconds):
+            let seconds = min(max(retryAfterSeconds ?? 10, 1), 300)
+            let until = now().addingTimeInterval(TimeInterval(seconds))
+            cooldownUntil = until
+            return .limited(until: until)
+        case .offline: return .offline
+        case .invalidQuery: return .invalidQuery
+        case .invalidResponse: return .invalidResponse
+        case .notConfigured: return .notConfigured
+        case .unavailable, nil: return .unavailable
+        }
+    }
+
+    private func applyCatalogResults(_ cards: [DiscoverCatalogCard], key: String) {
+        applySearchResults(cards.map(\.show), catalogCards: cards)
+        resultsQuery = key
+    }
+
+    private func clearResults() {
+        catalogCardsByID.removeAll()
+        applySearchResults([])
+        resultsQuery = nil
+    }
+
+    private func cancelPendingSearch() {
+        searchTask?.cancel()
+        searchTask = nil
+        inFlight = nil
+        searchRequestSequence += 1
+        isSearching = false
+    }
+
+    private func finishSearch() {
+        searchTask = nil
+        inFlight = nil
+        isSearching = false
+    }
+
+    // MARK: Legacy path (unchanged behavior)
+
+    private func handleLegacyQuery(
+        trigger: SearchTrigger,
+        repository: any ShowRepository,
+        recentSearchStore: any RecentSearchPersisting
+    ) {
+        // Return only dismissed the keyboard on this path; typing already searched.
+        guard trigger != .submit else { return }
+        let trimmed = trimmedQuery
+
+        cancelPendingSearch()
+        let requestSequence = searchRequestSequence
+        legacyErrorMessage = nil
+        notice = nil
+        catalogCardsByID.removeAll()
+
+        guard !trimmed.isEmpty, trimmed.count >= minimumQueryLength else {
             applySearchResults([])
+            resultsQuery = nil
             loadRecentShows(from: recentSearchStore)
             return
         }
 
         isSearching = true
-        let debounceNanoseconds = self.debounceNanoseconds
+        let debounce = trigger == .typing
+        let debounceNanoseconds = self.legacyDebounceNanoseconds
         let sleeper = self.sleeper
+        let key = Self.normalizedKey(trimmed)
 
         searchTask = Task { [weak self] in
             do {
@@ -128,28 +354,20 @@ final class SearchViewModel: ObservableObject {
                 }
 
                 try Task.checkCancellation()
-                let cards: [DiscoverCatalogCard]?
-                let fetched: [Show]
-                if let catalogRepository {
-                    let matches = try await catalogRepository.search(query: trimmed)
-                    cards = matches
-                    fetched = matches.map(\.show)
-                } else {
-                    cards = nil
-                    fetched = try await repository.searchShows(query: trimmed)
-                }
+                let fetched = try await repository.searchShows(query: trimmed)
                 try Task.checkCancellation()
 
                 guard let self, requestSequence == searchRequestSequence else { return }
-                applySearchResults(fetched, catalogCards: cards)
-                isSearching = false
+                applySearchResults(fetched)
+                resultsQuery = key
+                finishSearch()
             } catch is CancellationError {
                 guard let self, requestSequence == searchRequestSequence else { return }
-                isSearching = false
+                finishSearch()
             } catch {
                 guard let self, requestSequence == searchRequestSequence else { return }
-                errorMessage = error.localizedDescription
-                isSearching = false
+                legacyErrorMessage = error.localizedDescription
+                finishSearch()
             }
         }
     }
@@ -167,10 +385,6 @@ final class SearchViewModel: ObservableObject {
         } else {
             displayedResults = results
         }
-    }
-
-    private func normalizeQuery(_ value: String) -> String {
-        value.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     private var normalizedQueryForMatching: String {
