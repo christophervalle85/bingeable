@@ -289,16 +289,41 @@ function createShowDetailStore(db) {
 
     /** Stops all misses for 10 minutes after TMDB answers 429. */
     async tripBreaker({now}) {
-      const ref = budgetRef("breaker");
-      return db.runTransaction(async tx => {
-        const current = (await tx.get(ref)).data()?.retryAt;
-        const retryAt = now + BREAKER_MS;
-        if (!(current >= retryAt)) tx.set(ref, {retryAt});
-      });
+      return tripTMDBBreaker(db, {now});
     },
   };
 }
 
-module.exports = {createShowDetailStore, workerWindowWait, SHOWS_INDEX, COVERAGE_CACHE_MS, LIMITS, NEW_INSTALL_LIMITS,
+// ---- Shared TMDB 429 breaker --------------------------------------------------
+// One document, `catalogDetailBudgets/breaker` = {retryAt: epoch ms}, that
+// Show Detail checks inside its claim and Catalog Search reads before a miss.
+// While `retryAt > now`, misses don't call TMDB. Either function trips it
+// when TMDB answers 429.
+
+const breakerRef = db => db.collection(BUDGETS).doc("breaker");
+
+/** The breaker's `retryAt` (epoch ms), or null when none is recorded. */
+async function readTMDBBreaker(db) {
+  const retryAt = (await breakerRef(db).get()).data()?.retryAt;
+  return Number.isFinite(retryAt) ? retryAt : null;
+}
+
+/**
+ * Opens the breaker until `now + durationMs` (10 minutes by default). An
+ * already longer opening is never shortened.
+ */
+function tripTMDBBreaker(db, {now, durationMs = BREAKER_MS}) {
+  if (!Number.isFinite(now) || !Number.isSafeInteger(durationMs) || durationMs < 1) {
+    throw new TypeError("Invalid breaker trip");
+  }
+  const ref = breakerRef(db);
+  return db.runTransaction(async tx => {
+    const current = (await tx.get(ref)).data()?.retryAt;
+    const retryAt = now + durationMs;
+    if (!(current >= retryAt)) tx.set(ref, {retryAt});
+  });
+}
+
+module.exports = {createShowDetailStore, readTMDBBreaker, tripTMDBBreaker, workerWindowWait, SHOWS_INDEX, COVERAGE_CACHE_MS, LIMITS, NEW_INSTALL_LIMITS,
   NEW_INSTALL_SHARE, LEASE_MS, FAILURE_BACKOFF, BREAKER_MS, PURGE_AFTER,
   CACHE, BUDGETS};

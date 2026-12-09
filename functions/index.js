@@ -18,6 +18,7 @@ const {DEV_PROJECT, CATALOG_SYNC_LIMIT_DEFAULT, catalogAdmissionSettings, catalo
 const {runCatalogJob, scheduledRunAllowed} = require("./catalog-job");
 const {createSearchStore} = require("./search-store");
 const {createSearchHandler, createTMDBSearch} = require("./search-catalog");
+const {createTMDBLimiter} = require("./tmdb-limiter");
 const {createShowDetailStore} = require("./show-detail-store");
 const {createShowDetailHandler, createTMDBDetail} = require("./show-detail");
 
@@ -200,6 +201,11 @@ exports.searchCatalog = onRequest({
   guard, cache,
   store: createSearchStore(getFirestore(), {admissionThreshold, limits: searchLimitSet}),
   searchTMDB: createTMDBSearch({apiKey: tmdbKey.value()}),
+  // Built once per instance, so the TMDB rate holds per instance.
+  tmdbLimiter: createTMDBLimiter({perSecond: searchLimitSet.tmdbPerSecond, inFlight: searchLimitSet.tmdbInFlight}),
+  // At most once per opening (the breaker then stops TMDB calls): a count,
+  // never the query. 0 means the breaker write failed.
+  onBreakerOpened: ({opened}) => logger.warn("Search TMDB breaker", {opened: opened ? 1 : 0}),
   onAdmissionFailure: () => logger.warn("Search catalog title verification queue unavailable"),
   onAdmissionsRefused: outcome => logger.info("Search catalog admissions refused", outcome),
 })));

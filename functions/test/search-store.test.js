@@ -647,6 +647,78 @@ test("pools must match the caller: unverified has no install bucket, the others 
   }
 });
 
+// ---- Shared TMDB breaker (AC15) ---------------------------------------------
+
+const BREAKER = "catalogDetailBudgets/breaker";
+const {createShowDetailStore, BREAKER_MS} = require("../show-detail-store");
+
+function searchResponse() {
+  return {headers: {}, set(k, v) { this.headers[k] = v; }, status(code) { this.code = code; return this; },
+    json(body) { this.body = body; }};
+}
+
+test("AC15: one TMDB 429 opens the shared breaker; the next miss is refused without TMDB while hits are served", async () => {
+  const {createSearchHandler, createTMDBSearch} = require("../search-catalog");
+  const db = fakeFirestore();
+  let t = start;
+  let status = 429;
+  const fetches = [];
+  const searchTMDB = createTMDBSearch({apiKey: "offline", fetchImpl: async url => {
+    fetches.push(url.searchParams.get("query"));
+    return status === 200 ? new Response(JSON.stringify({page: 1, results: []})) : new Response("{}", {status});
+  }});
+  const handler = createSearchHandler({guard: allowAll, store: createSearchStore(db, noRetryWait), now: () => t, searchTMDB});
+  const search = async query => {
+    const res = searchResponse();
+    await handler({method: "POST", headers: {"content-type": "application/json"}, socket: {remoteAddress: "127.0.0.1"},
+      body: {query}}, res);
+    return res;
+  };
+  // A cached answer, to show hits still work while the breaker is open.
+  db.docs.set("catalogSearchCache/" + hash(JSON.stringify(["cached", "en-US", 1])), {matches: [], expiresAt: start + DAY});
+
+  const first = await search("first");
+  assert.equal(first.code, 429);
+  assert.deepEqual(db.docs.get(BREAKER), {retryAt: start + SEARCH_LIMITS.breakerMs});
+  // Its lease was released, into the usual failure backoff.
+  const firstEntry = db.docs.get("catalogSearchCache/" + hash(JSON.stringify(["first", "en-US", 1])));
+  assert.equal(firstEntry.leaseUntil, undefined);
+  assert.equal(firstEntry.retryAt, start + 5000);
+
+  status = 200;
+  t = start + 1000;
+  const refused = await search("second");
+  assert.equal(refused.code, 429);
+  assert.deepEqual(refused.body, {error: "Search limit reached"});
+  assert.deepEqual(fetches, ["first"], "TMDB isn't called while the breaker is open");
+  assert.equal(db.docs.has("catalogSearchCache/" + hash(JSON.stringify(["second", "en-US", 1]))), false);
+  assert.equal((await search("cached")).code, 200);
+
+  // Once it closes, misses reach TMDB again.
+  t = start + SEARCH_LIMITS.breakerMs;
+  assert.equal((await search("second")).code, 200);
+  assert.deepEqual(fetches, ["first", "second"]);
+});
+
+test("AC15: a breaker written by Show Detail is honoured by Search, and the reverse", async () => {
+  const db = fakeFirestore();
+  await createShowDetailStore(db).tripBreaker({now: start});
+  assert.deepEqual(db.docs.get(BREAKER), {retryAt: start + BREAKER_MS});
+  const search = createSearchStore(db, noRetryWait);
+  assert.deepEqual(await search.claim(established("during", 1, start + BREAKER_MS - 1)), {state: "limited", reason: "breaker"});
+  assert.equal(shardDocs(db).length, 0, "a refused miss spends no budget");
+  assert.equal((await search.claim(established("after", 2, start + BREAKER_MS))).state, "owner");
+  // Search's trip lands in the same document and never shortens a longer one.
+  await search.tripBreaker({now: start + BREAKER_MS});
+  assert.deepEqual(db.docs.get(BREAKER), {retryAt: start + 2 * BREAKER_MS});
+  await search.tripBreaker({now: start});
+  assert.deepEqual(db.docs.get(BREAKER), {retryAt: start + 2 * BREAKER_MS});
+  // A malformed breaker document counts as closed.
+  const other = fakeFirestore();
+  other.docs.set(BREAKER, {retryAt: "soon"});
+  assert.equal((await createSearchStore(other, noRetryWait).claim(established("odd", 3, start))).state, "owner");
+});
+
 // The same budget in the emulator, under real concurrency. Each scenario gets
 // its own demo project, because the budgets are global documents.
 test("Search shards against the local Firestore emulator", {
@@ -688,6 +760,21 @@ test("Search shards against the local Firestore emulator", {
     }
     const shards = (await budgets(db)).filter(doc => doc.id.startsWith("upstream-shard-"));
     assert.ok(shards.reduce((sum, doc) => sum + doc.data().hourCount, 0) <= 20);
+  });
+
+  await t.test("AC15: Search and Show Detail share one TMDB breaker document", async () => {
+    const db = fresh();
+    const detail = createShowDetailStore(db);
+    const search = createSearchStore(db);
+    await detail.tripBreaker({now: start});
+    assert.deepEqual(await search.claim(established("held", 1, start + 1000)), {state: "limited", reason: "breaker"});
+    // The other way: Search trips it, and Show Detail refuses its next miss.
+    const db2 = fresh();
+    await createSearchStore(db2).tripBreaker({now: start});
+    const refused = await createShowDetailStore(db2).claim({requests: [{key: hash("detail"), fresh: () => false}],
+      peerBucket: "abc", now: start + 1000});
+    assert.equal(refused.state, "limited");
+    assert.equal(refused.reason, "breaker");
   });
 
   await t.test("AC9: 10 concurrent claims under the cap succeed without contention errors", async () => {

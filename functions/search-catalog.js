@@ -59,6 +59,11 @@ function createTMDBSearch({apiKey, fetchImpl = globalThis.fetch}) {
     const url = new URL("https://api.themoviedb.org/3/search/tv");
     url.search = new URLSearchParams({query, language, page: String(page), include_adult: "false", api_key: apiKey});
     const response = await fetchImpl(url, {signal: AbortSignal.timeout(4000), redirect: "error"});
+    if (response.status === 429) {
+      await response.body?.cancel();
+      // Marked like Show Detail's UpstreamError, so the handler trips the breaker.
+      throw Object.assign(new Error("Search provider throttled"), {throttled: true});
+    }
     if (!response.ok || !response.body || Number(response.headers.get("content-length")) > MAX_UPSTREAM_BYTES) {
       await response.body?.cancel();
       throw new Error("Search provider unavailable");
@@ -103,7 +108,35 @@ function mapMatches(payload, requestedPage) {
   return [...matches.values()];
 }
 
-async function loadMatches(store, searchTMDB, input, key, admission, now, sleep) {
+// A 429 refusal. `reason` stays on the server: every refusal reads the same.
+const limitedError = reason => Object.assign(new SearchError(429, LIMITED), {reason});
+
+// One TMDB call under the per-instance limiter. A TMDB 429 trips the shared
+// breaker; tripping is best effort, and the request is refused either way.
+async function callTMDB(searchTMDB, input, {store, tmdbLimiter, now, onBreakerOpened}) {
+  const permit = tmdbLimiter ? await tmdbLimiter.acquire() : null;
+  if (permit && !permit.ok) throw limitedError("tmdbRate");
+  try {
+    return await searchTMDB(input);
+  } catch (error) {
+    if (error?.throttled !== true) throw error;
+    let opened = false;
+    try {
+      if (typeof store.tripBreaker === "function") {
+        await store.tripBreaker({now: now()});
+        opened = true;
+      }
+    } catch {
+      // The lease is still released below; the next 429 tries again.
+    }
+    onBreakerOpened({opened});
+    throw limitedError("breaker");
+  } finally {
+    permit?.release();
+  }
+}
+
+async function loadMatches(store, searchTMDB, input, key, admission, now, sleep, upstream) {
   for (let attempt = 0; ; attempt++) {
     const claim = await store.claim({key, ...admission, now: now()});
     if (claim.state === "hit") {
@@ -112,16 +145,17 @@ async function loadMatches(store, searchTMDB, input, key, admission, now, sleep)
     }
     if (claim.state === "owner") {
       try {
-        const matches = mapMatches(await searchTMDB(input), input.page);
+        const matches = mapMatches(await callTMDB(searchTMDB, input, {store, now, ...upstream}), input.page);
         if (!await store.finish({key, token: claim.token, matches, now: now()})) throw new Error("Search lease lost");
         return {matches, cold: true};
       } catch (error) {
         // The token fence also protects a newer owner's successful result.
+        // A refusal from the limiter or the breaker releases the lease too.
         await store.fail({key, token: claim.token, now: now()});
         throw error;
       }
     }
-    if (claim.state === "limited") throw new SearchError(429, LIMITED);
+    if (claim.state === "limited") throw limitedError(claim.reason);
     if (claim.state !== "wait" || attempt >= WAIT_MS.length) throw new Error("Search unavailable");
     await sleep(WAIT_MS[attempt]);
   }
@@ -144,15 +178,23 @@ const JOIN_WINDOW_MS = 15_000;
  * makes its own attempt, under its own limits. (Search has no stale-on-refusal
  * path, so a 429 is the only refusal outcome.) Only an in-flight request
  * younger than 15 s is joined; an older one is left to settle on its own.
+ * `tmdbLimiter` (tmdb-limiter.js) limits this instance's TMDB calls; a miss
+ * it can't admit within 1 s is refused (429). A TMDB 429 opens the shared
+ * breaker through `store.tripBreaker` and calls `onBreakerOpened({opened})`
+ * (opened is false if the write failed). Both refusals release the lease.
  */
 function createSearchHandler({store, searchTMDB, guard, cache = null, now = Date.now, sleep = sleepFor,
-  onAdmissionFailure = noop, onAdmissionsRefused = noop}) {
+  tmdbLimiter = null, onAdmissionFailure = noop, onAdmissionsRefused = noop, onBreakerOpened = noop}) {
   if (typeof guard !== "function" || typeof guard.admit !== "function") {
     throw new TypeError("createSearchHandler needs a request guard with admit()");
   }
   if (cache !== null && (typeof cache?.get !== "function" || typeof cache?.set !== "function")) {
     throw new TypeError("cache must be a memory cache or null");
   }
+  if (tmdbLimiter !== null && typeof tmdbLimiter?.acquire !== "function") {
+    throw new TypeError("tmdbLimiter must be a TMDB limiter or null");
+  }
+  const upstream = {tmdbLimiter, onBreakerOpened};
   // Parsed-input key -> promise of the response body, while one is computed.
   const inflight = new Map();
 
@@ -175,7 +217,7 @@ function createSearchHandler({store, searchTMDB, guard, cache = null, now = Date
       // whatever its token claims (threat model C1).
       pool: !verified ? "unverified" : decision.newInstall === true ? "new" : "established",
     };
-    const {matches, cold} = await loadMatches(store, searchTMDB, input, key, admission, now, sleep);
+    const {matches, cold} = await loadMatches(store, searchTMDB, input, key, admission, now, sleep, upstream);
     const ids = matches.map(match => match.showID);
     const rows = ids.length ? await store.readShows(ids) : [];
     if (!Array.isArray(rows) || rows.length !== ids.length) throw new Error("Catalog read incomplete");

@@ -7,6 +7,7 @@ const {allowedAdmissions} = require("./catalog-capacity");
 const {servingContext} = require("./discover-page");
 const {withTransientRetry} = require("./firestore-retry");
 const {SEARCH_LIMITS, validateSearchLimits} = require("./catalog-projects");
+const {readTMDBBreaker, tripTMDBBreaker} = require("./show-detail-store");
 
 const MINUTE = 60000;
 const HOUR = 60 * MINUTE;
@@ -89,6 +90,8 @@ function createSearchStore(db, {admissionThreshold = null, limits = SEARCH_LIMIT
   const retryOptions = {
     ...(sleep ? {sleep} : {}), ...(onRetry ? {onRetry} : {}), ...(retryBudget !== undefined ? {retryBudget} : {}),
   };
+  // The latest breaker `retryAt` this instance has read or written.
+  let breakerOpenUntil = null;
   const retry = (fn, extra) => withTransientRetry(fn, {...retryOptions, ...extra});
 
   // One claim transaction against one shard. Returns a claim result, or
@@ -168,7 +171,8 @@ function createSearchStore(db, {admissionThreshold = null, limits = SEARCH_LIMIT
      * at its exact share of the hour and day totals and of each pool's share.
      * A claim starts at a random shard (never derived from the caller or the
      * query) and tries at most 3 in turn, one transaction each; a full shard
-     * commits nothing. Returns hit, wait, unavailable, owner or
+     * commits nothing. While the shared TMDB breaker is open a miss is
+     * refused with reason "breaker". Returns hit, wait, unavailable, owner or
      * `{state: "limited", reason}`.
      */
     async claim({key, clientKey, installBucket = null, pool = installBucket === null ? "unverified" : "established", now}) {
@@ -184,6 +188,11 @@ function createSearchStore(db, {admissionThreshold = null, limits = SEARCH_LIMIT
       // The handler has already spent its step-6 token (guard.admit()).
       const seen = servable((await retry(() => ref.get())).data(), now);
       if (seen) return seen;
+      // Show Detail's TMDB 429 breaker, shared: while it's open a miss is
+      // refused before any budget is spent, and hits (above) are still served.
+      // An opening this instance has already seen skips the read.
+      if (!(breakerOpenUntil > now)) breakerOpenUntil = await retry(() => readTMDBBreaker(db));
+      if (breakerOpenUntil > now) return {state: "limited", reason: "breaker"};
       // One token per claim, made before any retry: a retried transaction
       // that finds its own lease (the earlier commit went through) carries on
       // as the owner without counting the miss again.
@@ -209,6 +218,16 @@ function createSearchStore(db, {admissionThreshold = null, limits = SEARCH_LIMIT
 
     fail({key, token, now}) {
       return replaceOwned(key, token, now, {retryAt: now + FAILURE_BACKOFF});
+    },
+
+    /**
+     * Opens the shared TMDB breaker (Show Detail's document) for
+     * `limits.breakerMs` after TMDB answered a search with 429. Never
+     * shortens a longer opening.
+     */
+    async tripBreaker({now}) {
+      await retry(() => tripTMDBBreaker(db, {now, durationMs: limit.breakerMs}));
+      breakerOpenUntil = Math.max(breakerOpenUntil ?? 0, now + limit.breakerMs);
     },
 
     async readShows(ids) {

@@ -495,3 +495,95 @@ test("Search joins only an in-flight request younger than 15 s", async () => {
   assert.equal((await joined).code, 200);
   assert.deepEqual((await joined).body, (await leader).body);
 });
+
+// ---- TMDB rate limit and breaker (search-budgets spec, AC14 and AC15) -------
+
+function fakeClock(start) {
+  let time = start;
+  const timers = [];
+  const settle = () => new Promise(resolve => setImmediate(resolve));
+  return {
+    now: () => time,
+    sleep: ms => new Promise(resolve => timers.push({at: time + Math.max(0, ms), resolve})),
+    async advance(ms) {
+      const until = time + ms;
+      await settle();
+      for (;;) {
+        timers.sort((a, b) => a.at - b.at);
+        if (!timers.length || timers[0].at > until) break;
+        const timer = timers.shift();
+        time = Math.max(time, timer.at);
+        timer.resolve();
+        await settle();
+      }
+      time = until;
+      await settle();
+    },
+  };
+}
+
+test("AC14: 50 parallel misses stay within the TMDB rate; the rest get 429 and release their leases", async () => {
+  const {createTMDBLimiter} = require("../tmdb-limiter");
+  const clock = fakeClock(instant);
+  const store = memoryStore();
+  const fails = [];
+  const fail = store.fail.bind(store);
+  store.fail = async input => { fails.push(input.key); return fail(input); };
+  const tmdbLimiter = createTMDBLimiter({perSecond: 2.5, inFlight: 2, now: clock.now, sleep: clock.sleep});
+  const starts = [];
+  let active = 0;
+  let maxActive = 0;
+  const handler = createSearchHandler({guard: allowAll, store, now: clock.now, tmdbLimiter,
+    searchTMDB: async ({page}) => {
+      starts.push(clock.now());
+      maxActive = Math.max(maxActive, ++active);
+      await clock.sleep(250);
+      active--;
+      return {page, results: []};
+    }});
+  // Different queries, so the in-flight join doesn't merge them.
+  const pending = Array.from({length: 50}, (_, i) => request(handler, {query: "miss " + i}));
+  await clock.advance(5000);
+  const responses = await Promise.all(pending);
+  const ok = responses.filter(res => res.code === 200);
+  const limited = responses.filter(res => res.code === 429);
+  assert.equal(ok.length + limited.length, 50);
+  assert.deepEqual(starts.map(t => t - instant), [0, 400, 800]);
+  assert.ok(maxActive <= 2);
+  assert.equal(limited.length, 47);
+  assert.ok(limited.every(res => res.body.error === "Search limit reached"));
+  // Every refused miss gave its lease back: a later request can claim it.
+  assert.equal(fails.length, 47);
+  assert.ok([...store.entries.values()].every(entry => !entry.token));
+});
+
+test("AC15: a TMDB 429 opens the breaker, refuses the miss with 429 and releases the lease", async () => {
+  const store = memoryStore();
+  const trips = [];
+  const opened = [];
+  store.tripBreaker = async ({now}) => { trips.push(now); };
+  let calls = 0;
+  const handler = createSearchHandler({guard: allowAll, store, now: () => instant, onBreakerOpened: event => opened.push(event),
+    searchTMDB: createTMDBSearch({apiKey: "offline", fetchImpl: async () => { calls++; return new Response("{}", {status: 429}); }})});
+  const res = await request(handler, {query: "throttled"});
+  assert.equal(res.code, 429);
+  assert.deepEqual(res.body, {error: "Search limit reached"});
+  assert.equal(calls, 1);
+  assert.deepEqual(trips, [instant]);
+  assert.deepEqual(opened, [{opened: true}]);
+  assert.equal(store.failures, 1);
+  // A failed breaker write still refuses the miss, and says so in the event.
+  store.tripBreaker = async () => { throw new Error("write failed"); };
+  assert.equal((await request(handler, {query: "throttled again"})).code, 429);
+  assert.deepEqual(opened.at(-1), {opened: false});
+  // Other TMDB failures don't touch the breaker.
+  const other = createSearchHandler({guard: allowAll, store, now: () => instant, onBreakerOpened: event => opened.push(event),
+    searchTMDB: createTMDBSearch({apiKey: "offline", fetchImpl: async () => new Response("{}", {status: 500})})});
+  assert.equal((await request(other, {query: "server error"})).code, 503);
+  assert.equal(opened.length, 2);
+});
+
+test("the Search factory accepts only a TMDB limiter or null", () => {
+  assert.throws(() => createSearchHandler({store: memoryStore(), guard: allowAll, searchTMDB: async () => response([]),
+    tmdbLimiter: {}}), /tmdbLimiter/);
+});
