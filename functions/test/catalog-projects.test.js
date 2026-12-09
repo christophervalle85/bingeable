@@ -74,3 +74,51 @@ test("AC1b: the production caps are the source and job defaults", () => {
   assert.equal(createCatalogSource({apiKey: "offline", fetchImpl: async () => {}}).remainingRequests,
     catalogRunCaps(null).requests);
 });
+
+// ---- Search limits (docs/specs/search-budgets.md section 4.2) ----------------
+
+const {SEARCH_LIMITS, DEV_SEARCH_LIMITS, searchLimits, searchLimitsProfile, validateSearchLimits} =
+  require("../catalog-projects");
+
+test("AC13: only the development project gets the development search limits", () => {
+  assert.deepEqual({...SEARCH_LIMITS}, {networkPerMinute: 10, networkPerHour: 45, installPerHour: 30,
+    upstreamPerHour: 300, upstreamPerDay: 3000, newInstallShare: 0.25, unverifiedShare: 0.25, shards: 10,
+    tmdbPerSecond: 1, tmdbInFlight: 2, breakerMs: 600000});
+  assert.deepEqual({...DEV_SEARCH_LIMITS}, {...SEARCH_LIMITS, networkPerMinute: 20, networkPerHour: 120,
+    installPerHour: 60, upstreamPerHour: 600, upstreamPerDay: 5000, tmdbPerSecond: 2.5});
+  assert.equal(searchLimits(DEV_PROJECT), DEV_SEARCH_LIMITS);
+  assert.equal(searchLimitsProfile(DEV_PROJECT), "development");
+  for (const projectID of [...PROJECTS.slice(1), DEV_PROJECT.toUpperCase(), " " + DEV_PROJECT, DEV_PROJECT + "-x"]) {
+    assert.equal(searchLimits(projectID), SEARCH_LIMITS, String(projectID));
+    assert.equal(searchLimitsProfile(projectID), "production", String(projectID));
+  }
+  // Frozen, so no caller can loosen the shared object.
+  assert.equal(Object.isFrozen(SEARCH_LIMITS), true);
+  assert.equal(Object.isFrozen(DEV_SEARCH_LIMITS), true);
+  // Both profiles pass the store's validation, and the network hour cap stays
+  // within 20% of the hourly total (threat model C2).
+  for (const limits of [SEARCH_LIMITS, DEV_SEARCH_LIMITS]) {
+    assert.equal(validateSearchLimits(limits), limits);
+    assert.ok(limits.networkPerHour <= 0.2 * limits.upstreamPerHour);
+  }
+});
+
+test("AC13: no environment variable can change the search limits", () => {
+  const fs = require("node:fs");
+  const path = require("node:path");
+  for (const fn of [searchLimits, searchLimitsProfile, validateSearchLimits]) {
+    assert.doesNotMatch(fn.toString(), /process\.env|\benv\b/, fn.name);
+  }
+  for (const file of ["search-store.js", "firestore-retry.js"]) {
+    assert.doesNotMatch(fs.readFileSync(path.join(__dirname, "..", file), "utf8"), /process\.env/, file);
+  }
+  const saved = process.env.SEARCH_UPSTREAM_PER_HOUR;
+  process.env.SEARCH_UPSTREAM_PER_HOUR = "100000";
+  try {
+    assert.equal(searchLimits("bingeable-prod").upstreamPerHour, 300);
+    assert.equal(searchLimits(DEV_PROJECT).upstreamPerHour, 600);
+  } finally {
+    if (saved === undefined) delete process.env.SEARCH_UPSTREAM_PER_HOUR;
+    else process.env.SEARCH_UPSTREAM_PER_HOUR = saved;
+  }
+});

@@ -8,8 +8,9 @@ const express = require("express");
 const {Firestore} = require("firebase-admin/firestore");
 const {createSearchHandler} = require("../search-catalog");
 const {createSearchStore} = require("../search-store");
+const {DEV_SEARCH_LIMITS} = require("../catalog-projects");
 // No App Check or ID tokens in the local fixture: every caller is let
-// through as an unverified one, limited by network only.
+// through as an unverified one, under the development limits.
 const {allowAll} = require("./guard-fixture.cjs");
 
 const titles = [
@@ -64,7 +65,7 @@ async function startSearchFixture(options = {}) {
     if (onWait) await onWait(ms);
     await sleepFor(ms);
   };
-  const handler = createSearchHandler({guard: allowAll, store: createSearchStore(db), sleep, searchTMDB: async ({query, page}) => {
+  const handler = createSearchHandler({guard: allowAll, store: createSearchStore(db, {limits: DEV_SEARCH_LIMITS}), sleep, searchTMDB: async ({query, page}) => {
     lookups++;
     if (gate) {
       held++;

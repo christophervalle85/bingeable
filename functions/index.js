@@ -13,8 +13,8 @@ const {createRequestGuard} = require("./request-guard");
 const {createCatalogSource} = require("./catalog-source");
 const {createFirestoreCatalogStore} = require("./catalog-store");
 const {runDiscoverVerification} = require("./discover-verification");
-const {DEV_PROJECT, CATALOG_SYNC_LIMIT_DEFAULT, catalogAdmissionSettings, catalogRunCaps, nearAdmissionLimit} =
-  require("./catalog-projects");
+const {DEV_PROJECT, CATALOG_SYNC_LIMIT_DEFAULT, catalogAdmissionSettings, catalogRunCaps, nearAdmissionLimit,
+  searchLimits, searchLimitsProfile} = require("./catalog-projects");
 const {runCatalogJob, scheduledRunAllowed} = require("./catalog-job");
 const {createSearchStore} = require("./search-store");
 const {createSearchHandler, createTMDBSearch} = require("./search-catalog");
@@ -52,6 +52,10 @@ if (!projectResolved) logger.warn("Project ID unresolved; catalog size limit is 
 // Per-run shows and TMDB requests: larger in development only. Production and
 // an unresolved project keep 30 shows and 100 requests.
 const runCaps = catalogRunCaps(projectID);
+// Search miss limits, chosen by project ID only (never from .env). Production
+// and an unresolved project get the production profile.
+const searchLimitSet = searchLimits(projectID);
+logger.info("Search limits", {profile: searchLimitsProfile(projectID), shards: searchLimitSet.shards});
 
 // Every 6 hours. Outside development only the 12:00 UTC slot does any work.
 exports.syncCatalogScheduled = onSchedule({
@@ -194,7 +198,7 @@ exports.searchCatalog = onRequest({
   memory: "256MiB", maxInstances: 2, concurrency: 8, secrets: [tmdbKey],
 }, protectedCatalogFunction("searchCatalog", ({guard, cache}) => createSearchHandler({
   guard, cache,
-  store: createSearchStore(getFirestore(), {admissionThreshold}),
+  store: createSearchStore(getFirestore(), {admissionThreshold, limits: searchLimitSet}),
   searchTMDB: createTMDBSearch({apiKey: tmdbKey.value()}),
   onAdmissionFailure: () => logger.warn("Search catalog title verification queue unavailable"),
   onAdmissionsRefused: outcome => logger.info("Search catalog admissions refused", outcome),

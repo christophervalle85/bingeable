@@ -171,9 +171,9 @@ function createSearchHandler({store, searchTMDB, guard, cache = null, now = Date
     const admission = {
       clientKey: hash(peer?.network ?? "unknown-peer"),
       installBucket: verified ? hash("install:" + decision.installKey).slice(0, 3) : null,
-      // Callers without a verified uid (monitor mode) aren't installs: they
-      // stay in the established pool, as every caller was before.
-      pool: verified && decision.newInstall === true ? "new" : "established",
+      // A caller without a verified uid (monitor mode) has its own pool,
+      // whatever its token claims (threat model C1).
+      pool: !verified ? "unverified" : decision.newInstall === true ? "new" : "established",
     };
     const {matches, cold} = await loadMatches(store, searchTMDB, input, key, admission, now, sleep);
     const ids = matches.map(match => match.showID);

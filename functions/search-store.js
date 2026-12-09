@@ -6,6 +6,7 @@ const {allowedAdmissions} = require("./catalog-capacity");
 
 const {servingContext} = require("./discover-page");
 const {withTransientRetry} = require("./firestore-retry");
+const {SEARCH_LIMITS, validateSearchLimits} = require("./catalog-projects");
 
 const MINUTE = 60000;
 const HOUR = 60 * MINUTE;
@@ -14,23 +15,42 @@ const POSITIVE_TTL = 15 * MINUTE;
 const EMPTY_TTL = 2 * MINUTE;
 const FAILURE_BACKOFF = 5000;
 
-// Misses only. Cache hits never touch these counters.
-const LIMITS = Object.freeze({clientPerMinute: 6, installPerHour: 10, upstreamPerHour: 100});
-// New-install pool, as in show-detail-store.js: `upstream` counts every miss,
-// `upstream-new` the misses from new installs (ID token auth_time under 24 h).
-// New installs may use at most 25% of the hourly upstream budget (rounded
-// down); everyone else is limited only by the total, including any unused
-// part of the new-install share.
-const NEW_INSTALL_SHARE = 0.25;
-const NEW_INSTALL_LIMIT = Math.floor(LIMITS.upstreamPerHour * NEW_INSTALL_SHARE);
+const DAY = 24 * HOUR;
 const HEX = /^[a-f0-9]+$/;
 const BUCKET = /^[a-f0-9]{3}$/;
+const POOLS = new Set(["new", "established", "unverified"]);
+const MAX_PROBES = 3;
+// No new retry once this much of a claim has passed, across all its probes.
+const CLAIM_RETRY_MS = 3000;
 
+const count = value => (Number.isSafeInteger(value) && value > 0 ? value : 0);
+
+// A fixed window's stored state: the stored window if it's current (or ahead,
+// with clock skew: never move a window backwards), otherwise the current one
+// with every listed count at 0. Missing or malformed counts read as 0.
+function windowed(data, windowField, countFields, now, duration) {
+  const window = Math.floor(now / duration);
+  const stored = data?.[windowField];
+  if (Number.isSafeInteger(stored) && stored >= window) {
+    return {window: stored, counts: Object.fromEntries(countFields.map(field => [field, count(data[field])]))};
+  }
+  return {window, counts: Object.fromEntries(countFields.map(field => [field, 0]))};
+}
+
+// The newTitles admission counter: `{window, count}`.
 function counterForWindow(snapshot, now, duration) {
   const previous = snapshot.data();
   const window = Math.floor(now / duration);
   if (previous && previous.window >= window) return previous;
   return {window, count: 0};
+}
+
+/**
+ * Shard `i` of `n`'s share of `total`: the shares add up to exactly `total`,
+ * and the first `total % n` shards get one more.
+ */
+function shardCap(total, i, n) {
+  return Math.floor(total / n) + (i < total % n ? 1 : 0);
 }
 
 // What a cache entry alone decides: a fresh result, someone else's lease, or a
@@ -48,16 +68,79 @@ function servable(entry, now) {
  * Transient Firestore errors are retried (firestore-retry.js); `sleep`,
  * `onRetry` and `retryBudget` are passed through to withTransientRetry.
  */
-function createSearchStore(db, {admissionThreshold = null, sleep, onRetry, retryBudget} = {}) {
+function createSearchStore(db, {admissionThreshold = null, limits = SEARCH_LIMITS, random = Math.random, sleep, onRetry,
+  retryBudget, clock = Date.now} = {}) {
   if (admissionThreshold !== null && !(Number.isSafeInteger(admissionThreshold) && admissionThreshold >= 0)) {
     throw new Error("Search admissionThreshold must be null or a non-negative integer");
   }
+  const limit = validateSearchLimits(limits);
+  if (typeof random !== "function") throw new TypeError("random must be a function");
+  const shards = limit.shards;
+  // Each pool's hour and day totals. Established callers have no pool cap of
+  // their own: they may use whatever the other pools leave.
+  const poolTotals = {
+    new: {hour: Math.floor(limit.upstreamPerHour * limit.newInstallShare),
+      day: Math.floor(limit.upstreamPerDay * limit.newInstallShare)},
+    unverified: {hour: Math.floor(limit.upstreamPerHour * limit.unverifiedShare),
+      day: Math.floor(limit.upstreamPerDay * limit.unverifiedShare)},
+  };
   const cacheRef = key => db.collection("catalogSearchCache").doc(key);
   const budgetRef = name => db.collection("catalogSearchBudgets").doc(name);
   const retryOptions = {
     ...(sleep ? {sleep} : {}), ...(onRetry ? {onRetry} : {}), ...(retryBudget !== undefined ? {retryBudget} : {}),
   };
-  const retry = fn => withTransientRetry(fn, retryOptions);
+  const retry = (fn, extra) => withTransientRetry(fn, {...retryOptions, ...extra});
+
+  // One claim transaction against one shard. Returns a claim result, or
+  // `{state: "shardFull", reason}` when only this shard refuses (commits
+  // nothing, so the caller can try the next).
+  async function claimOnShard(tx, {ref, token, clientKey, installBucket, pool, now, shard}) {
+    const entry = (await tx.get(ref)).data();
+    if (entry?.token === token && entry.leaseUntil > now) return {state: "owner", token};
+    const settled = servable(entry, now);
+    if (settled) return settled;
+
+    // 4,096 fixed network and install buckets bound the stored counters.
+    // Callers sharing a bucket share its allowance.
+    const clientRef = budgetRef("client-" + clientKey.slice(0, 3));
+    const installRef = installBucket === null ? null : budgetRef("install-" + installBucket);
+    const shardRef = budgetRef("upstream-shard-" + shard);
+    const [clientSnapshot, shardSnapshot, installSnapshot] =
+      await tx.getAll(clientRef, shardRef, ...(installRef ? [installRef] : []));
+    const clientData = clientSnapshot.data();
+    const minute = windowed(clientData, "window", ["count"], now, MINUTE);
+    const networkHour = windowed(clientData, "hourWindow", ["hourCount"], now, HOUR);
+    const install = installRef ? windowed(installSnapshot.data(), "window", ["count"], now, HOUR) : null;
+    // The caller's own limits: no other shard would change these answers.
+    if (minute.counts.count >= limit.networkPerMinute) return {state: "limited", reason: "network"};
+    if (networkHour.counts.hourCount >= limit.networkPerHour) return {state: "limited", reason: "networkHour"};
+    if (install && install.counts.count >= limit.installPerHour) return {state: "limited", reason: "install"};
+
+    const shardData = shardSnapshot.data();
+    const hour = windowed(shardData, "hourWindow", ["hourCount", "newHourCount", "unverifiedHourCount"], now, HOUR);
+    const day = windowed(shardData, "dayWindow", ["dayCount", "newDayCount", "unverifiedDayCount"], now, DAY);
+    if (hour.counts.hourCount >= shardCap(limit.upstreamPerHour, shard, shards)) return {state: "shardFull", reason: "upstream"};
+    if (day.counts.dayCount >= shardCap(limit.upstreamPerDay, shard, shards)) return {state: "shardFull", reason: "upstreamDay"};
+    const poolReason = pool === "new" ? "newInstall" : "unverified";
+    if (pool !== "established" && (hour.counts[pool + "HourCount"] >= shardCap(poolTotals[pool].hour, shard, shards) ||
+        day.counts[pool + "DayCount"] >= shardCap(poolTotals[pool].day, shard, shards))) {
+      return {state: "shardFull", reason: poolReason};
+    }
+
+    tx.set(clientRef, {window: minute.window, count: minute.counts.count + 1,
+      hourWindow: networkHour.window, hourCount: networkHour.counts.hourCount + 1});
+    if (installRef) tx.set(installRef, {window: install.window, count: install.counts.count + 1});
+    const next = {hourWindow: hour.window, ...hour.counts, dayWindow: day.window, ...day.counts};
+    next.hourCount += 1;
+    next.dayCount += 1;
+    if (pool !== "established") {
+      next[pool + "HourCount"] += 1;
+      next[pool + "DayCount"] += 1;
+    }
+    tx.set(shardRef, next);
+    tx.set(ref, {token, leaseUntil: now + LEASE_MS, purgeAt: new Date(now + 24 * HOUR)});
+    return {state: "owner", token};
+  }
 
   // Token-fenced replacement of a lease. `settledBy` records the token that
   // wrote the result, so a retry after a commit that did go through (an
@@ -76,17 +159,26 @@ function createSearchStore(db, {admissionThreshold = null, sleep, onRetry, retry
   return {
     /**
      * `clientKey` is a hex hash of the caller's network; its first 3 hex pick
-     * the per-minute client bucket. `installBucket` (3 hex, or null/undefined
-     * without a verified uid) adds the per-install hourly cap. `pool` is "new"
-     * for a new install's miss, "established" (default) otherwise.
-     * A refusal is `{state: "limited", reason}`.
+     * the network bucket (per-minute and per-hour caps). `installBucket` (3
+     * hex) is set only for a verified caller and adds the per-install hourly
+     * cap. `pool` is "new" or "established" for a verified caller and
+     * "unverified" (the default without an install bucket) otherwise.
+     *
+     * The global budget is split over `limits.shards` documents, each capped
+     * at its exact share of the hour and day totals and of each pool's share.
+     * A claim starts at a random shard (never derived from the caller or the
+     * query) and tries at most 3 in turn, one transaction each; a full shard
+     * commits nothing. Returns hit, wait, unavailable, owner or
+     * `{state: "limited", reason}`.
      */
-    async claim({key, clientKey, installBucket = null, pool = "established", now}) {
+    async claim({key, clientKey, installBucket = null, pool = installBucket === null ? "unverified" : "established", now}) {
       if (typeof clientKey !== "string" || clientKey.length < 3 || !HEX.test(clientKey)) throw new Error("Invalid client key");
       if (installBucket !== null && (typeof installBucket !== "string" || !BUCKET.test(installBucket))) {
         throw new Error("Invalid install bucket");
       }
-      if (pool !== "new" && pool !== "established") throw new Error("Invalid pool");
+      if (!POOLS.has(pool)) throw new Error("Invalid pool");
+      // Only a verified caller has an install; an unverified one has none.
+      if ((pool === "unverified") !== (installBucket === null)) throw new Error("Invalid pool for this caller");
       const ref = cacheRef(key);
       // Plain read first: hits and wait polls take no transaction or lock.
       // The handler has already spent its step-6 token (guard.admit()).
@@ -96,39 +188,17 @@ function createSearchStore(db, {admissionThreshold = null, sleep, onRetry, retry
       // that finds its own lease (the earlier commit went through) carries on
       // as the owner without counting the miss again.
       const token = randomUUID();
-      return retry(() => db.runTransaction(async tx => {
-        const entry = (await tx.get(ref)).data();
-        if (entry?.token === token && entry.leaseUntil > now) return {state: "owner", token};
-        const settled = servable(entry, now);
-        if (settled) return settled;
-
-        // Use 4096 fixed client and install buckets to put an upper bound on
-        // stored counters. Callers sharing a bucket share its miss allowance.
-        const clientRef = budgetRef("client-" + clientKey.slice(0, 3));
-        const installRef = installBucket === null ? null : budgetRef("install-" + installBucket);
-        const globalRef = budgetRef("upstream");
-        const newRef = budgetRef("upstream-new");
-        const [clientSnapshot, globalSnapshot, newSnapshot, installSnapshot] =
-          await tx.getAll(clientRef, globalRef, newRef, ...(installRef ? [installRef] : []));
-        const client = counterForWindow(clientSnapshot, now, MINUTE);
-        const global = counterForWindow(globalSnapshot, now, HOUR);
-        const storedNew = counterForWindow(newSnapshot, now, HOUR);
-        // A subset counter from another window than the total counts as empty.
-        const fresh = {window: global.window,
-          count: storedNew.window === global.window ? Math.min(storedNew.count, global.count) : 0};
-        const install = installRef ? counterForWindow(installSnapshot, now, HOUR) : null;
-        if (client.count >= LIMITS.clientPerMinute) return {state: "limited", reason: "client"};
-        if (install && install.count >= LIMITS.installPerHour) return {state: "limited", reason: "install"};
-        if (global.count >= LIMITS.upstreamPerHour) return {state: "limited", reason: "upstream"};
-        if (pool === "new" && fresh.count >= NEW_INSTALL_LIMIT) return {state: "limited", reason: "newInstall"};
-
-        tx.set(clientRef, {...client, count: client.count + 1});
-        if (installRef) tx.set(installRef, {window: install.window, count: install.count + 1});
-        tx.set(globalRef, {...global, count: global.count + 1});
-        if (pool === "new") tx.set(newRef, {window: fresh.window, count: fresh.count + 1});
-        tx.set(ref, {token, leaseUntil: now + LEASE_MS, purgeAt: new Date(now + 24 * HOUR)});
-        return {state: "owner", token};
-      }));
+      const deadline = clock() + CLAIM_RETRY_MS;
+      const first = Math.min(shards - 1, Math.floor(random() * shards));
+      let refusal;
+      for (let probe = 0; probe < Math.min(MAX_PROBES, shards); probe++) {
+        const shard = (first + probe) % shards;
+        const result = await retry(() => db.runTransaction(tx =>
+          claimOnShard(tx, {ref, token, clientKey, installBucket, pool, now, shard})), {deadline});
+        if (result.state !== "shardFull") return result;
+        refusal = result.reason;
+      }
+      return {state: "limited", reason: refusal};
     },
 
     finish({key, token, matches, now}) {
@@ -205,4 +275,4 @@ function createSearchStore(db, {admissionThreshold = null, sleep, onRetry, retry
   };
 }
 
-module.exports = {createSearchStore, LIMITS, NEW_INSTALL_LIMIT, NEW_INSTALL_SHARE};
+module.exports = {createSearchStore, shardCap};

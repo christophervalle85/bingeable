@@ -359,9 +359,9 @@ test("Search claims carry the client network, the install bucket and the pool", 
   assert.deepEqual(store.claims.map(c => [c.clientKey, c.installBucket, c.pool]), [
     [sha("198.51.100.20"), sha("install:" + installKey).slice(0, 3), "new"],
     [sha("198.51.100.20"), sha("install:" + installKey).slice(0, 3), "established"],
-    [sha("198.51.100.20"), null, "established"],
+    [sha("198.51.100.20"), null, "unverified"],
     // No X-Forwarded-For: the socket address, as clientPeer falls back.
-    [sha("127.0.0.1"), null, "established"],
+    [sha("127.0.0.1"), null, "unverified"],
   ]);
 });
 

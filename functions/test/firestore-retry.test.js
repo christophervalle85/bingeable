@@ -110,3 +110,33 @@ test("the retry budget refuses bad settings and ignores a clock moving backwards
   now = 2000;
   assert.equal(budget.take(), true);
 });
+
+test("a closed transaction (rolled back, nothing committed) may still be retried up to 15 s in", async () => {
+  const time = fakeTime();
+  const starts = [];
+  // The emulator reports the closed transaction about 8 s in, after the SDK's
+  // own retry of a lock conflict. One more attempt runs; the cap stays 3.
+  const result = await withTransientRetry(async attempt => {
+    starts.push(time.now);
+    if (attempt === 1) { time.now += 8000; throw CLOSED; }
+    return "owner";
+  }, {sleep: time.sleep, clock: time.clock, random: () => 0, retryBudget: null});
+  assert.equal(result, "owner");
+  assert.deepEqual(starts, [0, 8000]);
+  // Past 15 s, or past the attempt cap, it gives up like any other error.
+  const late = fakeTime();
+  let calls = 0;
+  await assert.rejects(withTransientRetry(async () => { calls++; late.now += 16000; throw CLOSED; },
+    {sleep: late.sleep, clock: late.clock, random: () => 0, retryBudget: null}), thrown => thrown === CLOSED);
+  assert.equal(calls, 1);
+  calls = 0;
+  await assert.rejects(withTransientRetry(async () => { calls++; throw CLOSED; },
+    {sleep: async () => {}, random: () => 0, retryBudget: null}));
+  assert.equal(calls, 3);
+  // Every other transient code keeps the 3 s window.
+  const slow = fakeTime();
+  calls = 0;
+  await assert.rejects(withTransientRetry(async () => { calls++; slow.now += 8000; throw coded(10); },
+    {sleep: slow.sleep, clock: slow.clock, random: () => 0, retryBudget: null}), {code: 10});
+  assert.equal(calls, 1);
+});

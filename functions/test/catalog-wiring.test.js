@@ -526,3 +526,14 @@ test("CATALOG_SYNC_LIMIT defaults to 60 at deploy, the development show cap", t 
   const param = require("firebase-functions/params").declaredParams.find(declared => declared.name === "CATALOG_SYNC_LIMIT");
   assert.equal(param?.options?.default, 60);
 });
+
+test("AC13: the startup log names the search limits profile and the shard count", () => {
+  for (const [env, profile] of [[{GCLOUD_PROJECT: "bingeable-b8e5e"}, "development"],
+    [{GCLOUD_PROJECT: "bingeable-prod"}, "production"], [{GCLOUD_PROJECT: "demo-bingeable"}, "production"],
+    [{GCLOUD_PROJECT: undefined}, "production"]]) {
+    const {logs, restore} = loadIndex({env});
+    restore();
+    const lines = logs.filter(l => l.message === "Search limits");
+    assert.deepEqual(lines.map(l => [l.severity, l.fields]), [["info", {profile, shards: 10}]], JSON.stringify(env));
+  }
+});
