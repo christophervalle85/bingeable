@@ -184,8 +184,17 @@ async function loadMatches(store, searchTMDB, input, key, admission, now, sleep,
         return {matches, cold: true};
       } catch (error) {
         // The token fence also protects a newer owner's successful result.
-        // A refusal from the limiter or the breaker releases the lease too.
-        await store.fail({key, token: claim.token, now: now()});
+        // A refusal from the limiter or the breaker isn't the page's fault:
+        // release without the 5 s backoff, so the next caller isn't given a
+        // 503. Best effort either way: the caller still gets this error (a
+        // 429 stays a 429), and the store reports its own failure.
+        const refused = error?.budgetRefusal === true && typeof store.release === "function";
+        try {
+          const lease = {key, token: claim.token, now: now()};
+          await (refused ? store.release(lease) : store.fail(lease));
+        } catch {
+          // An unreleased lease expires on its own (10 s).
+        }
         throw error;
       }
     }

@@ -7,11 +7,16 @@ const {allowAll} = require("./guard-fixture.cjs");
 const {Firestore} = require("firebase-admin/firestore");
 const {createSearchStore, shardCap} = require("../search-store");
 const {SEARCH_LIMITS, DEV_SEARCH_LIMITS} = require("../catalog-projects");
+const {isTransientFirestoreError} = require("../firestore-retry");
 
 const host = process.env.FIRESTORE_EMULATOR_HOST;
 const offline = /^127\.0\.0\.1:\d+$/.test(host ?? "");
 const hash = text => createHash("sha256").update(text).digest("hex");
 const start = Date.UTC(2026, 0, 1);
+// The emulator reports a lock conflict as a closed transaction 3-9 s in, after
+// the SDK's own retry; tests against it widen that one window (production
+// keeps the 3 s default, see firestore-retry.js).
+const EMULATOR = Object.freeze({closedBudgetMs: 15000});
 const request = (key, now = start, client = "first") => ({key: hash(key), clientKey: hash(client), now});
 
 // ---- In-memory Firestore (no emulator) -----------------------------------------
@@ -164,14 +169,210 @@ test("AC17: a claim whose commit went through before DEADLINE_EXCEEDED is the ow
   assert.equal(await store.fail({...other, token: second.token}), true);
 });
 
+// ---- Review fixes: late retries, SDK attempts, refusal cost, install cap ----
+
+const CLOSED = () => coded(3, "3 INVALID_ARGUMENT: Transaction is invalid or closed");
+
+test("AC17: a verified caller's ambiguous commit counts its install, network and shard once", async () => {
+  for (const pool of ["established", "new"]) {
+    const db = fakeFirestore();
+    const store = createSearchStore(db, noRetryWait);
+    const query = {...request("ambiguous " + pool, start, "net-" + pool), installBucket: "b0b", pool};
+    db.inject(onceAt("after", coded(4, "DEADLINE_EXCEEDED")));
+    const claim = await store.claim(query);
+    assert.equal(claim.state, "owner", pool);
+    assert.equal(db.transactions, 2, pool);
+    assert.equal(db.docs.get("catalogSearchCache/" + query.key).token, claim.token, pool);
+    assert.deepEqual(db.docs.get("catalogSearchBudgets/install-b0b"), {window: Math.floor(start / HOUR), count: 1}, pool);
+    const network = db.docs.get("catalogSearchBudgets/client-" + query.clientKey.slice(0, 3));
+    assert.equal(network.count, 1, pool);
+    assert.equal(network.hourCount, 1, pool);
+    assert.equal(shardSum(db, "hourCount"), 1, pool);
+    assert.equal(shardSum(db, "dayCount"), 1, pool);
+    assert.equal(shardSum(db, "newHourCount"), pool === "new" ? 1 : 0, pool);
+    assert.equal(shardSum(db, "unverifiedHourCount"), 0, pool);
+  }
+});
+
+test("a retry 11 s late uses the time it commits: by default it gives up, with a wider window it leases from then", async () => {
+  // Production default (3 s): the late retry never runs, nothing is counted.
+  let t = 0;
+  const strictDb = fakeFirestore();
+  strictDb.inject(info => { if (info.stage === "before") { t += 11000; throw CLOSED(); } });
+  const strict = createSearchStore(strictDb, {...noRetryWait, clock: () => t});
+  await assert.rejects(strict.claim(request("late")), {code: 3});
+  assert.equal(strictDb.transactions, 1);
+  assert.equal([...strictDb.docs.keys()].some(path => path.startsWith("catalogSearchBudgets/")), false);
+  assert.equal(strictDb.docs.has("catalogSearchCache/" + request("late").key), false);
+
+  // A 15 s window (tests, the local fixture): the retry commits 11 s later,
+  // so the lease runs 10 s from then and the owner's finish still lands.
+  t = 0;
+  const db = fakeFirestore();
+  db.inject(info => { if (info.stage === "before") { t += 11000; throw CLOSED(); } });
+  const store = createSearchStore(db, {...noRetryWait, closedBudgetMs: 15000, clock: () => t});
+  const query = request("late");
+  const claim = await store.claim(query);
+  assert.equal(claim.state, "owner");
+  assert.equal(db.transactions, 2);
+  assert.equal(db.docs.get("catalogSearchCache/" + query.key).leaseUntil, start + 11000 + 10000);
+  assert.equal(shardSum(db, "hourCount"), 1);
+  // The handler's clock has moved on 11 s plus the TMDB call.
+  assert.equal(await store.finish({...query, token: claim.token, matches: [], now: start + 11000 + 4000}), true);
+  assert.deepEqual(await store.claim({...query, now: start + 16000}), {state: "hit", matches: []});
+});
+
+test("finish and fail also measure the lease against the time of each attempt", async () => {
+  let t = 0;
+  const db = fakeFirestore();
+  const store = createSearchStore(db, {...noRetryWait, closedBudgetMs: 15000, clock: () => t});
+  const query = request("slow finish");
+  const claim = await store.claim(query);
+  // The first finish attempt is closed 11 s in; by the retry the lease (10 s)
+  // has expired, so the fence refuses the late write.
+  db.inject(info => { if (info.stage === "before") { t += 11000; throw CLOSED(); } });
+  assert.equal(await store.finish({...query, token: claim.token, matches: []}), false);
+});
+
+test("each search transaction gets at most 2 SDK attempts: 6 in all for ABORTED, 2 for RESOURCE_EXHAUSTED", async () => {
+  // A stub that behaves like the SDK: it retries ABORTED and
+  // RESOURCE_EXHAUSTED itself, up to `maxAttempts` (default 5, which would
+  // give 15 and 5 here).
+  for (const [error, expected] of [[coded(10, "ABORTED"), 6], [coded(8, "RESOURCE_EXHAUSTED"), 2]]) {
+    const db = fakeFirestore();
+    const options = [];
+    let bodies = 0;
+    db.runTransaction = async (fn, opts) => {
+      options.push(opts);
+      for (let attempt = 1; ; attempt++) {
+        bodies++;
+        if (attempt >= (opts?.maxAttempts ?? 5)) throw error;
+      }
+    };
+    await assert.rejects(createSearchStore(db, noRetryWait).claim(request("attempts")), thrown => thrown === error);
+    assert.equal(bodies, expected, error.message);
+    assert.ok(options.every(opts => opts?.maxAttempts === 2), error.message);
+  }
+  // finish, fail, release, admitMissing and the breaker trip too.
+  const db = fakeFirestore();
+  const seen = [];
+  const run = db.runTransaction;
+  db.runTransaction = (fn, opts) => { seen.push(opts); return run(fn, opts); };
+  const store = createSearchStore(db, noRetryWait);
+  const query = request("options");
+  const {token} = await store.claim(query);
+  await store.finish({...query, token, matches: []});
+  await store.fail({...query, token});
+  await store.release({...query, token});
+  await store.tripBreaker({now: start});
+  assert.ok(seen.length >= 5 && seen.every(opts => opts?.maxAttempts === 2));
+});
+
+test("a released lease (after a TMDB rate refusal) lets the next caller claim at once", async () => {
+  const {createSearchHandler} = require("../search-catalog");
+  const db = fakeFirestore();
+  let allow = false;
+  let lookups = 0;
+  const handler = createSearchHandler({guard: allowAll, store: createSearchStore(db, noRetryWait), now: () => start,
+    tmdbLimiter: {acquire: async () => (allow ? {ok: true, release() {}} : {ok: false})},
+    searchTMDB: async ({page}) => { lookups++; return {page, results: []}; }});
+  const search = async () => {
+    const res = searchResponse();
+    await handler({method: "POST", headers: {"content-type": "application/json"}, socket: {remoteAddress: "127.0.0.1"},
+      body: {query: "busy"}}, res);
+    return res;
+  };
+  assert.equal((await search()).code, 429);
+  const entry = db.docs.get("catalogSearchCache/" + hash(JSON.stringify(["busy", "en-US", 1])));
+  assert.equal(entry.leaseUntil, undefined);
+  assert.equal(entry.retryAt, undefined, "no 5 s backoff after a refusal");
+  allow = true;
+  const next = await search();
+  assert.equal(next.code, 200, "the same key right after is served, not 503");
+  assert.equal(lookups, 1);
+  // The refused miss stays counted: fail-safe.
+  assert.equal(shardSum(db, "hourCount"), 2);
+});
+
+test("the per-install hourly cap refuses without writing, and another bucket or the next hour admits", async () => {
+  const db = fakeFirestore();
+  const store = createSearchStore(db, {...noRetryWait, limits: DEV_SEARCH_LIMITS});
+  const mine = (name, now) => ({...request(name, now, "net-" + name), installBucket: "a1a"});
+  for (let i = 0; i < DEV_SEARCH_LIMITS.installPerHour; i++) {
+    assert.equal((await store.claim(mine("i" + i, start))).state, "owner", "miss " + i);
+  }
+  const over = mine("over", start);
+  const before = structuredClone([...db.docs]);
+  assert.deepEqual(await store.claim(over), {state: "limited", reason: "install"});
+  assert.deepEqual([...db.docs], before, "a refused claim writes nothing");
+  assert.equal(db.docs.get("catalogSearchBudgets/install-a1a").count, DEV_SEARCH_LIMITS.installPerHour);
+  assert.equal((await store.claim({...request("other", start, "net-other"), installBucket: "a1b"})).state, "owner");
+  assert.equal((await store.claim(mine("next hour", start + HOUR))).state, "owner");
+});
+
+test("once every probed shard refuses a pool, the next claims from it cost one read for 5 s", async () => {
+  const limits = {...DEV_SEARCH_LIMITS, upstreamPerHour: 40, upstreamPerDay: 400, shards: 2};
+  const db = fakeFirestore();
+  const window = Math.floor(start / HOUR);
+  for (let i = 0; i < 2; i++) {
+    db.docs.set("catalogSearchBudgets/upstream-shard-" + i, {hourWindow: window, hourCount: 15, unverifiedHourCount: 5});
+  }
+  const store = createSearchStore(db, {...noRetryWait, limits});
+  const cost = async query => {
+    const [reads, transactions] = [db.reads, db.transactions];
+    const result = await store.claim(query);
+    return {result, reads: db.reads - reads, transactions: db.transactions - transactions};
+  };
+  // The first refusal probes both shards: 1 plain read, 1 breaker read and
+  // 3 reads per probe (cache, network bucket, shard).
+  const first = await cost(unverified("u1", start));
+  assert.deepEqual(first.result, {state: "limited", reason: "unverified"});
+  assert.equal(first.transactions, 2);
+  assert.equal(first.reads, 8);
+  // Then the same pool is refused for the plain read alone.
+  for (const at of [start + 1, start + 4999]) {
+    const again = await cost(unverified("u-again-" + at, at));
+    assert.deepEqual(again.result, {state: "limited", reason: "unverified"});
+    assert.equal(again.transactions, 0);
+    assert.equal(again.reads, 1);
+  }
+  // Another pool still probes, and is admitted (established callers aren't
+  // limited by the unverified share).
+  const other = await cost(established("e1", 1, start + 10));
+  assert.equal(other.result.state, "owner");
+  // After 5 s the pool is probed again.
+  const later = await cost(unverified("u-later", start + 5000));
+  assert.equal(later.result.state, "limited");
+  assert.equal(later.transactions, 2);
+  // A hit is still served while the pool is remembered as refused.
+  db.docs.set("catalogSearchCache/" + unverified("cached", start).key, {matches: [], expiresAt: start + HOUR});
+  assert.equal((await store.claim(unverified("cached", start + 5001))).state, "hit");
+});
+
+test("a breaker further out than one opening counts as closed for Search", async () => {
+  const db = fakeFirestore();
+  db.docs.set(BREAKER, {retryAt: start + DAY});
+  assert.equal((await createSearchStore(db, noRetryWait).claim(established("far", 1, start))).state, "owner");
+  // Within one opening plus a minute of clock skew it's honoured.
+  const near = fakeFirestore();
+  near.docs.set(BREAKER, {retryAt: start + SEARCH_LIMITS.breakerMs + 60000});
+  assert.deepEqual(await createSearchStore(near, noRetryWait).claim(established("near", 1, start)),
+    {state: "limited", reason: "breaker"});
+});
+
 test("shared Search storage against the local Firestore emulator", {
   skip: offline ? false : "Set FIRESTORE_EMULATOR_HOST to a loopback Firestore emulator",
 }, async t => {
   const projectId = "demo-search-" + randomBytes(5).toString("hex");
   const db = new Firestore({projectId});
   t.after(() => db.terminate());
-  const first = createSearchStore(db);
-  const second = createSearchStore(db);
+  // These subtests check exact expiry and lease boundaries against
+  // synthetic times. Each write adds the real time its attempt took, so a
+  // clock that never moves keeps those boundaries exact (the late-commit case
+  // has its own fake-clock test).
+  const frozen = {...EMULATOR, clock: () => 0};
+  const first = createSearchStore(db, frozen);
+  const second = createSearchStore(db, frozen);
   const docs = db.collection("catalogSearchCache");
 
   await t.test("two independent stores reuse one fill, then respect result and empty expiries", async () => {
@@ -321,7 +522,7 @@ test("Search admissions respect the shared catalog size limit in the local Fires
 
   await t.test("at 950 a cold admission creates no work records and spends no budget", async () => {
     const db = await catalog(ids(1, 950));
-    const store = createSearchStore(db, {admissionThreshold: 950});
+    const store = createSearchStore(db, {...EMULATOR, admissionThreshold: 950});
     const result = await store.admitMissing(ids(5001, 4), start);
     assert.equal(result.status, "catalog_full");
     assert.equal(result.admitted, 0);
@@ -333,7 +534,7 @@ test("Search admissions respect the shared catalog size limit in the local Fires
   await t.test("a cold search at 950 still returns its results without an admission warning", async () => {
     const db = await catalog([], ids(1, 950));
     let warnings = 0;
-    const handler = createSearchHandler({guard: allowAll, store: createSearchStore(db, {admissionThreshold: 950}),
+    const handler = createSearchHandler({guard: allowAll, store: createSearchStore(db, {...EMULATOR, admissionThreshold: 950}),
       now: () => start, onAdmissionFailure: () => warnings++,
       searchTMDB: async ({page}) => ({page, total_pages: 1, total_results: 2,
         results: [{id: 7001, name: "Unknown One", overview: ""}, {id: 7002, name: "Unknown Two", overview: ""}]})});
@@ -353,7 +554,7 @@ test("Search admissions respect the shared catalog size limit in the local Fires
 
   await t.test("at 946 all 4 missing titles are created; at 948 only 2", async () => {
     const roomy = await catalog(ids(1, 946));
-    const store = createSearchStore(roomy, {admissionThreshold: 950});
+    const store = createSearchStore(roomy, {...EMULATOR, admissionThreshold: 950});
     assert.deepEqual(await store.admitMissing(ids(5001, 4), start), {status: "admitted", admitted: 4, refused: 0});
     for (const id of ids(5001, 4)) {
       assert.deepEqual((await work(roomy, id)).data(), {dueAt: new Date(start).toISOString()});
@@ -363,7 +564,7 @@ test("Search admissions respect the shared catalog size limit in the local Fires
 
     // The larger of the two counts decides, here the shows collection.
     const tight = await catalog(ids(1, 10), ids(1, 948));
-    const partial = await createSearchStore(tight, {admissionThreshold: 950}).admitMissing(ids(5001, 4), start);
+    const partial = await createSearchStore(tight, {...EMULATOR, admissionThreshold: 950}).admitMissing(ids(5001, 4), start);
     assert.equal(partial.status, "admitted");
     assert.equal(partial.admitted, 2);
     assert.equal(partial.refused, 2);
@@ -373,7 +574,7 @@ test("Search admissions respect the shared catalog size limit in the local Fires
 
   await t.test("titles known only as show documents are not re-admitted under a threshold", async () => {
     const db = await catalog([], [5001]);
-    const result = await createSearchStore(db, {admissionThreshold: 950}).admitMissing([5001, 5002], start);
+    const result = await createSearchStore(db, {...EMULATOR, admissionThreshold: 950}).admitMissing([5001, 5002], start);
     assert.equal(result.admitted, 1);
     assert.equal((await work(db, 5001)).exists, false);
     assert.equal((await work(db, 5002)).exists, true);
@@ -381,7 +582,7 @@ test("Search admissions respect the shared catalog size limit in the local Fires
 
   await t.test("without a threshold Search admits above any size, as before", async () => {
     const db = await catalog(ids(1, 960));
-    const store = createSearchStore(db);
+    const store = createSearchStore(db, EMULATOR);
     await store.admitMissing([...ids(5001, 4), 5], start);
     for (const id of ids(5001, 4)) assert.equal((await work(db, id)).exists, true);
     assert.deepEqual((await work(db, 5)).data(), {dueAt: null, active: "settled"});
@@ -390,7 +591,7 @@ test("Search admissions respect the shared catalog size limit in the local Fires
 
   await t.test("the 12-per-6h budget still caps admissions when the catalog has room", async () => {
     const db = await catalog(ids(1, 10));
-    const store = createSearchStore(db, {admissionThreshold: 950});
+    const store = createSearchStore(db, {...EMULATOR, admissionThreshold: 950});
     const results = [];
     for (const batch of [ids(5001, 4), ids(5005, 4), ids(5009, 4), ids(5013, 4)]) {
       results.push(await store.admitMissing(batch, start));
@@ -404,8 +605,8 @@ test("Search admissions respect the shared catalog size limit in the local Fires
 
   await t.test("concurrent admissions with room for 4 add at most 4 titles", async () => {
     const db = await catalog(ids(1, 946));
-    const a = createSearchStore(db, {admissionThreshold: 950});
-    const b = createSearchStore(db, {admissionThreshold: 950});
+    const a = createSearchStore(db, {...EMULATOR, admissionThreshold: 950});
+    const b = createSearchStore(db, {...EMULATOR, admissionThreshold: 950});
     const results = await Promise.all([a.admitMissing(ids(5001, 4), start), b.admitMissing(ids(6001, 4), start)]);
     assert.equal(results.reduce((sum, r) => sum + r.admitted, 0), 4);
     assert.equal(await workSize(db), 950);
@@ -429,7 +630,7 @@ test("Search admissions respect the shared catalog size limit in the local Fires
       const value = Reflect.get(target, key);
       return typeof value === "function" ? value.bind(target) : value;
     }});
-    const result = await createSearchStore(db, {admissionThreshold: 950}).admitMissing(ids(5001, 4), start);
+    const result = await createSearchStore(db, {...EMULATOR, admissionThreshold: 950}).admitMissing(ids(5001, 4), start);
     assert.equal(result.status, "count_failed");
     assert.equal(result.admitted, 0);
     assert.equal(await workSize(real), 10);
@@ -627,6 +828,8 @@ test("the store validates its limits and refuses anything looser than developmen
     [{...DEV_SEARCH_LIMITS, shards: 2.5}, /shards/],
     [{...DEV_SEARCH_LIMITS, upstreamPerHour: 20, shards: 10}, /below the shard count/],
     [{...DEV_SEARCH_LIMITS, breakerMs: 10}, /breakerMs/],
+    [{...DEV_SEARCH_LIMITS, breakerMs: 599999}, /breakerMs/],
+    [{...DEV_SEARCH_LIMITS, breakerMs: 86400001}, /breakerMs/],
     [{...DEV_SEARCH_LIMITS, extra: 1}, /exactly/],
     [{networkPerMinute: 1}, /exactly/],
     [null, /object/],
@@ -724,10 +927,10 @@ test("AC15: one TMDB 429 opens the shared breaker; the next miss is refused with
   const first = await search("first");
   assert.equal(first.code, 429);
   assert.deepEqual(db.docs.get(BREAKER), {retryAt: start + SEARCH_LIMITS.breakerMs});
-  // Its lease was released, into the usual failure backoff.
+  // Its lease was released with no backoff (a refusal isn't the page's fault).
   const firstEntry = db.docs.get("catalogSearchCache/" + hash(JSON.stringify(["first", "en-US", 1])));
   assert.equal(firstEntry.leaseUntil, undefined);
-  assert.equal(firstEntry.retryAt, start + 5000);
+  assert.equal(firstEntry.retryAt, undefined);
 
   status = 200;
   t = start + 1000;
@@ -779,7 +982,7 @@ test("Search shards against the local Firestore emulator", {
 
   await t.test("AC8: 12 misses leave no upstream document and shard counts that add up to 12", async () => {
     const db = fresh();
-    const store = createSearchStore(db);
+    const store = createSearchStore(db, EMULATOR);
     for (let i = 0; i < 12; i++) assert.equal((await store.claim(established("e8-" + i, i, start))).state, "owner");
     const docs = await budgets(db);
     assert.equal(docs.some(doc => doc.id === "upstream" || doc.id === "upstream-new"), false);
@@ -795,12 +998,21 @@ test("Search shards against the local Firestore emulator", {
       await db.doc("catalogSearchBudgets/upstream-shard-" + i).set({hourWindow: window,
         hourCount: shardCap(20, i, 4) - (i === 2 ? 1 : 0)});
     }
-    const store = createSearchStore(db, {limits});
+    const store = createSearchStore(db, {...EMULATOR, limits});
     const settled = await Promise.allSettled(Array.from({length: 50}, (_, i) => store.claim(established("c" + i, i, start))));
     const owners = settled.filter(r => r.status === "fulfilled" && r.value.state === "owner");
     assert.ok(owners.length <= 1, owners.length + " owners");
     for (const r of settled) {
-      if (r.status === "fulfilled") assert.ok(["owner", "limited"].includes(r.value.state), r.value.state);
+      if (r.status === "fulfilled") {
+        assert.ok(["owner", "limited"].includes(r.value.state), r.value.state);
+        if (r.value.state === "limited") assert.equal(r.value.reason, "upstream");
+      } else {
+        // 50 writers queue on the one shard with room. In the emulator some
+        // lose their lock waits past the retry window (measured: none in most
+        // runs, 30-40 in about 1 run in 4); that's a 503, never an overshoot.
+        // Anything else is a bug.
+        assert.ok(isTransientFirestoreError(r.reason), "unexpected rejection: " + (r.reason?.code ?? r.reason?.message));
+      }
     }
     const shards = (await budgets(db)).filter(doc => doc.id.startsWith("upstream-shard-"));
     assert.ok(shards.reduce((sum, doc) => sum + doc.data().hourCount, 0) <= 20);
@@ -809,12 +1021,12 @@ test("Search shards against the local Firestore emulator", {
   await t.test("AC15: Search and Show Detail share one TMDB breaker document", async () => {
     const db = fresh();
     const detail = createShowDetailStore(db);
-    const search = createSearchStore(db);
+    const search = createSearchStore(db, EMULATOR);
     await detail.tripBreaker({now: start});
     assert.deepEqual(await search.claim(established("held", 1, start + 1000)), {state: "limited", reason: "breaker"});
     // The other way: Search trips it, and Show Detail refuses its next miss.
     const db2 = fresh();
-    await createSearchStore(db2).tripBreaker({now: start});
+    await createSearchStore(db2, EMULATOR).tripBreaker({now: start});
     const refused = await createShowDetailStore(db2).claim({requests: [{key: hash("detail"), fresh: () => false}],
       peerBucket: "abc", now: start + 1000});
     assert.equal(refused.state, "limited");
@@ -823,7 +1035,7 @@ test("Search shards against the local Firestore emulator", {
 
   await t.test("AC9: 10 concurrent claims under the cap succeed without contention errors", async () => {
     const db = fresh();
-    const store = createSearchStore(db);
+    const store = createSearchStore(db, EMULATOR);
     const results = await Promise.all(Array.from({length: 10}, (_, i) => store.claim(established("ok" + i, i, start))));
     assert.ok(results.every(r => r.state === "owner"));
   });

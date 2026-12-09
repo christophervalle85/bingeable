@@ -14,7 +14,7 @@ const response = rows => ({page: 1, results: rows});
 function memoryStore() {
   const entries = new Map();
   return {
-    claims: [], reads: [], admissions: [], failures: 0, known: new Map(), entries,
+    claims: [], reads: [], admissions: [], failures: 0, releases: 0, known: new Map(), entries,
     async claim(input) {
       this.claims.push(input);
       const entry = entries.get(input.key);
@@ -32,6 +32,11 @@ function memoryStore() {
     async fail({key, token, now}) {
       this.failures++;
       if (entries.get(key)?.token === token) entries.set(key, {retry: now + 5000});
+    },
+    // A release after a refusal: no backoff.
+    async release({key, token}) {
+      this.releases++;
+      if (entries.get(key)?.token === token) entries.delete(key);
     },
     async readShows(ids) { this.reads.push(ids); return ids.map(id => this.known.get(id)); },
     async admitMissing(ids) { this.admissions.push(ids); },
@@ -526,9 +531,6 @@ test("AC14: 50 parallel misses stay within the TMDB rate; the rest get 429 and r
   const {createTMDBLimiter} = require("../tmdb-limiter");
   const clock = fakeClock(instant);
   const store = memoryStore();
-  const fails = [];
-  const fail = store.fail.bind(store);
-  store.fail = async input => { fails.push(input.key); return fail(input); };
   const tmdbLimiter = createTMDBLimiter({perSecond: 2.5, inFlight: 2, now: clock.now, sleep: clock.sleep});
   const starts = [];
   let active = 0;
@@ -552,9 +554,11 @@ test("AC14: 50 parallel misses stay within the TMDB rate; the rest get 429 and r
   assert.ok(maxActive <= 2);
   assert.equal(limited.length, 47);
   assert.ok(limited.every(res => res.body.error === "Search limit reached"));
-  // Every refused miss gave its lease back: a later request can claim it.
-  assert.equal(fails.length, 47);
-  assert.ok([...store.entries.values()].every(entry => !entry.token));
+  // Every refused miss gave its lease back, with no backoff: a later request
+  // can claim it at once.
+  assert.equal(store.releases, 47);
+  assert.equal(store.failures, 0);
+  assert.ok([...store.entries.values()].every(entry => !entry.token && !entry.retry));
 });
 
 test("AC15: a TMDB 429 opens the breaker, refuses the miss with 429 and releases the lease", async () => {
@@ -571,7 +575,8 @@ test("AC15: a TMDB 429 opens the breaker, refuses the miss with 429 and releases
   assert.equal(calls, 1);
   assert.deepEqual(trips, [instant]);
   assert.deepEqual(opened, [{opened: true}]);
-  assert.equal(store.failures, 1);
+  assert.equal(store.releases, 1);
+  assert.equal(store.failures, 0);
   // A failed breaker write still refuses the miss, and says so in the event.
   store.tripBreaker = async () => { throw new Error("write failed"); };
   assert.equal((await request(handler, {query: "throttled again"})).code, 429);
@@ -627,7 +632,7 @@ test("AC18: every refusal is a 429 with the same body and a Retry-After in its t
           assert.notEqual(seconds, SECONDS_TO(at, 60_000), label);
         } else if (reason === "tmdbRate") {
           assert.ok(seconds >= 1 && seconds <= 5, label);
-          assert.equal(store.failures, 1, label + ": the lease is released");
+          assert.equal(store.releases, 1, label + ": the lease is released");
         } else {
           assert.ok(seconds >= 60 && seconds <= 300, label);
           // The breaker has no window: it reopens at its own retryAt.
@@ -758,4 +763,21 @@ test("AC24: the Search reporter logs counts at most once a minute, with only the
   reporter.flush();
   assert.deepEqual(lines.slice(9).map(l => l.fields), [{reason: "breaker", count: 1}]);
   assert.throws(() => createSearchReporter({log: {}}), TypeError);
+});
+
+test("a refusal stays a 429 when releasing the lease fails, and other failures stay 503", async () => {
+  const store = memoryStore();
+  store.release = async () => { throw Object.assign(new Error("UNAVAILABLE"), {code: 14}); };
+  const refused = await request(createSearchHandler({guard: allowAll, store, now: () => instant,
+    tmdbLimiter: {acquire: async () => ({ok: false})}, searchTMDB: async () => assert.fail("no TMDB call")}), {query: "q"});
+  assert.equal(refused.code, 429);
+  assert.deepEqual(refused.body, {error: "Search limit reached"});
+  assert.ok(Number(refused.headers["Retry-After"]) >= 1);
+  // A TMDB failure whose fail() also throws is still the TMDB failure's 503.
+  const broken = memoryStore();
+  broken.fail = async () => { throw new Error("fail write failed"); };
+  const down = await request(createSearchHandler({guard: allowAll, store: broken, now: () => instant,
+    searchTMDB: async () => { throw new Error("TMDB down"); }}), {query: "q"});
+  assert.equal(down.code, 503);
+  assert.equal(down.headers["Retry-After"], undefined);
 });

@@ -57,27 +57,25 @@ const sharedRetryBudget = createRetryBudget();
  * Runs `fn(attempt)` (attempt counts from 1) and retries transient Firestore
  * errors: at most `attempts` in total, with exponential backoff and full
  * jitter (a random delay up to min(maxMs, baseMs * 2^(n-1))), and no new
- * attempt once `budgetMs` has passed since the first or `deadline` (absolute
- * clock time) is reached. The emulator's closed-transaction error, which
- * means nothing committed, has `closedBudgetMs` instead. Each retry spends a token from `retryBudget`; with
- * none left the error is thrown at once. `onRetry({code, attempt})` is called
- * before each retry. The last error is rethrown unchanged.
+ * attempt once `budgetMs` has passed since `startedAt` (default: now). Pass
+ * one `startedAt` to several calls to give them one shared time limit.
+ * The emulator's closed-transaction error (nothing committed) gets
+ * `closedBudgetMs` instead; it defaults to `budgetMs`, so production keeps
+ * the 3 s limit, and only tests and the local fixture widen it. Each retry
+ * spends a token from `retryBudget`; with none left the error is thrown at
+ * once. `onRetry({code, attempt})` is called before each retry. The last
+ * error is rethrown unchanged.
  *
  * `fn` must be safe to run again after an error, including one whose commit
  * may have gone through (DEADLINE_EXCEEDED, UNAVAILABLE).
  */
 async function withTransientRetry(fn, {attempts = 3, baseMs = 50, maxMs = 400, budgetMs = 3000,
-  closedBudgetMs = 15000, deadline, sleep = sleepFor, random = Math.random, clock = Date.now, onRetry,
+  closedBudgetMs = budgetMs, startedAt, sleep = sleepFor, random = Math.random, clock = Date.now, onRetry,
   retryBudget = sharedRetryBudget} = {}) {
   if (!Number.isSafeInteger(attempts) || attempts < 1) throw new TypeError("attempts must be a positive integer");
-  const startedAt = clock();
-  const stopAt = Math.min(startedAt + budgetMs, Number.isFinite(deadline) ? deadline : Infinity);
-  // A closed transaction was rolled back, so nothing it did committed. The
-  // emulator reports one only after the SDK's own retry of a lock conflict,
-  // typically 3-9 s in, so it gets a wider window (still under the function's
-  // 20 s timeout) that ignores `deadline`, with the same attempt cap and
-  // retry budget.
-  const closedStopAt = startedAt + Math.max(budgetMs, closedBudgetMs);
+  const origin = Number.isFinite(startedAt) ? startedAt : clock();
+  const stopAt = origin + budgetMs;
+  const closedStopAt = origin + Math.max(budgetMs, closedBudgetMs);
   for (let attempt = 1; ; attempt++) {
     try {
       return await fn(attempt);

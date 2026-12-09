@@ -73,7 +73,8 @@ const MAX_BREAKER_MS = 24 * 3600000;
  * safe integers and shares lie between 0 and 1. `shards` is 1-50 and every
  * total (hour, day, and each pool's share of them) is at least `shards`, so
  * no shard gets a zero cap. No value may be looser than the development
- * profile, so a test or a caller can only tighten the limits.
+ * profile (for `breakerMs`, shorter is looser), so a test or a caller can
+ * only tighten the limits.
  */
 function validateSearchLimits(limits) {
   if (!limits || typeof limits !== "object") throw new TypeError("Search limits must be an object");
@@ -96,8 +97,11 @@ function validateSearchLimits(limits) {
   if (!(Number.isFinite(limits.tmdbPerSecond) && limits.tmdbPerSecond > 0)) {
     throw new TypeError("Search limit tmdbPerSecond must be positive");
   }
-  if (!Number.isSafeInteger(limits.breakerMs) || limits.breakerMs < 1000 || limits.breakerMs > MAX_BREAKER_MS) {
-    throw new TypeError("Search limit breakerMs must be 1 s to 1 day");
+  // A shorter breaker is looser, so it may not go below the development
+  // value (10 minutes); longer is stricter, up to a day.
+  if (!Number.isSafeInteger(limits.breakerMs) || limits.breakerMs < DEV_SEARCH_LIMITS.breakerMs ||
+      limits.breakerMs > MAX_BREAKER_MS) {
+    throw new TypeError("Search limit breakerMs must be 10 minutes to 1 day");
   }
   for (const key of [...SEARCH_COUNTS, ...SEARCH_SHARES, "tmdbPerSecond"]) {
     if (limits[key] > DEV_SEARCH_LIMITS[key]) throw new TypeError("Search limit " + key + " is above the development profile");

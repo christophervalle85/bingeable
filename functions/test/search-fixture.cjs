@@ -10,7 +10,9 @@ const {createSearchHandler} = require("../search-catalog");
 const {createSearchStore} = require("../search-store");
 const {DEV_SEARCH_LIMITS} = require("../catalog-projects");
 // No App Check or ID tokens in the local fixture: every caller is let
-// through as an unverified one, under the development limits.
+// through as an unverified one, under the development limits. The emulator
+// reports lock conflicts as closed transactions 3-9 s in, so the fixture
+// widens that one retry window (production keeps 3 s).
 const {allowAll} = require("./guard-fixture.cjs");
 
 const titles = [
@@ -65,7 +67,7 @@ async function startSearchFixture(options = {}) {
     if (onWait) await onWait(ms);
     await sleepFor(ms);
   };
-  const handler = createSearchHandler({guard: allowAll, store: createSearchStore(db, {limits: DEV_SEARCH_LIMITS}), sleep, searchTMDB: async ({query, page}) => {
+  const handler = createSearchHandler({guard: allowAll, store: createSearchStore(db, {limits: DEV_SEARCH_LIMITS, closedBudgetMs: 15000}), sleep, searchTMDB: async ({query, page}) => {
     lookups++;
     if (gate) {
       held++;

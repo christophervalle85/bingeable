@@ -310,18 +310,21 @@ async function readTMDBBreaker(db) {
 
 /**
  * Opens the breaker until `now + durationMs` (10 minutes by default). An
- * already longer opening is never shortened.
+ * already longer opening is never shortened. `transaction` is passed to
+ * runTransaction as its options (Search uses {maxAttempts: 1}); Show Detail
+ * passes none and keeps the SDK default.
  */
-function tripTMDBBreaker(db, {now, durationMs = BREAKER_MS}) {
+function tripTMDBBreaker(db, {now, durationMs = BREAKER_MS, transaction}) {
   if (!Number.isFinite(now) || !Number.isSafeInteger(durationMs) || durationMs < 1) {
     throw new TypeError("Invalid breaker trip");
   }
   const ref = breakerRef(db);
-  return db.runTransaction(async tx => {
+  const write = async tx => {
     const current = (await tx.get(ref)).data()?.retryAt;
     const retryAt = now + durationMs;
     if (!(current >= retryAt)) tx.set(ref, {retryAt});
-  });
+  };
+  return transaction ? db.runTransaction(write, transaction) : db.runTransaction(write);
 }
 
 module.exports = {createShowDetailStore, readTMDBBreaker, tripTMDBBreaker, workerWindowWait, SHOWS_INDEX, COVERAGE_CACHE_MS, LIMITS, NEW_INSTALL_LIMITS,

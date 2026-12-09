@@ -21,8 +21,19 @@ const HEX = /^[a-f0-9]+$/;
 const BUCKET = /^[a-f0-9]{3}$/;
 const POOLS = new Set(["new", "established", "unverified"]);
 const MAX_PROBES = 3;
-// No new retry once this much of a claim has passed, across all its probes.
-const CLAIM_RETRY_MS = 3000;
+// At most 2 SDK attempts per runTransaction call (its default is 5, and it
+// also retries RESOURCE_EXHAUSTED). With the outer loop's 3 attempts that
+// bounds a transaction at 6 attempts, and RESOURCE_EXHAUSTED at 2 (the outer
+// loop never retries it). Two, not one: the SDK backs off about 1 s before
+// its second attempt, which is what separates two transactions that abort
+// each other; with one, both retry together and collide again.
+const TRANSACTION = Object.freeze({maxAttempts: 2});
+// After every probed shard refused a pool, the same pool is refused on this
+// instance for this long without probing again (refused claims stay cheap).
+const REFUSAL_MEMORY_MS = 5000;
+const SHARD_REASONS = new Set(["upstream", "upstreamDay", "newInstall", "unverified"]);
+// Clock skew allowed between instances when reading the shared breaker.
+const BREAKER_SKEW_MS = 60000;
 
 const count = value => (Number.isSafeInteger(value) && value > 0 ? value : 0);
 
@@ -71,7 +82,7 @@ function servable(entry, now) {
  * `onFailure({code})` is called when an operation fails for good.
  */
 function createSearchStore(db, {admissionThreshold = null, limits = SEARCH_LIMITS, random = Math.random, sleep, onRetry,
-  onFailure, retryBudget, clock = Date.now} = {}) {
+  onFailure, retryBudget, closedBudgetMs, clock = Date.now} = {}) {
   if (admissionThreshold !== null && !(Number.isSafeInteger(admissionThreshold) && admissionThreshold >= 0)) {
     throw new Error("Search admissionThreshold must be null or a non-negative integer");
   }
@@ -88,11 +99,19 @@ function createSearchStore(db, {admissionThreshold = null, limits = SEARCH_LIMIT
   };
   const cacheRef = key => db.collection("catalogSearchCache").doc(key);
   const budgetRef = name => db.collection("catalogSearchBudgets").doc(name);
-  const retryOptions = {
+  if (closedBudgetMs !== undefined && !(Number.isSafeInteger(closedBudgetMs) && closedBudgetMs >= 0)) {
+    throw new TypeError("closedBudgetMs must be a non-negative integer");
+  }
+  const retryOptions = {clock,
     ...(sleep ? {sleep} : {}), ...(onRetry ? {onRetry} : {}), ...(retryBudget !== undefined ? {retryBudget} : {}),
+    ...(closedBudgetMs !== undefined ? {closedBudgetMs} : {}),
   };
   // The latest breaker `retryAt` this instance has read or written.
   let breakerOpenUntil = null;
+  // pool -> {reason, from, until}: a recent refusal by every probed shard
+  // (caller time). Checked before any transaction, so the network limits
+  // aren't consulted for it; nothing is counted either.
+  const refusedPools = new Map();
   // `onFailure({code})` hears about every Firestore operation that still
   // failed after its retries (code is the gRPC code, or "none").
   const retry = async (fn, extra) => {
@@ -108,6 +127,8 @@ function createSearchStore(db, {admissionThreshold = null, limits = SEARCH_LIMIT
   // `{state: "shardFull", reason}` when only this shard refuses (commits
   // nothing, so the caller can try the next).
   async function claimOnShard(tx, {ref, token, clientKey, installBucket, pool, now, shard}) {
+    // `now` is this attempt's time (see claim), so a retry that runs late
+    // checks windows and writes its lease against the time it commits.
     const entry = (await tx.get(ref)).data();
     if (entry?.token === token && entry.leaseUntil > now) return {state: "owner", token};
     const settled = servable(entry, now);
@@ -158,15 +179,25 @@ function createSearchStore(db, {admissionThreshold = null, limits = SEARCH_LIMIT
   // Token-fenced replacement of a lease. `settledBy` records the token that
   // wrote the result, so a retry after a commit that did go through (an
   // ambiguous DEADLINE_EXCEEDED) still reports success.
-  async function replaceOwned(key, token, now, fields) {
+  // `fieldsAt(at)` builds the replacement for the attempt's time `at`: the
+  // caller's `now` plus the real time spent so far, read at each attempt.
+  async function replaceOwned(key, token, now, fieldsAt) {
     const ref = cacheRef(key);
+    const startedAt = clock();
     return retry(() => db.runTransaction(async tx => {
+      const at = now + Math.max(0, clock() - startedAt);
       const entry = (await tx.get(ref)).data();
       if (entry?.settledBy === token) return true;
-      if (!entry || entry.token !== token || entry.leaseUntil <= now) return false;
-      tx.set(ref, {...fields, settledBy: token, purgeAt: new Date(now + 24 * HOUR)});
+      if (!entry || entry.token !== token || entry.leaseUntil <= at) return false;
+      tx.set(ref, {...fieldsAt(at), settledBy: token, purgeAt: new Date(at + 24 * HOUR)});
       return true;
-    }));
+    }, TRANSACTION), {startedAt});
+  }
+
+  // A breaker further out than one full opening (plus skew) wasn't written
+  // by a trip; it counts as closed, so a bad write can't block misses forever.
+  function breakerUntil(retryAt, now) {
+    return Number.isFinite(retryAt) && retryAt <= now + limit.breakerMs + BREAKER_SKEW_MS ? retryAt : null;
   }
 
   return {
@@ -194,40 +225,60 @@ function createSearchStore(db, {admissionThreshold = null, limits = SEARCH_LIMIT
       // Only a verified caller has an install; an unverified one has none.
       if ((pool === "unverified") !== (installBucket === null)) throw new Error("Invalid pool for this caller");
       const ref = cacheRef(key);
+      // One time limit for the whole claim: the plain read, the breaker read
+      // and every shard probe share it.
+      const startedAt = clock();
+      const timed = fn => retry(fn, {startedAt});
       // Plain read first: hits and wait polls take no transaction or lock.
       // The handler has already spent its step-6 token (guard.admit()).
-      const seen = servable((await retry(() => ref.get())).data(), now);
+      const seen = servable((await timed(() => ref.get())).data(), now);
       if (seen) return seen;
+      // Every probed shard refused this pool a moment ago: refuse again at
+      // once, for the cost of the plain read above.
+      const remembered = refusedPools.get(pool);
+      if (remembered && remembered.until > now && remembered.from <= now) {
+        return {state: "limited", reason: remembered.reason};
+      }
       // Show Detail's TMDB 429 breaker, shared: while it's open a miss is
       // refused before any budget is spent, and hits (above) are still served.
       // An opening this instance has already seen skips the read.
-      if (!(breakerOpenUntil > now)) breakerOpenUntil = await retry(() => readTMDBBreaker(db));
+      if (!(breakerOpenUntil > now)) breakerOpenUntil = breakerUntil(await timed(() => readTMDBBreaker(db)), now);
       if (breakerOpenUntil > now) return {state: "limited", reason: "breaker"};
       // One token per claim, made before any retry: a retried transaction
       // that finds its own lease (the earlier commit went through) carries on
       // as the owner without counting the miss again.
       const token = randomUUID();
-      const deadline = clock() + CLAIM_RETRY_MS;
       const first = Math.min(shards - 1, Math.floor(random() * shards));
       let refusal;
       for (let probe = 0; probe < Math.min(MAX_PROBES, shards); probe++) {
         const shard = (first + probe) % shards;
-        const result = await retry(() => db.runTransaction(tx =>
-          claimOnShard(tx, {ref, token, clientKey, installBucket, pool, now, shard})), {deadline});
+        const result = await timed(() => db.runTransaction(tx => claimOnShard(tx, {ref, token, clientKey, installBucket,
+          pool, shard, now: now + Math.max(0, clock() - startedAt)}), TRANSACTION));
         if (result.state !== "shardFull") return result;
         refusal = result.reason;
       }
+      if (SHARD_REASONS.has(refusal)) refusedPools.set(pool, {reason: refusal, from: now, until: now + REFUSAL_MEMORY_MS});
       return {state: "limited", reason: refusal};
     },
 
     finish({key, token, matches, now}) {
-      return replaceOwned(key, token, now, {
-        matches, expiresAt: now + (matches.length ? POSITIVE_TTL : EMPTY_TTL),
-      });
+      return replaceOwned(key, token, now, at => ({
+        matches, expiresAt: at + (matches.length ? POSITIVE_TTL : EMPTY_TTL),
+      }));
     },
 
+    /** Releases the lease after a failed fill, with a 5 s backoff. */
     fail({key, token, now}) {
-      return replaceOwned(key, token, now, {retryAt: now + FAILURE_BACKOFF});
+      return replaceOwned(key, token, now, at => ({retryAt: at + FAILURE_BACKOFF}));
+    },
+
+    /**
+     * Releases the lease with no backoff, after a refusal that wasn't the
+     * page's fault (the TMDB rate limit, the breaker): the next caller makes
+     * a fresh claim instead of getting 503. The miss stays counted.
+     */
+    release({key, token, now}) {
+      return replaceOwned(key, token, now, () => ({}));
     },
 
     /**
@@ -236,7 +287,7 @@ function createSearchStore(db, {admissionThreshold = null, limits = SEARCH_LIMIT
      * shortens a longer opening.
      */
     async tripBreaker({now}) {
-      await retry(() => tripTMDBBreaker(db, {now, durationMs: limit.breakerMs}));
+      await retry(() => tripTMDBBreaker(db, {now, durationMs: limit.breakerMs, transaction: TRANSACTION}));
       breakerOpenUntil = Math.max(breakerOpenUntil ?? 0, now + limit.breakerMs);
     },
 
@@ -299,7 +350,7 @@ function createSearchStore(db, {admissionThreshold = null, limits = SEARCH_LIMIT
         for (const ref of additions) tx.create(ref, {dueAt: new Date(now).toISOString()});
         tx.set(budget, {window: counter.window, count: counter.count + additions.length});
         return {status: "admitted", admitted: additions.length, refused};
-      }));
+      }, TRANSACTION));
     },
   };
 }
