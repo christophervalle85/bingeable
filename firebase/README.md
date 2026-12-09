@@ -61,6 +61,98 @@ The catalog worker keeps up to 24 ranked shows in `catalogPages/discover-v1`. In
 
 To try the Firestore reader in a Debug build, start the local emulator as described above and set `DISCOVER_USE_FIRESTORE=1` and `FIRESTORE_USE_EMULATOR=1` in the Xcode Run scheme. Discover checks the manifest every six hours or on pull-to-refresh. It uses `discover-v1` if the manifest is unpublished. On a refresh error it keeps saved content and offers Retry without calling TMDB. Discover hides a readiness label when its evidence expires. At 48 hours after manifest publication, all remaining labels and the “Ready to binge” shelf are hidden until a fresh manifest arrives.
 
+## Search limits
+
+`searchCatalog` limits how many cache misses reach TMDB. A cache hit costs nothing and is never refused by these limits. A miss is refused first if this instance remembers a recent refusal of the caller's pool or the shared TMDB breaker is open. Otherwise it has to pass the caller's network and install limits and the app-wide budget, and the TMDB rate limit applies when it calls TMDB. The values live in `functions/catalog-projects.js`, so no environment file can raise them.
+
+| Limit (misses only) | Development | Production |
+| --- | --- | --- |
+| Per network bucket, per minute | 20 | 10 |
+| Per network bucket, per hour | 120 | 45 |
+| Per verified install bucket, per hour | 60 | 30 |
+| App-wide, per hour | 600 | 300 |
+| App-wide, per UTC day | 5,000 | 3,000 |
+| New-install share of the app-wide hour and day totals | 25% | 25% |
+| Unverified share of the app-wide hour and day totals | 25% | 25% |
+| Budget shards | 10 | 10 |
+| TMDB calls per instance | 2.5 a second, 2 in flight | 1 a second, 2 in flight |
+| TMDB 429 breaker | 10 minutes | 10 minutes |
+
+A network or install bucket is the first 3 hex characters of a hash, so there are 4,096 of each and callers that land in the same bucket share its allowance. A verified caller whose sign-in is under 24 hours old counts against the new-install share. A caller without a verified ID counts against the unverified share, whatever its token claims. Established callers have no share of their own and can use whatever the other two leave.
+
+### Which profile a project gets
+
+`searchLimits(projectID)` returns the development profile only when the project ID is `bingeable-b8e5e`. Production, an unresolved project (null, undefined or an empty string) and any unknown project get the production profile. The function reads no environment variable, so `.env` files can't change it. Tests can pass their own limits to the store, but `validateSearchLimits` accepts nothing looser than the development profile, and `breakerMs` must be between 10 minutes and 1 day. `functions/index.js` logs the choice once when an instance starts: `Search limits` with `profile` (`development` or `production`) and `shards`.
+
+### Firestore documents
+
+All of these are server-only.
+
+- `catalogSearchBudgets/client-<3hex>`: the network bucket. `window` and `count` are the minute; `hourWindow` and `hourCount` are the hour.
+- `catalogSearchBudgets/install-<3hex>`: the install bucket. `window` and `count` are the hour.
+- `catalogSearchBudgets/upstream-shard-<i>`, with `i` from 0 to 9: one tenth of the app-wide budget. Fields are `hourWindow`, `hourCount`, `newHourCount`, `unverifiedHourCount`, `dayWindow`, `dayCount`, `newDayCount` and `unverifiedDayCount`. A window older than the current one counts as 0. Shard `i` gets `floor(total / 10)` of each total, plus one for the first `total % 10` shards, so the shares add up to the total exactly. The new-install and unverified counts have their own caps in each shard.
+- `catalogSearchBudgets/upstream` and `upstream-new`: the old app-wide counters. The code no longer reads them. They stay in place so a rollback finds them, and nothing needs to delete them.
+- `catalogSearchCache/<hash>`: cached results and leases, as before. Entries a request has finished now also carry a `settledBy` field, the token of the request that wrote the result. If a write's outcome is unknown and the request retries it, the retry sees its own token and reports success instead of failing.
+- `catalogDetailBudgets/breaker`: the shared TMDB breaker, described below.
+
+A miss starts at a random shard and tries up to three, one transaction each. A full shard commits nothing and the next one is tried, so a refusal for the app-wide hour or day needs three full shards in a row and mostly appears near the end of a window. After every shard it tried has refused a pool (`upstream`, `upstreamDay`, `newInstall` or `unverified`), that instance refuses the same pool again without opening a transaction, at the cost of one read. The memory lasts 5 seconds or until the refusing window ends (the next hour, or the next UTC day for `upstreamDay`), whichever comes first. It is checked before the network and install limits. Each of those requests still counts as a refusal in the logs, so a burst of identical `Search budget refused` counts can come from one exhausted budget.
+
+### Shared TMDB breaker
+
+`catalogDetailBudgets/breaker` holds one field, `retryAt` (epoch milliseconds). When TMDB answers a search with 429, Search sets `retryAt` to 10 minutes ahead and never shortens a longer opening. Show Detail uses the same document and the same helpers (`readTMDBBreaker` and `tripTMDBBreaker` in `functions/show-detail-store.js`), so a 429 seen by either function stops TMDB misses in both. Search ignores a `retryAt` more than 10 minutes and 60 seconds ahead, which a real trip never writes, so a bad value can't block misses indefinitely. Show Detail still honors such a value. To stop Search's TMDB traffic, use the kill switch (see Rollback and emergency stop), not a long `retryAt`: Search would ignore it and Show Detail would be stopped instead. While `retryAt` is in the future, a Search miss is refused with reason `breaker` before it spends any budget, and cache hits are still served. The catalog job doesn't read the breaker. A request refused for the TMDB rate limit or the breaker releases its lease at once, with no backoff, so a repeat of the same query gets a fresh claim and, if the cause is still there, another 429 rather than a 503. The refused miss stays counted against the budgets.
+
+### Status codes and Retry-After
+
+Search refusals answer `429` with `{"error": "Search limit reached"}`. The response never says which limit applied, and `Retry-After` is jittered so it doesn't give away when a window resets.
+
+| Case | Status | Retry-After (seconds) |
+| --- | --- | --- |
+| Per-network minute limit | 429 | The time to the next minute (at most 60), plus 1 to 10 |
+| TMDB rate limit (a miss waited 1 s for a slot) | 429 | 1 to 5 |
+| Network hour, install, app-wide hour or day, new-install or unverified share | 429 | 60 to 300, never the exact time left in the hour or UTC day |
+| Breaker open | 429 | 60 to 300 |
+| Backoff after a failed fill of the same query | 503 | What remains of the 5 s backoff, 1 to 5 |
+| Another request's fill didn't finish in time | 503 | 2 |
+| Firestore still failing after retries, retry budget spent, or TMDB failed without a 429 | 503 | None |
+
+Other 429s can come from the request guard, which sets its own `Retry-After` (up to 3600), and from Cloud Run when all instances are busy. Firestore errors that look transient (codes ABORTED, UNAVAILABLE, DEADLINE_EXCEEDED, and the emulator's closed-transaction error) are retried by Search's own loop, at most 3 attempts in total within 3 seconds, with a random backoff of up to 500 ms before the second attempt and up to 1 s before the third. The Firestore SDK doesn't retry on top of that (`maxAttempts: 1`). RESOURCE_EXHAUSTED is never retried. ABORTED and the emulator's closed-transaction error get the same 3-second window in deployed code. Only tests and the local fixture widen it, through `contentionBudgetMs`.
+
+### Reading the logs during the dev watch
+
+Each instance counts events and writes them at most once a minute, and only when a request finishes. After a burst followed by silence, the counts are logged with the next request, and they are lost if the instance shuts down first. A quiet period in the logs is not proof that nothing was refused. Lines carry counts only, never queries, addresses, tokens or user IDs. There are at most 2 instances, so a count is per instance.
+
+| Log message | Level | Fields | What it means |
+| --- | --- | --- | --- |
+| `Search limits` | info | `profile`, `shards` | Written once when an instance starts. Check that dev shows `development` and 10 shards. |
+| `Search budget refused` | warn | `reason`, `count` | Misses answered 429. `reason` is one of `network`, `networkHour`, `install`, `upstream`, `upstreamDay`, `newInstall`, `unverified`, `tmdbRate` or `breaker`. |
+| `Search store retried` | info | `code`, `count` | A Firestore operation was retried. `code` is the gRPC code, or `none`. |
+| `Search store failed` | warn | `code`, `count` | A Firestore operation failed after its retries. This covers the cache read, the breaker read, the claim, `finish`, `fail`, the lease release, the breaker write and the queueing of unknown titles. The request doesn't always fail: a failed breaker write or lease release still ends in the 429, and a failed title queue still ends in a 200. A failed claim, breaker read or `finish` gives a 503. |
+| `Search TMDB breaker` | warn | `opened` | Times this instance tripped the breaker, or found it already open for longer, after a TMDB 429. A 429 whose trip failed isn't counted. |
+| `Search caller network source` | info | `source`, `entries`, `count` | How the caller's network was found: `forwarded`, `socket` or `unknown`. `entries` is the number of entries in `X-Forwarded-For`, capped at 10. `count` is how many requests had that pair. |
+
+While watching dev for three or more days (rollout step 9), look at:
+
+- Refusals by reason. A few `network` and `tmdbRate` refusals are expected under test load. `upstream`, `upstreamDay`, `newInstall` or `unverified` means the app-wide budget or one of its shares ran out, so compare the shard totals below with the dev limits.
+- `Search store retried` and `Search store failed`. Occasional retries are normal. A steady stream of `failed` lines is a Firestore problem, not a limit, though not every one means a failed request.
+- `Search TMDB breaker`. Each line is a TMDB 429 on a search miss. It should be rare. If it appears repeatedly, TMDB is throttling the project's outbound traffic, and Show Detail is blocked while the breaker is open.
+- Shard totals. In the `catalogSearchBudgets` collection, add up `hourCount` across the `upstream-shard-*` documents for the current hour. It should never exceed 600, and `dayCount` should never exceed 5,000. Ignore a shard whose `hourWindow` or `dayWindow` is older than the current hour or UTC day, because it counts as 0.
+- Threat-model item L1: the network limits are only as good as the trusted caller address. `forwarded` should account for nearly all `Search caller network source` counts, with the same `entries` value for real devices. If `socket` or `unknown` is common, or `forwarded` callers hit `network` refusals with only a few testers, the header layout isn't what the code assumes and callers may be sharing one network bucket. Don't trust the per-network limits until that is sorted out.
+
+### Rollback and emergency stop
+
+- Server: redeploy the previous commit by function name (see below). The previous code uses the old `upstream` and `upstream-new` documents, which this change leaves in place. No index, rules, TTL or data changes are involved.
+- Emergency stop: set `searchCatalog` to `true` in the `config/catalogKillSwitch` document. `searchCatalog` then answers 503. Each instance re-reads the document at most every 30 seconds, so allow up to that long. Clients can't read or write `config/**`, and only an operator clears the flag. The `catalogBudgetShutoff` function sets this flag, along with `showDetail`, when the budget threshold is reached.
+
+### Deploying a search change
+
+Deploy `searchCatalog` by name. It needs explicit approval, and production needs its own:
+
+```bash
+firebase deploy --only functions:searchCatalog --project bingeable-b8e5e
+```
+
+`functions/show-detail-store.js` changed only to export the breaker helpers: the body of Show Detail's `tripBreaker` moved into `tripTMDBBreaker`, which also takes an optional `transaction` option that only Search passes. Show Detail's behavior is the same. Show Detail doesn't need a redeploy for the shared breaker to work, because both functions use the same Firestore document.
+
 ## Deploy Cloud Functions
 
 `functions/index.js` defines four functions, all in `us-central1`:
