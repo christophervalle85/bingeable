@@ -45,7 +45,40 @@ The `syncCatalogScheduled` function in `us-central1` is scheduled every 6 hours 
 
 Each run refreshes up to 30 shows and makes up to 100 TMDB requests. The development project gets up to 60 shows and 200 requests; `catalogRunCaps` in `functions/catalog-projects.js` sets both, so no environment file can raise production's. A show's seasons are fetched in batches: one request covers up to 20 seasons and about 400 episodes, and a show gets at most two batches per run before the rest waits for the next run. A batch that is too large is split in half and each half retried, and a season that TMDB leaves out of a batch (or returns without a usable ID) is requested again on its own. Both are extra requests, and all of a show's season requests in one run share a limit of 25; when it runs out, the show continues in the next run. Each run also queues up to 100 older show records that have no queue entry yet, using Firestore reads only.
 
-The run report logged after each run includes these counts, which never include show IDs or titles: `feedRequests` (change-feed pages requested), `recheckRequests` (per-show change histories), `changeSlotsUsed` (changed shows picked ahead of the due order), `seasonBatchRequests`, `seasonsFetched`, `batchSplits`, `maxBatchBytes` (largest batch response, decompressed) and `missingAppendedSeasons`. It also records `titleLimit` and `requestLimit` (the caps this run used), `durationMs` (the handler's elapsed time) and `tmdbThrottled` (true once TMDB answered 429, after which the run makes no more requests). Its `errors` list is the exception: a failed refresh is logged as `Refresh failed for show <id>`, with the TMDB show ID.
+The run report logged after each run includes these counts, which never include show IDs or titles: `feedRequests` (change-feed pages requested), `recheckRequests` (per-show change histories), `changeSlotsUsed` (changed shows picked ahead of the due order), `seasonBatchRequests`, `seasonsFetched`, `batchSplits`, `maxBatchBytes` (largest batch response, decompressed) and `missingAppendedSeasons`. It also records `titleLimit` and `requestLimit` (the caps this run used), `durationMs` (the handler's elapsed time) and `tmdbThrottled` (true once TMDB answered 429, after which the run makes no more requests). Two fields are the exception and carry TMDB show IDs. Its `errors` list logs a failed refresh as `Refresh failed for show <id> (<code>)`. `refreshFailures` lists up to 10 failed refreshes per run as `{id, code, phase}`. `phase` is the step that failed: `history`, `show`, `seasons`, `readEvidence` or `publish`. `code` comes from a fixed list, and the error's own message is never logged:
+
+- a coded source error, such as `TMDB_TIMEOUT`, `TMDB_TRANSPORT`, `TMDB_RESPONSE_TOO_LARGE`, `SEASON_BATCH_TIMEOUT` or `SEASON_BATCH_MISMATCH`;
+- `HTTP_<status>` when TMDB itself answered with that status;
+- one of the job's own failures: `INVALID_SERIES_INVENTORY`, `INVALID_SEASON_NUMBERS`, `MISSING_STAGED_EVIDENCE`, `BUDGET_EXHAUSTED` (the run's request budget was spent) or `LEASE_LOST`;
+- `STORE_ERROR` for any other error that carries a status or numeric code, such as a Firestore error;
+- `UNKNOWN` for anything else.
+
+In development, `browseCatalog.captions` reports on the cards people see first: Featured plus the first 8 cards of each shelf, each title counted once. It isn't part of any published page. `visible` counts those cards, and `shown` the ones with a caption. Each card without a caption is counted under the first reason that applies:
+
+- `window`: a listed change hasn't been checked yet;
+- `pendingRefresh`: a relevant change is waiting for a refresh;
+- `recheck`: an edit arrived during a gap repair;
+- `cutoff`: the evidence is older than the last change-feed gap;
+- `expired`: neither the feed heartbeat nor the show's own evidence is recent enough;
+- `notAdopted`: the show has no second-version summary, or its evidence predates it;
+- `other`: anything else, such as a summary that fails validation.
+
+`windowAgeMaxHours` and `windowAgeMedianHours` give how long the windowed cards have waited since their window was set. `windowAgeUnknown` counts windowed cards whose `windowAt` is missing (the window was set before it was recorded), malformed or in the future. To support this, each `catalogReadinessWork/{id}` document records `windowAt` when a change window is first set, and `lastCheck = {through, at}` each time the window is checked. `through` is the last listed day the check covered, or null if the window's end isn't a valid day. Checking a window also clears `windowAt`.
+
+Each change-list page is read as a stream capped at 2 MiB. A larger page counts as an invalid page and is fenced like any other.
+
+With `CATALOG_FEED_MEASURE=true`, development runs also measure the change feed for the gap-recovery work. The measurement only logs; it sets no windows and never moves the feed cursor:
+
+- `feedMeasure.windowsSet` counts the shows a change listing hid this run. `feedMeasure.rewindowed` counts those already checked through the listed day (`lastCheck.through`).
+- After both publishes and before the lease is released, the 12:00 run reads yesterday's list again (`settle`). The 18:00 run reads it once more (`retry`), but only if the 12:00 settle didn't confirm the day, or didn't run, finish or get recorded. It then reads the day before yesterday (`reread`). These shadow passes use only requests the run left over: at most 25 pages per run, and only while 42 seconds remain before the run's deadline.
+- Each pass is logged in `feedPasses` as `{day, kind, pages, consistent, confirmed, stopped, totalResults: [min, max], distinctIDs, knownListed, maxObserved, ageSeconds: [min, max], date}`.
+  - `consistent` means every page was read and the pages agree with each other.
+  - `confirmed` also needs the pass's distinct IDs to number at least `maxObserved`, the largest total ever seen for the day (rules 2 and 3 of the gap-recovery spec).
+  - `stopped` says why the pass ended: `complete`, `page_cap`, `no_requests`, `no_time`, `invalid_page`, `page_out_of_range`, `invalid_json`, `http_error` or `request_failed`. A retry the 12:00 settle made unnecessary is logged with `stopped: "not_needed"`, no pages, and `consistent` and `confirmed` null.
+  - `knownListed` counts the listed shows the catalog tracks. For a full day that lookup takes about 100–130 sequential Firestore `in` queries.
+  - `ageSeconds` and `date` come from the list's `Age` and `Date` headers.
+- `catalogJobs/sixHour.feedMeasure` keeps, for each of the newest 4 days, the largest `total_results` seen on any valid change-list page, from both the regular reader and the shadow passes. A page counts only if it agrees with itself: at most 100 results per page, no results exactly when there are no pages, and 100 rows on every page but the last. The value is only ever raised. `feedMeasureSettled` records, for the same 4 days, whether the 12:00 settle confirmed the day; once true, it stays true. Both are written once per run, after the passes, in one transaction fenced by the lease. A failed write is counted in `feedMeasure.maxObservedFailures` and fails nothing else.
+- `feedMeasure.rejectedPages` counts the change-list pages, from the regular reader and the shadow passes, that were read and parsed but left out of `feedMeasure`. Each goes under one reason: `malformed` (the rows, IDs, page number or totals are unusable), `cap` (over 40 pages or 4,000 results), `zero_mismatch` (no pages but some results, or the reverse), `over_total` (more results than the pages can hold, or more rows than results) or `not_full` (an earlier page without exactly 100 rows, or a last page over 100). A day TMDB reports as 1 page with 0 results counts as `zero_mismatch`, so an empty day is never confirmed. If these counts keep rising, `maxObserved` and `confirmed` are built on fewer pages than were read, so look at them before trusting the Phase 2 numbers.
 
 A verified ended series keeps its full-series label without routine rechecks. A relevant source change triggers a recheck. If the worker detects a gap in TMDB’s change feed, it records the gap and scans up to eight catalog titles per run, saving its place. As it reaches titles whose evidence predates the end of the gap, it clears their readiness claims and queues them for rechecking within the usual run limits.
 
@@ -185,7 +218,7 @@ The Firebase CLI resolves every setting the code declares, even when you deploy 
 | `BUDGET_THRESHOLD_USD` | No (25) | Monthly cost at which `catalogBudgetShutoff` switches the catalog endpoints off. |
 | `TMDB_LANGUAGE` | No (`en-US`) | Catalog language. |
 | `CATALOG_SYNC_LIMIT` | No (60) | Titles per run. It can only lower the project's cap (60 in development, 30 elsewhere), so the default leaves production at 30. |
-| `CATALOG_GENRE_INTAKE`, `DETAIL_CHANGE_INVALIDATION` | No (false) | Development features. They take effect only in the development project. |
+| `CATALOG_GENRE_INTAKE`, `DETAIL_CHANGE_INVALIDATION`, `CATALOG_FEED_MEASURE` | No (false) | Development features. They take effect only in the development project. `CATALOG_FEED_MEASURE` turns on the change-feed measurement described under Catalog job. |
 
 The TMDB key is a secret, not a dotenv setting. Set it with `firebase functions:secrets:set TMDB_API_KEY --project <project-id>`.
 
