@@ -11,6 +11,9 @@ const SEASON_TIMEOUT_MS = 12000;
 const SEASON_BATCH_TIMEOUT_MS = 30000;
 const SEASON_BATCH_MAX_BYTES = 8 * 1024 * 1024;
 const RESPONSE_MAX_BYTES = 64 * 1024 * 1024;
+// One page of TMDB's change list is at most 100 rows of {id, adult}: a few
+// kilobytes. Anything near this cap is not a change list.
+const CHANGE_LIST_MAX_BYTES = 2 * 1024 * 1024;
 // TMDB's append_to_response limit.
 const SEASON_BATCH_MAX_SEASONS = 20;
 const COSMETIC_KEYS = new Set([
@@ -115,6 +118,38 @@ const readJSON = response => Promise.resolve().then(() => response.json()).catch
 const readSingle = response => readLimitedJSON(response, RESPONSE_MAX_BYTES, SINGLE_READ)
   .then(result => result.data);
 
+// Errors from TMDB itself (an HTTP status) or from reaching it (a timeout, a
+// failed or oversized body) are tagged, so a refresh failure is only labelled
+// HTTP_<status> when TMDB really answered with that status.
+function fromTMDB(error) {
+  if (error && typeof error === "object") error.source = "tmdb";
+  return error;
+}
+
+// The list's cache headers, for measurement only. Age is whole seconds and
+// Date an HTTP date; anything else is recorded as null.
+const HTTP_DATE = /^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun), \d{2} (?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) \d{4} \d{2}:\d{2}:\d{2} GMT$/;
+function header(response, name) {
+  try {
+    const value = response?.headers?.get?.(name);
+    return typeof value === "string" ? value.trim() : null;
+  } catch {
+    return null;
+  }
+}
+function listMeta(response) {
+  const age = header(response, "age");
+  const date = header(response, "date");
+  const ageSeconds = age !== null && /^\d{1,10}$/.test(age) ? Number(age) : null;
+  let iso = null;
+  if (date !== null && HTTP_DATE.test(date)) {
+    const parsed = new Date(date);
+    // Strict: the date must survive a round trip, so 31 Feb is refused.
+    if (Number.isFinite(parsed.getTime()) && parsed.toUTCString() === date) iso = parsed.toISOString();
+  }
+  return {age: Number.isSafeInteger(ageSeconds) ? ageSeconds : null, date: iso};
+}
+
 function classifyChanges(data) {
   // A missing or truncated history cannot establish an exclusively cosmetic edit.
   if (!Array.isArray(data?.changes) || !data.changes.length || data.total_pages > 1) {
@@ -157,10 +192,11 @@ function createCatalogSource({apiKey, language = "en-US", fetchImpl = globalThis
   }
   let requests = 0;
   let throttled = false;
+  let changeListMeta = {age: null, date: null};
 
   // `read` turns an OK response into data. The default is the original JSON
-  // read, kept for the change feed, histories and rankings; their callers
-  // still see a SyntaxError for malformed JSON.
+  // read, kept for histories and rankings; their callers still see a
+  // SyntaxError for malformed JSON.
   async function get(path, params = {}, {timeoutMs = SEASON_TIMEOUT_MS, read = readJSON, batch = false} = {}) {
     if (throttled || requests >= requestLimit) throw new Error("TMDB request budget unavailable");
     const url = new URL(`https://api.themoviedb.org/3${path}`);
@@ -172,7 +208,7 @@ function createCatalogSource({apiKey, language = "en-US", fetchImpl = globalThis
     try {
       response = await fetchImpl(url, {signal: AbortSignal.timeout(timeoutMs), redirect: "error"});
     } catch (error) {
-      throw transportError(error, batch);
+      throw fromTMDB(transportError(error, batch));
     } finally {
       if (afterRequest) await afterRequest();
     }
@@ -181,9 +217,16 @@ function createCatalogSource({apiKey, language = "en-US", fetchImpl = globalThis
       await cancelBody(response.body);
       const error = new Error(`TMDB returned HTTP ${response.status}`);
       error.status = response.status;
+      throw fromTMDB(error);
+    }
+    try {
+      return await read(response);
+    } catch (error) {
+      // Coded read failures (timeouts, oversized or unreadable bodies) are
+      // ours. A raw SyntaxError keeps its original shape for its callers.
+      if (typeof error?.code === "string") fromTMDB(error);
       throw error;
     }
-    return read(response);
   }
 
   // One request for up to 20 regular seasons of one show. Returns each
@@ -258,8 +301,17 @@ function createCatalogSource({apiKey, language = "en-US", fetchImpl = globalThis
     get requestCount() { return requests; },
     // True once TMDB answered 429; the rest of the run's requests are refused.
     get throttled() { return throttled; },
-    listChanges(window) {
-      return get("/tv/changes", {...dates(window), page: window.page ?? 1});
+    // The headers of the last change-list response; reset before each request,
+    // so a failed request leaves both null.
+    get lastChangeListMeta() { return {...changeListMeta}; },
+    // Read with a size cap: a page over it fails as TMDB_RESPONSE_TOO_LARGE and
+    // unreadable JSON as TMDB_RESPONSE_MALFORMED.
+    async listChanges(window) {
+      changeListMeta = {age: null, date: null};
+      return get("/tv/changes", {...dates(window), page: window.page ?? 1}, {read: async response => {
+        changeListMeta = listMeta(response);
+        return (await readLimitedJSON(response, CHANGE_LIST_MAX_BYTES, SINGLE_READ)).data;
+      }});
     },
     async changes(id, window) {
       return classifyChanges(await get(`/tv/${positiveID(id)}/changes`, dates(window)));
@@ -276,4 +328,4 @@ function createCatalogSource({apiKey, language = "en-US", fetchImpl = globalThis
 }
 
 module.exports = {createCatalogSource, DEFAULT_REQUESTS, MAX_REQUESTS, SEASON_TIMEOUT_MS, SEASON_BATCH_TIMEOUT_MS, SEASON_BATCH_MAX_BYTES,
-  SEASON_BATCH_MAX_SEASONS, RESPONSE_MAX_BYTES};
+  SEASON_BATCH_MAX_SEASONS, RESPONSE_MAX_BYTES, CHANGE_LIST_MAX_BYTES};

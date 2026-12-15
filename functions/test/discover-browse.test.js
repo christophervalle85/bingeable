@@ -219,3 +219,70 @@ test("projected Firestore publisher atomically refreshes 26 genre pages in an is
   t.after(() => db.terminate());
   await exercisePublisher(createFirestoreCatalogStore(db), 603);
 });
+
+// ---- Caption report (catalog gap recovery, Phase 1) -------------------------
+
+const {createHash} = require("node:crypto");
+const {BROWSE_WORK_FIELDS} = require("../discover-browse");
+const {captionFixture} = require("./caption-fixture.cjs");
+
+test("the caption fixture's manifest and pages are byte-identical to the build before the caption report", () => {
+  const built = buildBrowseCatalog(captionFixture());
+  const bytes = JSON.stringify({manifest: built.manifest, pages: [...built.pages]});
+  // Digest taken from this input with the code before this change (main at cc35c77).
+  assert.equal(createHash("sha256").update(bytes).digest("hex"),
+    "bed8088647f39e5f3891c1c1c8ebdf21aba3011bbc6a1e30cdea9d3ae66296cc");
+  assert.ok(!bytes.includes("captions") && !bytes.includes("windowAt") && !bytes.includes("notAdopted"));
+});
+
+test("captions counts Featured and each row's first 8 cards once, by reason, with window ages", () => {
+  const fixture = captionFixture();
+  const {manifest, pages, captions} = buildBrowseCatalog(fixture);
+  // The visible set, worked out from the published manifest and pages.
+  const visible = new Set(manifest.featured.map(card => card.showID));
+  for (const row of manifest.rows) {
+    for (const card of pages.get(prefix + row.id + "-0").cards.slice(0, ROW_FRONT_SIZE)) visible.add(card.showID);
+  }
+  const expected = {visible: visible.size, shown: 0, window: 0, pendingRefresh: 0, recheck: 0, cutoff: 0, expired: 0,
+    notAdopted: 0, other: 0};
+  for (const id of visible) {
+    const reason = id === 99 ? "notAdopted" : fixture.cases.find(([caseID]) => caseID === id)[3];
+    expected[reason ?? "shown"]++;
+  }
+  // Windows set at 04:00 and 08:00 are 6 h and 2 h old at 10:00; show 5's has no windowAt.
+  assert.deepEqual(captions, {...expected, windowAgeMaxHours: 6, windowAgeMedianHours: 4, windowAgeUnknown: 1});
+  assert.equal(captions.visible, 13);
+  assert.equal(captions.shown, 2);
+  // Shown cards are exactly those publishing a second-version summary.
+  const shownCards = [...visible].filter(id => [...pages.values()].some(page =>
+    page.cards.some(card => card.showID === id && card.readinessV2)));
+  assert.equal(shownCards.length, captions.shown);
+});
+
+test("window ages: one window gives max and median alike; none gives null; future or bad windowAt is unknown", () => {
+  const base = verified(1);
+  const run = works => buildBrowseCatalog({shows: [base, verified(2), verified(3)], works, featuredPage: null,
+    publishedAt: time(10)}).captions;
+  const windowed = windowAt => ({...work, window: {startDate: "2026-12-05", endDate: "2026-12-05"}, windowAt});
+  assert.deepEqual(pick(run(new Map([[1, windowed(time(7))], [2, work], [3, work]]))), [3, 3, 0]);
+  assert.deepEqual(pick(run(new Map([[1, work], [2, work], [3, work]]))), [null, null, 0]);
+  assert.deepEqual(pick(run(new Map([[1, windowed(time(11))], [2, windowed("not a time")], [3, windowed(time(9))]]))),
+    [1, 1, 2]);
+  function pick(captions) {
+    return [captions.windowAgeMaxHours, captions.windowAgeMedianHours, captions.windowAgeUnknown];
+  }
+});
+
+test("the browse publisher reads windowAt and reports captions in the run log only", async () => {
+  assert.ok(BROWSE_WORK_FIELDS.includes("windowAt"));
+  const store = createMemoryCatalogStore({shows: [verified(1)]});
+  const {token} = await store.acquire(time(0));
+  await store.apply(token, [[workPath(1), {...work, window: {startDate: "2026-12-05", endDate: "2026-12-05"},
+    windowAt: time(0)}]]);
+  const result = await store.publishBrowseCatalog(token, time(1));
+  assert.equal(result.status, "published");
+  assert.equal(result.captions.window, 1);
+  assert.equal(result.captions.windowAgeMaxHours, 1);
+  const manifest = await store.readCampaign(BROWSE_MANIFEST_PATH);
+  assert.ok(!JSON.stringify(manifest).includes("captions"));
+});

@@ -520,6 +520,25 @@ test("AC2: with a verification campaign set in development, the regular job isn'
   }
 });
 
+test("CATALOG_FEED_MEASURE reaches the job only in development, and defaults to false", async t => {
+  const runs = [
+    ["bingeable-b8e5e", "true", 18, true],
+    ["bingeable-b8e5e", "false", 18, false],
+    ["bingeable-b8e5e", undefined, 18, false],
+    ["bingeable-prod", "true", 12, false],
+    [undefined, "true", 12, false],
+  ];
+  for (const [project, value, hour, expected] of runs) {
+    const run = await scheduledRun(t, {GCLOUD_PROJECT: project, CATALOG_SYNC_LIMIT: "30", CATALOG_FEED_MEASURE: value}, hour);
+    const label = project + " " + value;
+    assert.equal(run.error, null, label);
+    // The real runCatalogJob validated the option as a boolean.
+    assert.deepEqual(run.catalog.jobs.map(options => options.feedMeasure), [expected], label);
+  }
+  const param = require("firebase-functions/params").declaredParams.find(declared => declared.name === "CATALOG_FEED_MEASURE");
+  assert.equal(param?.options?.default, false);
+});
+
 test("CATALOG_SYNC_LIMIT defaults to 60 at deploy, the development show cap", t => {
   const {restore} = loadIndex();
   t.after(restore);

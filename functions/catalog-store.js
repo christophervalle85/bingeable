@@ -6,6 +6,7 @@ const {BROWSE_MANIFEST_PATH, MAX_BROWSE_SHOWS, BROWSE_SHOW_FIELDS, BROWSE_WORK_F
   BrowseOverflow, buildBrowseCatalog, planBrowseUpdate} = require("./discover-browse");
 const {DISCOVER_PATH, rankedIDs, buildDiscoverPage, servingContext} = require("./discover-page");
 const {allowedAdmissions} = require("./catalog-capacity");
+const {mergeMeasure, mergeSettled} = require("./catalog-feed");
 const {DEV_PROJECT} = require("./catalog-projects");
 
 // All worker state is server-only. Staging uses alternating slots so a failed
@@ -193,12 +194,27 @@ function catalogStore(driver) {
           tx.replace(BROWSE_MANIFEST_PATH, built.manifest);
           return {status: "published", ...reads, writes: changed.size + 1, deletes: obsolete.length,
             titles: built.titleCount, skipped: documents.length - built.titleCount,
-            shelves: built.manifest.rows.length, pages: built.pages.size, bytes, totalBytes, previousPages};
+            shelves: built.manifest.rows.length, pages: built.pages.size, bytes, totalBytes, previousPages,
+            captions: built.captions};
         });
       } catch (error) {
         if (!(error instanceof BrowseOverflow)) throw error;
         return {status: "overflow", limit: error.limit, ...reads, writes: 0, deletes: 0};
       }
+    },
+    // Best-effort measurement record, in its own transaction (never the feed
+    // checkpoint's): per day, the larger of the stored and the new largest
+    // validated total_results, and whether the 12:00 shadow settle confirmed
+    // the day (once true, it stays true). Newest four days each. Fenced by the lease.
+    async recordFeedMeasure(token, observed, settled = {}) {
+      return driver.transaction(async tx => {
+        const control = await tx.get(CONTROL);
+        if (control?.token !== token) throw new Error("Catalog worker lease lost");
+        const fields = {feedMeasure: mergeMeasure(control.feedMeasure, observed),
+          feedMeasureSettled: mergeSettled(control.feedMeasureSettled, settled)};
+        tx.patch(CONTROL, fields);
+        return fields;
+      });
     },
     readShow: (id) => driver.read(showPath(id)),
     // Records `changedAt` (milliseconds) on the Show Detail index documents of
