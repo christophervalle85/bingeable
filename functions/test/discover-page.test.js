@@ -93,7 +93,7 @@ test("a failed or malformed ranking preserves the good page; a genuinely empty p
     const routes = [];
     const source = createCatalogSource({apiKey: "unused-offline", fetchImpl: async url => {
       routes.push(url.pathname);
-      if (url.pathname === "/3/tv/changes") return {ok: true, json: () => ({page: 1, total_pages: 1, results: []})};
+      if (url.pathname === "/3/tv/changes") return new Response(JSON.stringify({page: 1, total_pages: 1, results: []}));
       assert.ok(["/3/trending/tv/week", "/3/tv/popular"].includes(url.pathname));
       if (url.pathname === "/3/tv/popular" && failure === "http") return {ok: false, status: 503};
       return {ok: true, json: () => ({results: url.pathname === "/3/tv/popular" && failure === "invalid" ? [{id: -1}] : []})};
@@ -125,7 +125,7 @@ test("mixed ranking rows queue the valid titles from both lists and preserve the
       "/3/trending/tv/week": {results: [{id: 1396}, {id: -1}]},
       "/3/tv/popular": {results: [null, {id: 1396}, {id: 2}]},
     };
-    return {ok: true, json: () => pages[path]};
+    return new Response(JSON.stringify(pages[path]));
   }});
   const result = await runCatalogJob({store, source, now: later});
   assert.deepEqual(routes, ["/3/tv/changes", "/3/trending/tv/week", "/3/tv/popular"]);
@@ -146,7 +146,7 @@ test("a failed ranking retains order while a pending change withdraws the old fu
   const source = createCatalogSource({apiKey: "offline", requestLimit: 3, fetchImpl: async url => {
     calls.push(url.pathname);
     if (url.pathname === "/3/tv/changes") {
-      return {ok: true, json: () => ({page: 1, total_pages: 1, results: [{id: 1}]})};
+      return new Response(JSON.stringify({page: 1, total_pages: 1, results: [{id: 1}]}));
     }
     if (url.pathname === "/3/tv/popular") return {ok: false, status: 503};
     return {ok: true, json: () => ({results: [{id: 99, name: "Incomplete rank"}]})};
@@ -158,4 +158,92 @@ test("a failed ranking retains order while a pending change withdraws the old fu
   assert.deepEqual(page.cards.map(card => card.showID), [2, 1]);
   assert.equal(page.cards[1].readiness, undefined);
   assert.equal(page.publishedAt, later);
+  // Withdrawn by the change window, not by a feed gap.
+  assert.equal(report.changeGaps, 0);
+  assert.ok((await store.readWork(1)).window);
+});
+
+// ---- Caption reasons (catalog gap recovery, Phase 1) ------------------------
+
+const {createHash} = require("node:crypto");
+const {servingContext, publicReadiness, readinessResult, captionReason, CAPTION_REASONS} = require("../discover-page");
+const {captionFixture} = require("./caption-fixture.cjs");
+
+test("the Discover page for the caption fixture is byte-identical to the page before caption reasons", () => {
+  const {cases, shows, works, control, publishedAt} = captionFixture();
+  const page = buildDiscoverPage(cases.map(([id]) => id), shows, publishedAt,
+    shows.map(row => servingContext(row, works.get(row.showID), control)));
+  // Digest taken from this input with the code before this change (main at cc35c77).
+  assert.equal(createHash("sha256").update(JSON.stringify(page)).digest("hex"),
+    "667f24fe6e2c37ddaf9c0789f27e2595988a5e549f4f47cade8855816d840c7d");
+});
+
+test("each fixture card gets its expected caption reason, and null exactly when it shows a caption", () => {
+  const {cases, works, control, publishedAt} = captionFixture();
+  for (const [id, row, work, expected] of cases) {
+    const reason = captionReason(row, work, control, publishedAt);
+    assert.equal(reason, expected, "show " + id);
+    assert.ok(reason === null || CAPTION_REASONS.includes(reason));
+    const card = buildDiscoverPage([id], [row], publishedAt, [servingContext(row, work, control)]).cards[0];
+    assert.equal(reason === null, card.readinessV2 != null, "show " + id);
+  }
+});
+
+test("the reason is null exactly when the value is non-null, and the value is what publicReadiness returns", () => {
+  const temporary = {...ended, lifecycle: "ongoing", fullSeries: false, label: "2 full seasons", fullSeasonCount: null,
+    expiresAt: "2026-12-04T10:00:00.000Z"};
+  const v1 = [ended, temporary, undefined, {status: "Ended"}, {...ended, invalidatedAt: at}, {...ended, ruleVersion: 2},
+    {...ended, fullSeasons: [1, 1]}, {...ended, sourceObservedAt: null}, {...ended, verifiedAt: null},
+    {...ended, expiresAt: later}, {...ended, fullSeasonCount: 1}, {...ended, watchThroughSeason: 1},
+    {...ended, label: "unexpected"}, {...ended, lifecycle: "ongoing"}, {...temporary, expiresAt: null},
+    {...temporary, expiresAt: "2030-01-01T00:00:00.000Z"}, {...temporary, expiresAt: later}];
+  const rows = v1.map(readiness => ({...show(1), seasonCount: 2, readiness}));
+  const {shows, works, control, publishedAt} = captionFixture();
+  const contexts = [undefined, {invalidBefore: at}, {invalidBefore: "2026-12-04T00:00:00.000Z"}, {invalidBefore: "bad"}];
+  let checked = 0;
+  for (const [row, time, version, context] of [
+    ...rows.flatMap(row => contexts.map(context => [row, later, 1, context])),
+    ...shows.flatMap(row => [[row, publishedAt, 2, servingContext(row, works.get(row.showID), control)],
+      [row, publishedAt, 2, {assuredThrough: publishedAt}], [row, publishedAt, 2, {}],
+      [row, publishedAt, 2, {invalidBefore: publishedAt, assuredThrough: publishedAt}]]),
+  ]) {
+    if (version === 2 && !row.readinessV2) continue;
+    const result = readinessResult(row, time, version, context);
+    assert.equal(result.reason === null, result.value !== null, JSON.stringify(result));
+    assert.ok(result.reason === null || ["cutoff", "expired", "other"].includes(result.reason), result.reason);
+    assert.deepEqual(result.value, publicReadiness(row, time, version, context));
+    checked++;
+  }
+  assert.ok(checked > 100, String(checked));
+  // Each reason publicReadiness can give is reached.
+  assert.equal(readinessResult({...show(1), seasonCount: 2, readiness: ended}, later, 1, {invalidBefore: later}).reason, "cutoff");
+  assert.equal(readinessResult({...show(1), seasonCount: 3, readiness: temporary}, "2026-12-05T00:00:00.000Z", 1).reason,
+    "expired");
+  assert.equal(readinessResult({...show(1), seasonCount: 2, readiness: {...ended, label: "x"}}, later, 1).reason, "other");
+});
+
+test("servingContext blocks exactly as before the reasons were split out", () => {
+  // The expression servingContext used before this change.
+  function blockedBefore(row, work, control) {
+    const gap = control?.lastChangeGap;
+    const closed = gap && /^\d{4}-\d{2}-\d{2}$/.test(gap.through) ? Date.parse(gap.through) : NaN;
+    const cutoff = gap?.observedThrough ?? (Number.isFinite(closed) ? new Date(closed + 86400000).toISOString() : null);
+    const adopted = row && Object.hasOwn(row, "readinessV2");
+    const iso = typeof cutoff === "string" && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,9})?Z$/.test(cutoff) &&
+      Number.isFinite(Date.parse(cutoff));
+    return Boolean(work?.window || work?.forceSeasonRefresh || work?.dirtySeasons?.length ||
+      work?.stage?.recheckThrough || (gap && !iso) ||
+      (adopted ? work?.active?.proofVersion !== 2 : control?.feedCurrent === false));
+  }
+  const rows = [undefined, show(1), {...show(1), readinessV2: null}, {...show(1), readinessV2: {}}];
+  const works = [undefined, {}, {window: {}}, {forceSeasonRefresh: true}, {dirtySeasons: []}, {dirtySeasons: [2]},
+    {stage: {recheckThrough: at}}, {active: {proofVersion: 2}}, {active: {proofVersion: 1}},
+    {active: {proofVersion: 2}, window: null, forceSeasonRefresh: false}];
+  const controls = [undefined, {}, {feedCurrent: false}, {feedCurrent: true},
+    {lastChangeGap: {through: "2026-12-01"}}, {lastChangeGap: {through: "bad"}},
+    {lastChangeGap: {observedThrough: at}}, {lastChangeGap: {observedThrough: "bad"}, feedCurrent: true}];
+  for (const row of rows) for (const work of works) for (const control of controls) {
+    assert.equal(servingContext(row, work, control).blocked, blockedBefore(row, work, control),
+      JSON.stringify({row, work, control}));
+  }
 });

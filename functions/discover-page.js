@@ -3,6 +3,7 @@
 const {RULE_VERSION, labelFor, lifecycleOf} = require("./catalog-readiness");
 
 const DISCOVER_PATH = "catalogPages/discover-v1";
+const CAPTION_REASONS = Object.freeze(["window", "pendingRefresh", "recheck", "cutoff", "expired", "notAdopted", "other"]);
 const MAX_CARDS = 24;
 const count = value => Number.isSafeInteger(value) && value >= 0;
 const positive = value => count(value) && value > 0;
@@ -22,14 +23,30 @@ function rankedIDs(ids) {
   return [...new Set(ids)].slice(0, MAX_CARDS);
 }
 
-function servingContext(row, work, control) {
+function gapCutoff(control) {
   const gap = control?.lastChangeGap;
   const closed = gap && /^\d{4}-\d{2}-\d{2}$/.test(gap.through) ? Date.parse(gap.through) : NaN;
-  const cutoff = gap?.observedThrough ?? (Number.isFinite(closed) ? new Date(closed + 86400000).toISOString() : null);
+  return gap?.observedThrough ?? (Number.isFinite(closed) ? new Date(closed + 86400000).toISOString() : null);
+}
+
+// Why a title's private state blocks its caption, or null when nothing does.
+// The first reason that applies wins; servingContext's `blocked` is exactly
+// "this is not null".
+function blockReason(row, work, control) {
   const adopted = row && Object.hasOwn(row, "readinessV2");
-  const blocked = Boolean(work?.window || work?.forceSeasonRefresh || work?.dirtySeasons?.length ||
-    work?.stage?.recheckThrough || (gap && !isoDate(cutoff)) ||
-    (adopted ? work?.active?.proofVersion !== 2 : control?.feedCurrent === false));
+  if (work?.window) return "window";
+  if (work?.forceSeasonRefresh || work?.dirtySeasons?.length) return "pendingRefresh";
+  if (work?.stage?.recheckThrough) return "recheck";
+  if (control?.lastChangeGap && !isoDate(gapCutoff(control))) return "cutoff";
+  // An adopted title whose active evidence predates proof version 2 is not
+  // adopted yet; a legacy title is blocked only by a lost feed heartbeat.
+  if (adopted ? work?.active?.proofVersion !== 2 : control?.feedCurrent === false) return adopted ? "notAdopted" : "expired";
+  return null;
+}
+
+function servingContext(row, work, control) {
+  const cutoff = gapCutoff(control);
+  const blocked = blockReason(row, work, control) !== null;
   const header = isoDate(row?.readinessV2?.sourceObservedAt);
   const oldestProof = isoDate(row?.readinessV2?.verifiedAt);
   const direct = header && oldestProof ? (header < oldestProof ? header : oldestProof) : null;
@@ -40,12 +57,16 @@ function servingContext(row, work, control) {
   return {blocked, invalidBefore: cutoff, assuredThrough};
 }
 
-function publicReadiness(row, publishedAt, version, context) {
+// The published value, and why it is null when it is: cutoff (evidence older
+// than the gap cutoff), expired (no current heartbeat or proof window), or
+// other. The reason is for the run log only and never published.
+function readinessResult(row, publishedAt, version, context) {
+  const fail = reason => ({value: null, reason});
   const versionTwo = version === 2;
   const r = versionTwo ? row.readinessV2 : row.readiness;
   if (!r || (row.schemaVersion != null && row.schemaVersion !== 1) || r.ruleVersion !== version || r.invalidatedAt != null ||
       !["ended", "ongoing", "canceled", "upcoming", "unknown"].includes(r.lifecycle) ||
-      (row.status && lifecycleOf(row.status) !== r.lifecycle) || typeof r.fullSeries !== "boolean") return null;
+      (row.status && lifecycleOf(row.status) !== r.lifecycle) || typeof r.fullSeries !== "boolean") return fail("other");
   const sourceObservedAt = isoDate(r.sourceObservedAt);
   let verifiedAt = isoDate(r.verifiedAt);
   let fullSeasonCount = r.fullSeasonCount;
@@ -53,44 +74,48 @@ function publicReadiness(row, publishedAt, version, context) {
   const metadataAt = isoDate(row.sourceUpdatedAt);
   if (!sourceObservedAt || sourceObservedAt > publishedAt ||
       (r.verifiedAt !== null && (!verifiedAt || verifiedAt > (versionTwo ? publishedAt : sourceObservedAt))) ||
-      (row.sourceUpdatedAt != null && (!metadataAt || metadataAt > sourceObservedAt))) return null;
+      (row.sourceUpdatedAt != null && (!metadataAt || metadataAt > sourceObservedAt))) return fail("other");
 
   const cutoff = isoDate(context?.invalidBefore);
   if (context?.invalidBefore != null &&
-      (!cutoff || sourceObservedAt < cutoff || (verifiedAt && verifiedAt < cutoff))) return null;
+      (!cutoff || sourceObservedAt < cutoff || (verifiedAt && verifiedAt < cutoff))) return fail("cutoff");
   const seasons = r.fullSeasons;
   if (!Array.isArray(seasons) || seasons.length > 256 || seasons.length !== r.verifiedSeasonCount ||
       seasons.some((n, i) => !positive(n) || (i > 0 && n <= seasons[i - 1]) ||
-          (count(row.seasonCount) && n > row.seasonCount))) return null;
+          (count(row.seasonCount) && n > row.seasonCount))) return fail("other");
   let through = 0;
   while (seasons[through] === through + 1) through++;
   if (r.watchThroughSeason !== through || (r.fullSeasonCount !== null && r.fullSeasonCount !== seasons.length) ||
-      (!verifiedAt && (seasons.length || r.fullSeasonCount !== null))) return null;
+      (!verifiedAt && (seasons.length || r.fullSeasonCount !== null))) return fail("other");
   if (r.fullSeries) {
     if (r.lifecycle !== "ended" || !positive(row.seasonCount) || through !== row.seasonCount ||
-        r.fullSeasonCount !== through || r.expiresAt !== null || row.nextEpisodeAirDate != null) return null;
+        r.fullSeasonCount !== through || r.expiresAt !== null || row.nextEpisodeAirDate != null) return fail("other");
   } else if (!versionTwo) {
     const maxAge = (r.lifecycle === "ended" ? 7 : 1) * 86400000;
-    if (!expiresAt || expiresAt <= publishedAt || Date.parse(expiresAt) > Date.parse(verifiedAt ?? sourceObservedAt) + maxAge) return null;
+    if (!expiresAt || Date.parse(expiresAt) > Date.parse(verifiedAt ?? sourceObservedAt) + maxAge) return fail("other");
+    if (expiresAt <= publishedAt) return fail("expired");
   }
   const label = labelFor(r.fullSeries, seasons, through);
-  if (r.label !== label || (r.lifecycle === "upcoming" && seasons.length)) return null;
+  if (r.label !== label || (r.lifecycle === "upcoming" && seasons.length)) return fail("other");
   let seasonProofs;
   if (versionTwo) {
     const assured = isoDate(context?.assuredThrough);
-    if (!assured || assured > publishedAt || r.expiresAt !== null ||
-        !Array.isArray(r.seasonProofs) || r.seasonProofs.length !== seasons.length) return null;
+    if (r.expiresAt !== null || !Array.isArray(r.seasonProofs) || r.seasonProofs.length !== seasons.length) {
+      return fail("other");
+    }
+    if (!assured || assured > publishedAt) return fail("expired");
     expiresAt = new Date(Date.parse(assured) + 48 * 3600000).toISOString();
-    if (expiresAt <= publishedAt) return null;
+    if (expiresAt <= publishedAt) return fail("expired");
     seasonProofs = [];
     for (const [i, proof] of r.seasonProofs.entries()) {
       const stamp = isoDate(proof?.observedAt);
-      if (proof?.seasonNumber !== seasons[i] || !stamp || stamp > publishedAt || (cutoff && stamp < cutoff)) return null;
+      if (proof?.seasonNumber !== seasons[i] || !stamp || stamp > publishedAt) return fail("other");
+      if (cutoff && stamp < cutoff) return fail("cutoff");
       seasonProofs.push({seasonNumber: seasons[i], observedAt: stamp});
     }
     const oldest = seasonProofs.length ? seasonProofs.reduce((stamp, p) => p.observedAt < stamp ? p.observedAt : stamp,
       seasonProofs[0].observedAt) : (r.fullSeasonCount !== null ? sourceObservedAt : null);
-    if (verifiedAt !== oldest) return null;
+    if (verifiedAt !== oldest) return fail("other");
     if (fullSeasonCount !== null && (!positive(row.seasonCount) || seasons.length < row.seasonCount)) {
       // Never cache an exact total across a date on which an unverified
       // season might finish. Previously verified seasons remain usable.
@@ -101,12 +126,25 @@ function publicReadiness(row, publishedAt, version, context) {
       }
     }
   }
-  return {
+  return {reason: null, value: {
     ruleVersion: version, lifecycle: r.lifecycle, sourceObservedAt, verifiedAt, expiresAt,
     ...(versionTwo ? {seasonProofs} : {}),
     fullSeasons: seasons, verifiedSeasonCount: seasons.length, fullSeasonCount,
     watchThroughSeason: through, fullSeries: r.fullSeries, label,
-  };
+  }};
+}
+
+function publicReadiness(row, publishedAt, version, context) {
+  return readinessResult(row, publishedAt, version, context).value;
+}
+
+// Why a visible card shows no caption, for the run log only; null when it
+// shows one. A title without a second-version summary is notAdopted.
+function captionReason(row, work, control, publishedAt) {
+  if (!row || !Object.hasOwn(row, "readinessV2")) return "notAdopted";
+  const blocked = blockReason(row, work, control);
+  if (blocked) return blocked;
+  return readinessResult(row, publishedAt, 2, servingContext(row, work, control)).reason;
 }
 
 function makeCard(id, row, publishedAt, context) {
@@ -144,4 +182,5 @@ function buildDiscoverPage(ids, rows, publishedAt, contexts = []) {
   return page;
 }
 
-module.exports = {DISCOVER_PATH, rankedIDs, buildDiscoverPage, makeCard, servingContext, artwork};
+module.exports = {DISCOVER_PATH, rankedIDs, buildDiscoverPage, makeCard, servingContext, artwork, publicReadiness,
+  readinessResult, captionReason, CAPTION_REASONS};

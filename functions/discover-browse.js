@@ -1,7 +1,7 @@
 "use strict";
 
 const {createHash} = require("node:crypto");
-const {makeCard, servingContext} = require("./discover-page");
+const {makeCard, servingContext, captionReason, CAPTION_REASONS} = require("./discover-page");
 
 const BROWSE_MANIFEST_PATH = "catalogPages/discover-v2";
 const MAX_BROWSE_SHOWS = 1000;
@@ -16,7 +16,9 @@ const ROW_FRONT_SIZE = 8;
 const BROWSE_SHOW_FIELDS = ["schemaVersion", "showID", "name", "overview", "posterPath", "backdropPath",
   "genres", "seasonCount", "episodeCount", "lastAirDate", "voteCount", "voteAverage", "status",
   "sourceUpdatedAt", "nextEpisodeAirDate", "readiness", "readinessV2"];
-const BROWSE_WORK_FIELDS = ["window", "forceSeasonRefresh", "dirtySeasons", "stage.recheckThrough", "active.proofVersion"];
+// windowAt is read for the caption report only; it never affects a card.
+const BROWSE_WORK_FIELDS = ["window", "forceSeasonRefresh", "dirtySeasons", "stage.recheckThrough", "active.proofVersion",
+  "windowAt"];
 const positive = n => Number.isSafeInteger(n) && n > 0;
 
 class BrowseOverflow extends Error {
@@ -80,11 +82,46 @@ function varyRowFronts(rows, featuredIDs) {
   return rows;
 }
 
+const hours = ms => Math.round(ms / 360000) / 10;
+
+// Counts only, for the run log: of the cards people see first (Featured and
+// the first ROW_FRONT_SIZE of each row, each title once), how many show a
+// caption, why the rest don't, and how long windowed ones have waited since
+// their window was set. A window set before windowAt existed has no age.
+function captionReport(visibleIDs, rowsByID, works, control, time) {
+  const report = {visible: 0, shown: 0, ...Object.fromEntries(CAPTION_REASONS.map(reason => [reason, 0])),
+    windowAgeMaxHours: null, windowAgeMedianHours: null, windowAgeUnknown: 0};
+  const published = Date.parse(time);
+  const ages = [];
+  for (const id of visibleIDs) {
+    const work = works.get(id);
+    const reason = captionReason(rowsByID.get(id), work, control, time);
+    report.visible++;
+    if (reason === null) {
+      report.shown++;
+      continue;
+    }
+    report[reason]++;
+    if (reason !== "window") continue;
+    const windowAt = typeof work?.windowAt === "string" ? Date.parse(work.windowAt) : NaN;
+    if (Number.isFinite(windowAt) && windowAt <= published) ages.push(published - windowAt);
+    else report.windowAgeUnknown++;
+  }
+  if (ages.length) {
+    ages.sort((a, b) => a - b);
+    const middle = Math.floor(ages.length / 2);
+    report.windowAgeMaxHours = hours(ages.at(-1));
+    report.windowAgeMedianHours = hours(ages.length % 2 ? ages[middle] : (ages[middle - 1] + ages[middle]) / 2);
+  }
+  return report;
+}
+
 function buildBrowseCatalog({shows, works, control, featuredPage, publishedAt}) {
   if (!Array.isArray(shows) || !(works instanceof Map)) throw new Error("Invalid browse input");
   if (shows.length > MAX_BROWSE_SHOWS) throw new BrowseOverflow("shows");
   const time = new Date(publishedAt).toISOString();
   const cards = new Map();
+  const rowsByID = new Map();
   for (const show of shows) {
     const id = show?.showID;
     if (!positive(id)) continue;
@@ -93,6 +130,7 @@ function buildBrowseCatalog({shows, works, control, featuredPage, publishedAt}) 
     if (!card) continue;
     card.genres = card.genres.filter(genre => genre.id <= 999999);
     cards.set(id, card);
+    rowsByID.set(id, show);
   }
   const ready = [];
   const genres = new Map();
@@ -130,10 +168,16 @@ function buildBrowseCatalog({shows, works, control, featuredPage, publishedAt}) 
   const planned = [{id: "ready", title: "Ready to binge", members: ready},
     ...ordered.map(genre => ({id: "genre-" + genre.id, title: genre.name, members: genre.cards})),
     {id: "other", title: "More to explore", members: other}].filter(row => row.members.length);
-  for (const row of varyRowFronts(planned, featured.map(card => card.showID))) addRow(row.id, row.title, row.members);
+  const visible = new Set(featured.map(card => card.showID));
+  for (const row of varyRowFronts(planned, featured.map(card => card.showID))) {
+    addRow(row.id, row.title, row.members);
+    for (const card of row.members.slice(0, ROW_FRONT_SIZE)) visible.add(card.showID);
+  }
   const manifest = {schemaVersion: 2, publishedAt: time, featured, rows};
   documentBytes(manifest);
-  return {manifest, pages, titleCount: cards.size};
+  // Never part of the manifest or a page.
+  const captions = captionReport(visible, rowsByID, works, control, time);
+  return {manifest, pages, titleCount: cards.size, captions};
 }
 
 // The last manifest indexes the only paths this writer can retire. Reject any
