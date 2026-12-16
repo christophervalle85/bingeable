@@ -80,7 +80,42 @@ With `CATALOG_FEED_MEASURE=true`, development runs also measure the change feed 
 - `catalogJobs/sixHour.feedMeasure` keeps, for each of the newest 4 days, the largest `total_results` seen on any valid change-list page, from both the regular reader and the shadow passes. A page counts only if it agrees with itself: at most 100 results per page, no results exactly when there are no pages, and 100 rows on every page but the last. The value is only ever raised. `feedMeasureSettled` records, for the same 4 days, whether the 12:00 settle confirmed the day; once true, it stays true. Both are written once per run, after the passes, in one transaction fenced by the lease. A failed write is counted in `feedMeasure.maxObservedFailures` and fails nothing else.
 - `feedMeasure.rejectedPages` counts the change-list pages, from the regular reader and the shadow passes, that were read and parsed but left out of `feedMeasure`. Each goes under one reason: `malformed` (the rows, IDs, page number or totals are unusable), `cap` (over 40 pages or 4,000 results), `zero_mismatch` (no pages but some results, or the reverse), `over_total` (more results than the pages can hold, or more rows than results) or `not_full` (an earlier page without exactly 100 rows, or a last page over 100). A day TMDB reports as 1 page with 0 results counts as `zero_mismatch`, so an empty day is never confirmed. If these counts keep rising, `maxObserved` and `confirmed` are built on fewer pages than were read, so look at them before trusting the Phase 2 numbers.
 
-A verified ended series keeps its full-series label without routine rechecks. A relevant source change triggers a recheck. If the worker detects a gap in TMDB’s change feed, it records the gap and scans up to eight catalog titles per run, saving its place. As it reaches titles whose evidence predates the end of the gap, it clears their readiness claims and queues them for rechecking within the usual run limits.
+With `CATALOG_SHOW_EVIDENCE=true`, development stops treating TMDB's change list as complete. A caption is then backed by the show's own last refresh, and the list only brings a refresh forward. The switch is read by two functions, `syncCatalogScheduled` and `searchCatalog`, because Discover, Browse and Search share one fence; deploy both, by name, when you change it. While it is on:
+
+- **Fence.** A caption is shown while the show's last refresh (`readinessV2.sourceObservedAt`) is inside its tier's lease, and `expiresAt` is the earlier of publish time plus 48 hours and the end of the lease. The change window, the gap cutoff (`lastChangeGap`) and the feed heartbeat (`feedCurrent`, `feedHealthyThrough`) aren't read. A pending refresh (`forceSeasonRefresh`, `dirtySeasons`, `stage.recheckThrough`), evidence older than proof version 2 and a missing second-version summary still hide the caption. A lease that can't be worked out counts as run out.
+- **Tiers.** Worked out from the stored show document as of its last refresh, by UTC day:
+
+  | Tier | Rule | Refreshed every | Lease |
+  | --- | --- | --- | --- |
+  | `airing` | Next episode dated no later than 7 days after the refresh (a date already past counts too), or last air date within 7 days before it | 24 hours | 48 hours |
+  | `open` | Not airing, and not ended or canceled | 7 days | 9 days |
+  | `closed` | Not airing, ended or canceled, and no next episode date | 30 days | 32 days |
+
+  A status or date the code can't read never makes a show `closed`.
+- **Schedule.** Every published refresh sets `dueAt` to the earlier of the finale schedule and the last refresh plus the tier's interval, so no show is left without one. A sweep checks 200 shows per run in document-ID order (`catalogJobs/sixHour.scheduleSweep`) and gives a time to any show that has none, or has one later than its age allows. A show on a failure retry keeps its retry time, unless it has none or one more than 7 days away; the sweep gives those a time too. A show TMDB answers 404 for is retried after 6 and 12 hours, then once a week.
+- **Order.** Up to half of a run's shows come from the cards people see first: the ranked 24 and the list saved at the last browse publish (`catalogJobs/sixHour.browseVisible`, at most 600 IDs), oldest `dueAt` first. A show on screen with no `dueAt` counts as due. The rest of the run takes the oldest due shows. A listed show gets no slot of its own.
+- **Change list.** Only finished UTC days are read, each page once unless the write that records it fails (the next run then asks for that page again), from 6 hours after the day ends and at most three days back (`catalogJobs/sixHour.hintFeed = {day, page, tries}`); today's list is never read. A listed show is checked no sooner than 24 hours after its last refresh, and not at all if a check made after the day settled already covered it. A listed show that is on a failure retry is marked but keeps its retry time. Rows without an ID are dropped. Pages that disagree are counted and ignored: no gap is recorded and no day is replayed. A day ends at its last page (40 at most) or at the first page with no usable ID. A page that fails is asked for once more in the next run, then its day is skipped.
+- **Seasons.** A stored season copy is read again at a refresh if it would be more than 14 days old by the show's next one. So `open` and `closed` shows re-read their seasons at each scheduled refresh, and only an `airing` show, or a show refreshed early, reuses a recent copy.
+- **Off while it is on.** The gap repair scan, the shadow passes and the `CATALOG_FEED_MEASURE` counters don't run, whatever that switch says. `detailCoverageFrom` and `detailCheckedThrough` are set to null, so Show Detail falls back to its 7-day rule for finished shows; changed shows are still marked.
+
+The run log gains counts under fixed names, never IDs or TMDB text:
+
+- `hints`: `requests`, `pages`, `days` (days finished), `daysSkipped`, `failedPages`, `droppedRows`, and `totals`, which gives `{day, min, max, distinct}` of the valid `total_results` values seen for up to 4 days.
+- `evidence`: `visibleSlotsUsed`, `rescheduled` (shows the sweep gave a time) and `failingAttempted` (shows attempted after three or more failures in a row).
+- `browseCatalog.evidence`: `tiers` (stored shows by tier) and `expired` (shows whose lease has run out). `browseCatalog.captions.window` and `.cutoff` stay 0.
+
+Four fixed strings can appear in `errors`, and any of them turns the run log into the "requires follow-up" warning:
+
+- `Change list day skipped`: a page failed in two runs, so the rest of that day's list was not read.
+- `Change hints unavailable`: a storage error stopped the hint reader. The cursor did not move, and the next run asks for the same page.
+- `Schedule sweep unavailable`: a storage error stopped the sweep. Its position did not move.
+- `Visible lane unavailable`: a storage error stopped the on-screen lane. The run took the oldest due shows instead.
+
+In the last three cases the rest of the run, including both publishes, still happens. A run that has lost its lease stops instead.
+
+To roll back, set `CATALOG_SHOW_EVIDENCE=false` and deploy both functions by name. The first run with it off finds `hintFeed`, records a change-feed gap through its own start time and removes `hintFeed`; if that write fails the run stops and the next one tries again. Captions then hide and come back as the gap repair reaches each show or its next refresh comes due, whichever is first: within a day for airing shows, a week for other ongoing ones, and up to about a month for finished ones, more slowly if the daily caps are the limit. The old reader picks up at the day of the last run made with the switch on. The old behaviour returns with its known flaw: a list-wide gap hides captions again. Don't run a verification campaign while the switch is on; it publishes with the old fence. Production stays off: at these intervals a catalog this size needs more shows per day than production's caps allow.
+
+With `CATALOG_SHOW_EVIDENCE` off, a verified ended series keeps its full-series label without routine rechecks. A relevant source change triggers a recheck. If the worker detects a gap in TMDB’s change feed, it records the gap and scans up to eight catalog titles per run, saving its place. As it reaches titles whose evidence predates the end of the gap, it clears their readiness claims and queues them for rechecking within the usual run limits.
 
 Run the offline tests from the repository root with Node 22:
 
@@ -218,7 +253,7 @@ The Firebase CLI resolves every setting the code declares, even when you deploy 
 | `BUDGET_THRESHOLD_USD` | No (25) | Monthly cost at which `catalogBudgetShutoff` switches the catalog endpoints off. |
 | `TMDB_LANGUAGE` | No (`en-US`) | Catalog language. |
 | `CATALOG_SYNC_LIMIT` | No (60) | Titles per run. It can only lower the project's cap (60 in development, 30 elsewhere), so the default leaves production at 30. |
-| `CATALOG_GENRE_INTAKE`, `DETAIL_CHANGE_INVALIDATION`, `CATALOG_FEED_MEASURE` | No (false) | Development features. They take effect only in the development project. `CATALOG_FEED_MEASURE` turns on the change-feed measurement described under Catalog job. |
+| `CATALOG_GENRE_INTAKE`, `DETAIL_CHANGE_INVALIDATION`, `CATALOG_FEED_MEASURE`, `CATALOG_SHOW_EVIDENCE` | No (false) | Development features. They take effect only in the development project. `CATALOG_FEED_MEASURE` turns on the change-feed measurement described under Catalog job. `CATALOG_SHOW_EVIDENCE` fences captions by each show's own last refresh, also described there; it needs both `syncCatalogScheduled` and `searchCatalog` deployed. |
 
 The TMDB key is a secret, not a dotenv setting. Set it with `firebase functions:secrets:set TMDB_API_KEY --project <project-id>`.
 
