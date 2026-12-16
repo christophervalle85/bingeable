@@ -1092,3 +1092,84 @@ test("Search shards against the local Firestore emulator", {
     assert.ok(results.every(r => r.state === "owner"));
   });
 });
+
+// ---- Per-show caption lease (CATALOG_SHOW_EVIDENCE) -------------------------
+
+const SHOW_T = "2026-12-05T00:00:00.000Z";
+// A stored show last refreshed at SHOW_T: idle and ongoing, so its lease is 9 days.
+function evidenceShow(id, fields = {}) {
+  return {showID: id, name: "Stored " + id, seasonCount: 3, status: "returning", genres: [{id: 18, name: "Drama"}],
+    readinessV2: {ruleVersion: 2, fullSeasons: [1], seasonProofs: [{seasonNumber: 1, observedAt: SHOW_T}],
+      lifecycle: "ongoing", verifiedAt: SHOW_T, sourceObservedAt: SHOW_T, expiresAt: null, verifiedSeasonCount: 1,
+      fullSeries: false, watchThroughSeason: 1, fullSeasonCount: null, label: "Season 1 complete"}, ...fields};
+}
+// The list state the old fence hides captions for, and a show the list named.
+function listedCatalog(db, publishedAt, show = evidenceShow(1)) {
+  db.docs.set("shows/1", show);
+  db.docs.set("catalogReadinessWork/1", {active: {proofVersion: 2}, window: {startDate: "2026-12-04", endDate: "2026-12-04"}});
+  db.docs.set("catalogJobs/sixHour", {feedCurrent: false,
+    lastChangeGap: {from: "2026-12-04", through: "2026-12-05", observedThrough: new Date(publishedAt).toISOString()}});
+}
+async function searchCards(db, options, now, query = "stored") {
+  const {createSearchHandler} = require("../search-catalog");
+  db.docs.set("catalogSearchCache/" + hash(JSON.stringify([query, "en-US", 1])),
+    {matches: [{showID: 1, name: "Localized"}], expiresAt: now + 1});
+  const res = searchResponse();
+  await createSearchHandler({guard: allowAll, store: createSearchStore(db, {...noRetryWait, ...options}), now: () => now,
+    searchTMDB: async () => assert.fail("a hit calls TMDB")})({method: "POST",
+    headers: {"content-type": "application/json"}, socket: {remoteAddress: "127.0.0.1"}, body: {query}}, res);
+  assert.equal(res.code, 200);
+  return res;
+}
+
+test("AC3: with the switch on, Search shows the caption of a listed show refreshed inside its lease", async () => {
+  const now = Date.parse(SHOW_T) + 10 * 3600000;
+  const off = fakeFirestore();
+  listedCatalog(off, now);
+  assert.equal((await searchCards(off, {}, now)).body.cards[0].readinessV2, null);
+  assert.equal((await searchCards(off, {showEvidence: false}, now)).body.cards[0].readinessV2, null);
+  const on = fakeFirestore();
+  listedCatalog(on, now);
+  const res = await searchCards(on, {showEvidence: true}, now);
+  const card = res.body.cards[0];
+  assert.equal(card.name, "Localized");
+  assert.equal(card.readinessV2.label, "Season 1 complete");
+  assert.equal(card.readinessV2.expiresAt, new Date(now + 48 * 3600000).toISOString());
+  // One millisecond before the 9-day lease ends the caption ends with it; at its end there is none.
+  const leaseEnd = Date.parse(SHOW_T) + 9 * DAY;
+  assert.equal((await searchCards(on, {showEvidence: true}, leaseEnd - 1)).body.cards[0].readinessV2.expiresAt,
+    new Date(leaseEnd).toISOString());
+  assert.equal((await searchCards(on, {showEvidence: true}, leaseEnd)).body.cards[0].readinessV2, null);
+});
+
+test("AC26: Search works the lease out from the stored row, and never puts it in a response", async () => {
+  const db = fakeFirestore();
+  // Airing when stored (last aired the day before its refresh): a 48 h lease.
+  const stored = evidenceShow(1, {lastAirDate: new Date(Date.parse(SHOW_T) - DAY)});
+  const now = Date.parse(SHOW_T) + 3 * DAY;
+  listedCatalog(db, now, stored);
+  const store = createSearchStore(db, {...noRetryWait, showEvidence: true});
+  const [row] = await store.readShows([1]);
+  assert.equal(row.servingContext.freshUntil, Date.parse(SHOW_T) + 2 * DAY);
+  assert.equal(row.servingContext.blocked, false);
+  // Without the switch the context has no lease at all.
+  const [plain] = await createSearchStore(db, noRetryWait).readShows([1]);
+  assert.deepEqual(Object.keys(plain.servingContext), ["blocked", "invalidBefore", "assuredThrough"]);
+  // Three days on the lease is over, whatever the merged search row looks like.
+  const res = await searchCards(db, {showEvidence: true}, now);
+  assert.equal(res.body.cards[0].readinessV2, null);
+  const inside = await searchCards(db, {showEvidence: true}, Date.parse(SHOW_T) + DAY);
+  assert.equal(inside.body.cards[0].readinessV2.expiresAt, new Date(Date.parse(SHOW_T) + 2 * DAY).toISOString());
+  for (const body of [res.body, inside.body]) {
+    const text = JSON.stringify(body);
+    assert.ok(!text.includes("freshUntil") && !text.includes("servingContext"), text);
+  }
+});
+
+test("AC2: the search store takes showEvidence as a boolean only", () => {
+  const db = fakeFirestore();
+  for (const showEvidence of [true, false, undefined]) assert.doesNotThrow(() => createSearchStore(db, {showEvidence}));
+  for (const showEvidence of ["true", 1, null, {}]) {
+    assert.throws(() => createSearchStore(db, {showEvidence}), /showEvidence must be a boolean/);
+  }
+});

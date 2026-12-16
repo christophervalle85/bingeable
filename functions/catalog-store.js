@@ -130,7 +130,8 @@ function catalogStore(driver) {
         }
       });
     },
-    async publishDiscoverPage(token, ranking, publishedAt, metadata = []) {
+    // `showEvidence` on either publish fences captions by each show's own lease.
+    async publishDiscoverPage(token, ranking, publishedAt, metadata = [], {showEvidence = false} = {}) {
       return driver.transaction(async tx => {
         const control = await tx.get(CONTROL);
         if (control?.token !== token) throw new Error("Catalog worker lease lost");
@@ -146,7 +147,7 @@ function catalogStore(driver) {
         const contexts = [];
         const rows = ids.map((id, i) => {
           const row = documents[i];
-          contexts.push(servingContext(row, documents[ids.length + i], control));
+          contexts.push(servingContext(row, documents[ids.length + i], control, {showEvidence}));
           if (row?.showID === id && typeof row.name === "string" && row.name.trim()) return row;
           // Reusing rank or display metadata never reuses a previous readiness claim.
           const safe = fallback.get(id);
@@ -165,7 +166,7 @@ function catalogStore(driver) {
         return "published";
       });
     },
-    async publishBrowseCatalog(token, publishedAt) {
+    async publishBrowseCatalog(token, publishedAt, {showEvidence = false} = {}) {
       if (!driver.allowBrowse()) throw new Error("Browsing catalog requires development");
       const reads = {controlReads: 0, showReads: 0, workReads: 0};
       try {
@@ -186,16 +187,19 @@ function catalogStore(driver) {
           const work = ids.length ? await tx.getAll(ids.map(workPath), BROWSE_WORK_FIELDS) : [];
           reads.workReads += work.length;
           const works = new Map(ids.map((id, i) => [id, work[i]]));
-          const built = buildBrowseCatalog({shows, works, control, featuredPage, publishedAt});
+          const built = buildBrowseCatalog({shows, works, control, featuredPage, publishedAt, showEvidence});
           if (!built.titleCount) return {status: "no_publishable_cards", ...reads, writes: 0, deletes: 0};
           const {changed, obsolete, bytes, totalBytes, previousPages} = planBrowseUpdate(previous, built);
           for (const [path, page] of changed) tx.replace(path, page);
           for (const path of obsolete) tx.remove(path);
           tx.replace(BROWSE_MANIFEST_PATH, built.manifest);
-          return {status: "published", ...reads, writes: changed.size + 1, deletes: obsolete.length,
+          // The IDs on screen ride in the publish's own transaction, behind
+          // the same lease check. The report carries counts only.
+          if (showEvidence) tx.patch(CONTROL, {browseVisible: built.visibleIDs});
+          return {status: "published", ...reads, writes: changed.size + 1 + (showEvidence ? 1 : 0), deletes: obsolete.length,
             titles: built.titleCount, skipped: documents.length - built.titleCount,
             shelves: built.manifest.rows.length, pages: built.pages.size, bytes, totalBytes, previousPages,
-            captions: built.captions};
+            captions: built.captions, ...(showEvidence ? {evidence: built.evidence} : {})};
         });
       } catch (error) {
         if (!(error instanceof BrowseOverflow)) throw error;

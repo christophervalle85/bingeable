@@ -1,6 +1,7 @@
 "use strict";
 
 const {RULE_VERSION, labelFor, lifecycleOf} = require("./catalog-readiness");
+const {freshUntil, MAX_CAPTION_LEASE} = require("./catalog-schedule");
 
 const DISCOVER_PATH = "catalogPages/discover-v1";
 const CAPTION_REASONS = Object.freeze(["window", "pendingRefresh", "recheck", "cutoff", "expired", "notAdopted", "other"]);
@@ -31,9 +32,16 @@ function gapCutoff(control) {
 
 // Why a title's private state blocks its caption, or null when nothing does.
 // The first reason that applies wins; servingContext's `blocked` is exactly
-// "this is not null".
-function blockReason(row, work, control) {
+// "this is not null". With `showEvidence` the show's own evidence decides:
+// the change window, the gap cutoff and the feed heartbeat are not read.
+function blockReason(row, work, control, options) {
   const adopted = row && Object.hasOwn(row, "readinessV2");
+  if (options?.showEvidence) {
+    if (!adopted) return "notAdopted";
+    if (work?.forceSeasonRefresh || work?.dirtySeasons?.length) return "pendingRefresh";
+    if (work?.stage?.recheckThrough) return "recheck";
+    return work?.active?.proofVersion !== 2 ? "notAdopted" : null;
+  }
   if (work?.window) return "window";
   if (work?.forceSeasonRefresh || work?.dirtySeasons?.length) return "pendingRefresh";
   if (work?.stage?.recheckThrough) return "recheck";
@@ -44,7 +52,15 @@ function blockReason(row, work, control) {
   return null;
 }
 
-function servingContext(row, work, control) {
+// `options.showEvidence` replaces the cutoff and the heartbeat with the show's
+// own lease: `freshUntil` (milliseconds, or NaN) is worked out here from the
+// stored row, never from a row merged with other data. It is private to the
+// fence and never published.
+function servingContext(row, work, control, options) {
+  if (options?.showEvidence) {
+    return {blocked: blockReason(row, work, control, options) !== null, invalidBefore: null, assuredThrough: null,
+      freshUntil: freshUntil(row)};
+  }
   const cutoff = gapCutoff(control);
   const blocked = blockReason(row, work, control) !== null;
   const header = isoDate(row?.readinessV2?.sourceObservedAt);
@@ -58,8 +74,9 @@ function servingContext(row, work, control) {
 }
 
 // The published value, and why it is null when it is: cutoff (evidence older
-// than the gap cutoff), expired (no current heartbeat or proof window), or
-// other. The reason is for the run log only and never published.
+// than the gap cutoff), expired (no current heartbeat or proof window, or with
+// a `freshUntil` in the context, a lease that has run out), or other. The
+// reason is for the run log only and never published.
 function readinessResult(row, publishedAt, version, context) {
   const fail = reason => ({value: null, reason});
   const versionTwo = version === 2;
@@ -103,8 +120,18 @@ function readinessResult(row, publishedAt, version, context) {
     if (r.expiresAt !== null || !Array.isArray(r.seasonProofs) || r.seasonProofs.length !== seasons.length) {
       return fail("other");
     }
-    if (!assured || assured > publishedAt) return fail("expired");
-    expiresAt = new Date(Date.parse(assured) + 48 * 3600000).toISOString();
+    if (context && Object.hasOwn(context, "freshUntil")) {
+      // The show's own lease. Anything but a time after this publish, and no
+      // later than the longest lease allows, shows no caption.
+      const lease = context.freshUntil;
+      const published = Date.parse(publishedAt);
+      if (!Number.isFinite(lease) || lease <= published ||
+          lease > Date.parse(sourceObservedAt) + MAX_CAPTION_LEASE) return fail("expired");
+      expiresAt = new Date(Math.min(published + 48 * 3600000, lease)).toISOString();
+    } else {
+      if (!assured || assured > publishedAt) return fail("expired");
+      expiresAt = new Date(Date.parse(assured) + 48 * 3600000).toISOString();
+    }
     if (expiresAt <= publishedAt) return fail("expired");
     seasonProofs = [];
     for (const [i, proof] of r.seasonProofs.entries()) {
@@ -140,11 +167,11 @@ function publicReadiness(row, publishedAt, version, context) {
 
 // Why a visible card shows no caption, for the run log only; null when it
 // shows one. A title without a second-version summary is notAdopted.
-function captionReason(row, work, control, publishedAt) {
+function captionReason(row, work, control, publishedAt, options) {
   if (!row || !Object.hasOwn(row, "readinessV2")) return "notAdopted";
-  const blocked = blockReason(row, work, control);
+  const blocked = blockReason(row, work, control, options);
   if (blocked) return blocked;
-  return readinessResult(row, publishedAt, 2, servingContext(row, work, control)).reason;
+  return readinessResult(row, publishedAt, 2, servingContext(row, work, control, options)).reason;
 }
 
 function makeCard(id, row, publishedAt, context) {

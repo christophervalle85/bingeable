@@ -247,3 +247,164 @@ test("servingContext blocks exactly as before the reasons were split out", () =>
       JSON.stringify({row, work, control}));
   }
 });
+
+// ---- Per-show caption lease (CATALOG_SHOW_EVIDENCE) -------------------------
+
+const {captionCases, time: fixtureTime, PUBLISHED_AT: PUBLISHED} = require("./caption-fixture.cjs");
+const {makeCard} = require("../discover-page");
+const {freshUntil, CAPTION_LEASE} = require("../catalog-schedule");
+
+const ON = {showEvidence: true};
+const HOUR = 3600000;
+const DAY = 24 * HOUR;
+const v2Work = {active: {proofVersion: 2}};
+const plus = (stamp, ms) => new Date(Date.parse(stamp) + ms).toISOString();
+// A stored show last refreshed at `observedAt`, with one verified season.
+function evidenceRow(observedAt, fields = {}, summary = {}) {
+  return {showID: 1, name: "Show 1", seasonCount: 3, status: "returning", readinessV2: {
+    ruleVersion: 2, fullSeasons: [1], seasonProofs: [{seasonNumber: 1, observedAt}], lifecycle: "ongoing",
+    verifiedAt: observedAt, sourceObservedAt: observedAt, expiresAt: null, verifiedSeasonCount: 1, fullSeries: false,
+    watchThroughSeason: 1, fullSeasonCount: null, label: "Season 1 complete", ...summary}, ...fields};
+}
+const TIER_ROWS = {
+  airing: observedAt => evidenceRow(observedAt, {lastAirDate: new Date(Date.parse(observedAt) - DAY)}),
+  open: observedAt => evidenceRow(observedAt),
+  closed: observedAt => evidenceRow(observedAt, {status: "ended"}, {lifecycle: "ended"}),
+};
+// The stale list state the old fence hides captions for.
+const staleControl = publishedAt => ({feedCurrent: false, feedHealthyThrough: "2026-11-01T00:00:00.000Z",
+  lastChangeGap: {from: "2026-12-04", through: "2026-12-05", observedThrough: publishedAt}, repair: {through: publishedAt, after: null}});
+const listed = {...v2Work, window: {startDate: "2026-12-04", endDate: "2026-12-05"}, windowAt: fixtureTime(1)};
+
+test("AC3: with the switch on, a listed show refreshed inside its lease keeps its Discover caption", async () => {
+  const observedAt = fixtureTime(0);
+  const publishedAt = fixtureTime(10);
+  const row = TIER_ROWS.open(observedAt);
+  const control = staleControl(publishedAt);
+  // Off: the window blocks it, and without the window the gap cutoff does.
+  assert.equal(captionReason(row, listed, control, publishedAt), "window");
+  assert.equal(captionReason(row, v2Work, control, publishedAt), "cutoff");
+  assert.equal(captionReason(row, listed, control, publishedAt, ON), null);
+  const store = createMemoryCatalogStore({shows: [row]});
+  const {token} = await store.acquire(observedAt);
+  await store.apply(token, [["catalogReadinessWork/1", listed], [CONTROL, control]]);
+  assert.equal(await store.publishDiscoverPage(token, [1], publishedAt), "published");
+  assert.equal((await store.readDiscoverPage()).cards[0].readinessV2, null);
+  assert.equal(await store.publishDiscoverPage(token, [1], plus(publishedAt, 1), [], ON), "published");
+  const card = (await store.readDiscoverPage()).cards[0];
+  assert.equal(card.readinessV2.label, "Season 1 complete");
+  assert.equal(card.readinessV2.expiresAt, plus(publishedAt, 48 * HOUR + 1));
+  assert.ok(!JSON.stringify(await store.readDiscoverPage()).includes("freshUntil"));
+});
+
+test("AC4: expiresAt is the earlier of publish + 48 h and refresh + lease, and the caption ends with the lease", () => {
+  const observedAt = fixtureTime(0);
+  for (const [tier, build] of Object.entries(TIER_ROWS)) {
+    const row = build(observedAt);
+    const lease = CAPTION_LEASE[tier];
+    assert.equal(freshUntil(row), Date.parse(observedAt) + lease, tier);
+    const publish = at => readinessResult(row, at, 2, servingContext(row, v2Work, {}, ON));
+    const leaseEnd = plus(observedAt, lease);
+    // Published early, publish + 48 h comes first (for airing, the lease itself is 48 h).
+    const early = plus(observedAt, HOUR);
+    assert.equal(publish(early).value.expiresAt, tier === "airing" ? leaseEnd : plus(early, 48 * HOUR), tier);
+    // Within 48 h of the lease's end, the lease comes first.
+    for (const before of [47 * HOUR, HOUR, 1]) {
+      const result = publish(plus(leaseEnd, -before));
+      assert.equal(result.reason, null, tier + " " + before);
+      assert.equal(result.value.expiresAt, leaseEnd, tier + " " + before);
+    }
+    // At the lease's end, and one millisecond past it, there is no caption.
+    for (const after of [0, 1, DAY]) {
+      assert.deepEqual(publish(plus(leaseEnd, after)), {value: null, reason: "expired"}, tier + " +" + after);
+      assert.equal(captionReason(row, v2Work, {}, plus(leaseEnd, after), ON), "expired");
+      assert.equal(makeCard(1, row, plus(leaseEnd, after), servingContext(row, v2Work, {}, ON)).readinessV2, null);
+    }
+  }
+});
+
+test("AC5: with the switch on, private refresh state and missing adoption still block, by today's names", () => {
+  const publishedAt = fixtureTime(10);
+  const row = TIER_ROWS.open(fixtureTime(0));
+  const control = staleControl(publishedAt);
+  const legacy = {showID: 1, name: "Show 1", seasonCount: 2, readiness: {...ended, sourceObservedAt: fixtureTime(0),
+    verifiedAt: fixtureTime(0)}};
+  for (const [stored, work, reason] of [
+    [row, {...v2Work, forceSeasonRefresh: true}, "pendingRefresh"],
+    [row, {...v2Work, dirtySeasons: [2]}, "pendingRefresh"],
+    [row, {...v2Work, stage: {recheckThrough: fixtureTime(1)}}, "recheck"],
+    [row, {active: {proofVersion: 1}}, "notAdopted"],
+    [row, undefined, "notAdopted"],
+    [legacy, v2Work, "notAdopted"],
+    [{showID: 1, name: "Show 1"}, v2Work, "notAdopted"],
+  ]) {
+    assert.equal(captionReason(stored, work, control, publishedAt, ON), reason, reason);
+    const context = servingContext(stored, work, control, ON);
+    assert.equal(context.blocked, true, reason);
+    const card = makeCard(1, stored, publishedAt, context);
+    assert.ok(!card.readinessV2 && card.readiness === undefined, reason);
+  }
+  // The same rows with the caption fixture: only the list-wide reasons go away.
+  const expected = new Map([[3, null], [4, null], [5, null], [9, null], [10, null]]);
+  for (const [id, stored, work, off] of captionCases()) {
+    const reason = captionReason(stored, work, captionFixture().control, PUBLISHED, ON);
+    assert.equal(reason, expected.has(id) ? expected.get(id) : off, "show " + id);
+    assert.ok(reason === null || CAPTION_REASONS.includes(reason));
+    const card = buildDiscoverPage([id], [stored], PUBLISHED, [servingContext(stored, work, captionFixture().control, ON)]).cards[0];
+    assert.equal(reason === null, card.readinessV2 != null, "show " + id);
+  }
+  // Structural checks are unchanged: an invalidated or mislabelled summary is "other".
+  const invalidated = evidenceRow(fixtureTime(0), {}, {invalidatedAt: fixtureTime(1)});
+  assert.equal(captionReason(invalidated, v2Work, {}, publishedAt, ON), "other");
+  assert.equal(captionReason(evidenceRow(fixtureTime(0), {status: "ended"}), v2Work, {}, publishedAt, ON), "other");
+});
+
+test("AC18: the lease fails closed, and every published caption stays inside its bounds", () => {
+  const observedAt = fixtureTime(0);
+  const publishedAt = fixtureTime(10);
+  const row = TIER_ROWS.open(observedAt);
+  // A context whose lease is unusable shows nothing, whatever else it says.
+  for (const lease of [undefined, null, NaN, Infinity, -Infinity, "2026-12-20T00:00:00.000Z", {}, 0,
+    Date.parse(publishedAt), Date.parse(publishedAt) - 1, Date.parse(observedAt) + 32 * DAY + 1, 8.64e15]) {
+    assert.deepEqual(readinessResult(row, publishedAt, 2, {assuredThrough: publishedAt, freshUntil: lease}),
+      {value: null, reason: "expired"}, String(lease));
+  }
+  assert.equal(readinessResult(row, publishedAt, 2, {freshUntil: Date.parse(publishedAt) + 1}).value.expiresAt,
+    plus(publishedAt, 1));
+  // Rows whose status and dates are whatever TMDB sent.
+  const junk = [undefined, null, NaN, 5, "", "nope", "9999-12-31", new Date(NaN), new Date(8.64e15), {}, [],
+    {toDate: () => "x"}, {toDate: () => new Date(8.64e15)}, new Date(Date.parse(observedAt) - DAY)];
+  const statuses = [undefined, null, 5, {}, "", "returning", "ended", "canceled", "Ended\n\"evil\"", "zzz"];
+  let published = 0;
+  for (const status of statuses) for (const next of junk) for (const last of junk) {
+    for (const lifecycle of ["ongoing", "ended", "canceled", "unknown"]) {
+      const stored = evidenceRow(observedAt, {status, nextEpisodeAirDate: next, lastAirDate: last}, {lifecycle});
+      for (const offset of [HOUR, 47 * HOUR, 49 * HOUR, 8 * DAY, 10 * DAY, 31 * DAY, 33 * DAY, 400 * DAY]) {
+        const at = plus(observedAt, offset);
+        let card;
+        assert.doesNotThrow(() => { card = makeCard(1, stored, at, servingContext(stored, v2Work, {}, ON)); });
+        const expiresAt = card.readinessV2?.expiresAt;
+        if (expiresAt === undefined) continue;
+        published++;
+        assert.ok(at < expiresAt && Date.parse(expiresAt) <= Date.parse(at) + 48 * HOUR, expiresAt);
+        assert.ok(Date.parse(expiresAt) <= Date.parse(observedAt) + 32 * DAY, expiresAt);
+      }
+    }
+  }
+  assert.ok(published > 1000, String(published));
+});
+
+test("AC26: the lease comes from the stored row, never from the row a search result is merged into", () => {
+  const observedAt = fixtureTime(0);
+  // Airing when stored: its 48 h lease is over three days later.
+  const known = TIER_ROWS.airing(observedAt);
+  const at = plus(observedAt, 3 * DAY);
+  const context = servingContext(known, v2Work, {}, ON);
+  assert.equal(context.freshUntil, Date.parse(observedAt) + 2 * DAY);
+  // Merged fields that would make the show look idle (a 9-day lease) change nothing.
+  const merged = {...known, lastAirDate: null, nextEpisodeAirDate: null, name: "Localized"};
+  assert.equal(freshUntil(merged), Date.parse(observedAt) + 9 * DAY);
+  const card = makeCard(1, merged, at, context);
+  assert.equal(card.readinessV2, null);
+  assert.ok(!JSON.stringify(makeCard(1, merged, plus(observedAt, HOUR), context)).includes("freshUntil"));
+});

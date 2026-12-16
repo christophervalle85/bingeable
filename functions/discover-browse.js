@@ -2,6 +2,7 @@
 
 const {createHash} = require("node:crypto");
 const {makeCard, servingContext, captionReason, CAPTION_REASONS} = require("./discover-page");
+const {refreshTier, REFRESH_TIERS} = require("./catalog-schedule");
 
 const BROWSE_MANIFEST_PATH = "catalogPages/discover-v2";
 const MAX_BROWSE_SHOWS = 1000;
@@ -13,6 +14,9 @@ const MAX_WRITES = 450;
 const MAX_WRITE_BYTES = 5 * 1024 * 1024;
 // The first cards of each row, about two or three swipes on a phone.
 const ROW_FRONT_SIZE = 8;
+// The most IDs the visible list handed to the catalog job may hold (above
+// MAX_ROWS fronts plus Featured).
+const MAX_VISIBLE_IDS = 600;
 const BROWSE_SHOW_FIELDS = ["schemaVersion", "showID", "name", "overview", "posterPath", "backdropPath",
   "genres", "seasonCount", "episodeCount", "lastAirDate", "voteCount", "voteAverage", "status",
   "sourceUpdatedAt", "nextEpisodeAirDate", "readiness", "readinessV2"];
@@ -88,14 +92,14 @@ const hours = ms => Math.round(ms / 360000) / 10;
 // the first ROW_FRONT_SIZE of each row, each title once), how many show a
 // caption, why the rest don't, and how long windowed ones have waited since
 // their window was set. A window set before windowAt existed has no age.
-function captionReport(visibleIDs, rowsByID, works, control, time) {
+function captionReport(visibleIDs, rowsByID, works, control, time, options) {
   const report = {visible: 0, shown: 0, ...Object.fromEntries(CAPTION_REASONS.map(reason => [reason, 0])),
     windowAgeMaxHours: null, windowAgeMedianHours: null, windowAgeUnknown: 0};
   const published = Date.parse(time);
   const ages = [];
   for (const id of visibleIDs) {
     const work = works.get(id);
-    const reason = captionReason(rowsByID.get(id), work, control, time);
+    const reason = captionReason(rowsByID.get(id), work, control, time, options);
     report.visible++;
     if (reason === null) {
       report.shown++;
@@ -116,8 +120,22 @@ function captionReport(visibleIDs, rowsByID, works, control, time) {
   return report;
 }
 
-function buildBrowseCatalog({shows, works, control, featuredPage, publishedAt}) {
+// Counts only, for the run log with `showEvidence`: stored shows by refresh
+// tier (the three fixed names), and how many have a lease that has run out.
+function evidenceReport(rowsByID, works, control, time, options) {
+  const tiers = Object.fromEntries(REFRESH_TIERS.map(tier => [tier, 0]));
+  let expired = 0;
+  for (const [id, row] of rowsByID) {
+    if (!Object.hasOwn(row, "readinessV2")) continue;
+    tiers[refreshTier(row)]++;
+    if (captionReason(row, works.get(id), control, time, options) === "expired") expired++;
+  }
+  return {tiers, expired};
+}
+
+function buildBrowseCatalog({shows, works, control, featuredPage, publishedAt, showEvidence = false}) {
   if (!Array.isArray(shows) || !(works instanceof Map)) throw new Error("Invalid browse input");
+  const options = {showEvidence};
   if (shows.length > MAX_BROWSE_SHOWS) throw new BrowseOverflow("shows");
   const time = new Date(publishedAt).toISOString();
   const cards = new Map();
@@ -126,7 +144,7 @@ function buildBrowseCatalog({shows, works, control, featuredPage, publishedAt}) 
     const id = show?.showID;
     if (!positive(id)) continue;
     if (cards.has(id)) throw new Error("Duplicate browse title");
-    const card = makeCard(id, show, time, servingContext(show, works.get(id), control));
+    const card = makeCard(id, show, time, servingContext(show, works.get(id), control, options));
     if (!card) continue;
     card.genres = card.genres.filter(genre => genre.id <= 999999);
     cards.set(id, card);
@@ -176,8 +194,11 @@ function buildBrowseCatalog({shows, works, control, featuredPage, publishedAt}) 
   const manifest = {schemaVersion: 2, publishedAt: time, featured, rows};
   documentBytes(manifest);
   // Never part of the manifest or a page.
-  const captions = captionReport(visible, rowsByID, works, control, time);
-  return {manifest, pages, titleCount: cards.size, captions};
+  const captions = captionReport(visible, rowsByID, works, control, time, options);
+  if (!showEvidence) return {manifest, pages, titleCount: cards.size, captions};
+  // The IDs on screen, for the job's next selection; like the reports, never published.
+  return {manifest, pages, titleCount: cards.size, captions, visibleIDs: [...visible].slice(0, MAX_VISIBLE_IDS),
+    evidence: evidenceReport(rowsByID, works, control, time, options)};
 }
 
 // The last manifest indexes the only paths this writer can retire. Reject any
@@ -229,5 +250,5 @@ function planBrowseUpdate(previous, {manifest, pages}) {
   return {changed, obsolete, bytes, totalBytes, previousPages};
 }
 
-module.exports = {BROWSE_MANIFEST_PATH, MAX_BROWSE_SHOWS, ROW_FRONT_SIZE, BROWSE_SHOW_FIELDS, BROWSE_WORK_FIELDS,
-  BrowseOverflow, buildBrowseCatalog, planBrowseUpdate};
+module.exports = {BROWSE_MANIFEST_PATH, MAX_BROWSE_SHOWS, ROW_FRONT_SIZE, MAX_VISIBLE_IDS, BROWSE_SHOW_FIELDS,
+  BROWSE_WORK_FIELDS, BrowseOverflow, buildBrowseCatalog, planBrowseUpdate};

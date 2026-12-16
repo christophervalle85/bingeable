@@ -286,3 +286,97 @@ test("the browse publisher reads windowAt and reports captions in the run log on
   const manifest = await store.readCampaign(BROWSE_MANIFEST_PATH);
   assert.ok(!JSON.stringify(manifest).includes("captions"));
 });
+
+// ---- Per-show caption lease (CATALOG_SHOW_EVIDENCE) -------------------------
+
+const {MAX_VISIBLE_IDS} = require("../discover-browse");
+
+test("AC3: with the switch on, Browse shows captions the window, gap cutoff and heartbeat used to hide", () => {
+  const fixture = captionFixture();
+  const off = buildBrowseCatalog(fixture);
+  const on = buildBrowseCatalog({...fixture, showEvidence: true});
+  // Windowed (3, 4, 5), pre-cutoff (9) and heartbeat-expired (10) shows are all inside their lease.
+  assert.deepEqual({window: off.captions.window, cutoff: off.captions.cutoff, expired: off.captions.expired},
+    {window: 3, cutoff: 1, expired: 1});
+  assert.deepEqual({window: on.captions.window, cutoff: on.captions.cutoff, expired: on.captions.expired},
+    {window: 0, cutoff: 0, expired: 0});
+  assert.equal(on.captions.shown, off.captions.shown + 5);
+  const captioned = built => [...built.pages.values()].flatMap(page => page.cards)
+    .filter(card => card.readinessV2).map(card => card.showID);
+  assert.deepEqual([...new Set(captioned(off))].sort((a, b) => a - b), [1, 2]);
+  assert.deepEqual([...new Set(captioned(on))].sort((a, b) => a - b), [1, 2, 3, 4, 5, 9, 10]);
+  // Every caption ends within 48 h of the publish.
+  for (const page of on.pages.values()) for (const card of page.cards) {
+    if (!card.readinessV2) continue;
+    assert.ok(card.readinessV2.expiresAt > fixture.publishedAt);
+    assert.ok(Date.parse(card.readinessV2.expiresAt) <= Date.parse(fixture.publishedAt) + 48 * 3600000);
+  }
+});
+
+test("AC15/AC27: the on-screen IDs and tier counts are returned only with the switch on, and never published", () => {
+  const fixture = captionFixture();
+  const off = buildBrowseCatalog(fixture);
+  assert.deepEqual(Object.keys(off), ["manifest", "pages", "titleCount", "captions"]);
+  const on = buildBrowseCatalog({...fixture, showEvidence: true});
+  assert.deepEqual(Object.keys(on), ["manifest", "pages", "titleCount", "captions", "visibleIDs", "evidence"]);
+  // The same set the caption report counts: Featured and each row's first 8.
+  const visible = new Set(on.manifest.featured.map(card => card.showID));
+  for (const row of on.manifest.rows) {
+    for (const card of on.pages.get(prefix + row.id + "-0").cards.slice(0, ROW_FRONT_SIZE)) visible.add(card.showID);
+  }
+  assert.deepEqual([...on.visibleIDs].sort((a, b) => a - b), [...visible].sort((a, b) => a - b));
+  assert.equal(on.visibleIDs.length, on.captions.visible);
+  assert.ok(on.visibleIDs.length <= MAX_VISIBLE_IDS && on.visibleIDs.every(id => Number.isSafeInteger(id) && id > 0));
+  // Tier counts under the three fixed names only: the 12 fixture shows with a second-version summary are all idle.
+  assert.deepEqual(on.evidence, {tiers: {airing: 0, open: 12, closed: 0}, expired: 0});
+  const bytes = JSON.stringify({manifest: on.manifest, pages: [...on.pages]});
+  for (const word of ["freshUntil", "visibleIDs", "evidence", "tiers", "captions"]) assert.ok(!bytes.includes(word), word);
+});
+
+test("AC27: tier counts use fixed names whatever a show's status text is, and count leases that ran out", () => {
+  const stamp = time(-24 * 40); // 40 days before the publish
+  const aged = (id, fields) => {
+    const row = verified(id);
+    return {...row, ...fields, readinessV2: {...row.readinessV2, sourceObservedAt: stamp, verifiedAt: stamp,
+      seasonProofs: [{seasonNumber: 1, observedAt: stamp}], ...fields.readinessV2}};
+  };
+  const shows = [verified(1), {...verified(2), lastAirDate: new Date(Date.parse(time(0)) - 86400000)},
+    aged(3, {status: "returning"}), aged(4, {status: "ended", readinessV2: {lifecycle: "ended"}}),
+    {...verified(5), status: "constructor"}, {...verified(6), status: "toString\n{\"evil\":1}"}, show(7)];
+  const works = new Map(shows.map(row => [row.showID, work]));
+  const built = buildBrowseCatalog({shows, works, featuredPage: null, publishedAt: time(1), showEvidence: true});
+  assert.deepEqual(Object.keys(built.evidence), ["tiers", "expired"]);
+  assert.deepEqual(Object.keys(built.evidence.tiers), ["airing", "open", "closed"]);
+  assert.deepEqual(built.evidence, {tiers: {airing: 1, open: 4, closed: 1}, expired: 2});
+  assert.equal(built.captions.expired, 2);
+  assert.ok(!JSON.stringify([built.evidence, built.captions]).includes("constructor"));
+});
+
+test("AC15/AC28: the browse publish writes browseVisible only with the switch on, and only while it holds the lease", async () => {
+  const store = createMemoryCatalogStore({shows: [verified(1), verified(2), show(3)]});
+  const first = await store.acquire(time(0));
+  await store.apply(first.token, [[workPath(1), work], [workPath(2), work]]);
+  const off = await store.publishBrowseCatalog(first.token, time(1));
+  assert.equal(off.status, "published");
+  assert.equal(off.evidence, undefined);
+  assert.equal(Object.hasOwn(await store.readDocument(CONTROL), "browseVisible"), false);
+
+  const on = await store.publishBrowseCatalog(first.token, time(2), {showEvidence: true});
+  assert.equal(on.status, "published");
+  assert.deepEqual(on.evidence, {tiers: {airing: 0, open: 2, closed: 0}, expired: 0});
+  assert.deepEqual((await store.readDocument(CONTROL)).browseVisible.sort(), [1, 2, 3]);
+  // The run report carries counts, not the list.
+  assert.ok(!Object.values(on).some(Array.isArray) && on.visibleIDs === undefined);
+  assert.ok(!JSON.stringify(await store.readCampaign(BROWSE_MANIFEST_PATH)).includes("browseVisible"));
+
+  // A run that lost its lease publishes nothing and leaves the list alone.
+  await store.apply(first.token, [[showPath(4), verified(4)], [workPath(4), work]]);
+  const second = await store.acquire(time(3));
+  await assert.rejects(store.publishBrowseCatalog(first.token, time(4), {showEvidence: true}), /lease lost/);
+  assert.deepEqual((await store.readDocument(CONTROL)).browseVisible.sort(), [1, 2, 3]);
+  // A publish that writes no pages writes no list either.
+  assert.equal((await store.publishBrowseCatalog(second.token, time(1), {showEvidence: true})).status, "newer_page");
+  assert.deepEqual((await store.readDocument(CONTROL)).browseVisible.sort(), [1, 2, 3]);
+  await store.publishBrowseCatalog(second.token, time(5), {showEvidence: true});
+  assert.deepEqual((await store.readDocument(CONTROL)).browseVisible.sort(), [1, 2, 3, 4]);
+});
