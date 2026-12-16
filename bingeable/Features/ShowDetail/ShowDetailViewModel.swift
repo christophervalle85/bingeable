@@ -21,6 +21,9 @@ final class ShowDetailViewModel: ObservableObject {
     @Published private(set) var isLoading = false
     @Published private(set) var failedSeasons: Set<Int> = []
     @Published private(set) var detailLookupFailed = false
+    /// The hero image, chosen once from the show the person tapped so it never swaps while the
+    /// screen is open. A refreshed detail only fills it when the seed had no image at all.
+    @Published private(set) var heroArtworkPath: String?
 
     private var hasLoaded = false
     private var loadWaiters: [UUID: AsyncStream<Void>.Continuation] = [:]
@@ -35,15 +38,12 @@ final class ShowDetailViewModel: ObservableObject {
 
     init(seedShow: Show, now: @escaping () -> Date = { .now }) {
         show = seedShow
+        heroArtworkPath = Self.artworkPath(for: seedShow)
         self.now = now
     }
 
     var releasedSeasons: [ShowSeason] {
         WatchGuideRelease.regularSeasons(for: show).filter { $0.airDate.map { $0 <= .now } != false }
-    }
-
-    var firstEpisodeArtwork: String? {
-        seasonEpisodesByNumber[1]?.first { $0.episodeNumber == 1 && $0.airDate.map { $0 <= .now } == true }?.stillPath
     }
 
     var verifiedSeasons: [AiredSeason] {
@@ -124,6 +124,9 @@ final class ShowDetailViewModel: ObservableObject {
             let refresh = try await repository.refreshShowDetail(showID: show.id)
             guard !Task.isCancelled else { return }
             show = refresh.show
+            if heroArtworkPath == nil {
+                heroArtworkPath = Self.artworkPath(for: refresh.show)
+            }
             if let fallbackError = refresh.fallbackError {
                 servedSavedCopy = true
                 noteRateLimit(fallbackError)
@@ -146,7 +149,7 @@ final class ShowDetailViewModel: ObservableObject {
             selectedSeasonNumber = seasonNumbers.first
         }
 
-        // Fetch the latest season and artwork first. A bounded batch keeps long-running shows responsive.
+        // Fetch the latest seasons and season 1 first. A bounded batch keeps long-running shows responsive.
         let prioritized = Array(Set(seasonNumbers.suffix(3)).union(seasonNumbers.prefix(1))).sorted(by: >)
         var refused = await withTaskGroup(of: Bool.self) { group in
             for number in prioritized {
@@ -208,6 +211,10 @@ final class ShowDetailViewModel: ObservableObject {
             failedSeasons.insert(number)
             return ShowDetailRefusal.stopsSeasonLoop(error)
         }
+    }
+
+    private static func artworkPath(for show: Show) -> String? {
+        [show.backdropPath, show.posterPath].compactMap { $0 }.first { !$0.isEmpty }
     }
 
     private func noteRateLimit(_ error: any Error) {

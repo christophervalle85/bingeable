@@ -127,7 +127,7 @@ struct ShowDetailView: View {
         .frame(maxWidth: .infinity)
         .background {
             GeometryReader { proxy in
-                WatchGuideArtwork(path: viewModel.firstEpisodeArtwork ?? viewModel.show.backdropPath ?? viewModel.show.posterPath, wide: true)
+                WatchGuideArtwork(path: viewModel.heroArtworkPath, wide: true)
                     .frame(width: proxy.size.width, height: proxy.size.height)
                     .clipped()
                     .overlay {
