@@ -24,6 +24,8 @@ final class ShowDetailViewModel: ObservableObject {
     /// The hero image, chosen once from the show the person tapped so it never swaps while the
     /// screen is open. A refreshed detail only fills it when the seed had no image at all.
     @Published private(set) var heroArtworkPath: String?
+    /// Whether `heroArtworkPath` is a backdrop (wide sizes up to w1280) rather than a poster.
+    @Published private(set) var heroArtworkIsBackdrop = false
     /// False while the opening hold keeps the sections below the hero hidden. Turns true once the
     /// detail, the first seasons batch and the provider lookup have finished, or when
     /// `revealLimit` runs out.
@@ -67,7 +69,7 @@ final class ShowDetailViewModel: ObservableObject {
         sleep: @escaping @Sendable (UInt64) async throws -> Void = { try await Task.sleep(nanoseconds: $0) }
     ) {
         show = seedShow
-        heroArtworkPath = Self.artworkPath(for: seedShow)
+        (heroArtworkPath, heroArtworkIsBackdrop) = Self.artwork(for: seedShow)
         self.now = now
         self.sleep = sleep
         self.snapshots = snapshots
@@ -82,9 +84,9 @@ final class ShowDetailViewModel: ObservableObject {
     private func apply(_ snapshot: ShowDetailSnapshot) {
         // Library seeds carry a poster but no backdrop; the snapshot's backdrop is the better hero.
         if Self.nonEmpty(show.backdropPath) == nil, let backdrop = Self.nonEmpty(snapshot.show.backdropPath) {
-            heroArtworkPath = backdrop
+            (heroArtworkPath, heroArtworkIsBackdrop) = (backdrop, true)
         } else if heroArtworkPath == nil {
-            heroArtworkPath = Self.artworkPath(for: snapshot.show)
+            (heroArtworkPath, heroArtworkIsBackdrop) = Self.artwork(for: snapshot.show)
         }
         show = snapshot.show
         seasonEpisodesByNumber = snapshot.episodesBySeason
@@ -219,7 +221,7 @@ final class ShowDetailViewModel: ObservableObject {
             guard !Task.isCancelled else { return }
             show = refresh.show
             if heroArtworkPath == nil {
-                heroArtworkPath = Self.artworkPath(for: refresh.show)
+                (heroArtworkPath, heroArtworkIsBackdrop) = Self.artwork(for: refresh.show)
             }
             if let fallbackError = refresh.fallbackError {
                 servedSavedCopy = true
@@ -338,8 +340,10 @@ final class ShowDetailViewModel: ObservableObject {
         }
     }
 
-    private static func artworkPath(for show: Show) -> String? {
-        nonEmpty(show.backdropPath) ?? nonEmpty(show.posterPath)
+    /// The backdrop, or the poster when there's no backdrop.
+    private static func artwork(for show: Show) -> (path: String?, isBackdrop: Bool) {
+        if let backdrop = nonEmpty(show.backdropPath) { return (backdrop, true) }
+        return (nonEmpty(show.posterPath), false)
     }
 
     private static func nonEmpty(_ path: String?) -> String? {

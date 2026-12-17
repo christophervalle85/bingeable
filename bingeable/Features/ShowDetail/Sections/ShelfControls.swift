@@ -25,7 +25,7 @@ struct ShowDetailShelfControl: View {
                     changeShelf(to: nil)
                 }
             } label: {
-                shelfLabel("Saved in \(shelf.title)", icon: "bookmark.fill")
+                shelfLabel("Saved in \(shelf.title)", icon: "bookmark.fill", opensMenu: true)
             }
             .buttonStyle(.plain)
             .accessibilityIdentifier("detail-library-section")
@@ -41,13 +41,24 @@ struct ShowDetailShelfControl: View {
         }
     }
 
-    private func shelfLabel(_ title: String, icon: String) -> some View {
-        Label(title, systemImage: icon)
-            .font(.subheadline.weight(.bold))
-            .foregroundStyle(WatchGuide.ink)
-            .frame(maxWidth: .infinity, minHeight: 48)
-            .padding(.horizontal, 10)
-            .background(WatchGuide.paper, in: RoundedRectangle(cornerRadius: 12))
+    /// A content-width paper capsule: light on the cover, still a 44 pt target. Solid, so it
+    /// reads the same with Reduce Transparency.
+    private func shelfLabel(_ title: String, icon: String, opensMenu: Bool = false) -> some View {
+        HStack(spacing: 6) {
+            Label(title, systemImage: icon)
+            if opensMenu {
+                Image(systemName: "chevron.down")
+                    .imageScale(.small)
+                    .accessibilityHidden(true)
+            }
+        }
+        .font(.subheadline.weight(.semibold))
+        .foregroundStyle(WatchGuide.ink)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 6)
+        .frame(minHeight: 44)
+        .background(WatchGuide.paper, in: Capsule())
+        .contentShape(Capsule())
     }
 
     private func changeShelf(to destination: LibraryShelf?) {

@@ -22,6 +22,25 @@ private struct ShowDetailScreen: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @StateObject private var viewModel: ShowDetailViewModel
     @State private var undo: ShowDetailShelfChange?
+    /// The scroll view's height and the bars' height above it, for sizing the cover.
+    @State private var viewport = Viewport()
+    /// The cover's laid-out height (it grows past its minimum at large text sizes).
+    @State private var heroHeight: CGFloat = 0
+    /// True once the cover has scrolled under the navigation bar, which then turns solid and
+    /// shows the show's name.
+    @State private var isPastCover = false
+    /// The system refresh spinner sits behind the cover, so the cover shows its own.
+    @State private var isRefreshing = false
+
+    private nonisolated struct Viewport: Equatable {
+        var height: CGFloat = 0
+        var topInset: CGFloat = 0
+    }
+
+    /// About 0.6 of the screen, within limits that keep phones in landscape and iPads sensible.
+    private var coverHeight: CGFloat {
+        min(max(viewport.height * 0.6, 380), 720)
+    }
 
     private var profileScope: ProfileScopeKey {
         ProfileScopeKey(identifier: sessionManager.profileScopeIdentifier)
@@ -39,7 +58,14 @@ private struct ShowDetailScreen: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 0) {
-                ShowDetailHeroSection(viewModel: viewModel, undo: $undo)
+                ShowDetailHeroSection(
+                    viewModel: viewModel,
+                    undo: $undo,
+                    coverHeight: coverHeight,
+                    topInset: viewport.topInset,
+                    isRefreshing: isRefreshing
+                )
+                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { heroHeight = $0 }
                 let order = ShowDetailPresentation.sectionOrder(
                     hasCast: viewModel.show.cast?.isEmpty == false,
                     hasFooter: ShowDetailFooterSection.hasContent(viewModel)
@@ -65,15 +91,37 @@ private struct ShowDetailScreen: View {
                 }
                 .allowsHitTesting(viewModel.isRevealed)
                 .accessibilityHidden(!viewModel.isRevealed)
+                // Outside the hold's fade, so the dark screen background never shows through.
+                .background(WatchGuide.paper)
             }
         }
-        .background(WatchGuide.paper.ignoresSafeArea())
+        .onGeometryChange(for: Viewport.self) { proxy in
+            Viewport(height: proxy.size.height + proxy.safeAreaInsets.top, topInset: proxy.safeAreaInsets.top)
+        } action: { viewport = $0 }
+        .onScrollGeometryChange(for: Bool.self) { geometry in
+            heroHeight > 0 && geometry.contentOffset.y + geometry.contentInsets.top >= heroHeight - 1
+        } action: { _, past in
+            withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) { isPastCover = past }
+        }
+        // Over the cover the bar is clear: no title, light controls, and no edge blur on the
+        // image. Past it, the bar is solid paper with the show's name.
+        .scrollEdgeEffectHidden(!isPastCover, for: .top)
+        // Dark above the middle, so pulling down past the cover shows the cover's colour (and the
+        // clear bar's light back button stays readable); paper below for the end of the page.
+        .background {
+            VStack(spacing: 0) {
+                WatchGuide.ink
+                WatchGuide.paper
+            }
+            .ignoresSafeArea()
+        }
         .foregroundStyle(WatchGuide.ink)
         .toolbar(.visible, for: .navigationBar)
         .toolbarBackground(WatchGuide.paper, for: .navigationBar)
-        .toolbarBackground(.visible, for: .navigationBar)
+        .toolbarBackgroundVisibility(isPastCover ? .visible : .hidden, for: .navigationBar)
+        .toolbarColorScheme(isPastCover ? .light : .dark, for: .navigationBar)
         .navigationBarTitleDisplayMode(.inline)
-        .navigationTitle("Bingeable")
+        .navigationTitle(isPastCover ? viewModel.show.name : "")
         .safeAreaInset(edge: .bottom, spacing: 0) {
             if let undo { ShowDetailUndoBar(change: undo, undo: $undo) }
         }
@@ -91,6 +139,8 @@ private struct ShowDetailScreen: View {
             await viewModel.loadWatchAvailability(using: appContainer.showRepository)
         }
         .refreshable {
+            isRefreshing = true
+            defer { isRefreshing = false }
             await viewModel.load(using: appContainer.showRepository, force: true)
             await viewModel.loadWatchAvailability(using: appContainer.showRepository, force: true)
         }
