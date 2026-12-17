@@ -104,7 +104,8 @@ class UpstreamError extends Error {
   }
 }
 
-// Thrown from a fill to give up its claim (no backoff) and claim again, once.
+// Thrown from a fill to give up its claim (no backoff) and claim again. A request
+// does this at most once, but a show that stays too large does it on every refresh.
 class ClaimAgain extends Error {}
 
 const DETAIL_FIELDS = ["kind", "showID", "region", "language"];
@@ -676,6 +677,7 @@ function serveStale(requests, entries, index, at) {
  * the providers entry is due, one `/watch/providers` call and no detail call.
  * When the combined call is over the byte cap, the miss is claimed again and
  * fetched once more without credits, so the detail is cached with no cast.
+ * That costs two upstream calls each time such a show's entry refreshes.
  */
 async function loadShow(ctx, {showID, language}, withProviders, coverage) {
   const dKey = detailKey(showID, language);
@@ -842,8 +844,9 @@ const JOIN_WINDOW_MS = 15_000;
  * refuses a miss; `log.storeFailure({kind, operation})` when a best-effort
  * store write or read fails. None of them receive IDs, bodies, peers,
  * addresses or errors. The one exception is `log.creditsFallback({showID})`,
- * once when a show's detail with credits is over the byte cap and is fetched
- * again without them: the TMDB show ID only, so the show can be looked at.
+ * each time a show's detail with credits is over the byte cap and is fetched
+ * again without them, so once per refresh of that show: the TMDB show ID
+ * only, so the show can be looked at.
  * `cache` is "memory" for an answer from the in-memory cache and "shared" for
  * one shared with an identical request in flight.
  *
