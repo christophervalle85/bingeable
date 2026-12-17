@@ -14,7 +14,7 @@ struct ShowFactsTests {
         #expect(ShowFacts.yearsAired(for: finished, now: now) == "2008–2013")
 
         let running = show(status: .returningSeries, seasons: ["2022-08-21", "2024-06-16"], lastAirDate: "2024-08-04")
-        #expect(ShowFacts.yearsAired(for: running, now: now) == "2022–")
+        #expect(ShowFacts.yearsAired(for: running, now: now) == "2022–Present")
 
         let oneYear = show(status: .canceled, seasons: ["2019-03-01"], lastAirDate: "2019-05-01")
         #expect(ShowFacts.yearsAired(for: oneYear, now: now) == "2019")
@@ -27,6 +27,14 @@ struct ShowFactsTests {
 
         #expect(ShowFacts.yearsAired(for: show(status: .ended, seasons: [], lastAirDate: nil), now: now) == nil)
 
+        // A finished show with a start date but no end date names only its start.
+        let startedOnly = Show(
+            id: 2, name: "E", posterPath: nil, overview: "", genres: [], status: .ended,
+            lastAirDate: nil, nextEpisodeAirDate: nil, airedEpisodeCount: nil, seasons: [],
+            firstAirDate: date("2010-04-01")
+        )
+        #expect(ShowFacts.yearsAired(for: startedOnly, now: now) == "From 2010")
+
         // Specials (season 0) don't move the start year.
         let specials = Show(
             id: 1, name: "S", posterPath: nil, overview: "", genres: [], status: .returningSeries,
@@ -34,7 +42,7 @@ struct ShowFactsTests {
             seasons: [ShowSeason(seasonNumber: 0, name: "Specials", airDate: date("2001-01-01"), episodeCount: 1),
                       ShowSeason(seasonNumber: 1, name: "Season 1", airDate: date("2005-03-24"), episodeCount: 6)]
         )
-        #expect(ShowFacts.yearsAired(for: specials, now: now) == "2005–")
+        #expect(ShowFacts.yearsAired(for: specials, now: now) == "2005–Present")
     }
 
     @Test("The rating reads score, source and a compact count")
