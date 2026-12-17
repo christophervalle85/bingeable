@@ -158,6 +158,9 @@ private struct ShowDetailScreen: View {
             .ignoresSafeArea()
         }
         .foregroundStyle(WatchGuide.ink)
+        // The clock and icons sit on the dark cover, then on the dark bar: white for the whole
+        // screen, back to dark when it's left.
+        .background(LightStatusBar().frame(width: 0, height: 0).accessibilityHidden(true))
         .toolbar(.visible, for: .navigationBar)
         .toolbarBackground((barColor ?? WatchGuide.ink).opacity(barProgress), for: .navigationBar)
         .toolbarBackgroundVisibility(barProgress > 0 ? .visible : .hidden, for: .navigationBar)

@@ -127,9 +127,9 @@ private struct ShowDetailCoverArtwork: View {
             case .none:
                 EmptyView()
             }
-            // A light touch under the bars for the back button. The status bar keeps dark text
-            // (the app runs in light mode), so a heavier scrim would hurt it on bright images.
-            LinearGradient(colors: [.black.opacity(0.28), .clear], startPoint: .top, endPoint: .bottom)
+            // Under the status bar and back button, both white on this screen (LightStatusBar):
+            // enough shade for them to read on bright images like a daytime sky.
+            LinearGradient(colors: [.black.opacity(0.45), .clear], startPoint: .top, endPoint: .bottom)
                 .frame(height: topInset + 48)
             // Carries the title block.
             LinearGradient(stops: [
