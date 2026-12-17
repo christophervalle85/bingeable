@@ -4,12 +4,15 @@ const {isDeepStrictEqual} = require("node:util");
 const {evaluateReadiness, evaluateSeasonProofs} = require("./catalog-readiness");
 const {mapShowDocument, mapSeasonDocument} = require("./catalog-metadata");
 const {inspectSeasonInventory} = require("./season-inventory");
-const {nextCatalogCheck} = require("./catalog-schedule");
+const {nextCatalogCheck, nextEvidenceCheck, evidenceDue, seasonCopyStale, HINT_SPACING} = require("./catalog-schedule");
 const {CONTROL, showPath, workPath, evidencePath} = require("./catalog-store");
 const {DEV_PROJECT} = require("./catalog-projects");
 const {SEASON_TIMEOUT_MS, SEASON_BATCH_TIMEOUT_MS, SEASON_BATCH_MAX_SEASONS} = require("./catalog-source");
 const {INTAKE_GENRES, INTAKE_THRESHOLD, INTAKE_MAX_ADMISSIONS, INTAKE_TIME_RESERVE_MS, normalizeGenreCursor,
   nextGenreCursor, intakeHeadroom} = require("./genre-intake");
+const {refreshErrorCode, MAX_REFRESH_FAILURES} = require("./refresh-errors");
+const {createFeedMeasure, measureReport, finishFeedMeasure, MAX_PAGES_PER_DAY, MAX_TOTAL_RESULTS} = require("./catalog-feed");
+const {MAX_VISIBLE_IDS} = require("./discover-browse");
 
 const HOUR = 3600000;
 const DAY = 24 * HOUR;
@@ -35,6 +38,23 @@ const WORK_READ_CHUNK = 30;
 // slot runs, so production keeps one run a day.
 const SLOT_HOURS = 6;
 const DAILY_SLOT_HOUR = 12;
+// ---- Per-show evidence (CATALOG_SHOW_EVIDENCE, development only) ----
+// A finished day's change list is read from this long after the day ends.
+const HINT_SETTLE_MS = 6 * HOUR;
+// The hint reader never goes further back than this many finished days.
+const HINT_MAX_DAYS = 3;
+// A page that fails in this many runs ends its day unread.
+const HINT_MAX_TRIES = 2;
+// Days summarised in the run log's hints.totals.
+const HINT_TOTALS_DAYS = 4;
+// Shows whose schedule is checked per run, in document-ID order. Reads only,
+// plus one write for each show without a usable schedule.
+const SWEEP_SIZE = 200;
+// The ranked shows that count as on screen, with the last browse publish's list.
+const VISIBLE_RANKED = 24;
+// How long a show TMDB answers 404 for waits once its ordinary retries are used.
+const NOT_FOUND_RETRY_MS = 7 * DAY;
+const DAY_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
 const iso = (ms) => new Date(ms).toISOString();
 const validID = (value) => Number.isSafeInteger(value) && value > 0;
 const remaining = (source) => source.remainingRequests ?? Infinity;
@@ -118,7 +138,8 @@ function pageProblem(data, cursor) {
   return null;
 }
 
-async function readChangePage(source, cursor) {
+// `observe`, in measure mode, records the page's validated total; it never throws.
+async function readChangePage(source, cursor, observe) {
   const {day, page} = cursor;
   let data;
   try {
@@ -128,8 +149,13 @@ async function readChangePage(source, cursor) {
     if (Number.isInteger(status) && status >= 400 && status <= 599) {
       return {reason: "http_error", httpStatus: status};
     }
-    return {reason: error instanceof SyntaxError ? "invalid_json" : "request_failed"};
+    // A body over the list's size cap is no page at all: fenced like any
+    // other invalid page. Timeouts and transport failures stay transient.
+    if (error?.code === "TMDB_RESPONSE_TOO_LARGE") return {reason: "invalid_page"};
+    return {reason: error instanceof SyntaxError || error?.code === "TMDB_RESPONSE_MALFORMED" ?
+      "invalid_json" : "request_failed"};
   }
+  if (observe) observe(day, page, data);
   return {data, reason: pageProblem(data, cursor)};
 }
 
@@ -163,15 +189,50 @@ async function changeWork(ctx, data, day) {
   const known = await ctx.store.knownShows(ids);
   const writes = [];
   const eligible = [];
+  const measure = ctx.feedMeasure && ctx.stats.feedMeasure;
   for (const id of known) {
     const w = await ctx.store.readWork(id);
     if (dayCoveredByParking(day, w?.campaignParkedAt)) continue;
+    if (ctx.showEvidence && checkedAfterSettle(w?.lastCheck, day)) continue;
     eligible.push(id);
     const window = mergeWindow(w?.window, day);
-    const dueAt = w?.dueAt && w.dueAt < ctx.now ? w.dueAt : ctx.now;
-    if (!isDeepStrictEqual(w?.window, window) || dueAt !== w?.dueAt) writes.push([workPath(id), {window, dueAt}]);
+    // A show on a failure retry keeps its retry time: a listing must not bring
+    // a show TMDB no longer has back every day. It still gets the window.
+    const failing = ctx.showEvidence && w?.failures > 0;
+    const dueAt = failing ? w.dueAt : ctx.showEvidence ? hintDueAt(w, ctx.now) :
+      w?.dueAt && w.dueAt < ctx.now ? w.dueAt : ctx.now;
+    if (!isDeepStrictEqual(w?.window, window) || dueAt !== w?.dueAt) {
+      const fields = failing ? {window} : {window, dueAt};
+      // When the title was first hidden by this window, for the caption report.
+      if (!w?.window) {
+        fields.windowAt = ctx.now;
+        if (measure) {
+          measure.windowsSet++;
+          // Hidden again although already checked through the listed day.
+          if (typeof w?.lastCheck?.through === "string" && w.lastCheck.through >= day) measure.rewindowed++;
+        }
+      }
+      writes.push([workPath(id), fields]);
+    }
   }
   return {known: eligible, writes};
+}
+
+// Whether a show's last change check already covered listed day `day`, and
+// ran after that day's list had settled.
+function checkedAfterSettle(lastCheck, day) {
+  return typeof lastCheck?.through === "string" && DAY_PATTERN.test(lastCheck.through) && lastCheck.through >= day &&
+    typeof lastCheck.at === "string" && Date.parse(lastCheck.at) >= Date.parse(day) + DAY + HINT_SETTLE_MS;
+}
+
+// A listing brings a show's check forward, but never closer than HINT_SPACING
+// to its last refresh and never later than the time it already has.
+function hintDueAt(w, now) {
+  const time = Date.parse(now);
+  const refreshed = Date.parse(w?.active?.observedAt);
+  const hinted = Number.isFinite(refreshed) && refreshed <= time ? Math.max(time, refreshed + HINT_SPACING) : time;
+  const existing = typeof w?.dueAt === "string" ? Date.parse(w.dueAt) : NaN;
+  return existing <= hinted ? w.dueAt : iso(hinted);
 }
 
 function nextFeedPage(cursor, data, today) {
@@ -269,7 +330,7 @@ async function collectChanges(ctx, control, priority) {
   for (let i = 0; i < limit && remaining(source) > 0 && ctx.hasTime(); i++) {
     const {day, page} = cursor;
     bump(stats, "feedRequests");
-    const result = await readChangePage(source, cursor);
+    const result = await readChangePage(source, cursor, ctx.feedMeasure?.observe);
     const {data, reason} = result;
     const diagnose = failure => changeFeedDiagnostic(cursor, result, failure);
     if (reason === "request_failed" || (reason === "http_error" && !permanentRangeStatus(result.httpStatus))) {
@@ -328,6 +389,192 @@ async function collectChanges(ctx, control, priority) {
       throw error;
     }
   }
+}
+
+// ---- Change hints (CATALOG_SHOW_EVIDENCE) ----------------------------------
+//
+// With per-show evidence the change list only brings a show's check forward.
+// Finished UTC days are read once each, a page at a time, from HINT_SETTLE_MS
+// after the day ends; today's list is never read. A page is TMDB's word, not
+// ours: pages that disagree, rows without an ID and a page past the end are
+// counted in the run log and otherwise ignored. Nothing here records a gap,
+// replays a day or fails the run.
+
+// The stored cursor if it is one this reader could have written, else a fresh
+// one at yesterday. A cursor more than HINT_MAX_DAYS back jumps forward. A
+// cursor on today is the reader at rest: today is never requested, and the
+// day starts at its first page once it has settled.
+function hintCursor(stored, today, report) {
+  const start = Date.parse(today);
+  const fresh = {day: iso(start - DAY).slice(0, 10), page: 1, tries: 0};
+  if (!stored || typeof stored.day !== "string" || !DAY_PATTERN.test(stored.day) ||
+      !Number.isSafeInteger(stored.page) || stored.page < 1 || stored.page > MAX_PAGES_PER_DAY ||
+      !Number.isSafeInteger(stored.tries) || stored.tries < 0 || stored.tries > HINT_MAX_TRIES) return fresh;
+  const day = Date.parse(stored.day);
+  if (!Number.isFinite(day) || iso(day).slice(0, 10) !== stored.day || day > start) return fresh;
+  if (day === start) return {day: today, page: 1, tries: 0};
+  const oldest = start - HINT_MAX_DAYS * DAY;
+  if (day < oldest) {
+    report.daysSkipped += Math.round((oldest - day) / DAY);
+    return {day: iso(oldest).slice(0, 10), page: 1, tries: 0};
+  }
+  return {day: stored.day, page: stored.page, tries: stored.tries};
+}
+
+// One day's validated total_results as {day, min, max, distinct}, for at most
+// HINT_TOTALS_DAYS days. Numbers only.
+function noteHintTotal(report, seen, day, total) {
+  if (!Number.isSafeInteger(total) || total < 0 || total > MAX_TOTAL_RESULTS) return;
+  let entry = report.totals.find(row => row.day === day);
+  if (!entry) {
+    if (report.totals.length === HINT_TOTALS_DAYS) return;
+    entry = {day, min: total, max: total, distinct: 0};
+    report.totals.push(entry);
+    seen.set(day, new Set());
+  }
+  seen.get(day).add(total);
+  entry.min = Math.min(entry.min, total);
+  entry.max = Math.max(entry.max, total);
+  entry.distinct = seen.get(day).size;
+}
+
+async function collectHints(ctx, control) {
+  const {store, source, token, now, stats} = ctx;
+  const report = stats.hints;
+  const today = now.slice(0, 10);
+  // The newest day whose list has settled: never today.
+  const settled = iso(Date.parse(now) - DAY - HINT_SETTLE_MS).slice(0, 10);
+  let cursor = hintCursor(control.hintFeed, today, report);
+  // Written by every run with the switch on, before anything else: the cursor
+  // (whose presence tells a later run with the switch off to fence what this
+  // reader never vouched for), the old reader's cursor at its fresh value, and
+  // no whole-day coverage for Show Detail. A failure here fails the run.
+  await store.apply(token, [[CONTROL, {hintFeed: cursor, feed: {day: today, page: 1, open: true},
+    detailCoverageFrom: null, detailCheckedThrough: null}]]);
+  if (ctx.detailCoverage) ctx.detailCoverage = {...ctx.detailCoverage, from: null, through: null};
+  const limit = Math.min(MAX_FEED_PAGES, Math.max(1, Math.floor(remaining(source) / 5)));
+  const totals = new Map();
+  try {
+    for (let i = 0; i < limit && cursor.day <= settled && remaining(source) > 0 && ctx.hasTime(); i++) {
+      const {day, page} = cursor;
+      const nextDay = {day: iso(Date.parse(day) + DAY).slice(0, 10), page: 1, tries: 0};
+      bump(stats, "feedRequests");
+      report.requests++;
+      const {data} = await readChangePage(source, {day, page});
+      if (!Array.isArray(data?.results)) {
+        // No usable page. The same page is asked for once more, next run; a
+        // second failure gives the day up. Either way this run reads no more.
+        report.failedPages++;
+        const skip = cursor.tries + 1 >= HINT_MAX_TRIES;
+        if (skip) {
+          report.daysSkipped++;
+          stats.errors.push("Change list day skipped");
+        }
+        await store.apply(token, [[CONTROL, {hintFeed: skip ? nextDay : {day, page, tries: cursor.tries + 1}}]]);
+        break;
+      }
+      const used = data.results.slice(0, MAX_CHANGE_ROWS).filter(row => validID(row?.id)).length;
+      report.droppedRows += data.results.length - used;
+      noteHintTotal(report, totals, day, data.total_results);
+      const {writes} = used ? await changeWork(ctx, data, day) : {writes: []};
+      // The day ends at its last page, by this page's own count and never past
+      // the day limit, or at the first page without a usable ID.
+      const lastPage = Number.isSafeInteger(data.total_pages) && data.total_pages >= 1 ?
+        Math.min(data.total_pages, MAX_PAGES_PER_DAY) : MAX_PAGES_PER_DAY;
+      const dayDone = !used || page >= lastPage;
+      const checkpoint = {hintFeed: dayDone ? nextDay : {day, page: page + 1, tries: 0}};
+      let detailCoverage;
+      if (ctx.detailCoverage) {
+        // The IDs still get their change marks; the day is never vouched for.
+        await expireDetailPage(ctx, data, day);
+        detailCoverage = nextDetailCoverage(ctx.detailCoverage, {day, page, restarted: false, ok: false, dayDone});
+        Object.assign(checkpoint, coverageFields(detailCoverage));
+      }
+      // The windows and the cursor that accounts for them, in one transaction.
+      await store.apply(token, [...writes, [CONTROL, checkpoint]]);
+      if (detailCoverage) ctx.detailCoverage = detailCoverage;
+      stats.changePages++;
+      report.pages++;
+      if (dayDone) report.days++;
+      cursor = checkpoint.hintFeed;
+    }
+  } catch (error) {
+    if (error?.message === "Catalog worker lease lost") throw error;
+    // A storage failure costs this run's hints only; the cursor did not move.
+    stats.errors.push("Change hints unavailable");
+  }
+}
+
+// The first run with the switch off after runs with it on. The hint reader
+// never vouched for a day, so the old fence must not either: record a gap
+// through this run's start and remove the hint cursor.
+async function recordRollbackGap(ctx) {
+  const today = ctx.now.slice(0, 10);
+  const checkpoint = {hintFeed: null, ...gapCheckpoint(ctx, today, today, false)};
+  await ctx.store.apply(ctx.token, [[CONTROL, checkpoint]]);
+  Object.assign(ctx.control, checkpoint);
+  const gap = checkpoint.lastChangeGap;
+  if (!gap) return;
+  ctx.stats.changeGaps++;
+  ctx.stats.errors.push("Missing TV change coverage from " + gap.from + " through " + gap.through);
+}
+
+// Gives every tracked show a schedule, SWEEP_SIZE shows a run in document-ID
+// order: a show without a time, or with one later than its age allows, is due
+// at its last refresh plus its tier's interval (now, without evidence). A show
+// on a failure retry keeps its retry time, unless that is no time this job
+// could have set. The position is written with the schedules it accounts for.
+async function sweepSchedule(ctx) {
+  const stored = ctx.control.scheduleSweep?.after;
+  const after = typeof stored === "string" && /^[1-9]\d{0,15}$/.test(stored) ? stored : null;
+  const keys = await ctx.store.scan(after, SWEEP_SIZE);
+  const ids = keys.map(Number).filter(validID);
+  const writes = [];
+  for (let i = 0; i < ids.length; i += WORK_READ_CHUNK) {
+    const chunk = ids.slice(i, i + WORK_READ_CHUNK);
+    const [works, shows] = await Promise.all([Promise.all(chunk.map(id => ctx.store.readWork(id))),
+      Promise.all(chunk.map(id => ctx.store.readShow(id)))]);
+    chunk.forEach((id, j) => {
+      const w = works[j];
+      if (!w) return;
+      // The longest failure retry is NOT_FOUND_RETRY_MS from the run that set it.
+      if (w.failures > 0 && typeof w.dueAt === "string" &&
+          Date.parse(w.dueAt) <= Date.parse(ctx.now) + NOT_FOUND_RETRY_MS) return;
+      const target = evidenceDue(shows[j], ctx.now);
+      const fields = {};
+      for (const key of ["dueAt", "refreshDueAt"]) {
+        if (!(typeof w[key] === "string" && Date.parse(w[key]) <= target)) fields[key] = iso(target);
+      }
+      if (!Object.keys(fields).length) return;
+      writes.push([workPath(id), fields]);
+    });
+  }
+  const rescheduled = writes.length;
+  writes.push([CONTROL, {scheduleSweep: {after: keys.length === SWEEP_SIZE ? keys.at(-1) : null}}]);
+  await ctx.store.apply(ctx.token, writes);
+  ctx.stats.evidence.rescheduled += rescheduled;
+}
+
+// The shows on screen (the ranked first VISIBLE_RANKED and the last browse
+// publish's list) that are due or have no time at all, oldest first, for at
+// most half the run. A show without a time is due now.
+async function visibleDue(ctx, ranking, titleLimit) {
+  const stored = ctx.control.browseVisible;
+  const visible = Array.isArray(stored) && stored.length <= MAX_VISIBLE_IDS && stored.every(validID) ? stored : [];
+  const ids = [...new Set([...[...new Set((ranking ?? []).filter(validID))].slice(0, VISIBLE_RANKED), ...visible])];
+  const rows = [];
+  for (let i = 0; i < ids.length; i += WORK_READ_CHUNK) {
+    const chunk = ids.slice(i, i + WORK_READ_CHUNK);
+    const works = await Promise.all(chunk.map(id => ctx.store.readWork(id)));
+    chunk.forEach((id, j) => {
+      const w = works[j];
+      if (!w) return;
+      if (typeof w.dueAt !== "string") rows.push({order: "", row: {id, ...w, dueAt: ctx.now, refreshDueAt: ctx.now}});
+      else if (w.dueAt <= ctx.now) rows.push({order: w.dueAt, row: {id, ...w}});
+    });
+  }
+  rows.sort((a, b) => a.order < b.order ? -1 : a.order > b.order ? 1 : a.row.id - b.row.id);
+  return rows.slice(0, Math.floor(titleLimit / 2)).map(entry => entry.row);
 }
 
 async function enqueueNew(ctx, ids) {
@@ -449,7 +696,11 @@ async function checkChange(ctx, w, current) {
   const dated = Number.isFinite(date) && date <= observed;
   const seen = dated && (date <= parkedAt || (trustedWatermark && date <= watermark));
   const relevant = change.relevant && !seen;
-  const fields = {window: null};
+  // lastCheck records which listed days this check covered, and when. A
+  // malformed window end is recorded as null.
+  const through = typeof w.window.endDate === "string" && /^\d{4}-\d{2}-\d{2}$/.test(w.window.endDate) ?
+    w.window.endDate : null;
+  const fields = {window: null, windowAt: null, lastCheck: {through, at: now}};
   if (!trustedWatermark && (w.lastChangeAt != null || w.lastChangeObservedAt != null)) {
     fields.lastChangeAt = null;
     fields.lastChangeObservedAt = null;
@@ -475,6 +726,11 @@ async function checkChange(ctx, w, current) {
     if (Object.keys(invalid).length) updates.push([showPath(w.id), invalid]);
   } else {
     fields.dueAt = Object.hasOwn(w, "refreshDueAt") ? w.refreshDueAt : (parkedDay || current?.readiness?.fullSeries ? null : now);
+    // With per-show evidence every show keeps a schedule: its age refresh.
+    if (ctx.showEvidence && typeof fields.dueAt !== "string") {
+      fields.dueAt = iso(evidenceDue(current, now));
+      fields.refreshDueAt = fields.dueAt;
+    }
   }
   Object.assign(w, fields);
   updates.push([workPath(w.id), fields]);
@@ -646,10 +902,13 @@ async function stageSeasonData(ctx, work, stage, detail, expected, raw) {
   stage.parts = parts;
 }
 
-async function refreshTitle(ctx, w) {
+// `progress.phase` names the step under way, for the failure log.
+async function refreshTitle(ctx, w, progress = {}) {
   const {store, source, token, now, stats} = ctx;
+  progress.phase = "history";
   const current = await store.readShow(w.id);
-  const cutoff = latestGapCutoff(ctx.control.lastChangeGap);
+  // With per-show evidence there is no list-wide gap, so no cutoff.
+  const cutoff = ctx.showEvidence ? null : latestGapCutoff(ctx.control.lastChangeGap);
   const dueFinale = w.finaleCheck && w.refreshDueAt && w.refreshDueAt <= now ? w.finaleCheck.season : null;
   if (w.stage && (w.stage.proofVersion !== 2 || (cutoff && !w.stage.repairThrough && !evidenceCovers(w.stage, cutoff)))) {
     // A first-generation title has no published show for the recovery scan to
@@ -664,12 +923,14 @@ async function refreshTitle(ctx, w) {
   let stage = w.stage;
   let detail;
   if (!stage) {
+    progress.phase = "show";
     detail = compactDetail(await source.show(w.id), w.id);
     stage = {slot: w.active?.slot === "a" ? "b" : "a", observedAt: now, proofVersion: 2, parts: {}};
     if (cutoff && (w.forceSeasonRefresh || !evidenceCovers(w.active, cutoff))) stage.repairThrough = cutoff;
     await store.apply(token, [[evidencePath(w.id, stage.slot, "show"), {detail}],
       [workPath(w.id), {stage}]]);
   } else {
+    progress.phase = "readEvidence";
     if (!stage.repairThrough && cutoff && !evidenceCovers(w.active, cutoff)) {
       stage.repairThrough = cutoff;
       await store.apply(token, [[workPath(w.id), {stage}]]);
@@ -677,18 +938,24 @@ async function refreshTitle(ctx, w) {
     detail = (await store.readEvidence(w.id, stage.slot, "show"))?.detail;
     if (!detail) throw new Error("Missing staged series evidence");
   }
+  progress.phase = "readEvidence";
   const oldDetail = w.active && (await store.readEvidence(w.id, w.active.slot, "show"))?.detail;
   const legacyRows = new Map((oldDetail?.seasons || []).map((s) => [s.season_number, s]));
   const headers = new Map(detail.seasons.map((s) => [s.season_number, s]));
   const dirty = new Set(w.dirtySeasons || []);
   if (dueFinale) dirty.add(dueFinale);
   const numbers = regularSeasonsForFetch(detail, stage.observedAt);
+  // The show document this refresh writes, as far as its tier needs it.
+  const stored = ctx.showEvidence ? {...mapShowDocument(w.id, detail, new Date(stage.observedAt)),
+    readinessV2: {sourceObservedAt: stage.observedAt}} : null;
   const toFetch = [];
   for (const number of numbers) {
     if (Object.hasOwn(stage.parts, number)) continue;
     const oldPart = w.active?.parts[number];
     if (!w.forceSeasonRefresh && !dirty.has(number) && w.active?.proofVersion === 2 &&
         oldPart && Number.isSafeInteger(oldPart.count) && oldPart.count >= 0 && (!cutoff || oldPart.observedAt >= cutoff) &&
+        // A copy that would pass the season age limit before the next refresh is read again.
+        !(stored && seasonCopyStale(stored, oldPart.observedAt, now)) &&
         isDeepStrictEqual(legacyRows.get(number), headers.get(number))) {
       // A scoped change preserves unrelated seasons, including earlier zero-
       // chunk rejections. A matching dirty season, new header, or gap retries it.
@@ -697,12 +964,14 @@ async function refreshTitle(ctx, w) {
     }
     toFetch.push(headers.get(number));
   }
+  progress.phase = "seasons";
   if (toFetch.length && !await stageSeasons(ctx, w, stage, detail, toFetch)) {
     const dueAt = iso(Date.parse(now) + 1);
     await store.apply(token, [[workPath(w.id), {dueAt, refreshDueAt: dueAt}]]);
     stats.deferred++;
     return;
   }
+  progress.phase = "readEvidence";
   const seasons = [];
   let oldest = stage.observedAt;
   for (const number of numbers) {
@@ -710,6 +979,7 @@ async function refreshTitle(ctx, w) {
     if (part.observedAt < oldest) oldest = part.observedAt;
     seasons.push(await readSeason(store, w.id, number, part));
   }
+  progress.phase = "publish";
   // Reusing a current inventory never renews its original observation time.
   let readiness = evaluateReadiness({show: detail, seasons}, oldest, now);
   // A first-seen edit arrived after this generation started. Equal upstream
@@ -721,8 +991,9 @@ async function refreshTitle(ctx, w) {
     readinessV2 = {...invalidate(readinessV2, now), verifiedAt: null, seasonProofs: []};
   }
   readiness.sourceObservedAt = stage.observedAt;
+  const schedule = {show: detail, readiness: readinessV2, now, unconfirmedChecks: w.unconfirmedChecks || 0, finaleCheck: w.finaleCheck};
   const {dueAt, unconfirmedChecks, finaleCheck} = owesRepair ? {dueAt: now, unconfirmedChecks: 0, finaleCheck: null} :
-    nextCatalogCheck({show: detail, readiness: readinessV2, now, unconfirmedChecks: w.unconfirmedChecks || 0, finaleCheck: w.finaleCheck});
+    stored ? nextEvidenceCheck({...schedule, stored}) : nextCatalogCheck(schedule);
   const observation = new Date(stage.observedAt);
   const legacyWrites = [];
   for (const season of detail.seasons) {
@@ -826,7 +1097,8 @@ function browseHeadroom(result, at) {
 }
 
 async function runCatalogJob({store, source, now = new Date(), titleLimit = DEFAULT_TITLES, publishBrowse = false,
-  admissionThreshold = null, genreIntake = false, detailChangeInvalidation = false}) {
+  admissionThreshold = null, genreIntake = false, detailChangeInvalidation = false, feedMeasure = false,
+  showEvidence = false}) {
   const time = new Date(now).toISOString();
   if (!Number.isSafeInteger(titleLimit) || titleLimit < 1 || titleLimit > MAX_TITLES) {
     throw new Error(`Catalog titleLimit must be between 1 and ${MAX_TITLES}`);
@@ -836,17 +1108,34 @@ async function runCatalogJob({store, source, now = new Date(), titleLimit = DEFA
   }
   if (typeof genreIntake !== "boolean") throw new Error("Catalog genreIntake must be a boolean");
   if (typeof detailChangeInvalidation !== "boolean") throw new Error("Catalog detailChangeInvalidation must be a boolean");
+  if (typeof feedMeasure !== "boolean") throw new Error("Catalog feedMeasure must be a boolean");
+  if (typeof showEvidence !== "boolean") throw new Error("Catalog showEvidence must be a boolean");
   const lease = await store.acquire(time);
   if (!lease) return {skipped: true};
   const stats = {attempted: 0, published: 0, deferred: 0, failed: 0, changePages: 0, changeGaps: 0, recoveryQueued: 0, errors: [],
     // TMDB work counts for this run. Counts only, never IDs or titles.
     feedRequests: 0, recheckRequests: 0, changeSlotsUsed: 0, seasonBatchRequests: 0, seasonsFetched: 0, batchSplits: 0,
-    maxBatchBytes: 0, missingAppendedSeasons: 0};
+    maxBatchBytes: 0, missingAppendedSeasons: 0,
+    // At most MAX_REFRESH_FAILURES of {id, code, phase}; codes come from a fixed list.
+    refreshFailures: []};
   // Leave a minute within the function timeout to persist progress and release
   // the lease. Wall time for execution is separate from the evidence clock.
   const deadline = performance.now() + 480000;
-  const ctx = {...lease, store, source, now: time, stats, hasTime: (reserveMs = 0) => performance.now() < deadline - reserveMs};
+  const ctx = {...lease, store, source, now: time, stats, showEvidence,
+    hasTime: (reserveMs = 0) => performance.now() < deadline - reserveMs};
   const {token, control} = lease;
+  if (showEvidence) {
+    // Counts only, apart from the days in hints.totals; never IDs, titles or TMDB text.
+    stats.hints = {requests: 0, pages: 0, days: 0, daysSkipped: 0, failedPages: 0, droppedRows: 0, totals: []};
+    stats.evidence = {visibleSlotsUsed: 0, rescheduled: 0, failingAttempted: 0};
+  }
+  // The measurement tests a list the hint reader no longer treats as complete.
+  if (feedMeasure && !showEvidence) {
+    // Log-only measurement: window counts, shadow passes and maxObserved.
+    ctx.feedMeasure = createFeedMeasure(control);
+    stats.feedMeasure = measureReport(ctx.feedMeasure);
+    stats.feedPasses = [];
+  }
   if (detailChangeInvalidation) {
     // Counts only: pages looked up, IDs matched, and failed lookups.
     stats.detailChanges = {pagesChecked: 0, matched: 0, failures: 0};
@@ -854,10 +1143,14 @@ async function runCatalogJob({store, source, now = new Date(), titleLimit = DEFA
   }
   try {
     const priority = new Set();
-    try { await collectChanges(ctx, control, priority); }
-    catch {
-      await store.apply(token, [[CONTROL, {feedCurrent: false}]]);
-      stats.errors.push("Change feed unavailable");
+    if (showEvidence) await collectHints(ctx, control);
+    else {
+      if (control.hintFeed != null) await recordRollbackGap(ctx);
+      try { await collectChanges(ctx, control, priority); }
+      catch {
+        await store.apply(token, [[CONTROL, {feedCurrent: false}]]);
+        stats.errors.push("Change feed unavailable");
+      }
     }
     // A damaged or unavailable ranking cannot reorder the last page. Its
     // existing IDs can still be projected against this run's corrected facts.
@@ -884,7 +1177,14 @@ async function runCatalogJob({store, source, now = new Date(), titleLimit = DEFA
       } catch { stats.errors.push("Discovery unavailable"); }
     }
     await seedLegacy(ctx, control);
-    await reconcileGap(ctx);
+    if (showEvidence) {
+      // A storage failure costs this run's sweep only; the position did not move.
+      try { await sweepSchedule(ctx); }
+      catch (error) {
+        if (error?.message === "Catalog worker lease lost") throw error;
+        stats.errors.push("Schedule sweep unavailable");
+      }
+    } else await reconcileGap(ctx);
     const due = await store.due(time, titleLimit);
     // Captured before selection consumes the list. A full list means a backlog.
     const dueCount = due.length;
@@ -902,7 +1202,17 @@ async function runCatalogJob({store, source, now = new Date(), titleLimit = DEFA
     function select(row) {
       if (row && selection.size < titleLimit) selection.set(row.id, row);
     }
-    select(due.shift());
+    if (showEvidence) {
+      // Shows on screen first. No change slots: a listed show waits its turn by age.
+      // Without the lane the run still takes the oldest due shows.
+      try {
+        for (const row of await visibleDue(ctx, ranking, titleLimit)) select(row);
+      } catch (error) {
+        if (error?.message === "Catalog worker lease lost") throw error;
+        stats.errors.push("Visible lane unavailable");
+      }
+      stats.evidence.visibleSlotsUsed = selection.size;
+    } else select(due.shift());
     const changeSlots = Math.floor(titleLimit / 3);
     let chosenChanges = 0;
     for (const id of priority) {
@@ -923,13 +1233,22 @@ async function runCatalogJob({store, source, now = new Date(), titleLimit = DEFA
       stats.attempted++;
       attempted++;
       const firstPass = !row.active;
+      if (showEvidence && row.failures >= 3) stats.evidence.failingAttempted++;
       const before = requestCount();
-      try { await refreshTitle(ctx, row); }
+      const progress = {phase: "history"};
+      try { await refreshTitle(ctx, row, progress); }
       catch (error) {
         stats.failed++;
-        stats.errors.push("Refresh failed for show " + row.id);
+        // Never the error's own message: it can hold a URL or response text.
+        const code = refreshErrorCode(error);
+        if (stats.refreshFailures.length < MAX_REFRESH_FAILURES) {
+          stats.refreshFailures.push({id: row.id, code, phase: progress.phase});
+        }
+        stats.errors.push("Refresh failed for show " + row.id + " (" + code + ")");
         const failures = Math.min(3, (row.failures || 0) + 1);
-        const dueAt = iso(Date.parse(time) + 6 * HOUR * 2 ** (failures - 1));
+        // A show TMDB no longer has would otherwise come back every day.
+        const wait = showEvidence && code === "HTTP_404" && failures === 3 ? NOT_FOUND_RETRY_MS : 6 * HOUR * 2 ** (failures - 1);
+        const dueAt = iso(Date.parse(time) + wait);
         const retry = {failures, dueAt, refreshDueAt: dueAt};
         if (error.code === "INCOMPLETE_INVENTORY") retry.stage = null;
         await store.apply(token, [[workPath(row.id), retry]]);
@@ -943,12 +1262,12 @@ async function runCatalogJob({store, source, now = new Date(), titleLimit = DEFA
         backlog: dueCount >= titleLimit || attempted < selection.size || stats.deferred !== 0});
     }
     if (ctx.hasTime()) {
-      try { stats.discoverPage = await store.publishDiscoverPage(token, ranking, time, rankingMetadata); }
+      try { stats.discoverPage = await store.publishDiscoverPage(token, ranking, time, rankingMetadata, {showEvidence}); }
       catch { stats.errors.push("Discover page publication failed"); }
     }
     if (publishBrowse && ctx.hasTime()) {
       try {
-        stats.browseCatalog = await store.publishBrowseCatalog(token, time);
+        stats.browseCatalog = await store.publishBrowseCatalog(token, time, {showEvidence});
         if (!["published", "newer_page"].includes(stats.browseCatalog.status)) {
           stats.errors.push("Browse catalog was not published");
         }
@@ -958,6 +1277,8 @@ async function runCatalogJob({store, source, now = new Date(), titleLimit = DEFA
       try { await store.apply(token, [[CONTROL, {browseHeadroom: browseHeadroom(stats.browseCatalog, time)}]]); }
       catch { stats.errors.push("Browse headroom not recorded"); }
     }
+    // After both publishes, before the release; it catches all of its own errors.
+    if (ctx.feedMeasure) await finishFeedMeasure(ctx, readChangePage);
     await store.apply(token, [[CONTROL, {lastRun: time, token: null, leaseUntil: null}]]);
     return stats;
   } catch (error) {

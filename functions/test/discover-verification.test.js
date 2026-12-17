@@ -83,7 +83,7 @@ async function checkQuietDailyRun(store, h) {
     } else {
       throw new Error("Unexpected quiet-day title fetch: " + url.pathname);
     }
-    return {ok: true, json: async () => data};
+    return new Response(JSON.stringify(data));
   }});
   const report = await runCatalogJob({store, source, now: hour(h)});
   assert.deepEqual(calls, ["/3/tv/changes", "/3/trending/tv/week", "/3/tv/popular"]);

@@ -33,6 +33,13 @@ const genreIntake = defineBoolean("CATALOG_GENRE_INTAKE", {default: false});
 // Show Detail change invalidation from TMDB's changes feed. Development only,
 // and only when this is true.
 const detailChangeInvalidation = defineBoolean("DETAIL_CHANGE_INVALIDATION", {default: false});
+// Log-only change-feed measurement (shadow settle passes, maxObserved, re-hide
+// counts). Development only, and only when this is true.
+const feedMeasure = defineBoolean("CATALOG_FEED_MEASURE", {default: false});
+// Captions fenced by each show's own last refresh, with the change list as a
+// hint only. Read by the catalog job and by Search. Development only, and only
+// when this is true.
+const showEvidence = defineBoolean("CATALOG_SHOW_EVIDENCE", {default: false});
 
 // Catalog abuse protection (docs/specs/catalog-abuse-protection.md).
 // The iOS app's Firebase app ID; App Check tokens for any other app are
@@ -94,6 +101,8 @@ exports.syncCatalogScheduled = onSchedule({
     admissionThreshold,
     genreIntake: projectID === DEV_PROJECT && genreIntake.value(),
     detailChangeInvalidation: projectID === DEV_PROJECT && detailChangeInvalidation.value(),
+    feedMeasure: projectID === DEV_PROJECT && feedMeasure.value(),
+    showEvidence: projectID === DEV_PROJECT && showEvidence.value(),
   });
   // The caps used, the handler's elapsed time and whether TMDB throttled the
   // run. Added here rather than to the job's stats.
@@ -203,6 +212,7 @@ exports.searchCatalog = onRequest({
   const handler = createSearchHandler({
     guard, cache,
     store: createSearchStore(getFirestore(), {admissionThreshold, limits: searchLimitSet,
+      showEvidence: projectID === DEV_PROJECT && showEvidence.value(),
       onRetry: reporter.retried, onFailure: reporter.failed}),
     searchTMDB: createTMDBSearch({apiKey: tmdbKey.value()}),
     // Built once per instance, so the TMDB rate holds per instance.

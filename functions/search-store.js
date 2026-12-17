@@ -86,10 +86,11 @@ function servable(entry, now) {
  * `onFailure({code})` is called when an operation fails for good.
  */
 function createSearchStore(db, {admissionThreshold = null, limits = SEARCH_LIMITS, random = Math.random, sleep, onRetry,
-  onFailure, retryBudget, contentionBudgetMs, clock = Date.now} = {}) {
+  onFailure, retryBudget, contentionBudgetMs, clock = Date.now, showEvidence = false} = {}) {
   if (admissionThreshold !== null && !(Number.isSafeInteger(admissionThreshold) && admissionThreshold >= 0)) {
     throw new Error("Search admissionThreshold must be null or a non-negative integer");
   }
+  if (typeof showEvidence !== "boolean") throw new Error("Search showEvidence must be a boolean");
   const limit = validateSearchLimits(limits);
   if (typeof random !== "function") throw new TypeError("random must be a function");
   const shards = limit.shards;
@@ -309,7 +310,8 @@ function createSearchStore(db, {admissionThreshold = null, limits = SEARCH_LIMIT
         const row = documents[index].data();
         if (!row) return undefined;
         const work = documents[ids.length + index].data();
-        return {...row, servingContext: servingContext(row, work, control.data())};
+        // The fence, lease included, comes from the stored row alone.
+        return {...row, servingContext: servingContext(row, work, control.data(), {showEvidence})};
       });
     },
 

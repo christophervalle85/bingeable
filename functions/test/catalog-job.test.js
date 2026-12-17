@@ -338,7 +338,7 @@ test("contradictory pages restart once, then checkpoint an open day and a precis
         {page, total_pages: 3, total_results: 283, results: Array.from({length: 100}, (_, i) => ({id: i + 1}))} :
         {page, total_pages: 1, total_results: 8, results: []};
     }
-    return {ok: true, status: 200, json: async () => body};
+    return new Response(JSON.stringify(body));
   }});
   const store = createMemoryCatalogStore();
   const run = await runCatalogJob({store, source, now: day + "T04:21:00Z"});
@@ -366,9 +366,9 @@ test("the feed report distinguishes upstream HTTP 416, transport and malformed d
   const failures = [
     [async () => ({ok: false, status: 416}), {...noPage, reason: "http_error", httpStatus: 416}],
     [async (url) => { throw new TypeError("fetch failed for " + url); }, {...noPage, reason: "request_failed"}],
-    [async () => ({ok: true, json: () => { throw new SyntaxError(secret); }}), {...noPage, reason: "invalid_json"}],
-    [async () => ({ok: true, json: () => ({page: secret, total_pages: secret, total_results: secret,
-      results: [{id: secret}]})}), {...noPage, reason: "invalid_page", itemCount: 1}],
+    [async () => new Response("{" + secret), {...noPage, reason: "invalid_json"}],
+    [async () => new Response(JSON.stringify({page: secret, total_pages: secret, total_results: secret,
+      results: [{id: secret}]})), {...noPage, reason: "invalid_page", itemCount: 1}],
   ];
   for (const [fail, expected] of failures) {
     const source = createCatalogSource({apiKey: secret, fetchImpl: async url =>
@@ -1559,7 +1559,8 @@ test("a failed count during intake admits nothing, reports count_failed and retr
 
 test("the flag-off report has no intake key and otherwise the same keys as before", async () => {
   const observability = ["oldestDueAt", "firstPassRequests", "firstPassTitles", "feedRequests", "recheckRequests",
-    "changeSlotsUsed", "seasonBatchRequests", "seasonsFetched", "batchSplits", "maxBatchBytes", "missingAppendedSeasons"];
+    "changeSlotsUsed", "seasonBatchRequests", "seasonsFetched", "batchSplits", "maxBatchBytes", "missingAppendedSeasons",
+    "refreshFailures"];
   const before = ["attempted", "published", "deferred", "failed", "changePages", "changeGaps", "recoveryQueued",
     "errors", "admissions", "discoverPage", "browseCatalog"].sort();
   const keys = run => Object.keys(run).filter(key => !observability.includes(key)).sort();
@@ -1765,7 +1766,7 @@ test("a contradictory page breaks detail coverage for its day", async () => {
   assert.equal(store.readDocument(detailShowPath(12)).changedAt, dayEnd);
 });
 
-// ---- Show Detail change invalidation: revision 3 hardening (qa_engineer) ---
+// ---- Show Detail change invalidation: revision 3 hardening ---
 
 const pagesOf = (count, first = 1000) => Array.from({length: count}, (_, i) => [first + i * 2, first + i * 2 + 1]);
 const coverageOf = store => {
@@ -2287,4 +2288,181 @@ test("AC4(c): with 59 due titles, all attempted, intake runs", async () => {
     [["10759", "1"]]);
   assert.equal(run.intake.ran, true);
   assert.equal((await store.readWork(arcane))?.dueAt, capturedAt.toISOString());
+});
+
+// ---- Phase 1 diagnostics: windowAt, lastCheck, re-hide counts ---------------
+
+// Records every patch the job makes to one work document.
+function recordWorkPatches(store, id) {
+  const patches = [];
+  const apply = store.apply.bind(store);
+  store.apply = (token, writes, publication) => {
+    for (const [path, fields] of writes) if (path === workPath(id)) patches.push(structuredClone(fields));
+    return apply(token, writes, publication);
+  };
+  return patches;
+}
+
+test("a listing sets windowAt with a new window; the check clears both and records lastCheck; re-hides are counted", async () => {
+  const store = createMemoryCatalogStore();
+  const source = new RecordedSource([breakingBad]);
+  await runCatalogJob({store, source, now: capturedAt});
+  // A cosmetic edit, listed twice on the same day (05:53 capture, +6 h, +12 h).
+  source.edits.set(breakingBad, {relevant: false, changedAt: null});
+  const day = capturedAt.toISOString().slice(0, 10);
+  const patches = recordWorkPatches(store, breakingBad);
+  for (const [hours, feedMeasure, rewindowed] of [[6, false, null], [12, true, 1]]) {
+    patches.length = 0;
+    source.nextRun();
+    const now = hoursAfterCapture(hours).toISOString();
+    const run = await runCatalogJob({store, source, now, feedMeasure});
+    assert.deepEqual(patches[0], {window: {startDate: day, endDate: day}, dueAt: now, windowAt: now});
+    const work = await store.readWork(breakingBad);
+    assert.equal(work.window, null);
+    assert.equal(work.windowAt, null);
+    assert.deepEqual(work.lastCheck, {through: day, at: now});
+    if (feedMeasure) {
+      // Already checked through the listed day, and hidden again.
+      assert.equal(run.feedMeasure.windowsSet, 1);
+      assert.equal(run.feedMeasure.rewindowed, rewindowed);
+    } else {
+      assert.equal(run.feedMeasure, undefined);
+      assert.equal(run.feedPasses, undefined);
+    }
+  }
+});
+
+test("merging a listing into an existing window keeps its windowAt and is not a new hide", async () => {
+  const store = createMemoryCatalogStore();
+  const source = new RecordedSource([breakingBad]);
+  await runCatalogJob({store, source, now: capturedAt});
+  const {token} = await store.acquire(hoursAfterCapture(1).toISOString());
+  const earlier = hoursAfterCapture(1).toISOString();
+  await store.apply(token, [[workPath(breakingBad), {window: {startDate: "2026-12-01", endDate: "2026-12-01"},
+    windowAt: earlier, lastCheck: {through: "2026-12-05", at: earlier}}], [CONTROL, {token: null, leaseUntil: null}]]);
+  // The history request fails, so the window stays for inspection.
+  source.changes = async () => { throw Object.assign(new Error("private"), {status: 503, source: "tmdb"}); };
+  source.edits.set(breakingBad, {relevant: true, changedAt: null});
+  source.nextRun();
+  const run = await runCatalogJob({store, source, now: hoursAfterCapture(6), feedMeasure: true});
+  const work = await store.readWork(breakingBad);
+  assert.deepEqual(work.window, {startDate: "2026-12-01", endDate: capturedAt.toISOString().slice(0, 10)});
+  assert.equal(work.windowAt, earlier);
+  assert.deepEqual(run.feedMeasure.windowsSet, 0);
+  assert.deepEqual(run.feedMeasure.rewindowed, 0);
+  assert.deepEqual(run.refreshFailures, [{id: breakingBad, code: "HTTP_503", phase: "history"}]);
+});
+
+test("a malformed window end is recorded as lastCheck.through null, never undefined", async () => {
+  for (const endDate of [undefined, 5, "2026-12-3", "not a day"]) {
+    const store = createMemoryCatalogStore();
+    const source = new RecordedSource([breakingBad]);
+    await runCatalogJob({store, source, now: capturedAt});
+    const {token} = await store.acquire(hoursAfterCapture(1).toISOString());
+    await store.apply(token, [[workPath(breakingBad), {window: {startDate: "2026-12-01", endDate},
+      dueAt: hoursAfterCapture(1).toISOString()}], [CONTROL, {token: null, leaseUntil: null}]]);
+    source.nextRun();
+    // A history without listing the show again (a listing would repair the window end).
+    source.changes = async id => { source.record("changes", id); return {relevant: false, changedAt: null}; };
+    const now = hoursAfterCapture(6).toISOString();
+    await runCatalogJob({store, source, now});
+    const {lastCheck} = await store.readWork(breakingBad);
+    assert.deepEqual(lastCheck, {through: null, at: now}, String(endDate));
+    assert.ok(Object.hasOwn(lastCheck, "through"));
+  }
+});
+
+test("feedMeasure must be a boolean", async () => {
+  for (const feedMeasure of ["true", 1, null, {}]) {
+    const store = {acquire: async () => assert.fail("validated before the lease")};
+    await assert.rejects(runCatalogJob({store, source: new RecordedSource([]), feedMeasure}),
+      /Catalog feedMeasure must be a boolean/);
+  }
+});
+
+test("shadow passes set no windows and write nothing but the measure record", async () => {
+  const store = createMemoryCatalogStore();
+  await runCatalogJob({store, source: new RecordedSource([breakingBad]), now: capturedAt});
+  const before = await store.readWork(breakingBad);
+  const showBefore = await store.readShow(breakingBad);
+  const today = capturedAt.toISOString().slice(0, 10);
+  const yesterday = "2026-12-02";
+  const lists = [];
+  const source = createCatalogSource({apiKey: "offline-fixture", fetchImpl: async url => {
+    const path = url.pathname;
+    if (["/3/trending/tv/week", "/3/tv/popular"].includes(path)) return fixtureResponse({results: []});
+    assert.equal(path, "/3/tv/changes", "unexpected request " + path);
+    const day = url.searchParams.get("start_date");
+    const number = Number(url.searchParams.get("page"));
+    lists.push([day, number]);
+    // Yesterday: a full first page (Breaking Bad and 99 unknown IDs), then one more.
+    const body = day === today ? {page: 1, total_pages: 0, total_results: 0, results: []} :
+      number === 1 ? {page: 1, total_pages: 2, total_results: 101,
+        results: [{id: breakingBad}, ...Array.from({length: 99}, (_, i) => ({id: 1 + i}))]} :
+        {page: 2, total_pages: 2, total_results: 101, results: [{id: 100}]};
+    return new Response(JSON.stringify(body), {headers: {age: String(100 + number), date: "Thu, 03 Dec 2026 12:29:58 GMT"}});
+  }});
+  const patches = [];
+  const apply = store.apply.bind(store);
+  store.apply = (token, writes, publication) => {
+    patches.push(...writes.map(([path, fields]) => [path, Object.keys(fields).sort()]));
+    return apply(token, writes, publication);
+  };
+  const records = [];
+  const record = store.recordFeedMeasure.bind(store);
+  store.recordFeedMeasure = (token, observed, settled) => {
+    records.push([observed, settled]);
+    return record(token, observed, settled);
+  };
+  const now = today + "T12:30:00.000Z";
+  const run = await runCatalogJob({store, source, now, feedMeasure: true});
+  assert.deepEqual(lists, [[today, 1], [yesterday, 1], [yesterday, 2]]);
+  assert.deepEqual(run.feedPasses, [{day: yesterday, kind: "settle", pages: 2, consistent: true, confirmed: true,
+    stopped: "complete", totalResults: [101, 101], distinctIDs: 101, knownListed: 1, maxObserved: 101,
+    ageSeconds: [101, 102], date: "2026-12-03T12:29:58.000Z"}]);
+  assert.deepEqual(await store.readWork(breakingBad), before);
+  assert.deepEqual(await store.readShow(breakingBad), showBefore);
+  assert.equal(run.feedMeasure.windowsSet, 0);
+  // No work document was written, and the measure record was written once,
+  // in its own transaction.
+  assert.ok(!patches.some(([path]) => path.startsWith("catalogReadinessWork/")), JSON.stringify(patches));
+  assert.ok(!patches.some(([, keys]) => keys.includes("feedMeasure")));
+  assert.deepEqual(records, [[{[today]: 0, [yesterday]: 101}, {[yesterday]: true}]]);
+  const after = await store.readDocument(CONTROL);
+  assert.deepEqual(after.feedMeasure, {[today]: 0, [yesterday]: 101});
+  assert.deepEqual(after.feedMeasureSettled, {[yesterday]: true});
+});
+
+test("with the switch off: no shadow request, no measure record and no measure report", async () => {
+  const store = createMemoryCatalogStore();
+  const source = new RecordedSource([]);
+  const now = capturedAt.toISOString().slice(0, 10) + "T18:01:00.000Z";
+  const run = await runCatalogJob({store, source, now});
+  assert.deepEqual(source.calls.map(call => call.type), ["listChanges", "discover"]);
+  for (const key of ["feedMeasure", "feedPasses"]) assert.equal(key in run, false, key);
+  assert.deepEqual(run.refreshFailures, []);
+  assert.equal((await store.readDocument(CONTROL)).feedMeasure, undefined);
+});
+
+test("with the switch off, a change-list page over the size cap is fenced exactly like an invalid page", async () => {
+  const day = "2026-12-04";
+  const outcomes = [];
+  for (const kind of ["too_large", "invalid_rows"]) {
+    const calls = [];
+    const source = createCatalogSource({apiKey: "offline-fixture", fetchImpl: async url => {
+      if (url.pathname !== "/3/tv/changes") return fixtureResponse({results: []});
+      calls.push(Number(url.searchParams.get("page")));
+      return kind === "too_large" ? new Response("[" + "0,".repeat(1024 * 1024 + 1) + "0]") :
+        fixtureResponse({page: 1, total_pages: 1, total_results: 1, results: [{id: -1}]});
+    }});
+    const store = createMemoryCatalogStore();
+    const run = await runCatalogJob({store, source, now: day + "T04:21:00Z"});
+    const {control} = await store.acquire(day + "T10:00:00Z");
+    assert.equal(run.changeFeedDiagnostic.reason, "invalid_page", kind);
+    outcomes.push({calls, errors: run.errors, changeGaps: run.changeGaps, changePages: run.changePages,
+      feed: control.feed, lastChangeGap: control.lastChangeGap, repair: control.repair, feedCurrent: control.feedCurrent});
+  }
+  assert.deepEqual(outcomes[0], outcomes[1]);
+  assert.deepEqual(outcomes[0].calls, [1, 1]);
+  assert.deepEqual(outcomes[0].errors, ["Missing TV change coverage from " + day + " through " + day]);
 });

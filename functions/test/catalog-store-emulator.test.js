@@ -195,3 +195,61 @@ test("change flags and Show Detail finishes on one index document never lose eac
     assert.equal((await db.doc(detailShowPath(700)).get()).data().changedAt, 5000);
   });
 });
+
+test("with showEvidence both publishes fence by each show's lease and the browse publish saves the on-screen list", {
+  skip: offline ? false : "Set FIRESTORE_EMULATOR_HOST to a loopback Firestore emulator",
+}, async t => {
+  const {BROWSE_MANIFEST_PATH} = require("../discover-browse");
+  const db = new Firestore({projectId: "demo-evidence-" + randomBytes(5).toString("hex")});
+  t.after(() => db.terminate());
+  const store = createFirestoreCatalogStore(db);
+  const DAY = 86400000;
+  const refreshed = new Date(Date.parse(NOW) - 3 * DAY).toISOString();
+  const show = (id, fields = {}) => ({schemaVersion: 1, showID: id, name: "Show " + id, seasonCount: 3, status: "returning",
+    genres: [{id: 18, name: "Drama"}], posterPath: "/poster.jpg", readinessV2: {
+      ruleVersion: 2, fullSeasons: [1], seasonProofs: [{seasonNumber: 1, observedAt: refreshed}], lifecycle: "ongoing",
+      verifiedAt: refreshed, sourceObservedAt: refreshed, expiresAt: null, verifiedSeasonCount: 1, fullSeries: false,
+      watchThroughSeason: 1, fullSeasonCount: null, label: "Season 1 complete"}, ...fields});
+  const listed = {active: {proofVersion: 2}, window: {startDate: "2026-12-04", endDate: "2026-12-04"}};
+  const batch = db.batch();
+  // Stored as a Firestore Timestamp: aired the day before the refresh, so a 48 h lease that is over.
+  batch.set(db.doc(showPath(1)), show(1, {lastAirDate: new Date(Date.parse(refreshed) - DAY)}));
+  // Idle: a 9-day lease.
+  batch.set(db.doc(showPath(2)), show(2));
+  for (const id of [1, 2]) batch.set(db.doc(workPath(id)), listed);
+  batch.set(db.doc(CONTROL), {feedCurrent: false, lastChangeGap: {from: "2026-12-04", through: "2026-12-05", observedThrough: NOW}});
+  await batch.commit();
+  const controlDoc = async () => (await db.doc(CONTROL).get()).data();
+  const later = ms => new Date(Date.parse(NOW) + ms).toISOString();
+  const {token} = await store.acquire(NOW);
+
+  const off = await store.publishBrowseCatalog(token, NOW);
+  assert.equal(off.status, "published");
+  assert.deepEqual([off.captions.shown, off.captions.window], [0, 2]);
+  assert.equal(off.evidence, undefined);
+  assert.equal(Object.hasOwn(await controlDoc(), "browseVisible"), false);
+
+  const on = await store.publishBrowseCatalog(token, later(1), {showEvidence: true});
+  assert.equal(on.status, "published");
+  assert.deepEqual(on.evidence, {tiers: {airing: 1, open: 1, closed: 0}, expired: 1});
+  assert.deepEqual([on.captions.shown, on.captions.expired, on.captions.window, on.captions.cutoff], [1, 1, 0, 0]);
+  const state = await controlDoc();
+  assert.deepEqual([...state.browseVisible].sort(), [1, 2]);
+  // The list rides with the publish; the lease and the rest of the control document are untouched.
+  assert.equal(state.token, token);
+  assert.equal(state.feedCurrent, false);
+  assert.ok(!JSON.stringify((await db.doc(BROWSE_MANIFEST_PATH).get()).data()).includes("browseVisible"));
+
+  assert.equal(await store.publishDiscoverPage(token, [1, 2], later(2), [], {showEvidence: true}), "published");
+  const cards = (await db.doc(DISCOVER_PATH).get()).data().cards;
+  assert.equal(cards[0].readinessV2, null);
+  assert.equal(cards[1].readinessV2.label, "Season 1 complete");
+  assert.equal(cards[1].readinessV2.expiresAt, later(2 + 2 * DAY));
+  assert.equal(await store.publishDiscoverPage(token, [1, 2], later(3)), "published");
+  assert.equal((await db.doc(DISCOVER_PATH).get()).data().cards[1].readinessV2, null);
+
+  // A run that lost its lease saves no list.
+  await db.doc(showPath(3)).set(show(3));
+  await assert.rejects(store.publishBrowseCatalog("stale-token", later(4), {showEvidence: true}), /lease lost/);
+  assert.deepEqual([...(await controlDoc()).browseVisible].sort(), [1, 2]);
+});

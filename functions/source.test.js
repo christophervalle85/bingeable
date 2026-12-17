@@ -14,7 +14,8 @@ function recordedSource(responses, limit = 100) {
       const data = responses.shift();
       assert.ok(data, "Unexpected fixture request");
       const status = data.statusCode ?? 200;
-      return {ok: status === 200, status, json: async () => data};
+      // A real Response: the change list is read as a capped stream.
+      return new Response(JSON.stringify(data), {status});
     },
   });
   return {source, requests};

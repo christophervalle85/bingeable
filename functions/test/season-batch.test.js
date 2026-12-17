@@ -302,7 +302,9 @@ test("AC3: a missing season that is gone (404) fails the show on the retry path 
   const {report} = await runJob(store, upstream);
   assert.equal(report.failed, 1);
   assert.equal(report.published, 0);
-  assert.deepEqual(report.errors, ["Refresh failed for show " + id]);
+  // The failure is logged by code and phase only.
+  assert.deepEqual(report.errors, ["Refresh failed for show " + id + " (HTTP_404)"]);
+  assert.deepEqual(report.refreshFailures, [{id, code: "HTTP_404", phase: "seasons"}]);
   const work = await store.readWork(id);
   assert.equal(work.failures, 1);
   assert.equal(work.dueAt, later(6));
@@ -401,7 +403,8 @@ test("AC4: a batch that times out is not split: the show fails on the retry path
   assert.equal(report.seasonBatchRequests, 1);
   assert.equal(report.failed, 1);
   assert.equal(report.published, 0);
-  assert.deepEqual(report.errors, ["Refresh failed for show " + id]);
+  assert.deepEqual(report.errors, ["Refresh failed for show " + id + " (SEASON_BATCH_TIMEOUT)"]);
+  assert.deepEqual(report.refreshFailures, [{id, code: "SEASON_BATCH_TIMEOUT", phase: "seasons"}]);
   const work = await store.readWork(id);
   assert.equal(work.failures, 1);
   assert.equal(work.dueAt, later(6));

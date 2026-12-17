@@ -85,8 +85,9 @@ function catalogRecorder({throttle = false} = {}) {
 
 // Requires a fresh copy of index.js with stubs for the modules it loads
 // itself. Its own dependencies (handlers, guard, kill switch) are real.
-// `recordCatalog` is true or the recorder's options.
-function loadIndex({env = {}, recordCatalog = false} = {}) {
+// `recordCatalog` is true or the recorder's options. `extraStubs` replaces
+// further modules index.js loads.
+function loadIndex({env = {}, recordCatalog = false, extraStubs = {}} = {}) {
   const db = fakeFirestore();
   const logs = [];
   const log = severity => (message, fields) => logs.push({severity, message, fields});
@@ -97,6 +98,7 @@ function loadIndex({env = {}, recordCatalog = false} = {}) {
     "firebase-admin/firestore": {getFirestore: () => db},
     "firebase-functions/logger": logger,
     ...(recorder ? {"./catalog-source": recorder["./catalog-source"], "./catalog-job": recorder["./catalog-job"]} : {}),
+    ...extraStubs,
   };
   const saved = {};
   for (const [key, value] of Object.entries({...ENV, ...env})) {
@@ -517,6 +519,69 @@ test("AC2: with a verification campaign set in development, the regular job isn'
     assert.equal(runLog(run.logs), undefined, campaign);
     assert.deepEqual(run.catalog.sources.map(options => options.requestLimit), budgets, campaign);
     assert.equal(run.error?.message, message, campaign);
+  }
+});
+
+test("CATALOG_FEED_MEASURE reaches the job only in development, and defaults to false", async t => {
+  const runs = [
+    ["bingeable-b8e5e", "true", 18, true],
+    ["bingeable-b8e5e", "false", 18, false],
+    ["bingeable-b8e5e", undefined, 18, false],
+    ["bingeable-prod", "true", 12, false],
+    [undefined, "true", 12, false],
+  ];
+  for (const [project, value, hour, expected] of runs) {
+    const run = await scheduledRun(t, {GCLOUD_PROJECT: project, CATALOG_SYNC_LIMIT: "30", CATALOG_FEED_MEASURE: value}, hour);
+    const label = project + " " + value;
+    assert.equal(run.error, null, label);
+    // The real runCatalogJob validated the option as a boolean.
+    assert.deepEqual(run.catalog.jobs.map(options => options.feedMeasure), [expected], label);
+  }
+  const param = require("firebase-functions/params").declaredParams.find(declared => declared.name === "CATALOG_FEED_MEASURE");
+  assert.equal(param?.options?.default, false);
+});
+
+test("CATALOG_SHOW_EVIDENCE reaches the job and the search store only in development, and defaults to false", async t => {
+  const runs = [
+    ["bingeable-b8e5e", "true", 18, true],
+    ["bingeable-b8e5e", "false", 18, false],
+    ["bingeable-b8e5e", undefined, 18, false],
+    ["bingeable-prod", "true", 12, false],
+    [undefined, "true", 12, false],
+  ];
+  const realSearchStore = require("../search-store");
+  for (const [project, value, hour, expected] of runs) {
+    const env = {GCLOUD_PROJECT: project, CATALOG_SYNC_LIMIT: "30", CATALOG_SHOW_EVIDENCE: value};
+    const run = await scheduledRun(t, env, hour);
+    const label = project + " " + value;
+    assert.equal(run.error, null, label);
+    // The real runCatalogJob validated the option as a boolean.
+    assert.deepEqual(run.catalog.jobs.map(options => options.showEvidence), [expected], label);
+    // The other switches are not affected by this one.
+    assert.deepEqual(run.catalog.jobs.map(options => options.feedMeasure), [false], label);
+
+    // Search builds its store on the first request, with the real factory's validation.
+    const stores = [];
+    const {exported, restore} = loadIndex({env: {FIREBASE_CONFIG: undefined, CALLER_CHECK_MODE: "monitor", ...env},
+      extraStubs: {"./search-store": {...realSearchStore, createSearchStore: (db, options) => {
+        stores.push(options);
+        return realSearchStore.createSearchStore(db, options);
+      }}}});
+    t.after(restore);
+    await call(exported.searchCatalog, search);
+    await call(exported.searchCatalog, search);
+    restore();
+    assert.deepEqual(stores.map(options => options.showEvidence), [expected], label);
+  }
+  const param = require("firebase-functions/params").declaredParams.find(declared => declared.name === "CATALOG_SHOW_EVIDENCE");
+  assert.equal(param?.options?.default, false);
+});
+
+test("the catalog job refuses a showEvidence that is not a boolean", async () => {
+  const {runCatalogJob} = require("../catalog-job");
+  for (const showEvidence of ["true", 1, null]) {
+    await assert.rejects(runCatalogJob({store: {acquire: async () => assert.fail("no lease is taken")}, source: {},
+      showEvidence}), /showEvidence must be a boolean/);
   }
 });
 
