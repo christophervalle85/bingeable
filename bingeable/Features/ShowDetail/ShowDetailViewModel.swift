@@ -83,7 +83,7 @@ final class ShowDetailViewModel: ObservableObject {
     /// drawn image.
     private func apply(_ snapshot: ShowDetailSnapshot) {
         // Library seeds carry a poster but no backdrop; the snapshot's backdrop is the better hero.
-        if Self.nonEmpty(show.backdropPath) == nil, let backdrop = Self.nonEmpty(snapshot.show.backdropPath) {
+        if Self.usable(show.backdropPath) == nil, let backdrop = Self.usable(snapshot.show.backdropPath) {
             (heroArtworkPath, heroArtworkIsBackdrop) = (backdrop, true)
         } else if heroArtworkPath == nil {
             (heroArtworkPath, heroArtworkIsBackdrop) = Self.artwork(for: snapshot.show)
@@ -342,12 +342,14 @@ final class ShowDetailViewModel: ObservableObject {
 
     /// The backdrop, or the poster when there's no backdrop.
     private static func artwork(for show: Show) -> (path: String?, isBackdrop: Bool) {
-        if let backdrop = nonEmpty(show.backdropPath) { return (backdrop, true) }
-        return (nonEmpty(show.posterPath), false)
+        if let backdrop = usable(show.backdropPath) { return (backdrop, true) }
+        return (usable(show.posterPath), false)
     }
 
-    private static func nonEmpty(_ path: String?) -> String? {
-        path.flatMap { $0.isEmpty ? nil : $0 }
+    /// A path the cover can actually load: bundled sample art or a valid TMDB path. An invalid
+    /// backdrop falls through to the poster instead of leaving the cover blank.
+    private static func usable(_ path: String?) -> String? {
+        path.flatMap { $0.hasPrefix("sample:") || TMDBImagePath.isValid($0) ? $0 : nil }
     }
 
     private func noteRateLimit(_ error: any Error) {

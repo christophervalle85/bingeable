@@ -35,6 +35,13 @@ struct ShowDetailHeroArtworkTests {
         #expect(!model.heroArtworkIsBackdrop)
     }
 
+    @Test("An invalid backdrop path falls back to the poster")
+    func invalidBackdropFallsBackToPoster() {
+        let model = ShowDetailViewModel(seedShow: show(backdrop: "abc.jpg", poster: "/seed-poster.jpg"))
+        #expect(model.heroArtworkPath == "/seed-poster.jpg")
+        #expect(!model.heroArtworkIsBackdrop)
+    }
+
     @Test("A seed with no image takes the first image the detail returns")
     func heroFillsMissingSeedArtwork() async {
         let repository = DetailRepository(

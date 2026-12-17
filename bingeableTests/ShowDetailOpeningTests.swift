@@ -287,6 +287,7 @@ struct ShowDetailOpeningTests {
         let fromLibrary = ShowDetailViewModel(seedShow: librarySeed, snapshots: store, sleep: ManualSleeper().sleep)
         #expect(fromLibrary.isRevealed)
         #expect(fromLibrary.heroArtworkPath == "/snapshot-backdrop.jpg")
+        #expect(fromLibrary.heroArtworkIsBackdrop)
 
         let fromDiscover = ShowDetailViewModel(seedShow: show(backdropPath: "/seed-backdrop.jpg"), snapshots: store, sleep: ManualSleeper().sleep)
         #expect(fromDiscover.heroArtworkPath == "/seed-backdrop.jpg")
