@@ -104,12 +104,14 @@ struct ShowDetailSeasonsTests {
         #expect(ShowDetailPresentation.reservedRows(for: season(1, airDate: now, episodes: nil)) == 6)
     }
 
-    @Test("The season header names the count and the finale")
+    @Test("The season header names the count, never the finale date")
     func seasonHeader() {
-        let finale = now.addingTimeInterval(-day)
-        let episodes = [episode(1, aired: now.addingTimeInterval(-8 * day)), episode(2, aired: finale)]
+        let episodes = [episode(1, aired: now.addingTimeInterval(-8 * day)), episode(2, aired: now.addingTimeInterval(-day))]
         let header = ShowDetailPresentation.seasonHeader(season(3, airDate: now, episodes: 2), episodes: episodes, now: now)
-        #expect(header == "Season 3 · 2 episodes · Finale \(DateParsing.mediumDateFormatter.string(from: finale))")
+        #expect(header == "Season 3 · 2 episodes")
+
+        let airing = [episode(1, aired: now.addingTimeInterval(-day)), episode(2, aired: now.addingTimeInterval(6 * day))]
+        #expect(ShowDetailPresentation.seasonHeader(season(5, airDate: now, episodes: 2), episodes: airing, now: now) == "Season 5 · 2 episodes")
 
         let premiere = now.addingTimeInterval(30 * day)
         let upcoming = ShowDetailPresentation.seasonHeader(season(4, airDate: premiere, episodes: nil), episodes: nil, now: now)

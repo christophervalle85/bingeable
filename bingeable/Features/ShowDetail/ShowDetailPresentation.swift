@@ -152,16 +152,14 @@ extension ShowDetailPresentation {
         return (regular.first { $0.airDate.map { $0 <= now } != false } ?? regular.first)?.seasonNumber
     }
 
-    /// "Season 3 · 10 episodes · Finale Dec 1".
+    /// "Season 3 · 10 episodes", or "Season 4 · Premieres Mar 1" before an upcoming season's
+    /// episodes are loaded.
     static func seasonHeader(_ season: ShowSeason, episodes: [ShowEpisode]?, now: Date = .now) -> String {
         var parts = ["Season \(season.seasonNumber)"]
         if let count = episodes?.count ?? season.episodeCount, count > 0 {
             parts.append(count == 1 ? "1 episode" : "\(count) episodes")
         }
-        if let episodes, let last = episodes.last, let date = last.airDate {
-            let formatted = DateParsing.mediumDateFormatter.string(from: date)
-            parts.append(date <= now ? "Finale \(formatted)" : "Finale airs \(formatted)")
-        } else if episodes == nil, let premiere = season.airDate, premiere > now {
+        if episodes == nil, let premiere = season.airDate, premiere > now {
             parts.append("Premieres \(DateParsing.mediumDateFormatter.string(from: premiere))")
         }
         return parts.joined(separator: " · ")

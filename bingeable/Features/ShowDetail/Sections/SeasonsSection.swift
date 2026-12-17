@@ -137,7 +137,7 @@ private struct SeasonChipRow: View {
                 if let symbol = symbol(for: chip.state) {
                     Image(systemName: symbol)
                         .imageScale(.small)
-                        .foregroundStyle(isSelected ? WatchGuide.paper : symbolColor(for: chip.state))
+                        .foregroundStyle(isSelected ? WatchGuide.paper : WatchGuide.muted)
                 }
             }
             .font(.subheadline.weight(.semibold))
@@ -158,16 +158,12 @@ private struct SeasonChipRow: View {
 
     private func symbol(for state: ShowDetailPresentation.SeasonChip.State) -> String? {
         switch state {
-        case .complete: "checkmark.circle.fill"
+        // Complete seasons carry no mark; VoiceOver still reads "Complete".
+        case .complete, .released: nil
         case .airing: "circle.lefthalf.filled"
         case .upcoming: "calendar"
         case .failed: "exclamationmark.triangle"
-        case .released: nil
         }
-    }
-
-    private func symbolColor(for state: ShowDetailPresentation.SeasonChip.State) -> Color {
-        state == .complete ? WatchGuide.green : WatchGuide.muted
     }
 }
 

@@ -21,8 +21,8 @@ struct ShowDetailWhereToWatchSection: View {
                     Button("Retry") {
                         Task { await viewModel.loadWatchAvailability(using: appContainer.showRepository, force: true) }
                     }
-                } else if case let .regional(country, providers, link)? = viewModel.watchAvailability {
-                    regionalProviders(country: country, providers: providers, link: link)
+                } else if case let .regional(country, providers, _)? = viewModel.watchAvailability {
+                    regionalProviders(country: country, providers: providers)
                 } else if viewModel.watchAvailability == .unconfirmed {
                     Text("Streaming availability is unconfirmed for your region.")
                 } else {
@@ -39,7 +39,7 @@ struct ShowDetailWhereToWatchSection: View {
         }
     }
 
-    private func regionalProviders(country: String, providers: [WatchProvider], link: URL?) -> some View {
+    private func regionalProviders(country: String, providers: [WatchProvider]) -> some View {
         let name = Locale.current.localizedString(forRegionCode: country) ?? country
         let arranged = WatchServiceGrouping.arrange(providers, subscribedProviderIDs: selectedServices)
         return VStack(alignment: .leading, spacing: 10) {
@@ -60,9 +60,6 @@ struct ShowDetailWhereToWatchSection: View {
                         WatchServiceRow(group: group, isYours: false, muted: true)
                     }
                 }
-            }
-            if let link {
-                Link("View streaming options", destination: link).frame(minHeight: 44)
             }
             Text("Streaming data by JustWatch").font(.caption)
         }
