@@ -33,7 +33,6 @@ private struct ShowDetailScreen: View {
     @State private var isRefreshing = false
 
     private nonisolated struct Viewport: Equatable {
-        var width: CGFloat = 0
         var height: CGFloat = 0
         var topInset: CGFloat = 0
     }
@@ -97,11 +96,7 @@ private struct ShowDetailScreen: View {
             }
         }
         .onGeometryChange(for: Viewport.self) { proxy in
-            Viewport(
-                width: proxy.size.width,
-                height: proxy.size.height + proxy.safeAreaInsets.top,
-                topInset: proxy.safeAreaInsets.top
-            )
+            Viewport(height: proxy.size.height + proxy.safeAreaInsets.top, topInset: proxy.safeAreaInsets.top)
         } action: { viewport = $0 }
         .onScrollGeometryChange(for: Bool.self) { geometry in
             heroHeight > 0 && geometry.contentOffset.y + geometry.contentInsets.top >= heroHeight - 1
@@ -109,22 +104,8 @@ private struct ShowDetailScreen: View {
             withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) { isPastCover = past }
         }
         // Over the cover the bar is clear: no title, light controls, and no edge blur on the
-        // image. Past it, the bar shows the show's name over a blurred copy of the cover, as if
-        // the cover had collapsed into it.
-        .scrollEdgeEffectHidden(true, for: .top)
-        .overlay(alignment: .top) {
-            ShowDetailCollapsedBarBackground(
-                path: viewModel.heroArtworkPath,
-                isBackdrop: viewModel.heroArtworkIsBackdrop,
-                width: viewport.width
-            )
-            .frame(width: viewport.width, height: viewport.topInset)
-            // The scroll view starts below the bars; this sits over them, under the bar's items.
-            .offset(y: -viewport.topInset)
-            .opacity(isPastCover ? 1 : 0)
-            .allowsHitTesting(false)
-            .accessibilityHidden(true)
-        }
+        // image. Past it, the bar is solid paper with the show's name.
+        .scrollEdgeEffectHidden(!isPastCover, for: .top)
         // Dark above the middle, so pulling down past the cover shows the cover's colour (and the
         // clear bar's light back button stays readable); paper below for the end of the page.
         .background {
@@ -136,7 +117,8 @@ private struct ShowDetailScreen: View {
         }
         .foregroundStyle(WatchGuide.ink)
         .toolbar(.visible, for: .navigationBar)
-        .toolbarBackgroundVisibility(.hidden, for: .navigationBar)
+        .toolbarBackground(WatchGuide.paper, for: .navigationBar)
+        .toolbarBackgroundVisibility(isPastCover ? .visible : .hidden, for: .navigationBar)
         .toolbarColorScheme(isPastCover ? .light : .dark, for: .navigationBar)
         .navigationBarTitleDisplayMode(.inline)
         // The screen keeps its name for VoiceOver and the back menu; only the visible title waits
@@ -146,7 +128,6 @@ private struct ShowDetailScreen: View {
             ToolbarItem(placement: .principal) {
                 Text(viewModel.show.name)
                     .font(.headline)
-                    .foregroundStyle(WatchGuide.ink)
                     .lineLimit(1)
                     .opacity(isPastCover ? 1 : 0)
                     .accessibilityHidden(!isPastCover)

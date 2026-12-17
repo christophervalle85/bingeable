@@ -89,54 +89,6 @@ struct ShowDetailHeroSection: View {
     }
 }
 
-/// The cover picture's source, shared by the cover and the collapsed navigation bar so both ask
-/// for the same URL (the bar then comes from the memory cache, with no second download).
-enum ShowDetailCoverImage {
-    /// w1280 for a backdrop wider than 780 px; posters stay at w780, since TMDB serves w1280 for
-    /// backdrops only. Nothing before the first real layout pass, when the width can be 0 and
-    /// would otherwise start a w780 download and then a w1280 one.
-    static func source(path: String?, isBackdrop: Bool, width: CGFloat, scale: CGFloat) -> WatchGuideArtwork.Source {
-        guard width > 0 else { return .none }
-        let pixelWidth = isBackdrop ? Int(width * scale) : 780
-        return WatchGuideArtwork.source(path: path, wide: true, pixelWidth: pixelWidth)
-    }
-}
-
-/// Behind the navigation bar once the cover has scrolled away: a blurred copy of the cover
-/// picture, frosted with paper, so the cover looks like it collapsed into the bar. Frosted light
-/// rather than darkened, because the status bar keeps dark text (the app runs in light mode).
-struct ShowDetailCollapsedBarBackground: View {
-    @Environment(\.displayScale) private var displayScale
-    let path: String?
-    let isBackdrop: Bool
-    let width: CGFloat
-
-    var body: some View {
-        ZStack {
-            WatchGuide.ink
-            switch ShowDetailCoverImage.source(path: path, isBackdrop: isBackdrop, width: width, scale: displayScale) {
-            case let .asset(name):
-                blurred(Image(name))
-            case let .remote(url):
-                LazyImage(url: url) { state in
-                    if let image = state.image { blurred(image) }
-                }
-            case .none:
-                EmptyView()
-            }
-        }
-        .clipped()
-    }
-
-    private func blurred(_ image: Image) -> some View {
-        image
-            .resizable()
-            .scaledToFill()
-            .blur(radius: 24, opaque: true)
-            .overlay(WatchGuide.paper.opacity(0.6))
-    }
-}
-
 /// The cover image. A 16:9 backdrop stretched over a tall cover would lose its sides (and the
 /// people in them), so the sharp image keeps close to its own shape at the top and fades into a
 /// blurred, darkened copy of itself that fills the rest of the cover behind the title.
@@ -157,7 +109,10 @@ private struct ShowDetailCoverArtwork: View {
     }
 
     var body: some View {
-        let source = ShowDetailCoverImage.source(path: path, isBackdrop: isBackdrop, width: size.width, scale: displayScale)
+        // w1280 exists for backdrops only; posters stay at w780. Before the first real layout
+        // pass the width can be 0, which would start a w780 download and then a w1280 one.
+        let pixelWidth = isBackdrop ? Int(size.width * displayScale) : 780
+        let source = size.width > 0 ? WatchGuideArtwork.source(path: path, wide: true, pixelWidth: pixelWidth) : .none
         ZStack(alignment: .top) {
             WatchGuide.ink
             switch source {
