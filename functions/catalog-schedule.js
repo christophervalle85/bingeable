@@ -1,6 +1,7 @@
 "use strict";
 
 const {seriesEpisodeOffset} = require("./season-inventory");
+const {lifecycleOf} = require("./catalog-readiness");
 
 const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
@@ -60,4 +61,96 @@ function nextCatalogCheck({show, readiness, now, unconfirmedChecks = 0, finaleCh
   return idle;
 }
 
-module.exports = {nextCatalogCheck};
+// ---- Per-show evidence (CATALOG_SHOW_EVIDENCE, development only) ------------
+//
+// A show's own last refresh, not the change list, says how long its caption
+// may be shown and when it is refreshed next. Everything here reads the stored
+// show document, whose text and dates came from TMDB: any input gives one of
+// the three tiers, and anything unreadable takes the shorter lease.
+
+const REFRESH_TIERS = Object.freeze(["airing", "open", "closed"]);
+// How often a show of each tier is refreshed, and how long a caption may be
+// shown after the refresh that produced it. The lease leaves the job a day
+// (airing) or two of slack before captions hide.
+const REFRESH_INTERVAL = Object.freeze({airing: DAY, open: 7 * DAY, closed: 30 * DAY});
+const CAPTION_LEASE = Object.freeze({airing: 2 * DAY, open: 9 * DAY, closed: 32 * DAY});
+const MAX_CAPTION_LEASE = CAPTION_LEASE.closed;
+// A next episode this close after the refresh, or a last one this close before it, is "airing".
+const AIRING_SPAN = 7 * DAY;
+// A change listing never brings a refresh closer than this to the last one.
+const HINT_SPACING = DAY;
+// A reused season copy must not turn older than this before the next refresh.
+const SEASON_COPY_MAX_AGE = 14 * DAY;
+
+// Milliseconds for a Firestore Timestamp, a Date, or an ISO date or time
+// string; NaN for anything else.
+function instant(value) {
+  try {
+    if (typeof value?.toDate === "function") value = value.toDate();
+    if (value instanceof Date) return value.getTime();
+    if (typeof value !== "string" || !/^\d{4}-\d\d-\d\d(?:T\d\d:\d\d:\d\d(?:\.\d{1,9})?Z)?$/.test(value)) return NaN;
+    return Date.parse(value);
+  } catch {
+    // A value that cannot be read is no date.
+    return NaN;
+  }
+}
+
+const utcDay = time => Math.floor(time / DAY) * DAY;
+
+// When the stored show was last refreshed, or NaN.
+function lastRefresh(row) {
+  return instant(row?.readinessV2?.sourceObservedAt);
+}
+
+// The tier of a stored show document as of its last refresh. Dates compare by
+// UTC day. Without a readable refresh time the show is "airing", the shortest.
+function refreshTier(row) {
+  const refreshed = lastRefresh(row);
+  if (!Number.isFinite(refreshed)) return "airing";
+  const day = utcDay(refreshed);
+  const next = instant(row?.nextEpisodeAirDate);
+  const last = instant(row?.lastAirDate);
+  if ((Number.isFinite(next) && utcDay(next) <= day + AIRING_SPAN) ||
+      (Number.isFinite(last) && utcDay(last) >= day - AIRING_SPAN)) return "airing";
+  // lifecycleOf also maps a non-string or unrecognized status to "unknown".
+  const finished = ["ended", "canceled"].includes(lifecycleOf(row?.status));
+  return finished && row?.nextEpisodeAirDate == null ? "closed" : "open";
+}
+
+// The time (milliseconds) the show's caption may be shown until, or NaN.
+function freshUntil(row) {
+  return lastRefresh(row) + CAPTION_LEASE[refreshTier(row)];
+}
+
+// When the stored show is next due by age alone (milliseconds): its last
+// refresh plus its tier's interval, or `now` without a usable refresh time.
+function evidenceDue(row, now) {
+  const time = new Date(now).getTime();
+  const refreshed = lastRefresh(row);
+  return Number.isFinite(refreshed) && refreshed <= time ? refreshed + REFRESH_INTERVAL[refreshTier(row)] : time;
+}
+
+// Whether a season copy of this age would pass SEASON_COPY_MAX_AGE before the
+// show's next refresh. A copy without a readable age is stale.
+function seasonCopyStale(row, observedAt, now) {
+  const age = new Date(now).getTime() - instant(observedAt);
+  return !(age >= 0 && age + REFRESH_INTERVAL[refreshTier(row)] <= SEASON_COPY_MAX_AGE);
+}
+
+// nextCatalogCheck's finale schedule, but always with a time: the earlier of
+// the finale schedule and the age refresh. `stored` is the show document this
+// refresh writes. Works in milliseconds: a finale time outside [now, age
+// refresh] (a far-future air date formats as a year that sorts before now)
+// gives the age refresh instead.
+function nextEvidenceCheck({stored, now, ...schedule}) {
+  const next = nextCatalogCheck({...schedule, now});
+  const time = new Date(now).getTime();
+  const limit = evidenceDue(stored, now);
+  const finale = typeof next.dueAt === "string" ? Date.parse(next.dueAt) : NaN;
+  const due = Number.isFinite(finale) && finale >= time && finale <= limit ? finale : limit;
+  return {...next, dueAt: new Date(due).toISOString()};
+}
+
+module.exports = {nextCatalogCheck, nextEvidenceCheck, refreshTier, freshUntil, evidenceDue, seasonCopyStale,
+  REFRESH_TIERS, REFRESH_INTERVAL, CAPTION_LEASE, MAX_CAPTION_LEASE, AIRING_SPAN, HINT_SPACING, SEASON_COPY_MAX_AGE};

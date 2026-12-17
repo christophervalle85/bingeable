@@ -27,11 +27,8 @@ struct MainTabView: View {
                 .safeAreaInset(edge: .top, spacing: 0) {
                     VStack(spacing: 0) {
                         HStack(spacing: 8) {
-                            Image(systemName: "sparkle")
-                                .foregroundStyle(.brown)
-                                .padding(5)
-                                .overlay { RoundedRectangle(cornerRadius: 5).stroke(.brown) }
-                                .rotationEffect(.degrees(-7))
+                            StampMark()
+                                .frame(width: 34, height: 34)
                                 .accessibilityHidden(true)
                             Text("Bingeable").font(.title2.bold()).tracking(-1)
                             Spacer()

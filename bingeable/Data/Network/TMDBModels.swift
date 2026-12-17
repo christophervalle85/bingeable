@@ -84,6 +84,61 @@ nonisolated struct TMDBSeasonBatchDTO: Decodable {
     }
 }
 
+/// `credits.cast`, as the `showDetail` function projects it (at most 12, TMDB order).
+nonisolated struct TMDBCreditsDTO: Decodable {
+    let cast: [TMDBCastMemberDTO]?
+
+    private enum CodingKeys: String, CodingKey { case cast }
+
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        cast = try values.decodeIfPresent(LossyList<TMDBCastMemberDTO>.self, forKey: .cast)?.elements
+    }
+}
+
+/// An array decoded one element at a time: elements that don't decode are skipped instead of
+/// failing the whole list. Still throws when the value isn't an array.
+nonisolated struct LossyList<Element: Decodable>: Decodable {
+    let elements: [Element]
+
+    init(from decoder: Decoder) throws {
+        var list = try decoder.unkeyedContainer()
+        var kept: [Element] = []
+        while !list.isAtEnd {
+            let index = list.currentIndex
+            if let element = try? list.decode(Element.self) {
+                kept.append(element)
+            } else if list.currentIndex == index {
+                // A failed decode doesn't move past the element; step over it.
+                guard (try? list.decode(Skipped.self)) != nil else { break }
+            }
+        }
+        elements = kept
+    }
+
+    private struct Skipped: Decodable {
+        init(from decoder: Decoder) throws {}
+    }
+}
+
+nonisolated struct TMDBCastMemberDTO: Decodable {
+    let id: Int
+    let name: String
+    let character: String?
+    let profilePath: String?
+}
+
+nonisolated struct TMDBNetworkDTO: Decodable {
+    let id: Int
+    let name: String
+    let logoPath: String?
+}
+
+nonisolated struct TMDBCreatorDTO: Decodable {
+    let id: Int
+    let name: String
+}
+
 nonisolated struct TMDBShowDetailDTO: Decodable {
     let id: Int
     let name: String
@@ -101,10 +156,17 @@ nonisolated struct TMDBShowDetailDTO: Decodable {
     let voteAverage: Double?
     let voteCount: Int?
     let seasons: [TMDBSeasonDTO]?
+    /// Optional extras from the `showDetail` function. Older cache entries lack them, and a
+    /// malformed one is dropped rather than failing the whole detail.
+    let firstAirDate: String?
+    let credits: TMDBCreditsDTO?
+    let networks: [TMDBNetworkDTO]?
+    let createdBy: [TMDBCreatorDTO]?
 
     private enum CodingKeys: String, CodingKey {
         case id, name, posterPath, backdropPath, overview, genres, status, lastAirDate
         case nextEpisodeToAir, lastEpisodeToAir, numberOfSeasons, numberOfEpisodes, voteAverage, voteCount, seasons
+        case firstAirDate, credits, networks, createdBy
     }
 
     init(from decoder: Decoder) throws {
@@ -125,6 +187,10 @@ nonisolated struct TMDBShowDetailDTO: Decodable {
         voteAverage = try values.decodeIfPresent(Double.self, forKey: .voteAverage)
         voteCount = try values.decodeIfPresent(Int.self, forKey: .voteCount)
         seasons = try values.decodeIfPresent([TMDBSeasonDTO].self, forKey: .seasons)
+        firstAirDate = try? values.decodeIfPresent(String.self, forKey: .firstAirDate)
+        credits = try? values.decodeIfPresent(TMDBCreditsDTO.self, forKey: .credits)
+        networks = (try? values.decodeIfPresent(LossyList<TMDBNetworkDTO>.self, forKey: .networks))?.elements
+        createdBy = (try? values.decodeIfPresent(LossyList<TMDBCreatorDTO>.self, forKey: .createdBy))?.elements
     }
 }
 

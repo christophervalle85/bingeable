@@ -15,6 +15,7 @@ struct ShowDetailHeroArtworkTests {
         )
         let model = ShowDetailViewModel(seedShow: seed)
         #expect(model.heroArtworkPath == "/seed-backdrop.jpg")
+        #expect(model.heroArtworkIsBackdrop)
 
         await model.load(using: repository)
 
@@ -31,6 +32,14 @@ struct ShowDetailHeroArtworkTests {
         await model.load(using: repository)
 
         #expect(model.heroArtworkPath == "/seed-poster.jpg")
+        #expect(!model.heroArtworkIsBackdrop)
+    }
+
+    @Test("An invalid backdrop path falls back to the poster")
+    func invalidBackdropFallsBackToPoster() {
+        let model = ShowDetailViewModel(seedShow: show(backdrop: "abc.jpg", poster: "/seed-poster.jpg"))
+        #expect(model.heroArtworkPath == "/seed-poster.jpg")
+        #expect(!model.heroArtworkIsBackdrop)
     }
 
     @Test("A seed with no image takes the first image the detail returns")
@@ -45,6 +54,21 @@ struct ShowDetailHeroArtworkTests {
         await model.load(using: repository)
 
         #expect(model.heroArtworkPath == "/refreshed-backdrop.jpg")
+        #expect(model.heroArtworkIsBackdrop)
+    }
+
+    @Test("The cover fetches w1280 for a wide backdrop, w780 otherwise, and sample art from the catalog")
+    func coverSizes() {
+        func size(_ source: WatchGuideArtwork.Source) -> String? {
+            guard case let .remote(url) = source else { return nil }
+            return url.deletingLastPathComponent().lastPathComponent
+        }
+        #expect(size(WatchGuideArtwork.source(path: "/b.jpg", wide: true, pixelWidth: 1206)) == "w1280")
+        #expect(size(WatchGuideArtwork.source(path: "/b.jpg", wide: true, pixelWidth: 780)) == "w780")
+        #expect(size(WatchGuideArtwork.source(path: "/b.jpg", wide: true, pixelWidth: 500)) == "w780")
+        #expect(size(WatchGuideArtwork.source(path: "/p.jpg", wide: false, pixelWidth: 92)) == "w92")
+        #expect(WatchGuideArtwork.source(path: "sample:arcane", wide: true, pixelWidth: 1206) == .asset("sample-arcane-wide"))
+        #expect(WatchGuideArtwork.source(path: "", wide: true, pixelWidth: 1206) == .none)
     }
 
     private func show(backdrop: String?, poster: String?) -> Show {

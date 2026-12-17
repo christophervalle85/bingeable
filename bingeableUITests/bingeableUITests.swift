@@ -58,6 +58,11 @@ final class bingeableUITests: WatchGuideUITestCase {
         assertValue(app.buttons["library-overflow-94605"], "Watching")
     }
 
+    /// Show Detail's cover line reads "Genres · status" as one text.
+    private func heroStatus(_ status: String, in app: XCUIApplication) -> XCUIElement {
+        app.staticTexts.matching(NSPredicate(format: "label ENDSWITH %@", status)).firstMatch
+    }
+
     func testGenrePosterSavesAndReturnsDirectlyFromDetail() {
         let app = launchGuest()
         let action = app.scrollViews["discover-rail-genre-10759"]
@@ -83,7 +88,7 @@ final class bingeableUITests: WatchGuideUITestCase {
         dragon.tap()
         XCTAssertTrue(app.buttons["detail-library-section"].waitForExistence(timeout: 6))
         XCTAssertTrue(app.staticTexts["House of the Dragon"].exists)
-        XCTAssertTrue(app.staticTexts["3 full seasons · Ongoing"].waitForExistence(timeout: 8))
+        XCTAssertTrue(heroStatus("3 full seasons · Ongoing", in: app).waitForExistence(timeout: 8))
         XCTAssertFalse(app.buttons["app-settings"].exists)
 
         let watch = app.buttons["detail-providers-section"]
@@ -115,7 +120,7 @@ final class bingeableUITests: WatchGuideUITestCase {
         let posterPosition = breakingBad.frame.origin
         breakingBad.tap()
         XCTAssertTrue(app.staticTexts["Breaking Bad"].waitForExistence(timeout: 6))
-        XCTAssertTrue(app.staticTexts["The whole series is out."].waitForExistence(timeout: 8))
+        XCTAssertTrue(heroStatus("The whole series is out.", in: app).waitForExistence(timeout: 8))
         back(app)
         XCTAssertTrue(app.buttons["app-settings"].waitForExistence(timeout: 5))
         XCTAssertTrue(breakingBad.isHittable)
@@ -166,7 +171,7 @@ final class bingeableUITests: WatchGuideUITestCase {
         assertValue(save, "Waiting")
         severance.tap()
         XCTAssertTrue(app.staticTexts["Severance"].waitForExistence(timeout: 6))
-        XCTAssertTrue(app.staticTexts["2 full seasons · Ongoing"].waitForExistence(timeout: 8))
+        XCTAssertTrue(heroStatus("2 full seasons · Ongoing", in: app).waitForExistence(timeout: 8))
         back(app)
         XCTAssertTrue(severance.waitForExistence(timeout: 6))
         app.tabBars.buttons["Library"].tap()

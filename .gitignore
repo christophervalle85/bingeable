@@ -9,6 +9,5 @@ ui-debug.log
 *.xcuserdatad/
 *.xcuserstate
 
-# Specs and design files stay local
-docs/specs/
-docs/design/
+# Specs, notes and design files stay local
+docs/

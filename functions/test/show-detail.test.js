@@ -2116,7 +2116,7 @@ test("stale also stops 7 days past the fresh window when purgeAt runs later", as
   assert.equal((await call(handler, detailBody())).code, 503);
 });
 
-// ---- Revision 3 hardening (qa_engineer) ------------------------------------
+// ---- Revision 3 hardening ------------------------------------
 // Literal day counts on purpose: these pin the approved numbers, not the
 // exported constants.
 

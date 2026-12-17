@@ -59,7 +59,8 @@ struct CatalogEvidenceTests {
         }
 
         for show in [try mapped(status: "Planned"), try mapped(status: "Pilot"),
-                     try mapped(fetchedAt: reference.addingTimeInterval(-8 * 86400))] {
+                     // Ended with nothing scheduled is the closed tier: evidence older than its 32-day lease is stale.
+                     try mapped(fetchedAt: reference.addingTimeInterval(-33 * 86400))] {
             #expect(!WatchGuideRelease.isComplete(season, episodes: inventory(), for: show, asOf: reference))
             #expect(!WatchGuideRelease.isFullSeries(show, completedSeasons: [1], asOf: reference))
         }

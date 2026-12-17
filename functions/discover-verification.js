@@ -4,6 +4,8 @@ const {isDeepStrictEqual} = require("node:util");
 const {refreshTitle} = require("./catalog-job");
 const {CONTROL, workPath} = require("./catalog-store");
 const {DEV_PROJECT} = require("./catalog-projects");
+// SEASON_BATCH_INVALID is in neither set: a local bug is unknown, so the campaign aborts.
+const {INVALID_CODES, TRANSPORT_CODES} = require("./refresh-errors");
 
 const CAMPAIGN = "discover-20261204-18-v1";
 const PATH = "catalogJobs/" + CAMPAIGN;
@@ -13,14 +15,6 @@ const LIMIT = 100;
 const IDS = Object.freeze([171802, 294607, 288672, 259909, 84773, 326247, 254630, 247718, 45790,
   153312, 244447, 130853, 37854, 292741, 293607, 218347, 224377, 81723]);
 const terminal = outcome => ["checked", "failed"].includes(outcome?.status);
-// Coded refresh errors. A response that is too large, too slow or never
-// arrived is an upstream failure; one for another show or an unreadable one is
-// invalid data. SEASON_BATCH_INVALID is a local bug and is left unknown, so the
-// campaign aborts.
-const INVALID_CODES = new Set(["INCOMPLETE_INVENTORY", "SEASON_BATCH_MISMATCH", "SEASON_BATCH_MALFORMED",
-  "TMDB_RESPONSE_MALFORMED"]);
-const TRANSPORT_CODES = new Set(["SEASON_BATCH_TOO_LARGE", "SEASON_BATCH_TIMEOUT", "TMDB_RESPONSE_TOO_LARGE",
-  "TMDB_TIMEOUT", "TMDB_TRANSPORT"]);
 
 // Never mistake a Firestore/lease failure for an invalid TMDB title: anything
 // that is neither invalid nor transport is unknown, and the caller aborts.

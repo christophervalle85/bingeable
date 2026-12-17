@@ -406,3 +406,77 @@ test("an HTTP error other than 429 doesn't mark the source throttled", async () 
   assert.equal(source.throttled, false);
   assert.equal(source.remainingRequests, 98);
 });
+
+// ---- Change list: size cap, headers and error tags (catalog gap recovery, Phase 1) ----
+
+const {CHANGE_LIST_MAX_BYTES} = require("../catalog-source");
+const listWindow = {startDate: "2026-12-04", endDate: "2026-12-04", page: 1};
+const listPage = {page: 1, total_pages: 1, total_results: 1, results: [{id: 1396}]};
+
+test("the change list is read as a stream capped at 2 MiB, decompressed", async () => {
+  assert.equal(CHANGE_LIST_MAX_BYTES, 2 * 1024 * 1024);
+  const exact = JSON.stringify(listPage).padEnd(CHANGE_LIST_MAX_BYTES, " ");
+  const reads = [];
+  const {source} = streamingSource([new Response(exact), new Response(exact + " "),
+    new Response(chunkedBody(1024 * 1024, 64, reads), {headers: {"content-length": "10"}}),
+    new Response("{\"page\": 1,"), {ok: true, status: 200, json: async () => listPage}]);
+  assert.deepEqual(await source.listChanges(listWindow), listPage, "exactly 2 MiB is read");
+  for (let i = 0; i < 2; i++) {
+    await assert.rejects(source.listChanges(listWindow), error => error.code === "TMDB_RESPONSE_TOO_LARGE" &&
+      error.message === "TMDB response too large" && error.source === "tmdb");
+  }
+  // It stops reading soon after the cap, never the whole body.
+  assert.ok(reads.length <= 5, "reads: " + reads.length);
+  await assert.rejects(source.listChanges(listWindow), error => error.code === "TMDB_RESPONSE_MALFORMED" &&
+    error.source === "tmdb");
+  // A response with no body stream is malformed, not trusted through json().
+  await assert.rejects(source.listChanges(listWindow), error => error.code === "TMDB_RESPONSE_MALFORMED");
+  assert.equal(source.requestCount, 5);
+});
+
+test("lastChangeListMeta records an integer Age and a strict ISO Date, else null, and resets before each request", async () => {
+  const headed = headers => new Response(JSON.stringify(listPage), {headers});
+  const cases = [
+    [{age: "120", date: "Fri, 04 Dec 2026 23:59:58 GMT"}, {age: 120, date: "2026-12-04T23:59:58.000Z"}],
+    [{age: "0"}, {age: 0, date: null}],
+    [{age: " 7 "}, {age: 7, date: null}],
+    [{age: "-1", date: "2026-12-04T23:59:58Z"}, {age: null, date: null}],
+    [{age: "1.5", date: "Fri, 31 Feb 2026 00:00:00 GMT"}, {age: null, date: null}],
+    [{age: "12345678901", date: "Thu, 04 Dec 2026 23:59:58 GMT"}, {age: null, date: null}],
+    [{age: "sentinel-text", date: "sentinel-text"}, {age: null, date: null}],
+    [{}, {age: null, date: null}],
+  ];
+  const {source} = streamingSource([...cases.map(([headers]) => headed(headers)), json({}, 503),
+    () => { throw new TypeError("fetch failed"); }]);
+  assert.deepEqual(source.lastChangeListMeta, {age: null, date: null});
+  for (const [headers, expected] of cases) {
+    await source.listChanges(listWindow);
+    assert.deepEqual(source.lastChangeListMeta, expected, JSON.stringify(headers));
+  }
+  // A failed request leaves nothing from the one before.
+  await source.listChanges(listWindow).catch(() => {});
+  assert.deepEqual(source.lastChangeListMeta, {age: null, date: null});
+  await source.listChanges(listWindow).catch(() => {});
+  assert.deepEqual(source.lastChangeListMeta, {age: null, date: null});
+  // A copy: callers can't change the source's record.
+  source.lastChangeListMeta.age = 5;
+  assert.equal(source.lastChangeListMeta.age, null);
+});
+
+test("HTTP and transport errors are tagged as TMDB's; the budget refusal and a raw SyntaxError are not", async () => {
+  const {source} = streamingSource([json({}, 404), () => { throw new TypeError("fetch failed"); },
+    () => { throw new DOMException("timed out", "TimeoutError"); }, new Response("{not json")], {requestLimit: 4});
+  const tagged = await source.listChanges(listWindow).catch(e => e);
+  assert.deepEqual([tagged.status, tagged.source], [404, "tmdb"]);
+  for (const code of ["TMDB_TRANSPORT", "TMDB_TIMEOUT"]) {
+    const error = await source.show(7).catch(e => e);
+    assert.deepEqual([error.code, error.source], [code, "tmdb"]);
+  }
+  // Histories keep their original SyntaxError for malformed JSON.
+  const syntax = await source.changes(7, listWindow).catch(e => e);
+  assert.ok(syntax instanceof SyntaxError);
+  assert.equal(syntax.source, undefined);
+  const budget = await source.show(7).catch(e => e);
+  assert.equal(budget.message, "TMDB request budget unavailable");
+  assert.equal(budget.source, undefined);
+});

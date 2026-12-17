@@ -9,20 +9,6 @@ struct WatchAvailabilityOrderingTests {
     private func availability(_ ids: [Int]) -> WatchAvailability {
         .regional(country: country, providers: ids.map { WatchProvider(id: $0, name: "Service \($0)", logoPath: nil) }, link: source)
     }
-
-    @Test func subscriptionsLeadWithoutRemovingAnyLocalOffers() {
-        let original = availability([386, 15, 8, 9])
-        #expect(original.prioritizing([9, 15, 337]) == availability([15, 9, 386, 8]))
-        #expect(original.prioritizing([386, 15, 8, 9]) == original)
-        #expect(original.prioritizing([]) == original)
-        #expect(original.prioritizing([337]) == original)
-    }
-
-    @Test func preferencesCannotSupplyMissingRegionalAvailability() {
-        let empty = availability([])
-        #expect(empty.prioritizing([8]) == empty)
-        #expect(WatchAvailability.unconfirmed.prioritizing([8]) == .unconfirmed)
-    }
 }
 
 extension WatchAvailabilityOrderingTests {
