@@ -1,37 +1,46 @@
 import SwiftUI
 
-/// Verified episodes and listed runtime for the seasons the status line describes.
+/// Verified episodes and listed runtime for the seasons the status line describes. Always
+/// present, so nothing below it moves when the seasons settle.
 struct ShowDetailCommitmentSection: View {
     @ObservedObject var viewModel: ShowDetailViewModel
 
     var body: some View {
-        let seasons = viewModel.commitmentSeasons
-        let runtimes = seasons.compactMap(\.runtimeMinutes)
+        let slot = ShowDetailPresentation.commitment(viewModel.commitmentSeasons, isChecking: viewModel.isCheckingDetails)
+        let summary = slot.value
         VStack(alignment: .leading, spacing: 10) {
             Divider()
-            if viewModel.show.status != .ended, let season = seasons.last {
-                Text(seasons.count > 1 ? "Seasons 1–\(season.number)" : "Season \(season.number)")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(WatchGuide.muted)
-            }
+            Text(header(for: slot))
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(WatchGuide.muted)
             HStack(alignment: .top, spacing: 18) {
-                metric(seasons.reduce(0) { $0 + $1.episodeCount }.formatted(), label: "Episodes")
-                if runtimes.count == seasons.count {
-                    let minutes = runtimes.reduce(0, +)
-                    let duration = Duration.seconds(minutes * 60).formatted(.units(allowed: [.hours, .minutes], width: .abbreviated))
-                    metric(duration, label: "Listed runtime")
-                }
+                metric(summary.map { $0.episodes.formatted() }, label: "Episodes", slot: slot)
+                metric(summary?.runtimeMinutes.map(ShowDetailPresentation.runtime(minutes:)), label: "Listed runtime", slot: slot)
             }
             Divider()
         }
     }
 
-    private func metric(_ value: String, label: String) -> some View {
+    private func header(for slot: ShowDetailSlot<ShowDetailPresentation.Commitment>) -> String {
+        switch slot {
+        case .checking: "Checking seasons…"
+        case let .known(summary): summary.header
+        case .unknown: "Seasons not confirmed"
+        }
+    }
+
+    private func metric(_ value: String?, label: String, slot: ShowDetailSlot<ShowDetailPresentation.Commitment>) -> some View {
         VStack(alignment: .leading, spacing: 3) {
-            Text(value).font(.system(.title2, design: .serif))
+            Text(value ?? "—")
+                .font(.system(.title2, design: .serif))
+                .foregroundStyle(value == nil ? WatchGuide.muted : WatchGuide.ink)
+                .accessibilityHidden(true)
             Text(label).font(.caption).foregroundStyle(WatchGuide.muted)
+                .accessibilityHidden(true)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .accessibilityElement(children: .combine)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(label)
+        .accessibilityValue(value ?? (slot == .checking ? "Checking" : "Unknown"))
     }
 }

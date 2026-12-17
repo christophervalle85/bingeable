@@ -15,6 +15,8 @@ final class AppContainer: ObservableObject {
     /// Tokens for the catalog functions, shared by Search and Show Detail so a 401 refresh
     /// is shared too.
     let catalogCredentials: CatalogRequestCredentials
+    /// Recently opened Show Detail screens, so reopening one draws at once with no requests.
+    let showDetailSnapshots = ShowDetailSnapshotStore()
     /// Nil when no catalog function is in use, and in previews, UI-test fixture runs and
     /// unit tests; those send no tokens and never create an anonymous identity.
     private let firebaseCatalogCredentials: FirebaseCatalogCredentialProvider?
@@ -68,6 +70,13 @@ final class AppContainer: ObservableObject {
             )
             self.hasTMDBAPIKey = AppConfiguration.tmdbAPIKey?.isEmpty == false
         }
+    }
+
+    /// Clears the show caches: the repository's lists, detail and episodes, and the remembered
+    /// Show Detail screens.
+    func clearCache() async {
+        showDetailSnapshots.removeAll()
+        await showRepository.clearCache()
     }
 
     /// The `showDetail` function when the flag is on; nil keeps the repository on its TMDB client.

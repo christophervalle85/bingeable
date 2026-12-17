@@ -3,6 +3,8 @@ import SwiftUI
 /// The cinematic cover: show image, title, genres, the one-line release status and Save.
 struct ShowDetailHeroSection: View {
     @ScaledMetric(relativeTo: .largeTitle) private var titleSize = 48.0
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @ObservedObject var viewModel: ShowDetailViewModel
     @Binding var undo: ShowDetailShelfChange?
 
@@ -20,8 +22,14 @@ struct ShowDetailHeroSection: View {
                     .foregroundStyle(.white.opacity(0.86))
             }
 
+            // One fixed line, so the cover never changes height when the status settles. At
+            // accessibility sizes it may wrap rather than truncate.
             Text(releaseDescription)
                 .font(.subheadline.weight(.semibold))
+                .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
+                .minimumScaleFactor(0.85)
+                .contentTransition(reduceMotion ? .opacity : .numericText())
+                .animation(reduceMotion ? .easeInOut(duration: 0.2) : .smooth(duration: 0.45), value: releaseDescription)
             ShowDetailShelfControl(show: viewModel.show, undo: $undo)
                 .padding(.top, 7)
         }
@@ -48,24 +56,11 @@ struct ShowDetailHeroSection: View {
     }
 
     private var releaseDescription: String {
-        let show = viewModel.show
-        let seasons = Set(viewModel.verifiedSeasons.map(\.number))
-        if viewModel.isFullSeries { return "The whole series is out." }
-        let seasonFact = WatchGuideRelease.description(for: show, completedSeasons: seasons)
-        let lifecycle: String?
-        switch show.status {
-        case .ended: lifecycle = "Ended"
-        case .canceled: lifecycle = "Canceled"
-        case .returningSeries, .inProduction: lifecycle = "Ongoing"
-        case .planned, .pilot: lifecycle = "Upcoming"
-        default: lifecycle = nil
-        }
-        if !seasons.isEmpty, let seasonFact {
-            return [seasonFact, lifecycle].compactMap { $0 }.joined(separator: " · ")
-        }
-        if let next = show.nextEpisodeAirDate, next > .now {
-            return "Next episode \(DateParsing.mediumDateFormatter.string(from: next))"
-        }
-        return [lifecycle, "Season readiness unconfirmed"].compactMap { $0 }.joined(separator: " · ")
+        ShowDetailPresentation.statusLine(
+            show: viewModel.show,
+            verifiedSeasons: Set(viewModel.verifiedSeasons.map(\.number)),
+            isFullSeries: viewModel.isFullSeries,
+            isChecking: viewModel.isCheckingDetails
+        )
     }
 }

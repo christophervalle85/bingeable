@@ -1,9 +1,25 @@
 import SwiftUI
 
+/// Show Detail, opened from Discover, Search and Library. Reads the snapshot store from the
+/// container so the screen's view model can start from a recently loaded copy of the show.
 struct ShowDetailView: View {
+    @EnvironmentObject private var appContainer: AppContainer
+    let seedShow: Show
+
+    init(seedShow: Show) {
+        self.seedShow = seedShow
+    }
+
+    var body: some View {
+        ShowDetailScreen(seedShow: seedShow, snapshots: appContainer.showDetailSnapshots)
+    }
+}
+
+private struct ShowDetailScreen: View {
     @EnvironmentObject private var appContainer: AppContainer
     @EnvironmentObject private var sessionManager: SessionManager
     @EnvironmentObject private var profileSettings: ProfileSettingsStore
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @StateObject private var viewModel: ShowDetailViewModel
     @State private var undo: ShowDetailShelfChange?
 
@@ -15,8 +31,9 @@ struct ShowDetailView: View {
         profileSettings.currentScope == profileScope ? profileSettings.currentSettings.subscribedProviderIDs : []
     }
 
-    init(seedShow: Show) {
-        _viewModel = StateObject(wrappedValue: ShowDetailViewModel(seedShow: seedShow))
+    /// The view model is made once per screen; a fresh snapshot, if any, is read at that moment.
+    init(seedShow: Show, snapshots: ShowDetailSnapshotStore) {
+        _viewModel = StateObject(wrappedValue: ShowDetailViewModel(seedShow: seedShow, snapshots: snapshots))
     }
 
     var body: some View {
@@ -29,22 +46,13 @@ struct ShowDetailView: View {
                             .font(.footnote)
                             .foregroundStyle(WatchGuide.muted)
                     }
-                    if !viewModel.commitmentSeasons.isEmpty {
-                        ShowDetailCommitmentSection(viewModel: viewModel)
-                    }
+                    ShowDetailCommitmentSection(viewModel: viewModel)
 
-                    if !viewModel.show.overview.isEmpty {
-                        Text(viewModel.show.overview)
-                            .font(.body)
-                            .lineSpacing(4)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
+                    summary
 
                     VStack(alignment: .leading, spacing: 0) {
-                        if !viewModel.releasedSeasons.isEmpty {
-                            Divider()
-                            ShowDetailSeasonGuideSection(viewModel: viewModel)
-                        }
+                        Divider()
+                        ShowDetailSeasonGuideSection(viewModel: viewModel)
                         Divider()
                         ShowDetailWhereToWatchSection(viewModel: viewModel, selectedServices: selectedServices)
                     }
@@ -65,6 +73,14 @@ struct ShowDetailView: View {
                 .padding(.horizontal, 16)
                 .padding(.vertical, 16)
                 .frame(maxWidth: .infinity)
+                // The opening hold: everything below the cover stays invisible, untappable and
+                // out of VoiceOver until the data is in (or the time limit passes), then appears
+                // at once. Only the opacity animates, so no section slides into place.
+                .animation(reduceMotion ? nil : .easeOut(duration: 0.25)) { content in
+                    content.opacity(viewModel.isRevealed ? 1 : 0)
+                }
+                .allowsHitTesting(viewModel.isRevealed)
+                .accessibilityHidden(!viewModel.isRevealed)
             }
         }
         .background(WatchGuide.paper.ignoresSafeArea())
@@ -85,11 +101,34 @@ struct ShowDetailView: View {
             undo = nil
         }
         .task {
+            await viewModel.holdForReveal()
+        }
+        .task {
             await viewModel.loadWatchAvailability(using: appContainer.showRepository)
         }
         .refreshable {
             await viewModel.load(using: appContainer.showRepository, force: true)
             await viewModel.loadWatchAvailability(using: appContainer.showRepository, force: true)
+        }
+    }
+
+    @ViewBuilder
+    private var summary: some View {
+        if !viewModel.show.overview.isEmpty {
+            Text(viewModel.show.overview)
+                .font(.body)
+                .lineSpacing(4)
+                .fixedSize(horizontal: false, vertical: true)
+        } else if viewModel.isCheckingDetails {
+            Text("A placeholder summary of typical length, standing in while the show's details load. It runs to about three lines.")
+                .font(.body)
+                .lineSpacing(4)
+                .redacted(reason: .placeholder)
+                .accessibilityLabel("Checking summary")
+        } else {
+            Text("No summary is listed.")
+                .font(.body)
+                .foregroundStyle(WatchGuide.muted)
         }
     }
 }

@@ -1,0 +1,222 @@
+import Foundation
+import Testing
+@testable import bingeable
+
+/// The opening hold (spec §5.1): sections stay hidden until the detail and the first seasons
+/// batch are in, or until the 700 ms limit, and a fresh snapshot opens fully drawn.
+@MainActor
+struct ShowDetailOpeningTests {
+    private let past = Date(timeIntervalSince1970: 1_650_000_000)
+
+    @Test("Sections reveal as soon as the detail and first seasons batch finish, before the limit")
+    func revealsWhenReady() async {
+        let sleeper = ManualSleeper()
+        let repository = CountingRepository(show: show(), episodes: [1: episodes(season: 1), 2: episodes(season: 2)])
+        let model = ShowDetailViewModel(seedShow: show(), sleep: sleeper.sleep)
+        let hold = Task { await model.holdForReveal() }
+        await sleeper.waitForRequests(1)
+        #expect(await sleeper.requested == [700_000_000])
+        #expect(!model.isRevealed)
+        #expect(model.isCheckingDetails)
+
+        await model.load(using: repository)
+
+        #expect(model.isRevealed)
+        #expect(!model.isCheckingDetails)
+        #expect(model.verifiedSeasons.map(\.number) == [1, 2])
+        // The limit is still pending; it must not matter once revealed.
+        #expect(await sleeper.pendingCount == 1)
+        hold.cancel()
+        await hold.value
+        #expect(model.isRevealed)
+    }
+
+    @Test("Sections reveal at the limit with placeholders when the detail hangs, then fill in")
+    func revealsAtLimitWhenDetailHangs() async {
+        let sleeper = ManualSleeper()
+        let gate = ManualSleeper()
+        let repository = CountingRepository(show: show(), episodes: [1: episodes(season: 1), 2: episodes(season: 2)], detailGate: gate)
+        let model = ShowDetailViewModel(seedShow: show(), sleep: sleeper.sleep)
+        let load = Task { await model.load(using: repository) }
+        await gate.waitForRequests(1)
+        let hold = Task { await model.holdForReveal() }
+        await sleeper.waitForRequests(1)
+        #expect(!model.isRevealed)
+
+        await sleeper.releaseAll()
+        await hold.value
+
+        #expect(model.isRevealed)
+        #expect(model.isCheckingDetails)
+        #expect(ShowDetailPresentation.commitment(model.commitmentSeasons, isChecking: model.isCheckingDetails) == .checking)
+        #expect(ShowDetailPresentation.statusLine(
+            show: model.show, verifiedSeasons: [], isFullSeries: false, isChecking: model.isCheckingDetails
+        ) == "Checking seasons · Ended")
+
+        await gate.releaseAll()
+        await load.value
+        #expect(!model.isCheckingDetails)
+        #expect(model.isFullSeries)
+    }
+
+    @Test("A fresh snapshot opens fully drawn at init and makes no repository calls")
+    func freshSnapshotRevealsAtInit() async {
+        let store = ShowDetailSnapshotStore()
+        let availability = WatchAvailability.regional(country: "US", providers: [WatchProvider(id: 8, name: "Netflix", logoPath: nil)], link: nil)
+        store.store(ShowDetailSnapshot(
+            show: show(),
+            episodesBySeason: [1: episodes(season: 1), 2: episodes(season: 2)],
+            lastRefreshAt: .now,
+            watchAvailability: availability
+        ))
+        let repository = CountingRepository(show: show(), episodes: [:])
+        let sleeper = ManualSleeper()
+
+        let model = ShowDetailViewModel(seedShow: show(), snapshots: store, sleep: sleeper.sleep)
+
+        #expect(model.isRevealed)
+        #expect(!model.isCheckingDetails)
+        #expect(model.isFullSeries)
+        #expect(model.selectedSeasonNumber == 1)
+        #expect(model.watchAvailability == availability)
+
+        await model.holdForReveal()
+        await model.load(using: repository)
+        await model.loadWatchAvailability(using: repository)
+
+        #expect(await sleeper.requested.isEmpty)
+        #expect(await repository.calls == 0)
+    }
+
+    @Test("A stale snapshot is dropped and the show loads as usual")
+    func staleSnapshotLoads() async {
+        let store = ShowDetailSnapshotStore()
+        let old = Date.now.addingTimeInterval(-10 * 86_400)
+        store.store(ShowDetailSnapshot(
+            show: show(evidenceFetchedAt: old),
+            episodesBySeason: [1: episodes(season: 1), 2: episodes(season: 2)],
+            lastRefreshAt: old,
+            watchAvailability: nil
+        ))
+        let repository = CountingRepository(show: show(), episodes: [1: episodes(season: 1), 2: episodes(season: 2)])
+
+        let model = ShowDetailViewModel(seedShow: show(evidenceFetchedAt: old), snapshots: store, sleep: ManualSleeper().sleep)
+
+        #expect(!model.isRevealed)
+        #expect(model.seasonEpisodesByNumber.isEmpty)
+        #expect(store.snapshot(for: 9201) == nil)
+
+        await model.load(using: repository)
+
+        #expect(model.isRevealed)
+        #expect(await repository.calls > 0)
+        #expect(store.snapshot(for: 9201)?.episodesBySeason.keys.sorted() == [1, 2])
+    }
+
+    @Test("A load with a failed season is not stored, and drops an earlier snapshot")
+    func failedSeasonIsNotStored() async {
+        let store = ShowDetailSnapshotStore()
+        let repository = CountingRepository(show: show(), episodes: [1: episodes(season: 1)], failingSeasons: [2])
+        let model = ShowDetailViewModel(seedShow: show(), snapshots: store, sleep: ManualSleeper().sleep)
+
+        await model.load(using: repository)
+
+        #expect(model.failedSeasons == [2])
+        #expect(model.isRevealed)
+        #expect(store.snapshot(for: 9201) == nil)
+    }
+
+    @Test("The store keeps at most 24 shows and 5,000 episodes, dropping the oldest")
+    func storeLimits() {
+        let store = ShowDetailSnapshotStore()
+        for id in 1...30 {
+            store.store(ShowDetailSnapshot(show: show(id: id), episodesBySeason: [:], lastRefreshAt: .now, watchAvailability: nil))
+        }
+        #expect(store.count == 24)
+        #expect(store.snapshot(for: 6) == nil)
+        #expect(store.snapshot(for: 7) != nil)
+
+        let big = (1...2_000).map { episode($0, season: 1) }
+        store.removeAll()
+        for id in 1...3 {
+            store.store(ShowDetailSnapshot(show: show(id: id), episodesBySeason: [1: big], lastRefreshAt: .now, watchAvailability: nil))
+        }
+        #expect(store.count == 2)
+        #expect(store.episodeCount == 4_000)
+        #expect(store.snapshot(for: 1) == nil)
+    }
+
+    // MARK: - Fixtures
+
+    private func show(id: Int = 9201, evidenceFetchedAt: Date = .now) -> Show {
+        Show(
+            id: id,
+            name: "Opening show",
+            posterPath: nil,
+            overview: "A show.",
+            genres: [],
+            status: .ended,
+            lastAirDate: past,
+            nextEpisodeAirDate: nil,
+            airedEpisodeCount: nil,
+            seasons: [
+                ShowSeason(seasonNumber: 1, name: "Season 1", airDate: past, episodeCount: 2),
+                ShowSeason(seasonNumber: 2, name: "Season 2", airDate: past.addingTimeInterval(86_400 * 30), episodeCount: 2)
+            ],
+            backdropPath: "/backdrop.jpg",
+            declaredSeasonCount: 2,
+            declaredEpisodeCount: 4,
+            nextEpisodeEvidence: .noneScheduled,
+            evidenceFetchedAt: evidenceFetchedAt
+        )
+    }
+
+    private func episodes(season: Int) -> [ShowEpisode] {
+        [episode(1, season: season), episode(2, season: season, finale: true)]
+    }
+
+    private func episode(_ number: Int, season: Int, finale: Bool = false) -> ShowEpisode {
+        ShowEpisode(
+            episodeNumber: number,
+            name: "Episode \(number)",
+            airDate: past.addingTimeInterval(Double(season * 100 + number) * 86_400),
+            overview: "",
+            runtimeMinutes: 45,
+            seasonNumber: season,
+            episodeType: finale ? "finale" : "standard"
+        )
+    }
+}
+
+/// Counts every repository call. The detail can be held at a gate until the test releases it.
+private actor CountingRepository: ShowRepository {
+    let show: Show
+    let episodes: [Int: [ShowEpisode]]
+    let failingSeasons: Set<Int>
+    let detailGate: ManualSleeper?
+    private(set) var calls = 0
+
+    init(show: Show, episodes: [Int: [ShowEpisode]], failingSeasons: Set<Int> = [], detailGate: ManualSleeper? = nil) {
+        self.show = show
+        self.episodes = episodes
+        self.failingSeasons = failingSeasons
+        self.detailGate = detailGate
+    }
+
+    func trendingShows() async throws -> [Show] { calls += 1; return [] }
+    func popularShows() async throws -> [Show] { calls += 1; return [] }
+    func searchShows(query: String) async throws -> [Show] { calls += 1; return [] }
+    func showDetail(showID: Int) async throws -> Show {
+        calls += 1
+        if let detailGate { try await detailGate.sleep(nanoseconds: 0) }
+        return show
+    }
+    func watchProviders(showID: Int) async throws -> [WatchProvider] { calls += 1; return [] }
+    func watchAvailability(showID: Int) async throws -> WatchAvailability { calls += 1; return .unconfirmed }
+    func clearCache() async {}
+    func seasonEpisodes(showID: Int, seasonNumber: Int) async throws -> [ShowEpisode] {
+        calls += 1
+        if failingSeasons.contains(seasonNumber) { throw URLError(.timedOut) }
+        return episodes[seasonNumber] ?? []
+    }
+}

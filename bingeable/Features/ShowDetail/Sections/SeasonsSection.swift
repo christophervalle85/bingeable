@@ -8,6 +8,11 @@ struct ShowDetailSeasonGuideSection: View {
     var body: some View {
         DisclosureGroup {
             VStack(alignment: .leading, spacing: 12) {
+                if viewModel.releasedSeasons.isEmpty {
+                    Text(viewModel.isCheckingDetails ? "Checking seasons…" : "No released seasons are listed.")
+                        .font(.footnote)
+                        .foregroundStyle(WatchGuide.muted)
+                }
                 ForEach(viewModel.verifiedSeasons) { season in
                     HStack(alignment: .firstTextBaseline) {
                         Text("Season \(season.number)")
@@ -28,7 +33,14 @@ struct ShowDetailSeasonGuideSection: View {
         }
     }
 
+    @ViewBuilder
     private var episodeExplorer: some View {
+        if !viewModel.releasedSeasons.isEmpty {
+            explorer
+        }
+    }
+
+    private var explorer: some View {
         VStack(alignment: .leading, spacing: 8) {
             Menu {
                 ForEach(viewModel.releasedSeasons) { season in

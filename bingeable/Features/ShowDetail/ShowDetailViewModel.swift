@@ -24,6 +24,15 @@ final class ShowDetailViewModel: ObservableObject {
     /// The hero image, chosen once from the show the person tapped so it never swaps while the
     /// screen is open. A refreshed detail only fills it when the seed had no image at all.
     @Published private(set) var heroArtworkPath: String?
+    /// False while the opening hold keeps the sections below the hero hidden. Turns true once the
+    /// detail and the first seasons batch have finished, or when `revealLimit` runs out.
+    @Published private(set) var isRevealed = false
+    /// True until the first load finishes (success, saved copy or failure). Sections revealed
+    /// before then show "checking" placeholders. A pull-to-refresh doesn't set it back.
+    @Published private(set) var isCheckingDetails = true
+
+    /// How long the opening hold waits for data before revealing placeholders.
+    static let revealLimit: Duration = .milliseconds(700)
 
     private var hasLoaded = false
     private var loadWaiters: [UUID: AsyncStream<Void>.Continuation] = [:]
@@ -35,11 +44,55 @@ final class ShowDetailViewModel: ObservableObject {
     /// After a 429, automatic loads wait until this time. A pull-to-refresh still tries.
     private var automaticLoadNotBefore: Date?
     private let now: () -> Date
+    private let sleep: @Sendable (UInt64) async throws -> Void
+    private let snapshots: ShowDetailSnapshotStore?
 
-    init(seedShow: Show, now: @escaping () -> Date = { .now }) {
+    /// - Parameters:
+    ///   - snapshots: recently opened shows. A fresh snapshot of this show opens the screen fully
+    ///     drawn, and a load that finishes with nothing missing is stored back.
+    ///   - sleep: waits out the opening hold (nanoseconds); injectable for tests.
+    init(
+        seedShow: Show,
+        snapshots: ShowDetailSnapshotStore? = nil,
+        now: @escaping () -> Date = { .now },
+        sleep: @escaping @Sendable (UInt64) async throws -> Void = { try await Task.sleep(nanoseconds: $0) }
+    ) {
         show = seedShow
         heroArtworkPath = Self.artworkPath(for: seedShow)
         self.now = now
+        self.sleep = sleep
+        self.snapshots = snapshots
+        if let snapshot = snapshots?.freshSnapshot(for: seedShow.id, asOf: now()) {
+            apply(snapshot)
+        }
+    }
+
+    private func apply(_ snapshot: ShowDetailSnapshot) {
+        show = snapshot.show
+        if heroArtworkPath == nil {
+            heroArtworkPath = Self.artworkPath(for: snapshot.show)
+        }
+        seasonEpisodesByNumber = snapshot.episodesBySeason
+        lastRefreshAt = snapshot.lastRefreshAt
+        watchAvailability = snapshot.watchAvailability
+        selectedSeasonNumber = releasedSeasons.first?.seasonNumber
+        hasLoaded = true
+        isCheckingDetails = false
+        isRevealed = true
+    }
+
+    /// The opening hold's time limit. Call from the screen's `.task`; when it runs out before the
+    /// data is ready, the sections appear with placeholders and fill in place.
+    func holdForReveal() async {
+        guard !isRevealed else { return }
+        let limit = Self.revealLimit.components
+        let nanoseconds = UInt64(limit.seconds) * 1_000_000_000 + UInt64(limit.attoseconds / 1_000_000_000)
+        do {
+            try await sleep(nanoseconds)
+        } catch {
+            return
+        }
+        isRevealed = true
     }
 
     var releasedSeasons: [ShowSeason] {
@@ -114,6 +167,10 @@ final class ShowDetailViewModel: ObservableObject {
             isLoading = false
             for waiter in loadWaiters.values { waiter.finish() }
             loadWaiters.removeAll()
+            if !Task.isCancelled {
+                isCheckingDetails = false
+                isRevealed = true
+            }
         }
         detailLookupFailed = false
         // The saved copy shown after a failed fetch isn't a refresh: the next activation retries
@@ -157,12 +214,30 @@ final class ShowDetailViewModel: ObservableObject {
             }
             return await group.contains(true)
         }
+        // Detail and the first batch are in: shows with up to 8 seasons are complete, and the rest
+        // fill in below the fold.
+        if !Task.isCancelled { isRevealed = true }
         // After a 429 or 503, stop instead of spending more of the allowance.
         for number in seasonNumbers.reversed() where !prioritized.contains(number) && !refused {
             guard !Task.isCancelled else { return }
             refused = await loadEpisodes(for: number, using: repository, force: refetch)
         }
         hasLoaded = !Task.isCancelled && !refused && !detailLookupFailed && !servedSavedCopy && failedSeasons.isEmpty
+        if hasLoaded {
+            storeSnapshot()
+        } else if !Task.isCancelled {
+            snapshots?.remove(showID: show.id)
+        }
+    }
+
+    private func storeSnapshot() {
+        guard let snapshots, hasLoaded, failedSeasons.isEmpty else { return }
+        snapshots.store(ShowDetailSnapshot(
+            show: show,
+            episodesBySeason: seasonEpisodesByNumber,
+            lastRefreshAt: lastRefreshAt,
+            watchAvailability: watchAvailability
+        ))
     }
 
     func selectSeason(_ number: Int, using repository: any ShowRepository) async {
@@ -183,6 +258,7 @@ final class ShowDetailViewModel: ObservableObject {
             do {
                 watchAvailability = try await repository.watchAvailability(showID: id)
                 providerLookupFailed = false
+                storeSnapshot()
             } catch {
                 watchAvailability = nil
                 providerLookupFailed = true
