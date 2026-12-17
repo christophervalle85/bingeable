@@ -25,7 +25,7 @@ after(() => {
 const {runCatalogJob, refreshTitle, planSeasonBatches, MAX_SEASON_BATCHES_PER_TURN, MAX_SEASON_CALLS_PER_TURN,
   MAX_EPISODES_PER_BATCH} = require("../catalog-job");
 const {createCatalogSource, SEASON_BATCH_MAX_SEASONS} = require("../catalog-source");
-const {CONTROL, workPath, createMemoryCatalogStore} = require("../catalog-store");
+const {CONTROL, workPath, showPath, createMemoryCatalogStore} = require("../catalog-store");
 const {classifyRefreshError} = require("../discover-verification");
 const pilot = require("../../bingeable/Data/Repositories/pilot-catalog.json");
 
@@ -688,4 +688,224 @@ test("a work row written before batching resumes its staged seasons in batches",
   const {report} = await runJob(store, upstream, {now: later(1)});
   assert.deepEqual(upstream.titleRequests(id), [["batch", 3, 4, 5]]);
   assert.equal(report.published, 1);
+});
+
+// A season of 205 episodes occupies a planned batch on its own.
+const longTitle = (id, seasons = 14) => synthetic(id, Array(seasons).fill(205));
+async function runVisible(store, upstream, {requestLimit = 200, now = capturedAt, ...options} = {}) {
+  const source = sourceFor(upstream, {requestLimit});
+  return runCatalogJob({store, source, now, titleLimit: 60, showEvidence: true,
+    publishBrowse: true, continueVisible: true, ...options});
+}
+
+function assertBothPages(report) {
+  assert.equal(report.discoverPage, "published");
+  assert.equal(report.browseCatalog.status, "published");
+}
+
+test("continuation finishes 14 batches on first adoption and a later forced refresh", async () => {
+  const id = 7101;
+  const store = createMemoryCatalogStore();
+  const upstream = new Upstream(new Map([[id, longTitle(id)]]));
+  for (const hours of [0, 6]) {
+    if (hours) {
+      const lease = await store.acquire(later(1));
+      await store.apply(lease.token, [[workPath(id), {forceSeasonRefresh: true, dueAt: later(6), refreshDueAt: later(6)}],
+        [CONTROL, {token: null, leaseUntil: null}]]);
+      upstream.requests.length = 0;
+    }
+    const report = await runVisible(store, upstream, {now: later(hours)});
+    assert.deepEqual(report.errors, []);
+    assert.deepEqual([report.attempted, report.published, report.deferred], [1, 1, 0]);
+    assert.deepEqual(upstream.titleRequests(id), ["show", ...range(1, 14).map(n => ["season", n])]);
+    assert.equal(report.firstPassRequests, hours ? 0 : 15);
+    assert.equal(report.refresh.extraRequests, 12);
+    assert.equal(report.refresh.usableCompletions, 1);
+    assertBothPages(report);
+    const {show, card} = await published(store, id);
+    assert.equal(card.readinessV2.label, "Full series");
+    assert.equal(show.readinessV2.sourceObservedAt, later(hours));
+  }
+});
+
+test("continuation leaves two batches staged when disabled or outside evidence mode", async () => {
+  const id = 7102;
+  for (const options of [{continueVisible: false}, {showEvidence: false}]) {
+    const store = createMemoryCatalogStore();
+    const upstream = new Upstream(new Map([[id, longTitle(id, 10)]]));
+    const report = await runVisible(store, upstream, {...options, publishBrowse: false});
+    assert.deepEqual([report.attempted, report.deferred, report.published], [1, 1, 0]);
+    assert.deepEqual(Object.keys((await store.readWork(id)).stage.parts), ["1", "2"]);
+  }
+});
+
+test("continuation gives ordinary work a turn, finishes in selection order and stops at the request ceiling", async () => {
+  const store = createMemoryCatalogStore();
+  const upstream = new Upstream(new Map([[1, longTitle(1, 4)], [2, longTitle(2, 4)], [3, synthetic(3, [1])]]));
+  const report = await runVisible(store, upstream, {requestLimit: 13, titleLimit: 3});
+  assert.deepEqual(upstream.requests.filter(r => r.kind === "season").map(r => r.id), [1, 1, 2, 2, 3, 1, 1, 2]);
+  assert.equal(upstream.requests.length, 13);
+  assert.deepEqual([report.attempted, report.published, report.deferred], [3, 2, 1]);
+  assert.deepEqual(Object.keys((await store.readWork(2)).stage.parts), ["1", "2", "3"]);
+  assert.equal(report.refresh.deferrals.requests, 1);
+  assertBothPages(report);
+});
+
+test("continuation counts splits and single-season fallback calls against the original 25-call ceiling", async () => {
+  const id = 7103;
+  const store = createMemoryCatalogStore();
+  const upstream = new Upstream(new Map([[id, synthetic(id, Array(80).fill(2))]]), {hooks: {
+    batchResponse: (_, numbers) => numbers[0] === 41 && numbers.length === 20 ?
+      new Response(new Uint8Array(8 * 1024 * 1024 + 1)) : null,
+    appended: (_, n, value) => n > 40 ? OMIT : value,
+  }});
+  const report = await runVisible(store, upstream, {publishBrowse: false});
+  assert.equal(report.batchSplits, 1);
+  assert.equal(report.firstPassRequests, 26);
+  assert.equal(report.refresh.extraRequests, 23);
+  assert.equal(report.refresh.deferrals.callLimit, 1);
+  assert.deepEqual([report.failed, report.deferred, report.published], [0, 1, 0]);
+  assert.deepEqual(Object.keys((await store.readWork(id)).stage.parts).map(Number), range(1, 60));
+});
+
+test("continuation stops at a 429 and preserves both partial inventories", async () => {
+  const store = createMemoryCatalogStore();
+  const upstream = new Upstream(new Map([[1, longTitle(1, 4)], [2, longTitle(2, 4)]]), {hooks: {
+    seasonStatus: (_, number) => number === 3 ? 429 : 200,
+  }});
+  const report = await runVisible(store, upstream, {publishBrowse: false});
+  assert.deepEqual(upstream.requests.filter(r => r.kind === "season").map(r => r.id), [1, 1, 2, 2, 1]);
+  assert.deepEqual([report.failed, report.deferred, report.published], [1, 1, 0]);
+  assert.equal(report.refreshFailures[0].code, "HTTP_429");
+  assert.equal((await store.readWork(1)).dueAt, later(6));
+  for (const id of [1, 2]) assert.deepEqual(Object.keys((await store.readWork(id)).stage.parts), ["1", "2"]);
+});
+
+test("continuation preserves the publication reserve between extra calls", async t => {
+  let elapsed = 0;
+  t.mock.method(performance, "now", () => elapsed);
+  const store = createMemoryCatalogStore();
+  const upstream = new Upstream(new Map([[1, longTitle(1, 4)], [2, synthetic(2, [1])]]), {hooks: {
+    onSeason: (_, number) => { if (number === 3) elapsed = 410000; },
+  }});
+  const report = await runVisible(store, upstream);
+  assert.deepEqual(Object.keys((await store.readWork(1)).stage.parts), ["1", "2", "3"]);
+  assert.deepEqual([report.attempted, report.published, report.deferred], [2, 1, 1]);
+  assert.equal(report.refresh.deferrals.time, 1);
+  assertBothPages(report);
+});
+
+test("continuation cannot publish or release a successor's lease", async () => {
+  const store = createMemoryCatalogStore();
+  let successor;
+  const upstream = new Upstream(new Map([[1, longTitle(1, 4)]]), {hooks: {
+    onSeason: async (_, number) => { if (number === 3) successor = await store.acquire(later(1)); },
+  }});
+  await assert.rejects(runVisible(store, upstream), /Catalog worker lease lost/);
+  assert.equal((await store.readDocument(CONTROL)).token, successor.token);
+  assert.equal(await store.readShow(1), undefined);
+  assert.equal(await store.readDiscoverPage(), undefined);
+  assert.deepEqual(Object.keys((await store.readWork(1)).stage.parts), ["1", "2"]);
+});
+
+test("continuation leaves a newer show intact and schedules a fresh generation", async () => {
+  const store = createMemoryCatalogStore();
+  const newer = {showID: 1, name: "Newer", updatedAt: later(1)};
+  const upstream = new Upstream(new Map([[1, longTitle(1, 4)]]), {hooks: {
+    onSeason: async (_, number) => {
+      if (number === 3) await store.apply((await store.readDocument(CONTROL)).token, [[showPath(1), newer]]);
+    },
+  }});
+  const report = await runVisible(store, upstream);
+  assert.deepEqual(await store.readShow(1), newer);
+  assert.equal((await store.readWork(1)).stage, null);
+  assert.deepEqual([report.published, report.deferred, report.refresh.deferrals.newerWriter], [0, 1, 1]);
+});
+
+test("continuation keeps legacy repairs invalid until a clean pass, and real edits revoke the new proof", async () => {
+  const id = 7104;
+  const store = createMemoryCatalogStore();
+  const upstream = new Upstream(new Map([[id, longTitle(id, 10)]]), {hooks: {history: () => ({changes: []})}});
+  await runVisible(store, upstream, {continueVisible: false, publishBrowse: false});
+  const work = await store.readWork(id);
+  const window = {startDate: "2026-12-03", endDate: "2026-12-03"};
+  const lease = await store.acquire(later(1));
+  await store.apply(lease.token, [[workPath(id), {window, stage: {...work.stage, repairThrough: later(0)}}],
+    [CONTROL, {token: null, leaseUntil: null}]]);
+  upstream.requests.length = 0;
+  const repair = await runVisible(store, upstream, {now: later(6)});
+  assert.deepEqual(upstream.titleRequests(id), range(3, 8).map(n => ["season", n]));
+  assert.equal(repair.recheckRequests, 1);
+  assert.equal(repair.refresh.history.empty, 1);
+  assert.equal(repair.refresh.requiredRechecks, 1);
+  assert.equal(repair.refresh.usableCompletions, 0);
+  assert.equal((await store.readShow(id)).readinessV2.sourceObservedAt, later(0));
+  assert.equal((await published(store, id)).card.readinessV2, null);
+  assert.equal((await store.readWork(id)).forceSeasonRefresh, true);
+
+  upstream.requests.length = 0;
+  const clean = await runVisible(store, upstream, {now: later(12)});
+  assert.equal(clean.refresh.usableCompletions, 1);
+  assert.deepEqual(upstream.titleRequests(id), ["show", ...range(1, 10).map(n => ["season", n])]);
+  assert.equal((await published(store, id)).card.readinessV2.label, "Full series");
+
+  const edit = await store.acquire(later(13));
+  await store.apply(edit.token, [[workPath(id), {window, dueAt: later(18)}], [CONTROL, {token: null, leaseUntil: null}]]);
+  upstream.hooks.history = () => ({changes: [{key: "episode", items: [{time: "2026-12-03 19:00:00 UTC"}]}]});
+  const changed = await runVisible(store, upstream, {now: later(18), requestLimit: 6});
+  assert.equal(changed.refresh.history.unscoped, 1);
+  assert.equal((await published(store, id)).card.readinessV2, null);
+  assert.equal((await store.readShow(id)).readinessV2.invalidatedAt, later(18));
+});
+
+test("continuation includes the prior Browse selection but leaves unrelated partial work for the next run", async () => {
+  const store = createMemoryCatalogStore();
+  const lease = await store.acquire(later(-1));
+  await store.apply(lease.token, [[workPath(2), {dueAt: later(-1)}], [workPath(3), {dueAt: later(-1)}],
+    [CONTROL, {browseVisible: [2], token: null, leaseUntil: null}]]);
+  const upstream = new Upstream(new Map([[1, synthetic(1, [1])], [2, longTitle(2, 4)], [3, longTitle(3, 4)]]),
+    {ranked: [1]});
+  const report = await runVisible(store, upstream);
+  assert.deepEqual([report.attempted, report.published, report.deferred], [3, 2, 1]);
+  assert.equal(report.refresh.deferrals.batchLimit, 1);
+  assert.equal((await store.readShow(2)).readinessV2.label, "Full series");
+  assert.deepEqual(Object.keys((await store.readWork(3)).stage.parts), ["1", "2"]);
+  assertBothPages(report);
+});
+
+test("continuation cannot renew the original observation of an expired stage", async () => {
+  const store = createMemoryCatalogStore();
+  const upstream = new Upstream(new Map([[1, longTitle(1, 6)]]));
+  await runVisible(store, upstream, {continueVisible: false, publishBrowse: false});
+  const report = await runVisible(store, upstream, {now: later(33 * 24)});
+  assertBothPages(report);
+  assert.equal(report.published, 1);
+  assert.equal(report.refresh.extraRequests, 2);
+  assert.equal(report.refresh.usableCompletions, 0);
+  assert.equal((await store.readShow(1)).readinessV2.sourceObservedAt, later(0));
+  assert.equal((await published(store, 1)).card.readinessV2, null);
+});
+
+test("continuation finishes a ten-season forced refresh after empty history discards eight staged seasons", async () => {
+  const id = 7105;
+  const store = createMemoryCatalogStore();
+  const upstream = new Upstream(new Map([[id, longTitle(id, 10)]]), {hooks: {history: () => ({changes: []})}});
+  await runVisible(store, upstream, {now: later(-6)});
+  const lease = await store.acquire(later(-1));
+  await store.apply(lease.token, [[workPath(id), {forceSeasonRefresh: true, dueAt: later(0), refreshDueAt: later(0)}],
+    [CONTROL, {token: null, leaseUntil: null}]]);
+  for (const hours of [0, 6, 12, 18]) {
+    await runVisible(store, upstream, {now: later(hours), continueVisible: false});
+  }
+  assert.equal(Object.keys((await store.readWork(id)).stage.parts).length, 8);
+  const next = await store.acquire(later(19));
+  const window = {startDate: "2026-12-03", endDate: "2026-12-03"};
+  await store.apply(next.token, [[workPath(id), {window}], [CONTROL, {token: null, leaseUntil: null}]]);
+  upstream.requests.length = 0;
+  const report = await runVisible(store, upstream, {now: later(24)});
+  assert.deepEqual([report.attempted, report.published, report.deferred], [1, 1, 0]);
+  assert.deepEqual([report.refresh.history.empty, report.refresh.discardedStages, report.recheckRequests], [1, 1, 1]);
+  assert.deepEqual(upstream.titleRequests(id), ["show", ...range(1, 10).map(n => ["season", n])]);
+  assert.equal((await published(store, id)).card.readinessV2.label, "Full series");
+  assertBothPages(report);
 });

@@ -577,6 +577,24 @@ test("CATALOG_SHOW_EVIDENCE reaches the job and the search store only in develop
   assert.equal(param?.options?.default, false);
 });
 
+test("visible continuation requires development, per-show evidence and an explicit opt-in", async t => {
+  for (const [project, evidence, enabled, expected] of [
+    ["bingeable-b8e5e", "true", "true", true],
+    ["bingeable-b8e5e", "true", undefined, false],
+    ["bingeable-b8e5e", "true", "false", false],
+    ["bingeable-b8e5e", "false", "true", false],
+    ["bingeable-prod", "true", "true", false],
+    [undefined, "true", "true", false],
+  ]) {
+    const run = await scheduledRun(t, {GCLOUD_PROJECT: project, CATALOG_SYNC_LIMIT: "30", CATALOG_SHOW_EVIDENCE: evidence,
+      CATALOG_CONTINUE_VISIBLE: enabled}, 12);
+    assert.equal(run.error, null);
+    assert.deepEqual(run.catalog.jobs.map(job => job.continueVisible), [expected]);
+  }
+  const param = require("firebase-functions/params").declaredParams.find(p => p.name === "CATALOG_CONTINUE_VISIBLE");
+  assert.equal(param?.options?.default, false);
+});
+
 test("the catalog job refuses a showEvidence that is not a boolean", async () => {
   const {runCatalogJob} = require("../catalog-job");
   for (const showEvidence of ["true", 1, null]) {
