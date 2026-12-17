@@ -25,7 +25,11 @@ struct ShowDetailFooterSection: View {
                         .foregroundStyle(WatchGuide.muted)
                     Spacer()
                     Button("Retry") {
-                        Task { await viewModel.load(using: appContainer.showRepository, force: true) }
+                        Task {
+                            // A 429 here extends the app-wide hold the Library shares.
+                            viewModel.retryHold = appContainer.retryAfterHold
+                            await viewModel.load(using: appContainer.showRepository, force: true)
+                        }
                     }
                     .frame(minHeight: 44)
                 }

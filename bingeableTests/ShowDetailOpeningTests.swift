@@ -130,7 +130,8 @@ struct ShowDetailOpeningTests {
     @Test("A stale snapshot is dropped and the show loads as usual")
     func staleSnapshotLoads() async {
         let store = ShowDetailSnapshotStore()
-        let old = Date.now.addingTimeInterval(-10 * 86_400)
+        // Past the longest evidence lease (32 days), whatever tier the show falls in.
+        let old = Date.now.addingTimeInterval(-60 * 86_400)
         store.store(ShowDetailSnapshot(
             show: show(evidenceFetchedAt: old),
             episodesBySeason: [1: episodes(season: 1), 2: episodes(season: 2)],

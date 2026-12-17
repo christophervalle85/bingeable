@@ -17,6 +17,8 @@ final class AppContainer: ObservableObject {
     let catalogCredentials: CatalogRequestCredentials
     /// Recently opened Show Detail screens, so reopening one draws at once with no requests.
     let showDetailSnapshots = ShowDetailSnapshotStore()
+    /// One Retry-After hold for show-detail loads, shared by the Library and Show Detail.
+    let retryAfterHold = RetryAfterHold()
     /// Nil when no catalog function is in use, and in previews, UI-test fixture runs and
     /// unit tests; those send no tokens and never create an anonymous identity.
     private let firebaseCatalogCredentials: FirebaseCatalogCredentialProvider?

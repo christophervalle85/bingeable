@@ -46,14 +46,18 @@ final class ShowDetailViewModel: ObservableObject {
     private var contentReady = false
     /// The provider lookup has finished, either way.
     private var providersSettled = false
+    /// Whether a load has started. The first load is the user opening the show, so it isn't held
+    /// by the shared Retry-After hold (the Library's background refreshes are).
+    private var hasStartedLoad = false
     private var loadWaiters: [UUID: AsyncStream<Void>.Continuation] = [:]
     private var seasonsInFlight: Set<Int> = []
     private var providerTask: Task<Void, Never>?
     /// When the last detail refresh succeeded. Evidence can stay old after one (see
     /// `WatchGuideRelease.automaticRefreshDue`), so it gates the next automatic refresh.
     private var lastRefreshAt: Date?
-    /// After a 429, automatic loads wait until this time. A pull-to-refresh still tries.
-    private var automaticLoadNotBefore: Date?
+    /// After a 429, automatic loads wait for this hold. A pull-to-refresh still tries. The view
+    /// sets the app-wide hold, shared with the Library; tests get their own.
+    var retryHold = RetryAfterHold()
     private let now: () -> Date
     private let sleep: @Sendable (UInt64) async throws -> Void
     private let snapshots: ShowDetailSnapshotStore?
@@ -182,7 +186,7 @@ final class ShowDetailViewModel: ObservableObject {
         }
 
         let start = now()
-        if !force, let notBefore = automaticLoadNotBefore, start < notBefore {
+        if !force, hasStartedLoad, retryHold.isHeld(at: start) {
             // A first load cancelled after a 429 never cleared the checking state; this one won't
             // fetch, so settle it here or the facts would read "checking" until a refresh.
             if !hasLoaded {
@@ -200,6 +204,7 @@ final class ShowDetailViewModel: ObservableObject {
             failedSeasons.removeAll()
             hasLoaded = false
         }
+        hasStartedLoad = true
         isLoading = true
         defer {
             isLoading = false
@@ -354,7 +359,6 @@ final class ShowDetailViewModel: ObservableObject {
 
     private func noteRateLimit(_ error: any Error) {
         guard let delay = ShowDetailRefusal.automaticRetryDelay(after: error) else { return }
-        let until = now().addingTimeInterval(delay)
-        automaticLoadNotBefore = max(automaticLoadNotBefore ?? until, until)
+        retryHold.extend(until: now().addingTimeInterval(delay))
     }
 }
