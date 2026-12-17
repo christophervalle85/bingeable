@@ -33,6 +33,7 @@ struct bingeableApp: App {
 
     init() {
         FirebaseBootstrap.configureIfAvailable()
+        ArtworkPipeline.install()
 
         let container = Self.makeModelContainer()
         self.modelContainer = container
@@ -44,10 +45,15 @@ struct bingeableApp: App {
         let environment = ProcessInfo.processInfo.environment
 
         libraryStore.configure(syncService: appContainer.librarySyncService)
+        // The sink holds the observer, and the subscription lives as long as the app.
+        let artworkScopeObserver = ArtworkScopeObserver(clearer: NukeArtworkCacheClearer())
         libraryScopeSubscription = appContainer.sessionManager.$authState
             .map(\.libraryScopeIdentifier)
             .removeDuplicates()
-            .sink { scopeID in libraryStore.setActiveScope(scopeID) }
+            .sink { scopeID in
+                libraryStore.setActiveScope(scopeID)
+                artworkScopeObserver.scopeDidChange(to: scopeID)
+            }
 
         if environment["UI_TEST_RESET_LIBRARY"] == "1" {
             libraryStore.clearAll()

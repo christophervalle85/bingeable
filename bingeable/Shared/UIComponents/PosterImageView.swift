@@ -1,3 +1,4 @@
+import NukeUI
 import SwiftUI
 
 struct WatchGuideArtwork: View {
@@ -9,13 +10,19 @@ struct WatchGuideArtwork: View {
         if let path, path.hasPrefix("sample:") {
             let asset = "sample-" + path.dropFirst("sample:".count)
             Image(wide ? asset + "-wide" : asset).resizable().scaledToFill()
-        } else if let path, !path.isEmpty {
-            let size = wide ? "w780" : (pixelWidth <= 185 ? "w185" : pixelWidth <= 342 ? "w342" : "w500")
-            let url = AppConfiguration.tmdbImageBaseURL.appendingPathComponent(size)
-                .appendingPathComponent(path.trimmingCharacters(in: CharacterSet(charactersIn: "/")))
-            AsyncImage(url: url) { image in
-                image.resizable().scaledToFill()
-            } placeholder: { placeholder }
+        } else if let url = ArtworkURL.remote(path: path, pixelWidth: pixelWidth, wide: wide) {
+            LazyImage(url: url) { state in
+                if let image = state.image {
+                    image.resizable().scaledToFill()
+                } else {
+                    placeholder
+                }
+            }
+            // A card that scrolls off keeps downloading at low priority instead of
+            // cancelling. A rebuilt card is a new view whose load starts fresh,
+            // sharing the download if it's still running, and an image view that
+            // reappears after a failed load loads again (unlike AsyncImage).
+            .onDisappear(.lowerPriority)
         } else {
             placeholder
         }
