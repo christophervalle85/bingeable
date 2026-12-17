@@ -40,38 +40,19 @@ private struct ShowDetailScreen: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 0) {
                 ShowDetailHeroSection(viewModel: viewModel, undo: $undo)
-                VStack(alignment: .leading, spacing: 20) {
-                    if let sampleDate = viewModel.show.sampleSnapshotDate {
-                        Text("Sample catalog · \(sampleDate.formatted(date: .abbreviated, time: .omitted))")
-                            .font(.footnote)
-                            .foregroundStyle(WatchGuide.muted)
-                    }
-                    ShowDetailCommitmentSection(viewModel: viewModel)
-
-                    summary
-
-                    VStack(alignment: .leading, spacing: 0) {
-                        Divider()
-                        ShowDetailSeasonsSection(viewModel: viewModel)
-                        Divider()
-                        ShowDetailWhereToWatchSection(viewModel: viewModel, selectedServices: selectedServices)
-                    }
-
-                    if viewModel.detailLookupFailed {
-                        HStack {
-                            Text("Show details couldn’t refresh.")
-                                .foregroundStyle(WatchGuide.muted)
-                            Spacer()
-                            Button("Retry") {
-                                Task { await viewModel.load(using: appContainer.showRepository, force: true) }
-                            }
+                let order = ShowDetailPresentation.sectionOrder(hasFooter: ShowDetailFooterSection.hasContent(viewModel))
+                VStack(alignment: .leading, spacing: 0) {
+                    ForEach(order, id: \.self) { section in
+                        sectionView(section)
+                            .padding(.vertical, section == .whereToWatch ? 6 : 18)
+                        if section != order.last {
+                            Divider()
                         }
-                        .font(.footnote)
                     }
                 }
                 .frame(maxWidth: 640, alignment: .leading)
                 .padding(.horizontal, 16)
-                .padding(.vertical, 16)
+                .padding(.bottom, 16)
                 .frame(maxWidth: .infinity)
                 // The opening hold: everything below the cover stays invisible, untappable and
                 // out of VoiceOver until the data is in (or the time limit passes), then appears
@@ -113,22 +94,18 @@ private struct ShowDetailScreen: View {
     }
 
     @ViewBuilder
-    private var summary: some View {
-        if !viewModel.show.overview.isEmpty {
-            Text(viewModel.show.overview)
-                .font(.body)
-                .lineSpacing(4)
-                .fixedSize(horizontal: false, vertical: true)
-        } else if viewModel.isCheckingDetails {
-            Text("A placeholder summary of typical length, standing in while the show's details load. It runs to about three lines.")
-                .font(.body)
-                .lineSpacing(4)
-                .redacted(reason: .placeholder)
-                .accessibilityLabel("Checking summary")
-        } else {
-            Text("No summary is listed.")
-                .font(.body)
-                .foregroundStyle(WatchGuide.muted)
+    private func sectionView(_ section: ShowDetailSection) -> some View {
+        switch section {
+        case .facts:
+            ShowDetailFactsSection(viewModel: viewModel)
+        case .synopsis:
+            ShowDetailSynopsisSection(viewModel: viewModel)
+        case .whereToWatch:
+            ShowDetailWhereToWatchSection(viewModel: viewModel, selectedServices: selectedServices)
+        case .seasons:
+            ShowDetailSeasonsSection(viewModel: viewModel)
+        case .footer:
+            ShowDetailFooterSection(viewModel: viewModel)
         }
     }
 }

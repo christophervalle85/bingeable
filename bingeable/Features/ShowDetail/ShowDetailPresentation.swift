@@ -219,3 +219,18 @@ extension ShowDetailPresentation {
         episode.airDate.map { $0 <= now } == true
     }
 }
+
+// MARK: - Section order
+
+/// The sections below the cover.
+enum ShowDetailSection: Hashable {
+    case facts, synopsis, whereToWatch, seasons, footer
+}
+
+extension ShowDetailPresentation {
+    /// Spec §4: key facts, synopsis, where to watch, seasons, then the footer when it has
+    /// something to say.
+    static func sectionOrder(hasFooter: Bool) -> [ShowDetailSection] {
+        [.facts, .synopsis, .whereToWatch, .seasons] + (hasFooter ? [.footer] : [])
+    }
+}

@@ -34,7 +34,6 @@ struct ShowDetailSeasonsSection: View {
                 }
             }
         }
-        .padding(.vertical, 12)
     }
 
     @ViewBuilder
