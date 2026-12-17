@@ -1,0 +1,704 @@
+{
+  "snapshots": [
+    {
+      "manifest": {
+        "schemaVersion": 2,
+        "publishedAt": "2026-12-05T01:00:00.000Z",
+        "featured": [
+          {
+            "showID": 1,
+            "name": "Show 1",
+            "overview": "",
+            "genres": [
+              {
+                "id": 35,
+                "name": "Comedy"
+              }
+            ],
+            "seasonCount": 3,
+            "readinessV2": {
+              "ruleVersion": 2,
+              "lifecycle": "ongoing",
+              "sourceObservedAt": "2026-12-05T00:00:00.000Z",
+              "verifiedAt": "2026-12-05T00:00:00.000Z",
+              "expiresAt": "2026-12-07T01:00:00.000Z",
+              "seasonProofs": [
+                {
+                  "seasonNumber": 1,
+                  "observedAt": "2026-12-05T00:00:00.000Z"
+                }
+              ],
+              "fullSeasons": [
+                1
+              ],
+              "verifiedSeasonCount": 1,
+              "fullSeasonCount": null,
+              "watchThroughSeason": 1,
+              "fullSeries": false,
+              "label": "Season 1 complete"
+            }
+          }
+        ],
+        "rows": [
+          {
+            "id": "ready",
+            "title": "Ready to binge",
+            "count": 2,
+            "pages": [
+              "558f879bc07df26ba97547750f4a89a2312d74b9fc88b0f30467b0f33aae3373"
+            ]
+          },
+          {
+            "id": "genre-35",
+            "title": "Comedy",
+            "count": 8,
+            "pages": [
+              "886d7120b9770502e198a84924693c720fc6f543b5909f867770402cfe334610"
+            ]
+          }
+        ]
+      },
+      "pages": {
+        "browse-v2-ready-0": {
+          "schemaVersion": 1,
+          "digest": "558f879bc07df26ba97547750f4a89a2312d74b9fc88b0f30467b0f33aae3373",
+          "publishedAt": "2026-12-05T01:00:00.000Z",
+          "cards": [
+            {
+              "showID": 4,
+              "name": "Show 4",
+              "overview": "",
+              "genres": [
+                {
+                  "id": 35,
+                  "name": "Comedy"
+                }
+              ],
+              "seasonCount": 1,
+              "readinessV2": {
+                "ruleVersion": 2,
+                "lifecycle": "ended",
+                "sourceObservedAt": "2026-12-05T00:00:00.000Z",
+                "verifiedAt": "2026-12-05T00:00:00.000Z",
+                "expiresAt": "2026-12-07T01:00:00.000Z",
+                "seasonProofs": [
+                  {
+                    "seasonNumber": 1,
+                    "observedAt": "2026-12-05T00:00:00.000Z"
+                  }
+                ],
+                "fullSeasons": [
+                  1
+                ],
+                "verifiedSeasonCount": 1,
+                "fullSeasonCount": 1,
+                "watchThroughSeason": 1,
+                "fullSeries": true,
+                "label": "Full series"
+              }
+            },
+            {
+              "showID": 1,
+              "name": "Show 1",
+              "overview": "",
+              "genres": [
+                {
+                  "id": 35,
+                  "name": "Comedy"
+                }
+              ],
+              "seasonCount": 3,
+              "readinessV2": {
+                "ruleVersion": 2,
+                "lifecycle": "ongoing",
+                "sourceObservedAt": "2026-12-05T00:00:00.000Z",
+                "verifiedAt": "2026-12-05T00:00:00.000Z",
+                "expiresAt": "2026-12-07T01:00:00.000Z",
+                "seasonProofs": [
+                  {
+                    "seasonNumber": 1,
+                    "observedAt": "2026-12-05T00:00:00.000Z"
+                  }
+                ],
+                "fullSeasons": [
+                  1
+                ],
+                "verifiedSeasonCount": 1,
+                "fullSeasonCount": null,
+                "watchThroughSeason": 1,
+                "fullSeries": false,
+                "label": "Season 1 complete"
+              }
+            }
+          ]
+        },
+        "browse-v2-genre-35-0": {
+          "schemaVersion": 1,
+          "digest": "886d7120b9770502e198a84924693c720fc6f543b5909f867770402cfe334610",
+          "publishedAt": "2026-12-05T01:00:00.000Z",
+          "cards": [
+            {
+              "showID": 2,
+              "name": "Show 2",
+              "overview": "",
+              "genres": [
+                {
+                  "id": 35,
+                  "name": "Comedy"
+                }
+              ],
+              "seasonCount": 3,
+              "readinessV2": {
+                "ruleVersion": 2,
+                "lifecycle": "ongoing",
+                "sourceObservedAt": "2026-12-05T00:00:00.000Z",
+                "verifiedAt": "2026-12-05T00:00:00.000Z",
+                "expiresAt": "2026-12-07T01:00:00.000Z",
+                "seasonProofs": [],
+                "fullSeasons": [],
+                "verifiedSeasonCount": 0,
+                "fullSeasonCount": 0,
+                "watchThroughSeason": 0,
+                "fullSeries": false,
+                "label": null
+              }
+            },
+            {
+              "showID": 3,
+              "name": "Show 3",
+              "overview": "",
+              "genres": [
+                {
+                  "id": 35,
+                  "name": "Comedy"
+                }
+              ],
+              "seasonCount": 3,
+              "readinessV2": {
+                "ruleVersion": 2,
+                "lifecycle": "ongoing",
+                "sourceObservedAt": "2026-12-05T00:00:00.000Z",
+                "verifiedAt": null,
+                "expiresAt": "2026-12-07T01:00:00.000Z",
+                "seasonProofs": [],
+                "fullSeasons": [],
+                "verifiedSeasonCount": 0,
+                "fullSeasonCount": null,
+                "watchThroughSeason": 0,
+                "fullSeries": false,
+                "label": null
+              }
+            },
+            {
+              "showID": 5,
+              "name": "Show 5",
+              "overview": "",
+              "genres": [
+                {
+                  "id": 35,
+                  "name": "Comedy"
+                }
+              ],
+              "seasonCount": 3,
+              "readinessV2": {
+                "ruleVersion": 2,
+                "lifecycle": "upcoming",
+                "sourceObservedAt": "2026-12-05T00:00:00.000Z",
+                "verifiedAt": "2026-12-05T00:00:00.000Z",
+                "expiresAt": "2026-12-07T01:00:00.000Z",
+                "seasonProofs": [],
+                "fullSeasons": [],
+                "verifiedSeasonCount": 0,
+                "fullSeasonCount": 0,
+                "watchThroughSeason": 0,
+                "fullSeries": false,
+                "label": null
+              }
+            },
+            {
+              "showID": 6,
+              "name": "Show 6",
+              "overview": "",
+              "genres": [
+                {
+                  "id": 35,
+                  "name": "Comedy"
+                }
+              ],
+              "seasonCount": 3,
+              "readinessV2": null
+            },
+            {
+              "showID": 7,
+              "name": "Show 7",
+              "overview": "",
+              "genres": [
+                {
+                  "id": 35,
+                  "name": "Comedy"
+                }
+              ],
+              "seasonCount": 3,
+              "readinessV2": null
+            },
+            {
+              "showID": 8,
+              "name": "Show 8",
+              "overview": "",
+              "genres": [
+                {
+                  "id": 35,
+                  "name": "Comedy"
+                }
+              ],
+              "seasonCount": 3,
+              "readinessV2": {
+                "ruleVersion": 2,
+                "lifecycle": "ongoing",
+                "sourceObservedAt": "2026-12-05T00:00:00.000Z",
+                "verifiedAt": null,
+                "expiresAt": "2026-12-07T01:00:00.000Z",
+                "seasonProofs": [],
+                "fullSeasons": [],
+                "verifiedSeasonCount": 0,
+                "fullSeasonCount": null,
+                "watchThroughSeason": 0,
+                "fullSeries": false,
+                "label": null
+              }
+            },
+            {
+              "showID": 1,
+              "name": "Show 1",
+              "overview": "",
+              "genres": [
+                {
+                  "id": 35,
+                  "name": "Comedy"
+                }
+              ],
+              "seasonCount": 3,
+              "readinessV2": {
+                "ruleVersion": 2,
+                "lifecycle": "ongoing",
+                "sourceObservedAt": "2026-12-05T00:00:00.000Z",
+                "verifiedAt": "2026-12-05T00:00:00.000Z",
+                "expiresAt": "2026-12-07T01:00:00.000Z",
+                "seasonProofs": [
+                  {
+                    "seasonNumber": 1,
+                    "observedAt": "2026-12-05T00:00:00.000Z"
+                  }
+                ],
+                "fullSeasons": [
+                  1
+                ],
+                "verifiedSeasonCount": 1,
+                "fullSeasonCount": null,
+                "watchThroughSeason": 1,
+                "fullSeries": false,
+                "label": "Season 1 complete"
+              }
+            },
+            {
+              "showID": 4,
+              "name": "Show 4",
+              "overview": "",
+              "genres": [
+                {
+                  "id": 35,
+                  "name": "Comedy"
+                }
+              ],
+              "seasonCount": 1,
+              "readinessV2": {
+                "ruleVersion": 2,
+                "lifecycle": "ended",
+                "sourceObservedAt": "2026-12-05T00:00:00.000Z",
+                "verifiedAt": "2026-12-05T00:00:00.000Z",
+                "expiresAt": "2026-12-07T01:00:00.000Z",
+                "seasonProofs": [
+                  {
+                    "seasonNumber": 1,
+                    "observedAt": "2026-12-05T00:00:00.000Z"
+                  }
+                ],
+                "fullSeasons": [
+                  1
+                ],
+                "verifiedSeasonCount": 1,
+                "fullSeasonCount": 1,
+                "watchThroughSeason": 1,
+                "fullSeries": true,
+                "label": "Full series"
+              }
+            }
+          ]
+        }
+      },
+      "labels": {
+        "1": "1 full season",
+        "2": "No full seasons yet",
+        "3": null,
+        "4": "Full series",
+        "5": null,
+        "6": null,
+        "7": null,
+        "8": null
+      },
+      "shown": 6,
+      "displayable": 3,
+      "insufficientVerification": 2
+    },
+    {
+      "manifest": {
+        "schemaVersion": 2,
+        "publishedAt": "2026-12-05T07:00:00.000Z",
+        "featured": [
+          {
+            "showID": 1,
+            "name": "Show 1",
+            "overview": "",
+            "genres": [
+              {
+                "id": 35,
+                "name": "Comedy"
+              }
+            ],
+            "seasonCount": 3,
+            "readinessV2": {
+              "ruleVersion": 2,
+              "lifecycle": "ongoing",
+              "sourceObservedAt": "2026-12-05T00:00:00.000Z",
+              "verifiedAt": "2026-12-05T00:00:00.000Z",
+              "expiresAt": "2026-12-07T07:00:00.000Z",
+              "seasonProofs": [
+                {
+                  "seasonNumber": 1,
+                  "observedAt": "2026-12-05T00:00:00.000Z"
+                }
+              ],
+              "fullSeasons": [
+                1
+              ],
+              "verifiedSeasonCount": 1,
+              "fullSeasonCount": null,
+              "watchThroughSeason": 1,
+              "fullSeries": false,
+              "label": "Season 1 complete"
+            }
+          }
+        ],
+        "rows": [
+          {
+            "id": "ready",
+            "title": "Ready to binge",
+            "count": 2,
+            "pages": [
+              "d8d51c125c4962659fbe6ca3f489d330360e14c8053e8ab03d5fdac5276fb62e"
+            ]
+          },
+          {
+            "id": "genre-35",
+            "title": "Comedy",
+            "count": 8,
+            "pages": [
+              "50245ccda038631597ecbb4292596c7c9c146bb11cfcfbe70a1f96ceec1ca288"
+            ]
+          }
+        ]
+      },
+      "pages": {
+        "browse-v2-ready-0": {
+          "schemaVersion": 1,
+          "digest": "d8d51c125c4962659fbe6ca3f489d330360e14c8053e8ab03d5fdac5276fb62e",
+          "publishedAt": "2026-12-05T07:00:00.000Z",
+          "cards": [
+            {
+              "showID": 4,
+              "name": "Show 4",
+              "overview": "",
+              "genres": [
+                {
+                  "id": 35,
+                  "name": "Comedy"
+                }
+              ],
+              "seasonCount": 1,
+              "readinessV2": {
+                "ruleVersion": 2,
+                "lifecycle": "ended",
+                "sourceObservedAt": "2026-12-05T00:00:00.000Z",
+                "verifiedAt": "2026-12-05T00:00:00.000Z",
+                "expiresAt": "2026-12-07T07:00:00.000Z",
+                "seasonProofs": [
+                  {
+                    "seasonNumber": 1,
+                    "observedAt": "2026-12-05T00:00:00.000Z"
+                  }
+                ],
+                "fullSeasons": [
+                  1
+                ],
+                "verifiedSeasonCount": 1,
+                "fullSeasonCount": 1,
+                "watchThroughSeason": 1,
+                "fullSeries": true,
+                "label": "Full series"
+              }
+            },
+            {
+              "showID": 1,
+              "name": "Show 1",
+              "overview": "",
+              "genres": [
+                {
+                  "id": 35,
+                  "name": "Comedy"
+                }
+              ],
+              "seasonCount": 3,
+              "readinessV2": {
+                "ruleVersion": 2,
+                "lifecycle": "ongoing",
+                "sourceObservedAt": "2026-12-05T00:00:00.000Z",
+                "verifiedAt": "2026-12-05T00:00:00.000Z",
+                "expiresAt": "2026-12-07T07:00:00.000Z",
+                "seasonProofs": [
+                  {
+                    "seasonNumber": 1,
+                    "observedAt": "2026-12-05T00:00:00.000Z"
+                  }
+                ],
+                "fullSeasons": [
+                  1
+                ],
+                "verifiedSeasonCount": 1,
+                "fullSeasonCount": null,
+                "watchThroughSeason": 1,
+                "fullSeries": false,
+                "label": "Season 1 complete"
+              }
+            }
+          ]
+        },
+        "browse-v2-genre-35-0": {
+          "schemaVersion": 1,
+          "digest": "50245ccda038631597ecbb4292596c7c9c146bb11cfcfbe70a1f96ceec1ca288",
+          "publishedAt": "2026-12-05T07:00:00.000Z",
+          "cards": [
+            {
+              "showID": 2,
+              "name": "Show 2",
+              "overview": "",
+              "genres": [
+                {
+                  "id": 35,
+                  "name": "Comedy"
+                }
+              ],
+              "seasonCount": 3,
+              "readinessV2": {
+                "ruleVersion": 2,
+                "lifecycle": "ongoing",
+                "sourceObservedAt": "2026-12-05T00:00:00.000Z",
+                "verifiedAt": "2026-12-05T00:00:00.000Z",
+                "expiresAt": "2026-12-07T07:00:00.000Z",
+                "seasonProofs": [],
+                "fullSeasons": [],
+                "verifiedSeasonCount": 0,
+                "fullSeasonCount": 0,
+                "watchThroughSeason": 0,
+                "fullSeries": false,
+                "label": null
+              }
+            },
+            {
+              "showID": 3,
+              "name": "Show 3",
+              "overview": "",
+              "genres": [
+                {
+                  "id": 35,
+                  "name": "Comedy"
+                }
+              ],
+              "seasonCount": 3,
+              "readinessV2": {
+                "ruleVersion": 2,
+                "lifecycle": "ongoing",
+                "sourceObservedAt": "2026-12-05T00:00:00.000Z",
+                "verifiedAt": null,
+                "expiresAt": "2026-12-07T07:00:00.000Z",
+                "seasonProofs": [],
+                "fullSeasons": [],
+                "verifiedSeasonCount": 0,
+                "fullSeasonCount": null,
+                "watchThroughSeason": 0,
+                "fullSeries": false,
+                "label": null
+              }
+            },
+            {
+              "showID": 5,
+              "name": "Show 5",
+              "overview": "",
+              "genres": [
+                {
+                  "id": 35,
+                  "name": "Comedy"
+                }
+              ],
+              "seasonCount": 3,
+              "readinessV2": {
+                "ruleVersion": 2,
+                "lifecycle": "upcoming",
+                "sourceObservedAt": "2026-12-05T00:00:00.000Z",
+                "verifiedAt": "2026-12-05T00:00:00.000Z",
+                "expiresAt": "2026-12-07T07:00:00.000Z",
+                "seasonProofs": [],
+                "fullSeasons": [],
+                "verifiedSeasonCount": 0,
+                "fullSeasonCount": 0,
+                "watchThroughSeason": 0,
+                "fullSeries": false,
+                "label": null
+              }
+            },
+            {
+              "showID": 6,
+              "name": "Show 6",
+              "overview": "",
+              "genres": [
+                {
+                  "id": 35,
+                  "name": "Comedy"
+                }
+              ],
+              "seasonCount": 3,
+              "readinessV2": null
+            },
+            {
+              "showID": 7,
+              "name": "Show 7",
+              "overview": "",
+              "genres": [
+                {
+                  "id": 35,
+                  "name": "Comedy"
+                }
+              ],
+              "seasonCount": 3,
+              "readinessV2": null
+            },
+            {
+              "showID": 8,
+              "name": "Show 8",
+              "overview": "",
+              "genres": [
+                {
+                  "id": 35,
+                  "name": "Comedy"
+                }
+              ],
+              "seasonCount": 3,
+              "readinessV2": {
+                "ruleVersion": 2,
+                "lifecycle": "ongoing",
+                "sourceObservedAt": "2026-12-05T00:00:00.000Z",
+                "verifiedAt": null,
+                "expiresAt": "2026-12-07T07:00:00.000Z",
+                "seasonProofs": [],
+                "fullSeasons": [],
+                "verifiedSeasonCount": 0,
+                "fullSeasonCount": null,
+                "watchThroughSeason": 0,
+                "fullSeries": false,
+                "label": null
+              }
+            },
+            {
+              "showID": 1,
+              "name": "Show 1",
+              "overview": "",
+              "genres": [
+                {
+                  "id": 35,
+                  "name": "Comedy"
+                }
+              ],
+              "seasonCount": 3,
+              "readinessV2": {
+                "ruleVersion": 2,
+                "lifecycle": "ongoing",
+                "sourceObservedAt": "2026-12-05T00:00:00.000Z",
+                "verifiedAt": "2026-12-05T00:00:00.000Z",
+                "expiresAt": "2026-12-07T07:00:00.000Z",
+                "seasonProofs": [
+                  {
+                    "seasonNumber": 1,
+                    "observedAt": "2026-12-05T00:00:00.000Z"
+                  }
+                ],
+                "fullSeasons": [
+                  1
+                ],
+                "verifiedSeasonCount": 1,
+                "fullSeasonCount": null,
+                "watchThroughSeason": 1,
+                "fullSeries": false,
+                "label": "Season 1 complete"
+              }
+            },
+            {
+              "showID": 4,
+              "name": "Show 4",
+              "overview": "",
+              "genres": [
+                {
+                  "id": 35,
+                  "name": "Comedy"
+                }
+              ],
+              "seasonCount": 1,
+              "readinessV2": {
+                "ruleVersion": 2,
+                "lifecycle": "ended",
+                "sourceObservedAt": "2026-12-05T00:00:00.000Z",
+                "verifiedAt": "2026-12-05T00:00:00.000Z",
+                "expiresAt": "2026-12-07T07:00:00.000Z",
+                "seasonProofs": [
+                  {
+                    "seasonNumber": 1,
+                    "observedAt": "2026-12-05T00:00:00.000Z"
+                  }
+                ],
+                "fullSeasons": [
+                  1
+                ],
+                "verifiedSeasonCount": 1,
+                "fullSeasonCount": 1,
+                "watchThroughSeason": 1,
+                "fullSeries": true,
+                "label": "Full series"
+              }
+            }
+          ]
+        }
+      },
+      "labels": {
+        "1": "1 full season",
+        "2": "No full seasons yet",
+        "3": null,
+        "4": "Full series",
+        "5": null,
+        "6": null,
+        "7": null,
+        "8": null
+      },
+      "shown": 6,
+      "displayable": 3,
+      "insufficientVerification": 2
+    }
+  ]
+}

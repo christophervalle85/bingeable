@@ -13,6 +13,8 @@ struct DiscoverBrowseRail<Card: View>: View {
     let cards: [DiscoverCatalogCard]
     let width: CGFloat
     let edge: CGFloat
+    let indexFailed: Bool
+    let visibilityChanged: (Bool) -> Void
     let load: (Bool) async -> Void
     @ViewBuilder let card: (DiscoverCatalogCard) -> Card
 
@@ -65,25 +67,34 @@ struct DiscoverBrowseRail<Card: View>: View {
             }
             .accessibilityElement(children: .contain)
             .accessibilityIdentifier("discover-section-\(row.id)")
-            .onScrollVisibilityChange(threshold: 0.05) { isVisible = $0 }
+            .onScrollVisibilityChange(threshold: 0.05) { visible in
+                isVisible = visible
+                visibilityChanged(visible)
+            }
+            .onDisappear {
+                isVisible = false
+                visibilityChanged(false)
+            }
             .task(id: Demand(generation: generation, index: index, shouldLoad: shouldLoad)) {
-                if shouldLoad { await load(false) }
+                if shouldLoad, !Task.isCancelled { await load(false) }
             }
         }
     }
 
     @ViewBuilder
     private var pageStatus: some View {
-        if progress.errorMessage != nil {
+        if indexFailed || progress.errorMessage != nil {
             VStack(spacing: 8) {
-                Text("Couldn’t load more shows.")
+                Text(cards.isEmpty ? "Couldn’t load shows." : "Couldn’t load more shows.")
                     .font(.footnote)
                     .foregroundStyle(WatchGuide.muted)
-                Button("Retry") { Task { await load(true) } }
-                    .buttonStyle(.bordered)
-                    .frame(minHeight: 44)
-                    .accessibilityLabel("Retry \(row.title)")
-                    .accessibilityIdentifier("discover-retry-\(row.id)")
+                if !indexFailed {
+                    Button("Retry") { Task { await load(true) } }
+                        .buttonStyle(.bordered)
+                        .frame(minHeight: 44)
+                        .accessibilityLabel("Retry \(row.title)")
+                        .accessibilityIdentifier("discover-retry-\(row.id)")
+                }
             }
             .frame(maxWidth: width)
         } else {
