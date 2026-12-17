@@ -152,17 +152,18 @@ extension ShowDetailPresentation {
         return (regular.first { $0.airDate.map { $0 <= now } != false } ?? regular.first)?.seasonNumber
     }
 
-    /// "Season 3 · 10 episodes", or "Season 4 · Premieres Mar 1" before an upcoming season's
-    /// episodes are loaded.
-    static func seasonHeader(_ season: ShowSeason, episodes: [ShowEpisode]?, now: Date = .now) -> String {
-        var parts = ["Season \(season.seasonNumber)"]
+    /// "10 episodes", "Premieres Mar 1" before an upcoming season's episodes are loaded, or both.
+    /// The season itself isn't named: its chip is selected right above. Nil when there's nothing
+    /// to say.
+    static func seasonSummary(_ season: ShowSeason, episodes: [ShowEpisode]?, now: Date = .now) -> String? {
+        var parts: [String] = []
         if let count = episodes?.count ?? season.episodeCount, count > 0 {
             parts.append(count == 1 ? "1 episode" : "\(count) episodes")
         }
         if episodes == nil, let premiere = season.airDate, premiere > now {
             parts.append("Premieres \(DateParsing.mediumDateFormatter.string(from: premiere))")
         }
-        return parts.joined(separator: " · ")
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
 
     struct EpisodeRow: Equatable, Identifiable {

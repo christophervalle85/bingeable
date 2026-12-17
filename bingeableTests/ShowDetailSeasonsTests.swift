@@ -104,18 +104,19 @@ struct ShowDetailSeasonsTests {
         #expect(ShowDetailPresentation.reservedRows(for: season(1, airDate: now, episodes: nil)) == 6)
     }
 
-    @Test("The season header names the count, never the finale date")
-    func seasonHeader() {
+    @Test("The season summary gives the count, not the season name or the finale date")
+    func seasonSummary() {
         let episodes = [episode(1, aired: now.addingTimeInterval(-8 * day)), episode(2, aired: now.addingTimeInterval(-day))]
-        let header = ShowDetailPresentation.seasonHeader(season(3, airDate: now, episodes: 2), episodes: episodes, now: now)
-        #expect(header == "Season 3 · 2 episodes")
+        #expect(ShowDetailPresentation.seasonSummary(season(3, airDate: now, episodes: 2), episodes: episodes, now: now) == "2 episodes")
 
-        let airing = [episode(1, aired: now.addingTimeInterval(-day)), episode(2, aired: now.addingTimeInterval(6 * day))]
-        #expect(ShowDetailPresentation.seasonHeader(season(5, airDate: now, episodes: 2), episodes: airing, now: now) == "Season 5 · 2 episodes")
+        let one = [episode(1, aired: now.addingTimeInterval(-day))]
+        #expect(ShowDetailPresentation.seasonSummary(season(5, airDate: now, episodes: 1), episodes: one, now: now) == "1 episode")
 
         let premiere = now.addingTimeInterval(30 * day)
-        let upcoming = ShowDetailPresentation.seasonHeader(season(4, airDate: premiere, episodes: nil), episodes: nil, now: now)
-        #expect(upcoming == "Season 4 · Premieres \(DateParsing.mediumDateFormatter.string(from: premiere))")
+        let upcoming = ShowDetailPresentation.seasonSummary(season(4, airDate: premiere, episodes: nil), episodes: nil, now: now)
+        #expect(upcoming == "Premieres \(DateParsing.mediumDateFormatter.string(from: premiere))")
+
+        #expect(ShowDetailPresentation.seasonSummary(season(6, airDate: nil, episodes: nil), episodes: nil, now: now) == nil)
     }
 
     @Test("Retrying a failed season loads it and clears the failure")

@@ -3,6 +3,7 @@ import SwiftUI
 /// Season chips and the selected season's episodes, open on the page.
 struct ShowDetailSeasonsSection: View {
     @EnvironmentObject private var appContainer: AppContainer
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ObservedObject var viewModel: ShowDetailViewModel
     /// Seasons whose full list was asked for with "Show all".
     @State private var showAllSeasons: Set<Int> = []
@@ -41,10 +42,13 @@ struct ShowDetailSeasonsSection: View {
         let number = season.seasonNumber
         let episodes = viewModel.seasonEpisodesByNumber[number]
         VStack(alignment: .leading, spacing: 4) {
-            Text(ShowDetailPresentation.seasonHeader(season, episodes: episodes))
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(WatchGuide.ink)
-                .accessibilityAddTraits(.isHeader)
+            if let summary = ShowDetailPresentation.seasonSummary(season, episodes: episodes) {
+                Text(summary)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(WatchGuide.ink)
+                    // The chip above shows the season; VoiceOver still hears which one.
+                    .accessibilityLabel("Season \(number), \(summary)")
+            }
 
             if viewModel.failedSeasons.contains(number) {
                 HStack(spacing: 8) {
@@ -84,23 +88,48 @@ struct ShowDetailSeasonsSection: View {
             let rows = episodes.map { ShowDetailPresentation.episodeRow($0) }
             let visible = ShowDetailPresentation.visibleRows(rows, showAll: showAllSeasons.contains(season))
             LazyVStack(alignment: .leading, spacing: 0) {
-                ForEach(visible.rows) { row in
-                    EpisodeRowView(row: row)
-                        .id("\(season)-\(row.id)")
-                    // The section's own divider follows the last row.
-                    if row.id != visible.rows.last?.id || visible.hiddenCount > 0 {
-                        Divider()
+                ForEach(Array(visible.rows.enumerated()), id: \.element.id) { index, row in
+                    VStack(spacing: 0) {
+                        EpisodeRowView(row: row)
+                        // The section's own divider follows the last row.
+                        if row.id != visible.rows.last?.id || visible.hiddenCount > 0 {
+                            Divider()
+                        }
                     }
+                    .id("\(season)-\(row.id)")
+                    .transition(dropIn(at: index - ShowDetailPresentation.episodeRowLimit))
                 }
             }
             if visible.hiddenCount > 0 {
-                Button("Show all \(rows.count) episodes") {
-                    showAllSeasons.insert(season)
+                Button {
+                    withAnimation(reduceMotion ? .easeInOut(duration: 0.2) : .smooth(duration: 0.35)) {
+                        _ = showAllSeasons.insert(season)
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        Text("Show all \(rows.count) episodes")
+                        Image(systemName: "chevron.down")
+                            .imageScale(.small)
+                            .accessibilityHidden(true)
+                    }
+                    .frame(maxWidth: .infinity, minHeight: 44)
+                    .contentShape(Rectangle())
                 }
                 .font(.subheadline.weight(.semibold))
-                .frame(minHeight: 44)
+                .transition(.opacity)
             }
         }
+    }
+
+    /// The rows past the first `episodeRowLimit` drop in one after another, as if unfolding from
+    /// the button; the first rows (`position` < 0) never animate. Under Reduce Motion they fade.
+    private func dropIn(at position: Int) -> AnyTransition {
+        guard position >= 0 else { return .identity }
+        guard !reduceMotion else { return .opacity }
+        let delay = Double(min(position, 12)) * 0.03
+        return AnyTransition.opacity
+            .combined(with: .offset(y: -16))
+            .animation(.smooth(duration: 0.35).delay(delay))
     }
 }
 
