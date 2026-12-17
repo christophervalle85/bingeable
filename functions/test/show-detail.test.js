@@ -278,6 +278,431 @@ test("projection uses discover-page.js artwork and Search's language allowlist",
   assert.throws(() => ok("en-GB"), /Invalid request/);
 });
 
+// ---- Optional people and dates: cast, networks, creators, first air date ----
+
+const castMember = (id, order, overrides = {}) => ({adult: false, gender: 2, id, known_for_department: "Acting",
+  name: "Actor " + id, original_name: "Unlisted", popularity: 12.5, profile_path: "/p" + id + ".jpg",
+  character: "Role " + id, credit_id: "c" + id, order, ...overrides});
+
+// rawDetail() has none of these blocks, like an entry cached before them.
+const withPeople = (overrides = {}) => rawDetail(1399, {
+  first_air_date: "2008-01-20",
+  credits: {id: 1399, cast: [castMember(17419, 1), castMember(84497, 0, {character: null}), castMember(1, 2)],
+    crew: [{id: 66633, name: "Unlisted Crew", job: "Director", profile_path: "/crew.jpg"}]},
+  networks: [{id: 174, name: "AMC", logo_path: "/amc.png", origin_country: "US"}],
+  created_by: [{id: 66633, credit_id: "x", name: "A Creator", original_name: "Unlisted", gender: 2,
+    profile_path: "/creator.jpg"}],
+  ...overrides,
+});
+
+const PEOPLE_FIELDS = ["created_by", "credits", "first_air_date", "networks"];
+
+test("detail projection adds cast in TMDB order, networks, creators and the first air date", () => {
+  const detail = projectDetail(withPeople(), 1399);
+  assert.equal(detail.first_air_date, "2008-01-20");
+  // Sorted by `order`; crew and every unlisted field dropped; null character kept.
+  assert.deepEqual(detail.credits, {cast: [
+    {id: 84497, name: "Actor 84497", character: null, profile_path: "/p84497.jpg"},
+    {id: 17419, name: "Actor 17419", character: "Role 17419", profile_path: "/p17419.jpg"},
+    {id: 1, name: "Actor 1", character: "Role 1", profile_path: "/p1.jpg"},
+  ]});
+  assert.deepEqual(detail.networks, [{id: 174, name: "AMC", logo_path: "/amc.png"}]);
+  assert.deepEqual(detail.created_by, [{id: 66633, name: "A Creator"}]);
+  // The fields the app already reads are unchanged by the new blocks.
+  const before = projectDetail(rawDetail(), 1399);
+  for (const field of PEOPLE_FIELDS) delete detail[field];
+  assert.deepEqual(detail, before);
+});
+
+test("cast is capped at 12, networks and creators at 5, each the first entries", () => {
+  const cast = Array.from({length: 13}, (_, i) => castMember(100 + i, 12 - i));
+  const detail = projectDetail(withPeople({credits: {cast},
+    networks: Array.from({length: 6}, (_, i) => ({id: 10 + i, name: "N" + i, logo_path: "/n" + i + ".png"})),
+    created_by: Array.from({length: 6}, (_, i) => ({id: 20 + i, name: "C" + i}))}), 1399);
+  // Order 0 is the last array entry, so sorting decides which 12 are kept.
+  assert.deepEqual(detail.credits.cast.map(member => member.id), Array.from({length: 12}, (_, i) => 112 - i));
+  assert.deepEqual(detail.networks.map(network => network.id), [10, 11, 12, 13, 14]);
+  assert.deepEqual(detail.created_by.map(creator => creator.id), [20, 21, 22, 23, 24]);
+});
+
+test("cast entries without a valid order keep their list order after the ordered ones", () => {
+  const detail = projectDetail(withPeople({credits: {cast: [castMember(1, undefined), castMember(2, -1),
+    castMember(3, 5), castMember(4, "0"), castMember(5, 0)]}}), 1399);
+  assert.deepEqual(detail.credits.cast.map(member => member.id), [5, 3, 1, 2, 4]);
+});
+
+test("profile and logo paths follow the artwork rule; external URLs are rejected", () => {
+  for (const value of ["/ok.jpg", "/ok.png", "https://evil.example/a.jpg", "//evil.example/a.jpg",
+    "http://image.tmdb.org/t/p/w185/a.jpg", "/../a.jpg", "/a b.jpg", "a.jpg", "/a.gif", "", null, 42, {}]) {
+    const detail = projectDetail(withPeople({credits: {cast: [castMember(7, 0, {profile_path: value})]},
+      networks: [{id: 174, name: "AMC", logo_path: value}]}), 1399);
+    const expected = artwork(value) ? value : null;
+    assert.equal(detail.credits.cast[0].profile_path, expected, String(value));
+    assert.equal(detail.networks[0].logo_path, expected, String(value));
+  }
+});
+
+test("invalid people are dropped, duplicates keep the first, and text is capped", () => {
+  const detail = projectDetail(withPeople({
+    credits: {cast: [null, "x", [], {id: 0, name: "Zero"}, {id: -3, name: "Negative"}, {id: "5", name: "String"},
+      {id: 1.5, name: "Fraction"}, {id: 6}, {id: 7, name: "   "}, {id: 8, name: 8},
+      castMember(9, 0, {name: "n".repeat(500), character: "c".repeat(500)}), castMember(9, 1, {name: "Duplicate"}),
+      castMember(10, 2, {character: 42})]},
+    networks: [{id: 174, name: "AMC"}, {id: 174, name: "AMC again", logo_path: "/b.png"}, {name: "No id"}],
+    created_by: [{id: 1, name: ""}, {id: 2, name: " Trimmed "}],
+  }), 1399);
+  assert.deepEqual(detail.credits.cast.map(member => member.id), [9, 10]);
+  assert.equal(detail.credits.cast[0].name.length, 200);
+  assert.equal(detail.credits.cast[0].character.length, 200);
+  assert.equal(detail.credits.cast[1].character, null);
+  assert.deepEqual(detail.networks, [{id: 174, name: "AMC", logo_path: null}]);
+  assert.deepEqual(detail.created_by, [{id: 2, name: "Trimmed"}]);
+});
+
+test("missing or malformed blocks are left out and never fail the projection", () => {
+  const omitted = projectDetail(rawDetail(), 1399);
+  for (const field of PEOPLE_FIELDS) assert.equal(Object.hasOwn(omitted, field), false, field);
+
+  for (const credits of [undefined, null, "credits", 7, [], {}, {cast: null}, {cast: "x"}, {cast: {}}]) {
+    const detail = projectDetail(withPeople({credits}), 1399);
+    assert.equal(Object.hasOwn(detail, "credits"), false, JSON.stringify(credits));
+    assert.equal(detail.networks.length, 1);
+  }
+  for (const networks of [undefined, null, "AMC", {id: 174}, 3]) {
+    const detail = projectDetail(withPeople({networks, created_by: networks}), 1399);
+    assert.equal(Object.hasOwn(detail, "networks"), false, String(networks));
+    assert.equal(Object.hasOwn(detail, "created_by"), false, String(networks));
+    assert.equal(detail.credits.cast.length, 3);
+  }
+  // Present but empty lists are kept as empty lists.
+  const empty = projectDetail(withPeople({credits: {cast: []}, networks: [], created_by: []}), 1399);
+  assert.deepEqual([empty.credits, empty.networks, empty.created_by], [{cast: []}, [], []]);
+  // A present but invalid date is null, as for last_air_date.
+  for (const value of [null, "", "2008-02-30", "2008-1-20", "2008-01-20T00:00:00Z", 20080120]) {
+    assert.equal(projectDetail(withPeople({first_air_date: value}), 1399).first_air_date, null, String(value));
+  }
+});
+
+test("a detail response with the new blocks is cached and served again unchanged, re-projected on read", async () => {
+  const {handler, tmdb, store} = harness({tmdb: fakeTMDB({detail: () => withPeople()})});
+  const miss = await call(handler, detailBody());
+  assert.equal(miss.code, 200);
+  assert.equal(miss.body.payload.first_air_date, "2008-01-20");
+  assert.equal(miss.body.payload.credits.cast.length, 3);
+  assert.deepEqual(miss.body.payload.networks, [{id: 174, name: "AMC", logo_path: "/amc.png"}]);
+  assert.deepEqual(miss.body.payload.created_by, [{id: 66633, name: "A Creator"}]);
+  // The stored payload holds the projection, not TMDB's raw blocks.
+  const entry = store.entries.get(detailKey(1399, "en-US"));
+  assert.equal(entry.v, 2);
+  assert.deepEqual(entry.payload.credits, miss.body.payload.credits);
+  assert.equal(entry.payload.credits.crew, undefined);
+  const hit = await call(handler, detailBody());
+  assert.deepEqual(hit.body, miss.body);
+  assert.equal(tmdb.calls.detail.length, 1);
+
+  // A tampered or oversized stored entry is cut back to the rules on read.
+  entry.payload.credits.cast = Array.from({length: 20}, (_, i) => ({id: i + 1, name: "S" + i, character: "R",
+    profile_path: i === 0 ? "https://evil.example/a.jpg" : "/p.jpg", credit_id: "unlisted"}));
+  entry.payload.networks.push(...Array.from({length: 6}, (_, i) => ({id: 500 + i, name: "N", logo_path: "javascript:x"})));
+  entry.payload.first_air_date = "not a date";
+  const reread = await call(handler, detailBody());
+  const {credits, networks, first_air_date: firstAirDate} = reread.body.payload;
+  assert.equal(credits.cast.length, 12);
+  assert.deepEqual(credits.cast.map(member => member.id), Array.from({length: 12}, (_, i) => i + 1));
+  assert.equal(credits.cast[0].profile_path, null);
+  assert.deepEqual(Object.keys(credits.cast[1]), ["id", "name", "character", "profile_path"]);
+  assert.equal(networks.length, 5);
+  assert.equal(networks[1].logo_path, null);
+  assert.equal(firstAirDate, null);
+  assert.equal(tmdb.calls.detail.length, 1);
+});
+
+test("a detail response with malformed credits, networks and creators still succeeds without them", async () => {
+  const raw = withPeople({credits: {cast: "broken"}, networks: {id: 174}, created_by: "nobody"});
+  delete raw.first_air_date;
+  const {handler, store} = harness({tmdb: fakeTMDB({detail: () => raw})});
+  const response = await call(handler, detailBody());
+  assert.equal(response.code, 200);
+  for (const field of PEOPLE_FIELDS) assert.equal(Object.hasOwn(response.body.payload, field), false, field);
+  assert.equal(response.body.payload.name, "A Show");
+  assert.deepEqual(store.finishes, [[detailKey(1399, "en-US"), providersKey(1399)]]);
+});
+
+test("an entry cached before the new fields is served as it was, with no TMDB call and no fields added", async () => {
+  const {handler, tmdb, store} = harness();
+  // rawDetail() has no credits, networks, creators or first air date, so this
+  // stores exactly the shape the deployed function writes today.
+  const first = await call(handler, detailBody());
+  const entry = store.entries.get(detailKey(1399, "en-US"));
+  assert.equal(entry.v, 2);
+  for (const field of PEOPLE_FIELDS) assert.equal(Object.hasOwn(entry.payload, field), false, field);
+  // Swap TMDB for one that now returns the new blocks: the fresh entry still wins.
+  const later = harness({store, tmdb: fakeTMDB({detail: () => withPeople()})});
+  const hit = await call(later.handler, detailBody());
+  assert.equal(hit.code, 200);
+  assert.deepEqual(hit.body, first.body);
+  for (const field of PEOPLE_FIELDS) assert.equal(Object.hasOwn(hit.body.payload, field), false, field);
+  assert.equal(later.tmdb.calls.detail.length, 0);
+  // Once it is due, the refetch fills the new fields in place.
+  later.clock.now = instant + limits.DETAIL_TTL;
+  const refreshed = await call(later.handler, detailBody());
+  assert.equal(later.tmdb.calls.detail.length, 1);
+  assert.equal(refreshed.body.payload.credits.cast.length, 3);
+});
+
+test("a seasons request works against a detail cached with the new fields", async () => {
+  const {handler, tmdb} = harness({tmdb: fakeTMDB({detail: () => withPeople()})});
+  assert.equal((await call(handler, detailBody())).code, 200);
+  const seasons = await call(handler, seasonsBody([1]));
+  assert.equal(seasons.code, 200);
+  assert.equal(seasons.body.payload["season/1"].episodes.length, 3);
+  assert.equal(tmdb.calls.detail.length, 1);
+});
+
+test("the new fields add a bounded amount to a stored detail at their worst case", () => {
+  // 4-byte characters at every text cap: the largest UTF-8 the projection can keep.
+  const wide = "\u{1F600}".repeat(200);
+  const longPath = "/" + "x".repeat(160) + ".jpg";
+  const worst = withPeople({
+    credits: {cast: Array.from({length: 40}, (_, i) => castMember(i + 1, i, {name: wide, character: wide,
+      profile_path: longPath}))},
+    networks: Array.from({length: 10}, (_, i) => ({id: i + 1, name: wide, logo_path: longPath})),
+    created_by: Array.from({length: 10}, (_, i) => ({id: i + 1, name: wide})),
+  });
+  const added = Buffer.byteLength(JSON.stringify(projectDetail(worst, 1399))) -
+    Buffer.byteLength(JSON.stringify(projectDetail(rawDetail(), 1399)));
+  // About 32 KiB at most, against a 900 KiB document limit and a 256 KiB memory-cache entry.
+  assert.ok(added < 40 * 1024, String(added));
+});
+
+// ---- Credits over the byte cap: one more claimed call without them ----------
+
+const tooLarge = () => new UpstreamError("Detail provider response too large", {tooLarge: true});
+// TMDB answers too large with credits and normally without them.
+const oversizeWithCredits = (raw = withPeople) => ({credits}) => {
+  if (credits !== false) throw tooLarge();
+  const {credits: _dropped, ...rest} = raw();
+  return rest;
+};
+
+function fallbackHarness(options = {}) {
+  const h = harness(options);
+  h.logs.creditsFallback = [];
+  const handler = createShowDetailHandler({guard: allowAll, store: h.store, tmdb: h.tmdb, now: () => h.clock.now,
+    sleep: async () => {}, log: {info: e => h.logs.info.push(e), refused: e => h.logs.refused.push(e),
+      storeFailure: e => h.logs.storeFailure.push(e), creditsFallback: e => h.logs.creditsFallback.push(e)}});
+  return {...h, handler};
+}
+
+test("the transport asks for credits unless told not to, and marks only byte-cap failures as too large", async () => {
+  const seen = [];
+  const tmdb = createTMDBDetail({apiKey: KEY, fetchImpl: async url => {
+    seen.push(new URL(url).searchParams.get("append_to_response"));
+    return new Response(JSON.stringify({id: 1399}));
+  }});
+  await tmdb.detail({showID: 1399, language: "en-US"});
+  await tmdb.detail({showID: 1399, language: "en-US", credits: true});
+  await tmdb.detail({showID: 1399, language: "en-US", credits: false});
+  assert.deepEqual(seen, ["watch/providers,credits", "watch/providers,credits", "watch/providers"]);
+
+  const using = response => createTMDBDetail({apiKey: KEY, fetchImpl: async () => response}).detail({showID: 1,
+    language: "en-US"});
+  const declared = new Response("{}", {headers: {"content-length": String(limits.DETAIL_UPSTREAM_BYTES + 1)}});
+  for (const response of [streamResponse(200, limits.DETAIL_UPSTREAM_BYTES + 1), declared]) {
+    await assert.rejects(using(response), error => error instanceof UpstreamError && error.tooLarge === true);
+  }
+  for (const status of [404, 429, 500, 503]) {
+    await assert.rejects(using(new Response("{}", {status})), error => error instanceof UpstreamError &&
+      error.tooLarge === false, String(status));
+  }
+  const timeout = createTMDBDetail({apiKey: KEY, fetchImpl: async () => { throw new DOMException("t", "TimeoutError"); }});
+  await assert.rejects(timeout.detail({showID: 1, language: "en-US"}), error => error.tooLarge === false);
+});
+
+test("a detail too large with credits is claimed again, fetched without them and served with the base fields", async () => {
+  const {handler, tmdb, store, logs} = fallbackHarness({tmdb: fakeTMDB({detail: oversizeWithCredits()})});
+  const response = await call(handler, detailBody());
+  assert.equal(response.code, 200);
+  assert.equal(response.body.stale, false);
+  const {payload} = response.body;
+  // Only the cast comes from `credits`; networks, creators and the first air
+  // date are part of the base /tv response and are still there.
+  assert.equal(Object.hasOwn(payload, "credits"), false);
+  assert.deepEqual(payload.networks, [{id: 174, name: "AMC", logo_path: "/amc.png"}]);
+  assert.deepEqual(payload.created_by, [{id: 66633, name: "A Creator"}]);
+  assert.equal(payload.first_air_date, "2008-01-20");
+  assert.deepEqual(payload["watch/providers"].results.US.flatrate.map(p => p.provider_id), [8, 9]);
+  assert.deepEqual(tmdb.calls.detail.map(input => input.credits), [true, false]);
+  // Budget: the second call has a claim (and so a miss) of its own.
+  assert.equal(store.claims, 2);
+  assert.deepEqual(store.owned, [[detailKey(1399, "en-US"), providersKey(1399)],
+    [detailKey(1399, "en-US"), providersKey(1399)]]);
+  assert.deepEqual(store.releases, [[detailKey(1399, "en-US"), providersKey(1399)]]);
+  assert.deepEqual(store.fails, []);
+  assert.equal(store.trips, 0);
+  assert.deepEqual(logs.creditsFallback, [{showID: 1399}]);
+  assert.deepEqual(logs.info, [{kind: "detail", cache: "miss", status: 200}]);
+  // Cached without a cast like any other entry; the next request is a hit.
+  const hit = await call(handler, detailBody());
+  assert.deepEqual(hit.body, response.body);
+  assert.equal(tmdb.calls.detail.length, 2);
+  assert.equal(store.claims, 3);
+});
+
+test("the fallback works through the real transport when TMDB's combined body is over 512 KiB", async () => {
+  const seen = [];
+  const tmdb = createTMDBDetail({apiKey: KEY, fetchImpl: async url => {
+    const append = new URL(url).searchParams.get("append_to_response");
+    seen.push(append);
+    if (append.includes("credits")) return streamResponse(200, limits.DETAIL_UPSTREAM_BYTES + 1);
+    return new Response(JSON.stringify(rawDetail()));
+  }});
+  const {handler, store, logs} = fallbackHarness({tmdb});
+  const response = await call(handler, detailBody());
+  assert.equal(response.code, 200);
+  assert.equal(response.body.payload.name, "A Show");
+  assert.deepEqual(seen, ["watch/providers,credits", "watch/providers"]);
+  assert.equal(store.claims, 2);
+  assert.deepEqual(logs.creditsFallback, [{showID: 1399}]);
+});
+
+test("timeouts, 429s, 5xx and other errors are not retried without credits", async () => {
+  for (const error of [new UpstreamError("Detail provider unavailable"),
+    new UpstreamError("Detail provider throttled", {throttled: true}), new Error("bad json")]) {
+    const {handler, tmdb, store, logs} = fallbackHarness({tmdb: fakeTMDB({detail: () => { throw error; }})});
+    const response = await call(handler, detailBody());
+    assert.equal(response.code, 503, error.message);
+    assert.equal(tmdb.calls.detail.length, 1, error.message);
+    assert.equal(store.claims, 1, error.message);
+    assert.deepEqual(store.fails, [[detailKey(1399, "en-US"), providersKey(1399)]], error.message);
+    assert.deepEqual(store.releases, [], error.message);
+    assert.deepEqual(logs.creditsFallback, [], error.message);
+    assert.equal(store.trips, error.throttled ? 1 : 0, error.message);
+  }
+});
+
+test("the retry happens once: a base detail still too large fails like any upstream error", async () => {
+  const {handler, tmdb, store, logs} = fallbackHarness({tmdb: fakeTMDB({detail: () => { throw tooLarge(); }})});
+  const response = await call(handler, detailBody());
+  assert.equal(response.code, 503);
+  assert.deepEqual(tmdb.calls.detail.map(input => input.credits), [true, false]);
+  assert.equal(store.claims, 2);
+  assert.deepEqual(store.fails, [[detailKey(1399, "en-US"), providersKey(1399)]]);
+  assert.deepEqual(logs.creditsFallback, [{showID: 1399}]);
+});
+
+test("a limit that refuses the second claim refuses the retry: 429 without a copy, stale with one", async () => {
+  const refusal = {reason: "hour", retryAfterMs: 120000};
+  // Nothing cached: the refused retry is a 429, and only the first call was made.
+  const refusing = fallbackHarness({tmdb: fakeTMDB({detail: input => {
+    refusing.store.limited = refusal;
+    return oversizeWithCredits()(input);
+  }})});
+  const refused = await call(refusing.handler, detailBody());
+  assert.equal(refused.code, 429);
+  assert.equal(refused.headers["Retry-After"], "120");
+  assert.equal(refusing.tmdb.calls.detail.length, 1);
+  assert.equal(refusing.store.claims, 2);
+  assert.deepEqual(refusing.logs.refused, [{kind: "detail", reason: "hour"}]);
+
+  // A cached copy past its fresh window is served stale instead.
+  const clock = {now: instant};
+  const cached = fallbackHarness({clock});
+  await call(cached.handler, detailBody());
+  clock.now = instant + limits.DETAIL_TTL + HOUR;
+  const later = fallbackHarness({store: cached.store, clock, tmdb: fakeTMDB({detail: input => {
+    cached.store.limited = refusal;
+    return oversizeWithCredits()(input);
+  }})});
+  const stale = await call(later.handler, detailBody());
+  assert.equal(stale.code, 200);
+  assert.equal(stale.body.stale, true);
+  assert.equal(later.tmdb.calls.detail.length, 1);
+});
+
+test("a retry with too little time left, or a failed release, serves the first claim's stale copy", async () => {
+  const clock = {now: instant};
+  const seed = fallbackHarness({clock});
+  await call(seed.handler, detailBody());
+  const due = instant + limits.DETAIL_TTL + HOUR;
+
+  // The oversize download used up the time a second fetch would need.
+  clock.now = due;
+  const slow = fallbackHarness({store: seed.store, clock, tmdb: fakeTMDB({detail: input => {
+    clock.now += timing.REQUEST_BUDGET_MS - timing.DETAIL_TIMEOUT_MS;
+    return oversizeWithCredits()(input);
+  }})});
+  const late = await call(slow.handler, detailBody());
+  assert.equal(late.code, 200);
+  assert.equal(late.body.stale, true);
+  assert.equal(slow.tmdb.calls.detail.length, 1);
+  assert.equal(seed.store.claims, 2);
+
+  // Our own lease would block the second claim, so a failed release ends it.
+  clock.now = due + 20000;
+  seed.store.release = async () => { throw new Error("release failed"); };
+  const stuck = fallbackHarness({store: seed.store, clock, tmdb: fakeTMDB({detail: oversizeWithCredits()})});
+  const served = await call(stuck.handler, detailBody());
+  assert.equal(served.code, 200);
+  assert.equal(served.body.stale, true);
+  assert.equal(stuck.tmdb.calls.detail.length, 1);
+  assert.deepEqual(stuck.logs.storeFailure, [{kind: "detail", operation: "release"}]);
+});
+
+test("a second claim that has to wait goes ahead once the other request's lease frees", async () => {
+  const h = fallbackHarness({tmdb: fakeTMDB({detail: oversizeWithCredits()})});
+  const claim = h.store.claim.bind(h.store);
+  let claims = 0;
+  // Another request takes the lease between our release and our next claim.
+  h.store.claim = async input => (++claims === 2 || claims === 3 ? {state: "wait"} : claim(input));
+  const response = await call(h.handler, detailBody());
+  assert.equal(response.code, 200);
+  assert.equal(response.body.stale, false);
+  assert.equal(Object.hasOwn(response.body.payload, "credits"), false);
+  assert.deepEqual(h.tmdb.calls.detail.map(input => input.credits), [true, false]);
+  assert.equal(claims, 4);
+  assert.deepEqual(h.logs.creditsFallback, [{showID: 1399}]);
+});
+
+test("a second claim that waits too long ends like the first fill: 503 without a copy, stale with one", async () => {
+  const alwaysWait = store => {
+    const claim = store.claim.bind(store);
+    let claims = 0;
+    store.claim = async input => (++claims === 1 ? claim(input) : {state: "wait"});
+    return () => claims;
+  };
+  // Nothing cached: the request fails as the too-large first fill would have.
+  const empty = fallbackHarness({tmdb: fakeTMDB({detail: oversizeWithCredits()})});
+  const emptyClaims = alwaysWait(empty.store);
+  const failed = await call(empty.handler, detailBody());
+  assert.equal(failed.code, 503);
+  assert.equal(empty.tmdb.calls.detail.length, 1);
+  // The retry shares the request's wait schedule, which the first claim started.
+  assert.equal(emptyClaims(), timing.WAIT_MS.length + 1);
+
+  // A cached copy past its fresh window is served stale instead.
+  const clock = {now: instant};
+  const seed = fallbackHarness({clock});
+  await call(seed.handler, detailBody());
+  clock.now = instant + limits.DETAIL_TTL + HOUR;
+  const later = fallbackHarness({store: seed.store, clock, tmdb: fakeTMDB({detail: oversizeWithCredits()})});
+  alwaysWait(seed.store);
+  const stale = await call(later.handler, detailBody());
+  assert.equal(stale.code, 200);
+  assert.equal(stale.body.stale, true);
+  assert.equal(later.tmdb.calls.detail.length, 1);
+});
+
+test("a seasons request whose detail miss is too large with credits still gets its seasons", async () => {
+  const {handler, tmdb, store} = fallbackHarness({tmdb: fakeTMDB({detail: oversizeWithCredits()})});
+  const seasons = await call(handler, seasonsBody([1]));
+  assert.equal(seasons.code, 200);
+  assert.equal(seasons.body.payload["season/1"].episodes.length, 3);
+  assert.deepEqual(tmdb.calls.detail.map(input => input.credits), [true, false]);
+  assert.equal(tmdb.calls.seasons.length, 1);
+  assert.equal(store.claims, 3);
+});
+
 // ---- Handler: cache behavior and exact TMDB call counts --------------------
 
 test("a miss calls TMDB once, a hit and a region change make no further call", async () => {
@@ -554,7 +979,7 @@ test("the transport builds fixed URLs, refuses redirects and returns parsed JSON
   assert.deepEqual(await tmdb.detail({showID: 1399, language: "en-US"}), {id: 1399});
   await tmdb.seasons({showID: 1399, seasonNumbers: [5, 0, 2], language: "en-US"});
   assert.equal(seen[0].url.origin + seen[0].url.pathname, "https://api.themoviedb.org/3/tv/1399");
-  assert.equal(seen[0].url.searchParams.get("append_to_response"), "watch/providers");
+  assert.equal(seen[0].url.searchParams.get("append_to_response"), "watch/providers,credits");
   assert.equal(seen[1].url.searchParams.get("append_to_response"), "season/0,season/2,season/5");
   assert.equal(seen[0].options.redirect, "error");
   assert.ok(seen[0].options.signal instanceof AbortSignal);

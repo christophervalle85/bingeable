@@ -28,6 +28,9 @@ const MAX_PROVIDERS = 50;
 const MAX_GENRES = 20;
 const MAX_OVERVIEW = 2000;
 const MAX_NAME = 200;
+const MAX_CAST = 12;
+const MAX_NETWORKS = 5;
+const MAX_CREATORS = 5;
 const HOUR = 3600000;
 const DAY = 24 * HOUR;
 // Ongoing shows.
@@ -58,6 +61,8 @@ const WAIT_MS = [200, 400, 800, 1500, 2000, 2500, 3000];
 // Leave room inside the 20 s function timeout for the response.
 const REQUEST_BUDGET_MS = 15000;
 // Version 2 moved providers to their own entry; version 1 entries are misses.
+// Optional detail fields (cast, networks, creators, first air date) were added
+// without a bump: entries cached before them are served without them.
 const ENTRY_VERSION = 2;
 const LINK_HOSTS = new Set(["themoviedb.org", "www.themoviedb.org"]);
 
@@ -91,12 +96,17 @@ class ShowDetailError extends Error {
 
 // Fixed messages only, and never a `cause`: the request URL carries the key.
 class UpstreamError extends Error {
-  constructor(message, {notFound = false, throttled = false} = {}) {
+  constructor(message, {notFound = false, throttled = false, tooLarge = false} = {}) {
     super(message);
     this.notFound = notFound;
     this.throttled = throttled;
+    this.tooLarge = tooLarge;
   }
 }
+
+// Thrown from a fill to give up its claim (no backoff) and claim again. A request
+// does this at most once, but a show that stays too large does it on every refresh.
+class ClaimAgain extends Error {}
 
 const DETAIL_FIELDS = ["kind", "showID", "region", "language"];
 const SEASON_FIELDS = ["kind", "showID", "seasonNumbers", "language"];
@@ -184,10 +194,51 @@ function projectNextEpisode(value) {
     episode_number: count(value.episode_number)};
 }
 
+// People and companies: a positive id and a non-empty name, the first entry
+// for each id, at most `limit`. `more` adds the kind's other fields.
+function projectNamed(list, limit, more) {
+  const projected = [];
+  const seen = new Set();
+  for (const item of list) {
+    if (projected.length === limit) break;
+    if (!isObject(item)) continue;
+    const id = positive(item.id);
+    const name = text(item.name, MAX_NAME);
+    if (!id || !name || seen.has(id)) continue;
+    seen.add(id);
+    projected.push({id, name, ...more(item)});
+  }
+  return projected;
+}
+
+// TMDB lists cast by `order`; sort by it anyway, keeping the list's own order
+// for ties. Entries without a valid `order` go last in their list order, which
+// is also how a stored projection (it drops `order`) keeps its order on read.
+function castByOrder(cast) {
+  return cast.map((member, index) => ({member, index, rank: count(member?.order) ?? Infinity}))
+    .sort((a, b) => (a.rank === b.rank ? a.index - b.index : a.rank - b.rank))
+    .map(({member}) => member);
+}
+
+// Cast, networks, creators and the first air date are optional: an entry
+// cached before they were added has none of them, and a missing or malformed
+// block from TMDB leaves its field out rather than failing the detail.
+function addPeopleAndDates(detail, raw) {
+  if (Object.hasOwn(raw, "first_air_date")) detail.first_air_date = day(raw.first_air_date);
+  if (isObject(raw.credits) && Array.isArray(raw.credits.cast)) {
+    detail.credits = {cast: projectNamed(castByOrder(raw.credits.cast), MAX_CAST, member => ({
+      character: optionalText(member.character, MAX_NAME), profile_path: artwork(member.profile_path)}))};
+  }
+  if (Array.isArray(raw.networks)) {
+    detail.networks = projectNamed(raw.networks, MAX_NETWORKS, network => ({logo_path: artwork(network.logo_path)}));
+  }
+  if (Array.isArray(raw.created_by)) detail.created_by = projectNamed(raw.created_by, MAX_CREATORS, () => ({}));
+}
+
 /**
- * Projects TMDB's `/tv/{id}?append_to_response=watch/providers` response (or a
- * stored projection of it) to the allowlisted subset, with providers for every
- * region. Throws when the response is for another show.
+ * Projects TMDB's `/tv/{id}?append_to_response=watch/providers,credits`
+ * response (or a stored projection of it) to the allowlisted subset, with
+ * providers for every region. Throws when the response is for another show.
  */
 function projectDetail(raw, showID) {
   if (!isObject(raw) || raw.id !== showID) throw new Error("Detail response mismatch");
@@ -229,6 +280,7 @@ function projectDetail(raw, showID) {
     const next = projectNextEpisode(raw.next_episode_to_air);
     if (next !== MALFORMED) detail.next_episode_to_air = next;
   }
+  addPeopleAndDates(detail, raw);
   return detail;
 }
 
@@ -334,13 +386,13 @@ function createTMDBDetail({apiKey, fetchImpl = globalThis.fetch}) {
       if (response.status === 429) throw new UpstreamError("Detail provider throttled", {throttled: true});
       if (!response.ok || !response.body) throw new UpstreamError("Detail provider unavailable");
       if (Number(response.headers?.get("content-length")) > maxBytes) {
-        throw new UpstreamError("Detail provider response too large");
+        throw new UpstreamError("Detail provider response too large", {tooLarge: true});
       }
       const chunks = [];
       let bytes = 0;
       for await (const chunk of response.body) {
         bytes += chunk.length;
-        if (bytes > maxBytes) throw new UpstreamError("Detail provider response too large");
+        if (bytes > maxBytes) throw new UpstreamError("Detail provider response too large", {tooLarge: true});
         chunks.push(chunk);
       }
       response = null;
@@ -353,7 +405,10 @@ function createTMDBDetail({apiKey, fetchImpl = globalThis.fetch}) {
   }
 
   return {
-    detail: ({showID, language, timeoutMs}) => get(showID, "", {language, append_to_response: "watch/providers"},
+    // `credits: false` leaves the cast out, for a show whose combined response
+    // is over the byte cap.
+    detail: ({showID, language, timeoutMs, credits = true}) => get(showID, "",
+      {language, append_to_response: credits === false ? "watch/providers" : "watch/providers,credits"},
       DETAIL_UPSTREAM_BYTES, capTimeout(DETAIL_TIMEOUT_MS, timeoutMs)),
     // Streaming data only, for a finished show whose detail is still fresh.
     providers: ({showID, timeoutMs}) => get(showID, "/watch/providers", {},
@@ -476,10 +531,17 @@ const CACHE_RANK = {none: -1, hit: 0, miss: 1, stale: 2, notFound: 3};
  */
 async function loadEntries(ctx, {requests, companions = [], fetchTimeoutMs}, fetchOwned) {
   const {store, now, sleep, log, kind} = ctx;
+  // Set once a fill asked to claim again: if that second claim can't go
+  // ahead in time, the request ends as the failed first fill would have.
+  let previous = null;
+  const giveUp = () => {
+    if (previous) return serveStale(requests, previous.entries, previous.index, now());
+    throw new ShowDetailError(503, UNAVAILABLE);
+  };
   for (let attempt = 0; ; attempt++) {
     // Never claim (and so never spend budget or own a lease) when the fetch
     // could not finish inside the function timeout.
-    if (ctx.deadline - now() < fetchTimeoutMs + PHASE_MARGIN_MS) throw new ShowDetailError(503, UNAVAILABLE);
+    if (ctx.deadline - now() < fetchTimeoutMs + PHASE_MARGIN_MS) return giveUp();
     let claim;
     try {
       claim = await store.claim({requests, companions, showID: ctx.showID, peerBucket: ctx.peerBucket,
@@ -513,6 +575,19 @@ async function loadEntries(ctx, {requests, companions = [], fetchTimeoutMs}, fet
         filled = await fetchOwned(claim.owned, claim.entries);
         if (!claim.owned.every(key => filled.has(key))) throw new Error("Incomplete fill");
       } catch (error) {
+        if (error instanceof ClaimAgain && !previous) {
+          // The fill wants a second upstream call. It goes through a claim of
+          // its own, so the budgets count it and a limit can refuse it.
+          previous = claim;
+          try {
+            await store.release({token: claim.token, keys: claim.owned, now: now()});
+            continue;
+          } catch {
+            // Our own lease would make the next claim wait until it expires.
+            log.storeFailure({kind, operation: "release"});
+            return serveStale(requests, claim.entries, claim.index, now());
+          }
+        }
         if (error?.throttled === true) {
           try {
             await store.tripBreaker({now: now()});
@@ -561,9 +636,8 @@ async function loadEntries(ctx, {requests, companions = [], fetchTimeoutMs}, fet
       const notFound = [...filled.values()].some(fields => fields.notFound);
       return {entries, cache: notFound ? "notFound" : "miss", index: claim.index};
     }
-    if (claim.state !== "wait" || attempt >= WAIT_MS.length || now() + WAIT_MS[attempt] > ctx.deadline) {
-      throw new ShowDetailError(503, UNAVAILABLE);
-    }
+    if (claim.state !== "wait") throw new ShowDetailError(503, UNAVAILABLE);
+    if (attempt >= WAIT_MS.length || now() + WAIT_MS[attempt] > ctx.deadline) return giveUp();
     await sleep(WAIT_MS[attempt]);
   }
 }
@@ -601,10 +675,14 @@ function serveStale(requests, entries, index, at) {
  * Loads the detail entry and, for a detail request, the providers entry. A
  * detail miss makes one combined call and also refreshes providers. When only
  * the providers entry is due, one `/watch/providers` call and no detail call.
+ * When the combined call is over the byte cap, the miss is claimed again and
+ * fetched once more without credits, so the detail is cached with no cast.
+ * That costs two upstream calls each time such a show's entry refreshes.
  */
 async function loadShow(ctx, {showID, language}, withProviders, coverage) {
   const dKey = detailKey(showID, language);
   const pKey = providersKey(showID);
+  let credits = true;
   const requests = [{key: dKey, fresh: (entry, at, index) => usable(entry) && unchanged(entry, index, at) &&
     vouched(entry, index, coverage, at)}];
   if (withProviders) requests.push({key: pKey, fresh: usable});
@@ -614,7 +692,17 @@ async function loadShow(ctx, {showID, language}, withProviders, coverage) {
       const timeoutMs = ctx.deadline - at;
       try {
         if (owned.includes(dKey)) {
-          const detail = projectDetail(await ctx.tmdb.detail({showID, language, timeoutMs}), showID);
+          let raw;
+          try {
+            raw = await ctx.tmdb.detail({showID, language, timeoutMs, credits});
+          } catch (error) {
+            // Only the byte cap: a timeout, 429 or 5xx is not the cast's doing.
+            if (!(credits && error instanceof UpstreamError && error.tooLarge)) throw error;
+            credits = false;
+            ctx.log.creditsFallback({showID});
+            throw new ClaimAgain("Detail without credits");
+          }
+          const detail = projectDetail(raw, showID);
           const filled = new Map([[dKey, detailFields(detail, at)]]);
           if (owned.includes(pKey)) {
             filled.set(pKey, providersFields({id: showID, results: detail["watch/providers"].results},
@@ -755,8 +843,12 @@ const JOIN_WINDOW_MS = 15_000;
  * `log.refused({kind, reason})` when a limit, the breaker or the worker window
  * refuses a miss; `log.storeFailure({kind, operation})` when a best-effort
  * store write or read fails. None of them receive IDs, bodies, peers,
- * addresses or errors. `cache` is "memory" for an answer from the in-memory
- * cache and "shared" for one shared with an identical request in flight.
+ * addresses or errors. The one exception is `log.creditsFallback({showID})`,
+ * each time a show's detail with credits is over the byte cap and is fetched
+ * again without them, so once per refresh of that show: the TMDB show ID
+ * only, so the show can be looked at.
+ * `cache` is "memory" for an answer from the in-memory cache and "shared" for
+ * one shared with an identical request in flight.
  *
  * `guard` is request-guard.js's guard(req) with guard.admit() and is
  * required: steps 1-5 run before the body is parsed; step 6 (admit) runs only
@@ -777,7 +869,8 @@ function createShowDetailHandler({store, tmdb, guard, cache = null, now = Date.n
   if (cache !== null && (typeof cache?.get !== "function" || typeof cache?.set !== "function")) {
     throw new TypeError("cache must be a memory cache or null");
   }
-  const logger = {info: log.info ?? noop, refused: log.refused ?? noop, storeFailure: log.storeFailure ?? noop};
+  const logger = {info: log.info ?? noop, refused: log.refused ?? noop, storeFailure: log.storeFailure ?? noop,
+    creditsFallback: log.creditsFallback ?? noop};
   // Parsed-input key -> promise of the response body, while one is computed.
   const inflight = new Map();
 
