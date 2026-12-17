@@ -108,9 +108,10 @@ private struct ShowDetailCoverArtwork: View {
     }
 
     var body: some View {
-        // w1280 exists for backdrops only; posters stay at w780.
+        // w1280 exists for backdrops only; posters stay at w780. Before the first real layout
+        // pass the width can be 0, which would start a w780 download and then a w1280 one.
         let pixelWidth = isBackdrop ? Int(size.width * displayScale) : 780
-        let source = WatchGuideArtwork.source(path: path, wide: true, pixelWidth: pixelWidth)
+        let source = size.width > 0 ? WatchGuideArtwork.source(path: path, wide: true, pixelWidth: pixelWidth) : .none
         ZStack(alignment: .top) {
             WatchGuide.ink
             switch source {
@@ -143,26 +144,41 @@ private struct ShowDetailCoverArtwork: View {
         .clipped()
     }
 
-    @ViewBuilder
     private func layers(_ image: Image) -> some View {
-        image
-            .resizable()
-            .scaledToFill()
-            .frame(width: size.width, height: size.height)
-            .blur(radius: 36, opaque: true)
-            .overlay(Color.black.opacity(0.3))
-            .clipped()
-        image
-            .resizable()
-            .scaledToFill()
-            .frame(width: size.width, height: sharpHeight)
-            .clipped()
-            .mask {
-                LinearGradient(stops: [
-                    .init(color: .black, location: 0),
-                    .init(color: .black, location: 0.72),
-                    .init(color: .clear, location: 1)
-                ], startPoint: .top, endPoint: .bottom)
-            }
+        ShowDetailCoverLayers(image: image, size: size, sharpHeight: sharpHeight)
+    }
+}
+
+/// The blurred fill and the sharp image pinned to the top of the cover. Its own top-aligned
+/// stack, because a container such as NukeUI's `LazyImage` lays its content out in a centring
+/// stack, which would otherwise slide the sharp image down to the middle of the cover.
+struct ShowDetailCoverLayers: View {
+    let image: Image
+    let size: CGSize
+    let sharpHeight: CGFloat
+
+    var body: some View {
+        ZStack(alignment: .top) {
+            image
+                .resizable()
+                .scaledToFill()
+                .frame(width: size.width, height: size.height)
+                .blur(radius: 36, opaque: true)
+                .overlay(Color.black.opacity(0.3))
+                .clipped()
+            image
+                .resizable()
+                .scaledToFill()
+                .frame(width: size.width, height: sharpHeight)
+                .clipped()
+                .mask {
+                    LinearGradient(stops: [
+                        .init(color: .black, location: 0),
+                        .init(color: .black, location: 0.72),
+                        .init(color: .clear, location: 1)
+                    ], startPoint: .top, endPoint: .bottom)
+                }
+        }
+        .frame(width: size.width, height: size.height, alignment: .top)
     }
 }
