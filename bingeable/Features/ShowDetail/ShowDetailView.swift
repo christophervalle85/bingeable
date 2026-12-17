@@ -33,6 +33,7 @@ private struct ShowDetailScreen: View {
     @State private var isRefreshing = false
 
     private nonisolated struct Viewport: Equatable {
+        var width: CGFloat = 0
         var height: CGFloat = 0
         var topInset: CGFloat = 0
     }
@@ -63,6 +64,7 @@ private struct ShowDetailScreen: View {
                     undo: $undo,
                     coverHeight: coverHeight,
                     topInset: viewport.topInset,
+                    viewport: CGSize(width: viewport.width, height: viewport.height),
                     isRefreshing: isRefreshing
                 )
                 .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { heroHeight = $0 }
@@ -96,7 +98,11 @@ private struct ShowDetailScreen: View {
             }
         }
         .onGeometryChange(for: Viewport.self) { proxy in
-            Viewport(height: proxy.size.height + proxy.safeAreaInsets.top, topInset: proxy.safeAreaInsets.top)
+            Viewport(
+                width: proxy.size.width,
+                height: proxy.size.height + proxy.safeAreaInsets.top,
+                topInset: proxy.safeAreaInsets.top
+            )
         } action: { viewport = $0 }
         .onScrollGeometryChange(for: Bool.self) { geometry in
             heroHeight > 0 && geometry.contentOffset.y + geometry.contentInsets.top >= heroHeight - 1
