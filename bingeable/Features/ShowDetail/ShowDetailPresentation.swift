@@ -185,6 +185,9 @@ extension ShowDetailPresentation {
         let isAired: Bool
         /// Nil for unaired episodes, which show no still.
         let stillPath: String?
+        /// "12/22/2026" under "Upcoming" in an unaired episode's empty frame. Nil once aired or
+        /// with no date.
+        let upcomingDate: String?
         /// Hidden until the row is tapped. Empty when none is listed.
         let overview: String
     }
@@ -211,6 +214,7 @@ extension ShowDetailPresentation {
             detail: detail,
             isAired: aired,
             stillPath: aired ? episode.stillPath.flatMap { $0.isEmpty ? nil : $0 } : nil,
+            upcomingDate: aired ? nil : episode.airDate.map(DateParsing.numericDateFormatter.string(from:)),
             overview: aired ? episode.overview.trimmingCharacters(in: .whitespacesAndNewlines) : ""
         )
     }

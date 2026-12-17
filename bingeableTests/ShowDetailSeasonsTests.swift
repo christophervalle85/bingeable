@@ -71,6 +71,7 @@ struct ShowDetailSeasonsTests {
         #expect(aired.isAired)
         #expect(aired.stillPath == "/still.jpg")
         #expect(aired.overview == "A battle.")
+        #expect(aired.upcomingDate == nil)
 
         let scheduled = ShowDetailPresentation.episodeRow(
             ShowEpisode(episodeNumber: 4, name: "TBA", airDate: now.addingTimeInterval(7 * day), overview: "Spoiler", runtimeMinutes: nil, stillPath: "/s.jpg"),
@@ -80,6 +81,7 @@ struct ShowDetailSeasonsTests {
         #expect(!scheduled.isAired)
         #expect(scheduled.stillPath == nil)
         #expect(scheduled.overview.isEmpty)
+        #expect(scheduled.upcomingDate == DateParsing.numericDateFormatter.string(from: now.addingTimeInterval(7 * day)))
 
         let undated = ShowDetailPresentation.episodeRow(
             ShowEpisode(episodeNumber: 5, name: "", airDate: nil, overview: "", runtimeMinutes: nil),
@@ -87,7 +89,18 @@ struct ShowDetailSeasonsTests {
         )
         #expect(undated.title == "E5")
         #expect(undated.detail == "Date not announced")
+        #expect(undated.upcomingDate == nil)
         #expect(!undated.isAired)
+    }
+
+    @Test("Upcoming dates read numeric with a four-digit year, in UTC like the other air dates")
+    func upcomingDateFormat() throws {
+        let formatter = DateParsing.numericDateFormatter
+        formatter.locale = Locale(identifier: "en_US")
+        formatter.setLocalizedDateFormatFromTemplate("Mdyyyy")
+        defer { formatter.locale = .current; formatter.setLocalizedDateFormatFromTemplate("Mdyyyy") }
+        let date = try #require(ISO8601DateFormatter().date(from: "2026-12-22T00:00:00Z"))
+        #expect(formatter.string(from: date) == "12/22/2026")
     }
 
     @Test("Long seasons show 20 rows, then Show all", arguments: [(5, false, 5, 0), (20, false, 20, 0), (21, false, 20, 1), (60, false, 20, 40), (60, true, 60, 0)])

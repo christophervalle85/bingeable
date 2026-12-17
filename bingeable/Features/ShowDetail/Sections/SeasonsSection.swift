@@ -295,9 +295,17 @@ private struct EpisodeRowView: View {
             shape
                 .strokeBorder(WatchGuide.ink.opacity(0.12), style: StrokeStyle(lineWidth: 1, dash: [4, 3]))
                 .overlay {
-                    Text("Upcoming")
-                        .font(.caption.weight(.bold))
-                        .foregroundStyle(WatchGuide.ink.opacity(0.7))
+                    VStack(spacing: 1) {
+                        Text("Upcoming")
+                            .font(.caption.weight(.bold))
+                        if let date = row.upcomingDate {
+                            Text(date)
+                                .font(.caption2.weight(.bold))
+                                .monospacedDigit()
+                        }
+                    }
+                    .foregroundStyle(WatchGuide.ink.opacity(0.7))
+                    .minimumScaleFactor(0.8)
                 }
                 .frame(width: Self.stillSize.width, height: Self.stillSize.height)
                 .accessibilityHidden(true)

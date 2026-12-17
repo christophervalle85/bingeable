@@ -17,6 +17,15 @@ enum DateParsing {
         return date
     }
 
+    /// "12/22/2026" in the US: numeric, four-digit year, in the order the user's locale uses.
+    /// UTC, like `mediumDateFormatter`, because TMDB air dates carry no time.
+    static let numericDateFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        formatter.setLocalizedDateFormatFromTemplate("Mdyyyy")
+        return formatter
+    }()
+
     static let mediumDateFormatter: DateFormatter = {
         let formatter = DateFormatter()
         formatter.timeZone = TimeZone(secondsFromGMT: 0)
