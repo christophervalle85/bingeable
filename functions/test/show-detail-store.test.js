@@ -7,7 +7,7 @@ const {allowAll} = require("./guard-fixture.cjs");
 const {Firestore} = require("firebase-admin/firestore");
 const {createShowDetailStore, LIMITS, NEW_INSTALL_LIMITS, LEASE_MS, BREAKER_MS, PURGE_AFTER, SHOWS_INDEX, COVERAGE_CACHE_MS} =
   require("../show-detail-store");
-const {createShowDetailHandler, detailKey, providersKey} = require("../show-detail");
+const {createShowDetailHandler, detailKey, providersKey, UpstreamError} = require("../show-detail");
 
 const host = process.env.FIRESTORE_EMULATOR_HOST;
 const offline = /^127\.0\.0\.1:\d+$/.test(host ?? "");
@@ -193,6 +193,42 @@ test("Show Detail storage against the local Firestore emulator", {
     assert.equal(seasons.body.payload["season/1"].episodes[0].show_id, 77);
     assert.deepEqual((await call({kind: "seasons", showID: 77, seasonNumbers: [1]})).body, seasons.body);
     assert.equal(calls, 2);
+    await resetBudgets();
+  });
+
+  await t.test("a detail too large with credits spends a second miss on its retry without them", async () => {
+    await resetBudgets();
+    const raw = {id: 78, name: "Large Cast", overview: "", genres: [], next_episode_to_air: null, seasons: [],
+      networks: [{id: 174, name: "AMC", logo_path: "/amc.png"}], created_by: [{id: 5, name: "Creator"}],
+      "watch/providers": {results: {}}};
+    const asked = [];
+    const tmdb = {
+      async detail({credits}) {
+        asked.push(credits);
+        if (credits !== false) throw new UpstreamError("Detail provider response too large", {tooLarge: true});
+        return raw;
+      },
+    };
+    const now = start + 8 * 3600000;
+    const fallbacks = [];
+    const handler = createShowDetailHandler({guard: allowAll, store: first, tmdb, now: () => now,
+      log: {creditsFallback: show => fallbacks.push(show)}});
+    const res = {headers: {}, set(k, v) { this.headers[k] = v; }, status(s) { this.code = s; return this; },
+      json(value) { this.body = value; }};
+    await handler({method: "POST", headers: {"content-type": "application/json"}, socket: {remoteAddress: "127.0.0.1"},
+      body: {kind: "detail", showID: 78, region: "US"}}, res);
+    assert.equal(res.code, 200);
+    assert.deepEqual(asked, [true, false]);
+    assert.deepEqual(fallbacks, [{showID: 78}]);
+    assert.equal(Object.hasOwn(res.body.payload, "credits"), false);
+    assert.deepEqual(res.body.payload.networks, [{id: 174, name: "AMC", logo_path: "/amc.png"}]);
+    for (const name of ["hour", "day", "second"]) {
+      assert.equal((await budgets.doc(name).get()).data().count, 2, name);
+    }
+    const stored = (await docs.doc(detailKey(78, "en-US")).get()).data();
+    assert.equal(stored.token, undefined);
+    assert.equal(stored.payload.credits, undefined);
+    assert.equal(stored.payload.created_by[0].name, "Creator");
     await resetBudgets();
   });
 

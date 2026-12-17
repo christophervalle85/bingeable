@@ -475,6 +475,190 @@ test("the new fields add a bounded amount to a stored detail at their worst case
   assert.ok(added < 40 * 1024, String(added));
 });
 
+// ---- Credits over the byte cap: one more claimed call without them ----------
+
+const tooLarge = () => new UpstreamError("Detail provider response too large", {tooLarge: true});
+// TMDB answers too large with credits and normally without them.
+const oversizeWithCredits = (raw = withPeople) => ({credits}) => {
+  if (credits !== false) throw tooLarge();
+  const {credits: _dropped, ...rest} = raw();
+  return rest;
+};
+
+function fallbackHarness(options = {}) {
+  const h = harness(options);
+  h.logs.creditsFallback = [];
+  const handler = createShowDetailHandler({guard: allowAll, store: h.store, tmdb: h.tmdb, now: () => h.clock.now,
+    sleep: async () => {}, log: {info: e => h.logs.info.push(e), refused: e => h.logs.refused.push(e),
+      storeFailure: e => h.logs.storeFailure.push(e), creditsFallback: e => h.logs.creditsFallback.push(e)}});
+  return {...h, handler};
+}
+
+test("the transport asks for credits unless told not to, and marks only byte-cap failures as too large", async () => {
+  const seen = [];
+  const tmdb = createTMDBDetail({apiKey: KEY, fetchImpl: async url => {
+    seen.push(new URL(url).searchParams.get("append_to_response"));
+    return new Response(JSON.stringify({id: 1399}));
+  }});
+  await tmdb.detail({showID: 1399, language: "en-US"});
+  await tmdb.detail({showID: 1399, language: "en-US", credits: true});
+  await tmdb.detail({showID: 1399, language: "en-US", credits: false});
+  assert.deepEqual(seen, ["watch/providers,credits", "watch/providers,credits", "watch/providers"]);
+
+  const using = response => createTMDBDetail({apiKey: KEY, fetchImpl: async () => response}).detail({showID: 1,
+    language: "en-US"});
+  const declared = new Response("{}", {headers: {"content-length": String(limits.DETAIL_UPSTREAM_BYTES + 1)}});
+  for (const response of [streamResponse(200, limits.DETAIL_UPSTREAM_BYTES + 1), declared]) {
+    await assert.rejects(using(response), error => error instanceof UpstreamError && error.tooLarge === true);
+  }
+  for (const status of [404, 429, 500, 503]) {
+    await assert.rejects(using(new Response("{}", {status})), error => error instanceof UpstreamError &&
+      error.tooLarge === false, String(status));
+  }
+  const timeout = createTMDBDetail({apiKey: KEY, fetchImpl: async () => { throw new DOMException("t", "TimeoutError"); }});
+  await assert.rejects(timeout.detail({showID: 1, language: "en-US"}), error => error.tooLarge === false);
+});
+
+test("a detail too large with credits is claimed again, fetched without them and served with the base fields", async () => {
+  const {handler, tmdb, store, logs} = fallbackHarness({tmdb: fakeTMDB({detail: oversizeWithCredits()})});
+  const response = await call(handler, detailBody());
+  assert.equal(response.code, 200);
+  assert.equal(response.body.stale, false);
+  const {payload} = response.body;
+  // Only the cast comes from `credits`; networks, creators and the first air
+  // date are part of the base /tv response and are still there.
+  assert.equal(Object.hasOwn(payload, "credits"), false);
+  assert.deepEqual(payload.networks, [{id: 174, name: "AMC", logo_path: "/amc.png"}]);
+  assert.deepEqual(payload.created_by, [{id: 66633, name: "A Creator"}]);
+  assert.equal(payload.first_air_date, "2008-01-20");
+  assert.deepEqual(payload["watch/providers"].results.US.flatrate.map(p => p.provider_id), [8, 9]);
+  assert.deepEqual(tmdb.calls.detail.map(input => input.credits), [true, false]);
+  // Budget: the second call has a claim (and so a miss) of its own.
+  assert.equal(store.claims, 2);
+  assert.deepEqual(store.owned, [[detailKey(1399, "en-US"), providersKey(1399)],
+    [detailKey(1399, "en-US"), providersKey(1399)]]);
+  assert.deepEqual(store.releases, [[detailKey(1399, "en-US"), providersKey(1399)]]);
+  assert.deepEqual(store.fails, []);
+  assert.equal(store.trips, 0);
+  assert.deepEqual(logs.creditsFallback, [{showID: 1399}]);
+  assert.deepEqual(logs.info, [{kind: "detail", cache: "miss", status: 200}]);
+  // Cached without a cast like any other entry; the next request is a hit.
+  const hit = await call(handler, detailBody());
+  assert.deepEqual(hit.body, response.body);
+  assert.equal(tmdb.calls.detail.length, 2);
+  assert.equal(store.claims, 3);
+});
+
+test("the fallback works through the real transport when TMDB's combined body is over 512 KiB", async () => {
+  const seen = [];
+  const tmdb = createTMDBDetail({apiKey: KEY, fetchImpl: async url => {
+    const append = new URL(url).searchParams.get("append_to_response");
+    seen.push(append);
+    if (append.includes("credits")) return streamResponse(200, limits.DETAIL_UPSTREAM_BYTES + 1);
+    return new Response(JSON.stringify(rawDetail()));
+  }});
+  const {handler, store, logs} = fallbackHarness({tmdb});
+  const response = await call(handler, detailBody());
+  assert.equal(response.code, 200);
+  assert.equal(response.body.payload.name, "A Show");
+  assert.deepEqual(seen, ["watch/providers,credits", "watch/providers"]);
+  assert.equal(store.claims, 2);
+  assert.deepEqual(logs.creditsFallback, [{showID: 1399}]);
+});
+
+test("timeouts, 429s, 5xx and other errors are not retried without credits", async () => {
+  for (const error of [new UpstreamError("Detail provider unavailable"),
+    new UpstreamError("Detail provider throttled", {throttled: true}), new Error("bad json")]) {
+    const {handler, tmdb, store, logs} = fallbackHarness({tmdb: fakeTMDB({detail: () => { throw error; }})});
+    const response = await call(handler, detailBody());
+    assert.equal(response.code, 503, error.message);
+    assert.equal(tmdb.calls.detail.length, 1, error.message);
+    assert.equal(store.claims, 1, error.message);
+    assert.deepEqual(store.fails, [[detailKey(1399, "en-US"), providersKey(1399)]], error.message);
+    assert.deepEqual(store.releases, [], error.message);
+    assert.deepEqual(logs.creditsFallback, [], error.message);
+    assert.equal(store.trips, error.throttled ? 1 : 0, error.message);
+  }
+});
+
+test("the retry happens once: a base detail still too large fails like any upstream error", async () => {
+  const {handler, tmdb, store, logs} = fallbackHarness({tmdb: fakeTMDB({detail: () => { throw tooLarge(); }})});
+  const response = await call(handler, detailBody());
+  assert.equal(response.code, 503);
+  assert.deepEqual(tmdb.calls.detail.map(input => input.credits), [true, false]);
+  assert.equal(store.claims, 2);
+  assert.deepEqual(store.fails, [[detailKey(1399, "en-US"), providersKey(1399)]]);
+  assert.deepEqual(logs.creditsFallback, [{showID: 1399}]);
+});
+
+test("a limit that refuses the second claim refuses the retry: 429 without a copy, stale with one", async () => {
+  const refusal = {reason: "hour", retryAfterMs: 120000};
+  // Nothing cached: the refused retry is a 429, and only the first call was made.
+  const refusing = fallbackHarness({tmdb: fakeTMDB({detail: input => {
+    refusing.store.limited = refusal;
+    return oversizeWithCredits()(input);
+  }})});
+  const refused = await call(refusing.handler, detailBody());
+  assert.equal(refused.code, 429);
+  assert.equal(refused.headers["Retry-After"], "120");
+  assert.equal(refusing.tmdb.calls.detail.length, 1);
+  assert.equal(refusing.store.claims, 2);
+  assert.deepEqual(refusing.logs.refused, [{kind: "detail", reason: "hour"}]);
+
+  // A cached copy past its fresh window is served stale instead.
+  const clock = {now: instant};
+  const cached = fallbackHarness({clock});
+  await call(cached.handler, detailBody());
+  clock.now = instant + limits.DETAIL_TTL + HOUR;
+  const later = fallbackHarness({store: cached.store, clock, tmdb: fakeTMDB({detail: input => {
+    cached.store.limited = refusal;
+    return oversizeWithCredits()(input);
+  }})});
+  const stale = await call(later.handler, detailBody());
+  assert.equal(stale.code, 200);
+  assert.equal(stale.body.stale, true);
+  assert.equal(later.tmdb.calls.detail.length, 1);
+});
+
+test("a retry with too little time left, or a failed release, serves the first claim's stale copy", async () => {
+  const clock = {now: instant};
+  const seed = fallbackHarness({clock});
+  await call(seed.handler, detailBody());
+  const due = instant + limits.DETAIL_TTL + HOUR;
+
+  // The oversize download used up the time a second fetch would need.
+  clock.now = due;
+  const slow = fallbackHarness({store: seed.store, clock, tmdb: fakeTMDB({detail: input => {
+    clock.now += timing.REQUEST_BUDGET_MS - timing.DETAIL_TIMEOUT_MS;
+    return oversizeWithCredits()(input);
+  }})});
+  const late = await call(slow.handler, detailBody());
+  assert.equal(late.code, 200);
+  assert.equal(late.body.stale, true);
+  assert.equal(slow.tmdb.calls.detail.length, 1);
+  assert.equal(seed.store.claims, 2);
+
+  // Our own lease would block the second claim, so a failed release ends it.
+  clock.now = due + 20000;
+  seed.store.release = async () => { throw new Error("release failed"); };
+  const stuck = fallbackHarness({store: seed.store, clock, tmdb: fakeTMDB({detail: oversizeWithCredits()})});
+  const served = await call(stuck.handler, detailBody());
+  assert.equal(served.code, 200);
+  assert.equal(served.body.stale, true);
+  assert.equal(stuck.tmdb.calls.detail.length, 1);
+  assert.deepEqual(stuck.logs.storeFailure, [{kind: "detail", operation: "release"}]);
+});
+
+test("a seasons request whose detail miss is too large with credits still gets its seasons", async () => {
+  const {handler, tmdb, store} = fallbackHarness({tmdb: fakeTMDB({detail: oversizeWithCredits()})});
+  const seasons = await call(handler, seasonsBody([1]));
+  assert.equal(seasons.code, 200);
+  assert.equal(seasons.body.payload["season/1"].episodes.length, 3);
+  assert.deepEqual(tmdb.calls.detail.map(input => input.credits), [true, false]);
+  assert.equal(tmdb.calls.seasons.length, 1);
+  assert.equal(store.claims, 3);
+});
+
 // ---- Handler: cache behavior and exact TMDB call counts --------------------
 
 test("a miss calls TMDB once, a hit and a region change make no further call", async () => {

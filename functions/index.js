@@ -223,7 +223,8 @@ exports.searchCatalog = onRequest({
 }));
 
 // Show detail, regional providers and season episodes for the app, so the app
-// holds no TMDB key. Logs carry outcomes only: no show IDs, bodies or peers.
+// holds no TMDB key. Logs carry outcomes only: no bodies or peers, and no show
+// IDs except on the line for a detail fetched again without its cast.
 exports.showDetail = onRequest({
   region: "us-central1", invoker: "public", timeoutSeconds: 20,
   memory: "256MiB", maxInstances: 2, concurrency: 8, secrets: [tmdbKey],
@@ -235,6 +236,7 @@ exports.showDetail = onRequest({
     info: outcome => logger.info("Show detail request", outcome),
     refused: refusal => logger.warn("Show detail miss refused", refusal),
     storeFailure: failure => logger.warn("Show detail store write failed", failure),
+    creditsFallback: show => logger.warn("Show detail too large with credits, fetching without cast", show),
   },
 })));
 
