@@ -7,46 +7,110 @@ struct ShowDetailShelfChange {
     let scope: String
 }
 
-/// "Save to Waiting", or "Saved in {shelf}" with a menu to move or remove the show.
+/// "Save to Waiting", or "Saved". Tapping "Saved" turns the capsule, in place, into the shelf
+/// choices (the current one filled) and a remove button, so nothing on the cover moves and no
+/// system menu opens over it.
 struct ShowDetailShelfControl: View {
     @EnvironmentObject private var libraryStore: LibraryStore
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let show: Show
     @Binding var undo: ShowDetailShelfChange?
+    @State private var isPicking = false
 
     var body: some View {
-        if let shelf = libraryStore.shelf(for: show.id) {
-            Menu {
-                ForEach(LibraryShelf.allCases.filter { $0 != shelf }) { destination in
-                    Button("Move to \(destination.title)", systemImage: destination.systemImage) {
-                        changeShelf(to: destination)
+        Group {
+            if let shelf = libraryStore.shelf(for: show.id) {
+                if isPicking {
+                    picker(current: shelf)
+                        .transition(.opacity.combined(with: .scale(scale: 0.94, anchor: .leading)))
+                } else {
+                    Button {
+                        setPicking(true)
+                    } label: {
+                        shelfLabel("Saved", icon: "bookmark.fill", opensChoices: true)
                     }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("detail-library-section")
+                    .accessibilityLabel("Saved in \(shelf.title)")
+                    .accessibilityHint("Shows options to move or remove the show")
+                    .transition(.opacity)
                 }
-                Button("Remove from Library", systemImage: "trash", role: .destructive) {
-                    changeShelf(to: nil)
+            } else {
+                Button {
+                    libraryStore.upsert(show: show, shelf: .waiting)
+                    undo = nil
+                } label: {
+                    shelfLabel("Save to Waiting", icon: "plus")
                 }
-            } label: {
-                shelfLabel("Saved in \(shelf.title)", icon: "bookmark.fill", opensMenu: true)
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("detail-library-section")
             }
-            .buttonStyle(.plain)
-            .accessibilityIdentifier("detail-library-section")
-        } else {
-            Button {
-                libraryStore.upsert(show: show, shelf: .waiting)
-                undo = nil
-            } label: {
-                shelfLabel("Save to Waiting", icon: "plus")
-            }
-            .buttonStyle(.plain)
-            .accessibilityIdentifier("detail-library-section")
         }
+        .onChange(of: libraryStore.shelf(for: show.id)) { _, shelf in
+            if shelf == nil { isPicking = false }
+        }
+    }
+
+    /// The choices in one row, the same height as the capsule they replace. Scrolls sideways
+    /// only when it doesn't fit (small phones, large text).
+    private func picker(current: LibraryShelf) -> some View {
+        let row = HStack(spacing: 6) {
+            ForEach(LibraryShelf.allCases) { destination in
+                let isCurrent = destination == current
+                Button {
+                    if isCurrent { setPicking(false) } else { choose(destination) }
+                } label: {
+                    choiceLabel(destination.title, isCurrent: isCurrent)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(isCurrent ? destination.title : "Move to \(destination.title)")
+                .accessibilityAddTraits(isCurrent ? .isSelected : [])
+            }
+            Button {
+                choose(nil)
+            } label: {
+                Image(systemName: "trash")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.white)
+                    .frame(width: 44, height: 44)
+                    .overlay(Circle().strokeBorder(.white.opacity(0.5)))
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Remove from Library")
+        }
+        return ViewThatFits(in: .horizontal) {
+            row
+            ScrollView(.horizontal) { row }
+                .scrollIndicators(.hidden)
+        }
+    }
+
+    /// The current shelf is a filled paper capsule with a check; the others are outlined in white.
+    private func choiceLabel(_ title: String, isCurrent: Bool) -> some View {
+        HStack(spacing: 5) {
+            if isCurrent {
+                Image(systemName: "checkmark")
+                    .imageScale(.small)
+                    .accessibilityHidden(true)
+            }
+            Text(title)
+        }
+        .font(.subheadline.weight(.semibold))
+        .foregroundStyle(isCurrent ? WatchGuide.ink : .white)
+        .padding(.horizontal, 12)
+        .frame(minHeight: 44)
+        .background(isCurrent ? WatchGuide.paper : .clear, in: Capsule())
+        .overlay(Capsule().strokeBorder(.white.opacity(isCurrent ? 0 : 0.5)))
+        .contentShape(Capsule())
     }
 
     /// A content-width paper capsule: light on the cover, still a 44 pt target. Solid, so it
     /// reads the same with Reduce Transparency.
-    private func shelfLabel(_ title: String, icon: String, opensMenu: Bool = false) -> some View {
+    private func shelfLabel(_ title: String, icon: String, opensChoices: Bool = false) -> some View {
         HStack(spacing: 6) {
             Label(title, systemImage: icon)
-            if opensMenu {
+            if opensChoices {
                 Image(systemName: "chevron.down")
                     .imageScale(.small)
                     .accessibilityHidden(true)
@@ -59,6 +123,17 @@ struct ShowDetailShelfControl: View {
         .frame(minHeight: 44)
         .background(WatchGuide.paper, in: Capsule())
         .contentShape(Capsule())
+    }
+
+    private func setPicking(_ picking: Bool) {
+        withAnimation(reduceMotion ? .easeInOut(duration: 0.2) : .smooth(duration: 0.3)) {
+            isPicking = picking
+        }
+    }
+
+    private func choose(_ destination: LibraryShelf?) {
+        setPicking(false)
+        changeShelf(to: destination)
     }
 
     private func changeShelf(to destination: LibraryShelf?) {
