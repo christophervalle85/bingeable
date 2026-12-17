@@ -28,6 +28,9 @@ const MAX_PROVIDERS = 50;
 const MAX_GENRES = 20;
 const MAX_OVERVIEW = 2000;
 const MAX_NAME = 200;
+const MAX_CAST = 12;
+const MAX_NETWORKS = 5;
+const MAX_CREATORS = 5;
 const HOUR = 3600000;
 const DAY = 24 * HOUR;
 // Ongoing shows.
@@ -58,6 +61,8 @@ const WAIT_MS = [200, 400, 800, 1500, 2000, 2500, 3000];
 // Leave room inside the 20 s function timeout for the response.
 const REQUEST_BUDGET_MS = 15000;
 // Version 2 moved providers to their own entry; version 1 entries are misses.
+// Optional detail fields (cast, networks, creators, first air date) were added
+// without a bump: entries cached before them are served without them.
 const ENTRY_VERSION = 2;
 const LINK_HOSTS = new Set(["themoviedb.org", "www.themoviedb.org"]);
 
@@ -184,10 +189,51 @@ function projectNextEpisode(value) {
     episode_number: count(value.episode_number)};
 }
 
+// People and companies: a positive id and a non-empty name, the first entry
+// for each id, at most `limit`. `more` adds the kind's other fields.
+function projectNamed(list, limit, more) {
+  const projected = [];
+  const seen = new Set();
+  for (const item of list) {
+    if (projected.length === limit) break;
+    if (!isObject(item)) continue;
+    const id = positive(item.id);
+    const name = text(item.name, MAX_NAME);
+    if (!id || !name || seen.has(id)) continue;
+    seen.add(id);
+    projected.push({id, name, ...more(item)});
+  }
+  return projected;
+}
+
+// TMDB lists cast by `order`; sort by it anyway, keeping the list's own order
+// for ties. Entries without a valid `order` go last in their list order, which
+// is also how a stored projection (it drops `order`) keeps its order on read.
+function castByOrder(cast) {
+  return cast.map((member, index) => ({member, index, rank: count(member?.order) ?? Infinity}))
+    .sort((a, b) => (a.rank === b.rank ? a.index - b.index : a.rank - b.rank))
+    .map(({member}) => member);
+}
+
+// Cast, networks, creators and the first air date are optional: an entry
+// cached before they were added has none of them, and a missing or malformed
+// block from TMDB leaves its field out rather than failing the detail.
+function addPeopleAndDates(detail, raw) {
+  if (Object.hasOwn(raw, "first_air_date")) detail.first_air_date = day(raw.first_air_date);
+  if (isObject(raw.credits) && Array.isArray(raw.credits.cast)) {
+    detail.credits = {cast: projectNamed(castByOrder(raw.credits.cast), MAX_CAST, member => ({
+      character: optionalText(member.character, MAX_NAME), profile_path: artwork(member.profile_path)}))};
+  }
+  if (Array.isArray(raw.networks)) {
+    detail.networks = projectNamed(raw.networks, MAX_NETWORKS, network => ({logo_path: artwork(network.logo_path)}));
+  }
+  if (Array.isArray(raw.created_by)) detail.created_by = projectNamed(raw.created_by, MAX_CREATORS, () => ({}));
+}
+
 /**
- * Projects TMDB's `/tv/{id}?append_to_response=watch/providers` response (or a
- * stored projection of it) to the allowlisted subset, with providers for every
- * region. Throws when the response is for another show.
+ * Projects TMDB's `/tv/{id}?append_to_response=watch/providers,credits`
+ * response (or a stored projection of it) to the allowlisted subset, with
+ * providers for every region. Throws when the response is for another show.
  */
 function projectDetail(raw, showID) {
   if (!isObject(raw) || raw.id !== showID) throw new Error("Detail response mismatch");
@@ -229,6 +275,7 @@ function projectDetail(raw, showID) {
     const next = projectNextEpisode(raw.next_episode_to_air);
     if (next !== MALFORMED) detail.next_episode_to_air = next;
   }
+  addPeopleAndDates(detail, raw);
   return detail;
 }
 
@@ -353,7 +400,7 @@ function createTMDBDetail({apiKey, fetchImpl = globalThis.fetch}) {
   }
 
   return {
-    detail: ({showID, language, timeoutMs}) => get(showID, "", {language, append_to_response: "watch/providers"},
+    detail: ({showID, language, timeoutMs}) => get(showID, "", {language, append_to_response: "watch/providers,credits"},
       DETAIL_UPSTREAM_BYTES, capTimeout(DETAIL_TIMEOUT_MS, timeoutMs)),
     // Streaming data only, for a finished show whose detail is still fresh.
     providers: ({showID, timeoutMs}) => get(showID, "/watch/providers", {},

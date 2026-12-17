@@ -278,6 +278,203 @@ test("projection uses discover-page.js artwork and Search's language allowlist",
   assert.throws(() => ok("en-GB"), /Invalid request/);
 });
 
+// ---- Optional people and dates: cast, networks, creators, first air date ----
+
+const castMember = (id, order, overrides = {}) => ({adult: false, gender: 2, id, known_for_department: "Acting",
+  name: "Actor " + id, original_name: "Unlisted", popularity: 12.5, profile_path: "/p" + id + ".jpg",
+  character: "Role " + id, credit_id: "c" + id, order, ...overrides});
+
+// rawDetail() has none of these blocks, like an entry cached before them.
+const withPeople = (overrides = {}) => rawDetail(1399, {
+  first_air_date: "2008-01-20",
+  credits: {id: 1399, cast: [castMember(17419, 1), castMember(84497, 0, {character: null}), castMember(1, 2)],
+    crew: [{id: 66633, name: "Unlisted Crew", job: "Director", profile_path: "/crew.jpg"}]},
+  networks: [{id: 174, name: "AMC", logo_path: "/amc.png", origin_country: "US"}],
+  created_by: [{id: 66633, credit_id: "x", name: "A Creator", original_name: "Unlisted", gender: 2,
+    profile_path: "/creator.jpg"}],
+  ...overrides,
+});
+
+const PEOPLE_FIELDS = ["created_by", "credits", "first_air_date", "networks"];
+
+test("detail projection adds cast in TMDB order, networks, creators and the first air date", () => {
+  const detail = projectDetail(withPeople(), 1399);
+  assert.equal(detail.first_air_date, "2008-01-20");
+  // Sorted by `order`; crew and every unlisted field dropped; null character kept.
+  assert.deepEqual(detail.credits, {cast: [
+    {id: 84497, name: "Actor 84497", character: null, profile_path: "/p84497.jpg"},
+    {id: 17419, name: "Actor 17419", character: "Role 17419", profile_path: "/p17419.jpg"},
+    {id: 1, name: "Actor 1", character: "Role 1", profile_path: "/p1.jpg"},
+  ]});
+  assert.deepEqual(detail.networks, [{id: 174, name: "AMC", logo_path: "/amc.png"}]);
+  assert.deepEqual(detail.created_by, [{id: 66633, name: "A Creator"}]);
+  // The fields the app already reads are unchanged by the new blocks.
+  const before = projectDetail(rawDetail(), 1399);
+  for (const field of PEOPLE_FIELDS) delete detail[field];
+  assert.deepEqual(detail, before);
+});
+
+test("cast is capped at 12, networks and creators at 5, each the first entries", () => {
+  const cast = Array.from({length: 13}, (_, i) => castMember(100 + i, 12 - i));
+  const detail = projectDetail(withPeople({credits: {cast},
+    networks: Array.from({length: 6}, (_, i) => ({id: 10 + i, name: "N" + i, logo_path: "/n" + i + ".png"})),
+    created_by: Array.from({length: 6}, (_, i) => ({id: 20 + i, name: "C" + i}))}), 1399);
+  // Order 0 is the last array entry, so sorting decides which 12 are kept.
+  assert.deepEqual(detail.credits.cast.map(member => member.id), Array.from({length: 12}, (_, i) => 112 - i));
+  assert.deepEqual(detail.networks.map(network => network.id), [10, 11, 12, 13, 14]);
+  assert.deepEqual(detail.created_by.map(creator => creator.id), [20, 21, 22, 23, 24]);
+});
+
+test("cast entries without a valid order keep their list order after the ordered ones", () => {
+  const detail = projectDetail(withPeople({credits: {cast: [castMember(1, undefined), castMember(2, -1),
+    castMember(3, 5), castMember(4, "0"), castMember(5, 0)]}}), 1399);
+  assert.deepEqual(detail.credits.cast.map(member => member.id), [5, 3, 1, 2, 4]);
+});
+
+test("profile and logo paths follow the artwork rule; external URLs are rejected", () => {
+  for (const value of ["/ok.jpg", "/ok.png", "https://evil.example/a.jpg", "//evil.example/a.jpg",
+    "http://image.tmdb.org/t/p/w185/a.jpg", "/../a.jpg", "/a b.jpg", "a.jpg", "/a.gif", "", null, 42, {}]) {
+    const detail = projectDetail(withPeople({credits: {cast: [castMember(7, 0, {profile_path: value})]},
+      networks: [{id: 174, name: "AMC", logo_path: value}]}), 1399);
+    const expected = artwork(value) ? value : null;
+    assert.equal(detail.credits.cast[0].profile_path, expected, String(value));
+    assert.equal(detail.networks[0].logo_path, expected, String(value));
+  }
+});
+
+test("invalid people are dropped, duplicates keep the first, and text is capped", () => {
+  const detail = projectDetail(withPeople({
+    credits: {cast: [null, "x", [], {id: 0, name: "Zero"}, {id: -3, name: "Negative"}, {id: "5", name: "String"},
+      {id: 1.5, name: "Fraction"}, {id: 6}, {id: 7, name: "   "}, {id: 8, name: 8},
+      castMember(9, 0, {name: "n".repeat(500), character: "c".repeat(500)}), castMember(9, 1, {name: "Duplicate"}),
+      castMember(10, 2, {character: 42})]},
+    networks: [{id: 174, name: "AMC"}, {id: 174, name: "AMC again", logo_path: "/b.png"}, {name: "No id"}],
+    created_by: [{id: 1, name: ""}, {id: 2, name: " Trimmed "}],
+  }), 1399);
+  assert.deepEqual(detail.credits.cast.map(member => member.id), [9, 10]);
+  assert.equal(detail.credits.cast[0].name.length, 200);
+  assert.equal(detail.credits.cast[0].character.length, 200);
+  assert.equal(detail.credits.cast[1].character, null);
+  assert.deepEqual(detail.networks, [{id: 174, name: "AMC", logo_path: null}]);
+  assert.deepEqual(detail.created_by, [{id: 2, name: "Trimmed"}]);
+});
+
+test("missing or malformed blocks are left out and never fail the projection", () => {
+  const omitted = projectDetail(rawDetail(), 1399);
+  for (const field of PEOPLE_FIELDS) assert.equal(Object.hasOwn(omitted, field), false, field);
+
+  for (const credits of [undefined, null, "credits", 7, [], {}, {cast: null}, {cast: "x"}, {cast: {}}]) {
+    const detail = projectDetail(withPeople({credits}), 1399);
+    assert.equal(Object.hasOwn(detail, "credits"), false, JSON.stringify(credits));
+    assert.equal(detail.networks.length, 1);
+  }
+  for (const networks of [undefined, null, "AMC", {id: 174}, 3]) {
+    const detail = projectDetail(withPeople({networks, created_by: networks}), 1399);
+    assert.equal(Object.hasOwn(detail, "networks"), false, String(networks));
+    assert.equal(Object.hasOwn(detail, "created_by"), false, String(networks));
+    assert.equal(detail.credits.cast.length, 3);
+  }
+  // Present but empty lists are kept as empty lists.
+  const empty = projectDetail(withPeople({credits: {cast: []}, networks: [], created_by: []}), 1399);
+  assert.deepEqual([empty.credits, empty.networks, empty.created_by], [{cast: []}, [], []]);
+  // A present but invalid date is null, as for last_air_date.
+  for (const value of [null, "", "2008-02-30", "2008-1-20", "2008-01-20T00:00:00Z", 20080120]) {
+    assert.equal(projectDetail(withPeople({first_air_date: value}), 1399).first_air_date, null, String(value));
+  }
+});
+
+test("a detail response with the new blocks is cached and served again unchanged, re-projected on read", async () => {
+  const {handler, tmdb, store} = harness({tmdb: fakeTMDB({detail: () => withPeople()})});
+  const miss = await call(handler, detailBody());
+  assert.equal(miss.code, 200);
+  assert.equal(miss.body.payload.first_air_date, "2008-01-20");
+  assert.equal(miss.body.payload.credits.cast.length, 3);
+  assert.deepEqual(miss.body.payload.networks, [{id: 174, name: "AMC", logo_path: "/amc.png"}]);
+  assert.deepEqual(miss.body.payload.created_by, [{id: 66633, name: "A Creator"}]);
+  // The stored payload holds the projection, not TMDB's raw blocks.
+  const entry = store.entries.get(detailKey(1399, "en-US"));
+  assert.equal(entry.v, 2);
+  assert.deepEqual(entry.payload.credits, miss.body.payload.credits);
+  assert.equal(entry.payload.credits.crew, undefined);
+  const hit = await call(handler, detailBody());
+  assert.deepEqual(hit.body, miss.body);
+  assert.equal(tmdb.calls.detail.length, 1);
+
+  // A tampered or oversized stored entry is cut back to the rules on read.
+  entry.payload.credits.cast = Array.from({length: 20}, (_, i) => ({id: i + 1, name: "S" + i, character: "R",
+    profile_path: i === 0 ? "https://evil.example/a.jpg" : "/p.jpg", credit_id: "unlisted"}));
+  entry.payload.networks.push(...Array.from({length: 6}, (_, i) => ({id: 500 + i, name: "N", logo_path: "javascript:x"})));
+  entry.payload.first_air_date = "not a date";
+  const reread = await call(handler, detailBody());
+  const {credits, networks, first_air_date: firstAirDate} = reread.body.payload;
+  assert.equal(credits.cast.length, 12);
+  assert.deepEqual(credits.cast.map(member => member.id), Array.from({length: 12}, (_, i) => i + 1));
+  assert.equal(credits.cast[0].profile_path, null);
+  assert.deepEqual(Object.keys(credits.cast[1]), ["id", "name", "character", "profile_path"]);
+  assert.equal(networks.length, 5);
+  assert.equal(networks[1].logo_path, null);
+  assert.equal(firstAirDate, null);
+  assert.equal(tmdb.calls.detail.length, 1);
+});
+
+test("a detail response with malformed credits, networks and creators still succeeds without them", async () => {
+  const raw = withPeople({credits: {cast: "broken"}, networks: {id: 174}, created_by: "nobody"});
+  delete raw.first_air_date;
+  const {handler, store} = harness({tmdb: fakeTMDB({detail: () => raw})});
+  const response = await call(handler, detailBody());
+  assert.equal(response.code, 200);
+  for (const field of PEOPLE_FIELDS) assert.equal(Object.hasOwn(response.body.payload, field), false, field);
+  assert.equal(response.body.payload.name, "A Show");
+  assert.deepEqual(store.finishes, [[detailKey(1399, "en-US"), providersKey(1399)]]);
+});
+
+test("an entry cached before the new fields is served as it was, with no TMDB call and no fields added", async () => {
+  const {handler, tmdb, store} = harness();
+  // rawDetail() has no credits, networks, creators or first air date, so this
+  // stores exactly the shape the deployed function writes today.
+  const first = await call(handler, detailBody());
+  const entry = store.entries.get(detailKey(1399, "en-US"));
+  assert.equal(entry.v, 2);
+  for (const field of PEOPLE_FIELDS) assert.equal(Object.hasOwn(entry.payload, field), false, field);
+  // Swap TMDB for one that now returns the new blocks: the fresh entry still wins.
+  const later = harness({store, tmdb: fakeTMDB({detail: () => withPeople()})});
+  const hit = await call(later.handler, detailBody());
+  assert.equal(hit.code, 200);
+  assert.deepEqual(hit.body, first.body);
+  for (const field of PEOPLE_FIELDS) assert.equal(Object.hasOwn(hit.body.payload, field), false, field);
+  assert.equal(later.tmdb.calls.detail.length, 0);
+  // Once it is due, the refetch fills the new fields in place.
+  later.clock.now = instant + limits.DETAIL_TTL;
+  const refreshed = await call(later.handler, detailBody());
+  assert.equal(later.tmdb.calls.detail.length, 1);
+  assert.equal(refreshed.body.payload.credits.cast.length, 3);
+});
+
+test("a seasons request works against a detail cached with the new fields", async () => {
+  const {handler, tmdb} = harness({tmdb: fakeTMDB({detail: () => withPeople()})});
+  assert.equal((await call(handler, detailBody())).code, 200);
+  const seasons = await call(handler, seasonsBody([1]));
+  assert.equal(seasons.code, 200);
+  assert.equal(seasons.body.payload["season/1"].episodes.length, 3);
+  assert.equal(tmdb.calls.detail.length, 1);
+});
+
+test("the new fields add a bounded amount to a stored detail at their worst case", () => {
+  // 4-byte characters at every text cap: the largest UTF-8 the projection can keep.
+  const wide = "\u{1F600}".repeat(200);
+  const longPath = "/" + "x".repeat(160) + ".jpg";
+  const worst = withPeople({
+    credits: {cast: Array.from({length: 40}, (_, i) => castMember(i + 1, i, {name: wide, character: wide,
+      profile_path: longPath}))},
+    networks: Array.from({length: 10}, (_, i) => ({id: i + 1, name: wide, logo_path: longPath})),
+    created_by: Array.from({length: 10}, (_, i) => ({id: i + 1, name: wide})),
+  });
+  const added = Buffer.byteLength(JSON.stringify(projectDetail(worst, 1399))) -
+    Buffer.byteLength(JSON.stringify(projectDetail(rawDetail(), 1399)));
+  // About 32 KiB at most, against a 900 KiB document limit and a 256 KiB memory-cache entry.
+  assert.ok(added < 40 * 1024, String(added));
+});
+
 // ---- Handler: cache behavior and exact TMDB call counts --------------------
 
 test("a miss calls TMDB once, a hit and a region change make no further call", async () => {
@@ -554,7 +751,7 @@ test("the transport builds fixed URLs, refuses redirects and returns parsed JSON
   assert.deepEqual(await tmdb.detail({showID: 1399, language: "en-US"}), {id: 1399});
   await tmdb.seasons({showID: 1399, seasonNumbers: [5, 0, 2], language: "en-US"});
   assert.equal(seen[0].url.origin + seen[0].url.pathname, "https://api.themoviedb.org/3/tv/1399");
-  assert.equal(seen[0].url.searchParams.get("append_to_response"), "watch/providers");
+  assert.equal(seen[0].url.searchParams.get("append_to_response"), "watch/providers,credits");
   assert.equal(seen[1].url.searchParams.get("append_to_response"), "season/0,season/2,season/5");
   assert.equal(seen[0].options.redirect, "error");
   assert.ok(seen[0].options.signal instanceof AbortSignal);
