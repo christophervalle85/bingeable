@@ -1,3 +1,4 @@
+import NukeUI
 import SwiftUI
 
 /// The cover: the show's image edge to edge from the top of the screen (under the status and
@@ -116,11 +117,14 @@ private struct ShowDetailCoverArtwork: View {
             case let .asset(name):
                 layers(Image(name))
             case let .remote(url):
-                AsyncImage(url: url) { phase in
-                    if let image = phase.image {
+                // Nuke, like the rest of the app's artwork: a load cut off by navigation
+                // recovers instead of leaving the cover blank.
+                LazyImage(url: url) { state in
+                    if let image = state.image {
                         layers(image)
                     }
                 }
+                .onDisappear(.lowerPriority)
             case .none:
                 EmptyView()
             }
