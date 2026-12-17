@@ -11,6 +11,7 @@ struct ShowDetailSectionTitle: View {
     var body: some View {
         Text(title)
             .font(.system(.title3, design: .serif))
+            .multilineTextAlignment(.leading)
             .foregroundStyle(WatchGuide.ink)
             .frame(minHeight: 44, alignment: .leading)
             .accessibilityAddTraits(.isHeader)

@@ -31,6 +31,7 @@ struct ShowDetailWhereToWatchSection: View {
             }
             .font(.footnote)
             .foregroundStyle(WatchGuide.muted)
+            .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.bottom, 12)
         } label: {
             ShowDetailSectionTitle("Where to watch")
