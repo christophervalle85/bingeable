@@ -28,6 +28,18 @@ struct ShowDetailCoverLayoutTests {
         #expect(try brightness(of: image, x: 30, y: 280) < 200)
     }
 
+    @Test("The collapsed bar and the cover ask for one picture: w1280 backdrops, w780 posters, nothing before layout")
+    func coverImageSource() {
+        func size(_ source: WatchGuideArtwork.Source) -> String? {
+            guard case let .remote(url) = source else { return nil }
+            return url.deletingLastPathComponent().lastPathComponent
+        }
+        #expect(size(ShowDetailCoverImage.source(path: "/b.jpg", isBackdrop: true, width: 440, scale: 3)) == "w1280")
+        #expect(size(ShowDetailCoverImage.source(path: "/p.jpg", isBackdrop: false, width: 440, scale: 3)) == "w780")
+        #expect(ShowDetailCoverImage.source(path: "/b.jpg", isBackdrop: true, width: 0, scale: 3) == .none)
+        #expect(ShowDetailCoverImage.source(path: "sample:arcane", isBackdrop: true, width: 440, scale: 3) == .asset("sample-arcane-wide"))
+    }
+
     /// The red channel of one pixel, 0–255.
     private func brightness(of image: CGImage, x: Int, y: Int) throws -> UInt8 {
         var pixel = [UInt8](repeating: 0, count: 4)
