@@ -35,10 +35,20 @@ class WatchGuideUITestCase: XCTestCase {
         XCTAssertTrue(element.exists && element.isHittable, "Expected to reach \(element).", file: file, line: line)
     }
 
+    /// Taps the first navigation-bar button that can actually be tapped. Show Detail hides the
+    /// system back button (it draws its own), but the hidden one can still be listed first.
     func back(_ app: XCUIApplication) {
-        let button = app.navigationBars.buttons.firstMatch
-        XCTAssertTrue(button.waitForExistence(timeout: 5))
-        button.tap()
+        let buttons = app.navigationBars.buttons
+        XCTAssertTrue(buttons.firstMatch.waitForExistence(timeout: 5))
+        let deadline = Date().addingTimeInterval(5)
+        while Date() < deadline {
+            if let button = buttons.allElementsBoundByIndex.first(where: { $0.exists && $0.isHittable }) {
+                button.tap()
+                return
+            }
+            RunLoop.current.run(until: Date().addingTimeInterval(0.2))
+        }
+        XCTFail("No tappable navigation-bar button")
     }
 
     func assertValue(_ element: XCUIElement, _ value: String, file: StaticString = #filePath, line: UInt = #line) {

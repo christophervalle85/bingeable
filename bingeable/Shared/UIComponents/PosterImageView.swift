@@ -1,22 +1,47 @@
+import NukeUI
 import SwiftUI
 
 struct WatchGuideArtwork: View {
+    enum Source: Equatable {
+        case asset(String)
+        case remote(URL)
+        case none
+    }
+
     let path: String?
     var wide = false
+    /// The width to fetch, in pixels. Wide images use w780, or w1280 above 780 px; TMDB serves
+    /// w1280 for backdrops only, so pass more than 780 only for a backdrop path.
     var pixelWidth = 500
 
-    var body: some View {
+    /// Bundled sample art, a TMDB URL for a valid path (see `ArtworkURL`), or nothing.
+    static func source(path: String?, wide: Bool, pixelWidth: Int) -> Source {
         if let path, path.hasPrefix("sample:") {
             let asset = "sample-" + path.dropFirst("sample:".count)
-            Image(wide ? asset + "-wide" : asset).resizable().scaledToFill()
-        } else if let path, !path.isEmpty {
-            let size = wide ? "w780" : (pixelWidth <= 185 ? "w185" : pixelWidth <= 342 ? "w342" : "w500")
-            let url = AppConfiguration.tmdbImageBaseURL.appendingPathComponent(size)
-                .appendingPathComponent(path.trimmingCharacters(in: CharacterSet(charactersIn: "/")))
-            AsyncImage(url: url) { image in
-                image.resizable().scaledToFill()
-            } placeholder: { placeholder }
-        } else {
+            return .asset(wide ? asset + "-wide" : asset)
+        }
+        guard let url = ArtworkURL.remote(path: path, pixelWidth: pixelWidth, wide: wide) else { return .none }
+        return .remote(url)
+    }
+
+    var body: some View {
+        switch Self.source(path: path, wide: wide, pixelWidth: pixelWidth) {
+        case let .asset(name):
+            Image(name).resizable().scaledToFill()
+        case let .remote(url):
+            LazyImage(url: url) { state in
+                if let image = state.image {
+                    image.resizable().scaledToFill()
+                } else {
+                    placeholder
+                }
+            }
+            // A card that scrolls off keeps downloading at low priority instead of
+            // cancelling. A rebuilt card is a new view whose load starts fresh,
+            // sharing the download if it's still running, and an image view that
+            // reappears after a failed load loads again (unlike AsyncImage).
+            .onDisappear(.lowerPriority)
+        case .none:
             placeholder
         }
     }

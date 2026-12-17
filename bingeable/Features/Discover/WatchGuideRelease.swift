@@ -180,9 +180,11 @@ enum WatchGuideRelease {
         isSettled(show) ? 7 * 86400 : 6 * 3600
     }
 
-    /// 7 days for a settled finished show (ended or canceled, nothing scheduled), otherwise 1 day.
+    /// The lease of the show's evidence tier as of its evidence time (2, 9 or 32 days), the same
+    /// window the catalog job gives a caption. Without an evidence time the shortest applies.
     static func freshnessWindow(_ show: Show) -> TimeInterval {
-        isSettled(show) ? 7 * 86400 : 86400
+        guard let fetched = show.evidenceFetchedAt else { return EvidenceTier.airing.lease }
+        return EvidenceTier.of(show, observedAt: fetched).lease
     }
 
     private static func isSettled(_ show: Show) -> Bool {

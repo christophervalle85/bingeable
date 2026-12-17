@@ -42,13 +42,13 @@ final class LibraryViewUITests: WatchGuideUITestCase {
         XCTAssertTrue(archived.waitForExistence(timeout: 6))
 
         archived.tap()
+        // A finished show offers "Save to Waiting", which takes it out of the archive.
         app.buttons["detail-library-section"].tap()
-        app.buttons["Move to Watching"].tap()
         back(app)
         XCTAssertTrue(app.staticTexts["profile-watched-empty"].waitForExistence(timeout: 6))
         XCTAssertFalse(archived.exists)
         back(app)
-        assertValue(menu, "Watching")
+        assertValue(menu, "Waiting")
     }
 
     func testEmptyLibraryAndWatchedArchive() {

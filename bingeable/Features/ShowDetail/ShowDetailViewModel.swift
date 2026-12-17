@@ -21,29 +21,115 @@ final class ShowDetailViewModel: ObservableObject {
     @Published private(set) var isLoading = false
     @Published private(set) var failedSeasons: Set<Int> = []
     @Published private(set) var detailLookupFailed = false
+    /// The hero image, chosen once from the show the person tapped so it never swaps while the
+    /// screen is open. A refreshed detail only fills it when the seed had no image at all.
+    @Published private(set) var heroArtworkPath: String?
+    /// Whether `heroArtworkPath` is a backdrop (wide sizes up to w1280) rather than a poster.
+    @Published private(set) var heroArtworkIsBackdrop = false
+    /// False while the opening hold keeps the sections below the hero hidden. Turns true once the
+    /// detail, the first seasons batch and the provider lookup have finished, or when
+    /// `revealLimit` runs out.
+    @Published private(set) var isRevealed = false
+    /// Whether "Where to watch" starts open: true when providers were listed at the reveal.
+    /// Fixed at that moment, so providers arriving later fill in without opening the section and
+    /// pushing Seasons and Cast down. The person's own toggles live in the view.
+    @Published private(set) var whereToWatchStartsOpen = false
+    /// True until the first load finishes (success, saved copy or failure). Sections revealed
+    /// before then show "checking" placeholders. A pull-to-refresh doesn't set it back.
+    @Published private(set) var isCheckingDetails = true
+
+    /// How long the opening hold waits for data before revealing placeholders.
+    static let revealLimit: Duration = .milliseconds(700)
 
     private var hasLoaded = false
+    /// The detail and first seasons batch are in (or failed); the reveal still waits for providers.
+    private var contentReady = false
+    /// The provider lookup has finished, either way.
+    private var providersSettled = false
+    /// Whether a load has started. The first load is the user opening the show, so it isn't held
+    /// by the shared Retry-After hold (the Library's background refreshes are).
+    private var hasStartedLoad = false
     private var loadWaiters: [UUID: AsyncStream<Void>.Continuation] = [:]
     private var seasonsInFlight: Set<Int> = []
     private var providerTask: Task<Void, Never>?
     /// When the last detail refresh succeeded. Evidence can stay old after one (see
     /// `WatchGuideRelease.automaticRefreshDue`), so it gates the next automatic refresh.
     private var lastRefreshAt: Date?
-    /// After a 429, automatic loads wait until this time. A pull-to-refresh still tries.
-    private var automaticLoadNotBefore: Date?
+    /// After a 429, automatic loads wait for this hold. A pull-to-refresh still tries. The view
+    /// sets the app-wide hold, shared with the Library; tests get their own.
+    var retryHold = RetryAfterHold()
     private let now: () -> Date
+    private let sleep: @Sendable (UInt64) async throws -> Void
+    private let snapshots: ShowDetailSnapshotStore?
 
-    init(seedShow: Show, now: @escaping () -> Date = { .now }) {
+    /// - Parameters:
+    ///   - snapshots: recently opened shows. A fresh snapshot of this show opens the screen fully
+    ///     drawn, and a load that finishes with nothing missing is stored back.
+    ///   - sleep: waits out the opening hold (nanoseconds); injectable for tests.
+    init(
+        seedShow: Show,
+        snapshots: ShowDetailSnapshotStore? = nil,
+        now: @escaping () -> Date = { .now },
+        sleep: @escaping @Sendable (UInt64) async throws -> Void = { try await Task.sleep(nanoseconds: $0) }
+    ) {
         show = seedShow
+        (heroArtworkPath, heroArtworkIsBackdrop) = Self.artwork(for: seedShow)
         self.now = now
+        self.sleep = sleep
+        self.snapshots = snapshots
+        selectedSeasonNumber = ShowDetailPresentation.defaultSeason(for: seedShow, now: now())
+        if let snapshot = snapshots?.freshSnapshot(for: seedShow.id, asOf: now()) {
+            apply(snapshot)
+        }
+    }
+
+    /// Only called from `init`, before the first frame, so changing the hero here never swaps a
+    /// drawn image.
+    private func apply(_ snapshot: ShowDetailSnapshot) {
+        // Library seeds carry a poster but no backdrop; the snapshot's backdrop is the better hero.
+        if Self.usable(show.backdropPath) == nil, let backdrop = Self.usable(snapshot.show.backdropPath) {
+            (heroArtworkPath, heroArtworkIsBackdrop) = (backdrop, true)
+        } else if heroArtworkPath == nil {
+            (heroArtworkPath, heroArtworkIsBackdrop) = Self.artwork(for: snapshot.show)
+        }
+        show = snapshot.show
+        seasonEpisodesByNumber = snapshot.episodesBySeason
+        lastRefreshAt = snapshot.lastRefreshAt
+        watchAvailability = snapshot.watchAvailability
+        selectedSeasonNumber = ShowDetailPresentation.defaultSeason(for: snapshot.show, now: now())
+        hasLoaded = true
+        isCheckingDetails = false
+        contentReady = true
+        providersSettled = snapshot.watchAvailability != nil
+        reveal()
+    }
+
+    private func reveal() {
+        guard !isRevealed else { return }
+        whereToWatchStartsOpen = watchAvailability?.providers.isEmpty == false
+        isRevealed = true
+    }
+
+    private func revealIfReady() {
+        if contentReady, providersSettled { reveal() }
+    }
+
+    /// The opening hold's time limit. Call from the screen's `.task`; when it runs out before the
+    /// data is ready, the sections appear with placeholders and fill in place.
+    func holdForReveal() async {
+        guard !isRevealed else { return }
+        let limit = Self.revealLimit.components
+        let nanoseconds = UInt64(limit.seconds) * 1_000_000_000 + UInt64(limit.attoseconds / 1_000_000_000)
+        do {
+            try await sleep(nanoseconds)
+        } catch {
+            return
+        }
+        reveal()
     }
 
     var releasedSeasons: [ShowSeason] {
         WatchGuideRelease.regularSeasons(for: show).filter { $0.airDate.map { $0 <= .now } != false }
-    }
-
-    var firstEpisodeArtwork: String? {
-        seasonEpisodesByNumber[1]?.first { $0.episodeNumber == 1 && $0.airDate.map { $0 <= .now } == true }?.stillPath
     }
 
     var verifiedSeasons: [AiredSeason] {
@@ -100,7 +186,16 @@ final class ShowDetailViewModel: ObservableObject {
         }
 
         let start = now()
-        if !force, let notBefore = automaticLoadNotBefore, start < notBefore { return }
+        if !force, hasStartedLoad, retryHold.isHeld(at: start) {
+            // A first load cancelled after a 429 never cleared the checking state; this one won't
+            // fetch, so settle it here or the facts would read "checking" until a refresh.
+            if !hasLoaded {
+                isCheckingDetails = false
+                contentReady = true
+                revealIfReady()
+            }
+            return
+        }
         let expired = WatchGuideRelease.automaticRefreshDue(show, lastRefresh: lastRefreshAt, asOf: start)
         guard !Task.isCancelled, !hasLoaded || force || expired else { return }
         // Loaded episodes stay on screen until replacements arrive; a refresh refetches them.
@@ -109,11 +204,17 @@ final class ShowDetailViewModel: ObservableObject {
             failedSeasons.removeAll()
             hasLoaded = false
         }
+        hasStartedLoad = true
         isLoading = true
         defer {
             isLoading = false
             for waiter in loadWaiters.values { waiter.finish() }
             loadWaiters.removeAll()
+            if !Task.isCancelled {
+                isCheckingDetails = false
+                contentReady = true
+                revealIfReady()
+            }
         }
         detailLookupFailed = false
         // The saved copy shown after a failed fetch isn't a refresh: the next activation retries
@@ -124,6 +225,9 @@ final class ShowDetailViewModel: ObservableObject {
             let refresh = try await repository.refreshShowDetail(showID: show.id)
             guard !Task.isCancelled else { return }
             show = refresh.show
+            if heroArtworkPath == nil {
+                (heroArtworkPath, heroArtworkIsBackdrop) = Self.artwork(for: refresh.show)
+            }
             if let fallbackError = refresh.fallbackError {
                 servedSavedCopy = true
                 noteRateLimit(fallbackError)
@@ -137,16 +241,17 @@ final class ShowDetailViewModel: ObservableObject {
         }
 
         let seasonNumbers = releasedSeasons.map(\.seasonNumber)
-        // Drop episodes of seasons the refreshed detail no longer lists as released.
-        let released = Set(seasonNumbers)
-        if seasonEpisodesByNumber.keys.contains(where: { !released.contains($0) }) {
-            seasonEpisodesByNumber = seasonEpisodesByNumber.filter { released.contains($0.key) }
+        // Drop episodes of seasons the refreshed detail no longer lists. Upcoming seasons the
+        // viewer opened keep theirs; they never count toward readiness.
+        let listed = Set(WatchGuideRelease.regularSeasons(for: show).map(\.seasonNumber))
+        if seasonEpisodesByNumber.keys.contains(where: { !listed.contains($0) }) {
+            seasonEpisodesByNumber = seasonEpisodesByNumber.filter { listed.contains($0.key) }
         }
-        if !seasonNumbers.contains(selectedSeasonNumber ?? -1) {
-            selectedSeasonNumber = seasonNumbers.first
+        if !listed.contains(selectedSeasonNumber ?? -1) {
+            selectedSeasonNumber = ShowDetailPresentation.defaultSeason(for: show, now: now())
         }
 
-        // Fetch the latest season and artwork first. A bounded batch keeps long-running shows responsive.
+        // Fetch the latest seasons and season 1 first. A bounded batch keeps long-running shows responsive.
         let prioritized = Array(Set(seasonNumbers.suffix(3)).union(seasonNumbers.prefix(1))).sorted(by: >)
         var refused = await withTaskGroup(of: Bool.self) { group in
             for number in prioritized {
@@ -154,12 +259,39 @@ final class ShowDetailViewModel: ObservableObject {
             }
             return await group.contains(true)
         }
+        // Detail and the first batch are in: shows with up to 8 seasons are complete, and the rest
+        // fill in below the fold. The reveal also waits for providers (see `revealIfReady`).
+        if !Task.isCancelled {
+            contentReady = true
+            revealIfReady()
+        }
+        // The default selection can be an upcoming season (a show whose only listed season hasn't
+        // premiered). It isn't in the released set, so load it here, after the reveal, or its
+        // placeholder rows would never resolve.
+        if let selected = selectedSeasonNumber, !seasonNumbers.contains(selected), !refused, !Task.isCancelled {
+            refused = await loadEpisodes(for: selected, using: repository, force: refetch)
+        }
         // After a 429 or 503, stop instead of spending more of the allowance.
         for number in seasonNumbers.reversed() where !prioritized.contains(number) && !refused {
             guard !Task.isCancelled else { return }
             refused = await loadEpisodes(for: number, using: repository, force: refetch)
         }
         hasLoaded = !Task.isCancelled && !refused && !detailLookupFailed && !servedSavedCopy && failedSeasons.isEmpty
+        if hasLoaded {
+            storeSnapshot()
+        } else if !Task.isCancelled {
+            snapshots?.remove(showID: show.id)
+        }
+    }
+
+    private func storeSnapshot() {
+        guard let snapshots, hasLoaded, failedSeasons.isEmpty else { return }
+        snapshots.store(ShowDetailSnapshot(
+            show: show,
+            episodesBySeason: seasonEpisodesByNumber,
+            lastRefreshAt: lastRefreshAt,
+            watchAvailability: watchAvailability
+        ))
     }
 
     func selectSeason(_ number: Int, using repository: any ShowRepository) async {
@@ -180,12 +312,15 @@ final class ShowDetailViewModel: ObservableObject {
             do {
                 watchAvailability = try await repository.watchAvailability(showID: id)
                 providerLookupFailed = false
+                storeSnapshot()
             } catch {
                 watchAvailability = nil
                 providerLookupFailed = true
             }
             isLoadingProviders = false
             providerTask = nil
+            providersSettled = true
+            revealIfReady()
         }
         providerTask = lookup
         await lookup.value
@@ -210,9 +345,20 @@ final class ShowDetailViewModel: ObservableObject {
         }
     }
 
+    /// The backdrop, or the poster when there's no backdrop.
+    private static func artwork(for show: Show) -> (path: String?, isBackdrop: Bool) {
+        if let backdrop = usable(show.backdropPath) { return (backdrop, true) }
+        return (usable(show.posterPath), false)
+    }
+
+    /// A path the cover can actually load: bundled sample art or a valid TMDB path. An invalid
+    /// backdrop falls through to the poster instead of leaving the cover blank.
+    private static func usable(_ path: String?) -> String? {
+        path.flatMap { $0.hasPrefix("sample:") || TMDBImagePath.isValid($0) ? $0 : nil }
+    }
+
     private func noteRateLimit(_ error: any Error) {
         guard let delay = ShowDetailRefusal.automaticRetryDelay(after: error) else { return }
-        let until = now().addingTimeInterval(delay)
-        automaticLoadNotBefore = max(automaticLoadNotBefore ?? until, until)
+        retryHold.extend(until: now().addingTimeInterval(delay))
     }
 }

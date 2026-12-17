@@ -96,6 +96,105 @@ struct WatchGuideReleaseTests {
         #expect(await repository.seasonRequestCount == 2)
     }
 
+    // MARK: - Freshness follows the evidence tier leases (spec R4, decision D1)
+
+    private static let day: TimeInterval = 86_400
+
+    @Test("AC 4: a closed show is still Ready 29 days after its evidence")
+    func closedShowReadyAtTwentyNineDays() {
+        let fetched = Date.now.addingTimeInterval(-29 * Self.day)
+        let closed = tierShow(status: .ended, lastAirDate: past, fetched: fetched)
+        #expect(WatchGuideRelease.hasFreshEvidence(closed, asOf: fetched.addingTimeInterval(29 * Self.day)))
+        #expect(BingeableEvaluator.evaluate(show: closed, completedSeasons: [1, 2]) == .ready)
+    }
+
+    @Test("AC 4: closed evidence expires 32 days after it was fetched", arguments: ["Ended", "Canceled"])
+    func closedLeaseBoundary(status: String) {
+        let fetched = Date(timeIntervalSince1970: 1_790_000_000)
+        let closed = tierShow(status: ShowStatus(tmdbValue: status), lastAirDate: past, fetched: fetched)
+        #expect(WatchGuideRelease.evidenceExpiry(closed) == fetched.addingTimeInterval(32 * Self.day))
+        #expect(WatchGuideRelease.hasFreshEvidence(closed, asOf: fetched.addingTimeInterval(32 * Self.day - 1)))
+        #expect(!WatchGuideRelease.hasFreshEvidence(closed, asOf: fetched.addingTimeInterval(32 * Self.day)))
+        #expect(!WatchGuideRelease.hasFreshEvidence(closed, asOf: fetched.addingTimeInterval(32 * Self.day + 1)))
+    }
+
+    @Test("AC 4: a finished show with an undated announced episode, or no next-episode evidence, gets the open 9-day lease",
+          arguments: [
+              (ShowStatus.ended, NextEpisodeEvidence?.some(.announced(seasonNumber: 3, episodeNumber: 1))),
+              (.canceled, .some(.announced(seasonNumber: 3, episodeNumber: 1))),
+              (.ended, nil),
+              (.canceled, nil),
+          ] as [(ShowStatus, NextEpisodeEvidence?)])
+    func finishedButNotSettledLease(status: ShowStatus, evidence: NextEpisodeEvidence?) {
+        let fetched = Date(timeIntervalSince1970: 1_790_000_000)
+        let show = tierShow(status: status, lastAirDate: past, fetched: fetched, evidence: .some(evidence))
+        #expect(WatchGuideRelease.evidenceExpiry(show) == fetched.addingTimeInterval(9 * Self.day))
+        #expect(WatchGuideRelease.hasFreshEvidence(show, asOf: fetched.addingTimeInterval(9 * Self.day - 1)))
+        #expect(!WatchGuideRelease.hasFreshEvidence(show, asOf: fetched.addingTimeInterval(9 * Self.day)))
+        // The closed lease would still have 23 days to run here.
+        #expect(!WatchGuideRelease.hasFreshEvidence(show, asOf: fetched.addingTimeInterval(29 * Self.day)))
+    }
+
+    @Test("An airing show's evidence lasts 2 days, including a finished show whose finale aired this week",
+          arguments: ["Returning Series", "Ended", "Canceled"])
+    func airingLeaseBoundary(status: String) {
+        let fetched = Date(timeIntervalSince1970: 1_790_000_000)
+        let airing = tierShow(status: ShowStatus(tmdbValue: status), lastAirDate: fetched.addingTimeInterval(-3 * Self.day), fetched: fetched)
+        #expect(WatchGuideRelease.evidenceExpiry(airing) == fetched.addingTimeInterval(2 * Self.day))
+        #expect(WatchGuideRelease.hasFreshEvidence(airing, asOf: fetched.addingTimeInterval(2 * Self.day - 1)))
+        #expect(!WatchGuideRelease.hasFreshEvidence(airing, asOf: fetched.addingTimeInterval(2 * Self.day)))
+    }
+
+    @Test("An open show's evidence lasts 9 days")
+    func openLeaseBoundary() {
+        let fetched = Date(timeIntervalSince1970: 1_790_000_000)
+        let open = tierShow(status: .returningSeries, lastAirDate: past, fetched: fetched)
+        #expect(WatchGuideRelease.evidenceExpiry(open) == fetched.addingTimeInterval(9 * Self.day))
+        #expect(WatchGuideRelease.hasFreshEvidence(open, asOf: fetched.addingTimeInterval(9 * Self.day - 1)))
+        #expect(!WatchGuideRelease.hasFreshEvidence(open, asOf: fetched.addingTimeInterval(9 * Self.day)))
+    }
+
+    @Test("The next air date still cuts evidence off before the lease ends")
+    func nextAirDateCutOffStays() {
+        let fetched = Date(timeIntervalSince1970: 1_790_000_000)
+        // Airing (next episode within 7 days): the air date comes before the 2-day lease.
+        let soon = fetched.addingTimeInterval(12 * 3_600)
+        let airing = tierShow(status: .returningSeries, lastAirDate: past, next: soon, fetched: fetched)
+        #expect(WatchGuideRelease.evidenceExpiry(airing) == soon)
+        #expect(WatchGuideRelease.hasFreshEvidence(airing, asOf: soon.addingTimeInterval(-1)))
+        #expect(!WatchGuideRelease.hasFreshEvidence(airing, asOf: soon))
+
+        // Open (next episode 20 days out): the 9-day lease comes first.
+        let later = fetched.addingTimeInterval(20 * Self.day)
+        let open = tierShow(status: .returningSeries, lastAirDate: past, next: later, fetched: fetched)
+        #expect(WatchGuideRelease.evidenceExpiry(open) == fetched.addingTimeInterval(9 * Self.day))
+    }
+
+    /// `evidence` defaults to `.noneScheduled` without a next date and an announced episode with one;
+    /// pass `.some(nil)` for a show whose source didn't say.
+    private func tierShow(status: ShowStatus, lastAirDate: Date, next: Date? = nil, fetched: Date,
+                          evidence: NextEpisodeEvidence?? = nil) -> Show {
+        Show(
+            id: 31,
+            name: "Lease example",
+            posterPath: nil,
+            overview: "",
+            genres: [],
+            status: status,
+            lastAirDate: lastAirDate,
+            nextEpisodeAirDate: next,
+            airedEpisodeCount: 16,
+            seasons: [
+                ShowSeason(seasonNumber: 1, name: "Season 1", airDate: past, episodeCount: 8),
+                ShowSeason(seasonNumber: 2, name: "Season 2", airDate: past, episodeCount: 8)
+            ],
+            declaredSeasonCount: 2,
+            declaredEpisodeCount: 16,
+            nextEpisodeEvidence: evidence ?? (next == nil ? .noneScheduled : .announced(seasonNumber: 3, episodeNumber: 1)),
+            evidenceFetchedAt: fetched
+        )
+    }
+
     private func show(id: Int = 1, status: ShowStatus, seasons: [(Int, Int?)]) -> Show {
         Show(
             id: id,

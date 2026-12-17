@@ -1,12 +1,13 @@
 import SwiftUI
 
 struct LibraryView: View {
-    @EnvironmentObject private var appContainer: AppContainer
     @EnvironmentObject private var libraryStore: LibraryStore
+    /// App-level: `LibraryRefreshCoordinator` keeps it current even while the Library is closed.
+    @EnvironmentObject private var viewModel: LibraryViewModel
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ScaledMetric(relativeTo: .largeTitle) private var headingSize: CGFloat = 49
-    @StateObject private var viewModel = LibraryViewModel()
     @State private var pendingUndo: ShelfChange?
     @State private var isVisible = false
     @State private var visibilityID = UUID()
@@ -38,9 +39,12 @@ struct LibraryView: View {
                 } else {
                     ForEach(viewModel.guideSections) { section in
                         shelf(section)
+                            .transition(cardTransition)
                     }
                 }
             }
+            // Only refresh results animate; seeding, scope changes and filters don't bump the revision.
+            .animation(reduceMotion ? .easeInOut(duration: 0.2) : .smooth, value: viewModel.refreshRevision)
             .frame(maxWidth: 670, alignment: .leading)
             .padding(.horizontal, 16)
             .padding(.vertical, 12)
@@ -66,11 +70,7 @@ struct LibraryView: View {
         .onChange(of: scenePhase) {
             libraryStore.setLiveLibraryVisible(isVisible && scenePhase == .active, for: visibilityID)
         }
-        .refreshReadiness(for: viewModel.guideSections.flatMap(\.items).map(\.show)) {
-            syncFromStore()
-        }
         .onChange(of: trackedShows) {
-            syncFromStore()
             if let change = pendingUndo, libraryStore.trackedShow(for: change.original.id) != change.updated {
                 pendingUndo = nil
             }
@@ -154,13 +154,15 @@ struct LibraryView: View {
                                 .foregroundStyle(WatchGuide.muted)
                         }
                     }
+                    .transition(cardTransition)
                 }
             }
         }
     }
 
-    private func syncFromStore() {
-        viewModel.load(tracked: trackedShows, repository: appContainer.showRepository)
+    /// A card that changes group fades (and, without Reduce Motion, scales) out and in.
+    private var cardTransition: AnyTransition {
+        reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.94))
     }
 
     private func changeShelf(for showID: Int, to destination: LibraryShelf?) {

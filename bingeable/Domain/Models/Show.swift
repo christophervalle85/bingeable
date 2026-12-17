@@ -111,6 +111,24 @@ enum ShowStatus: Codable, Hashable {
     }
 }
 
+struct CastMember: Codable, Hashable, Identifiable {
+    let id: Int
+    let name: String
+    let character: String?
+    let profilePath: String?
+}
+
+struct ShowNetwork: Codable, Hashable, Identifiable {
+    let id: Int
+    let name: String
+    let logoPath: String?
+}
+
+struct ShowCreator: Codable, Hashable, Identifiable {
+    let id: Int
+    let name: String
+}
+
 nonisolated enum NextEpisodeEvidence: Codable, Hashable, Sendable {
     case noneScheduled
     case announced(seasonNumber: Int?, episodeNumber: Int?)
@@ -135,6 +153,12 @@ struct Show: Identifiable, Hashable, Codable {
     let nextEpisodeEvidence: NextEpisodeEvidence?
     let evidenceFetchedAt: Date?
     let sampleSnapshotDate: Date?
+    /// The first episode's air date, when the detail includes it.
+    let firstAirDate: Date?
+    /// Top-billed cast, in TMDB order. Nil when the detail doesn't include credits.
+    let cast: [CastMember]?
+    let networks: [ShowNetwork]?
+    let creators: [ShowCreator]?
 
     nonisolated init(
         id: Int,
@@ -154,7 +178,11 @@ struct Show: Identifiable, Hashable, Codable {
         declaredEpisodeCount: Int? = nil,
         nextEpisodeEvidence: NextEpisodeEvidence? = nil,
         evidenceFetchedAt: Date? = nil,
-        sampleSnapshotDate: Date? = nil
+        sampleSnapshotDate: Date? = nil,
+        firstAirDate: Date? = nil,
+        cast: [CastMember]? = nil,
+        networks: [ShowNetwork]? = nil,
+        creators: [ShowCreator]? = nil
     ) {
         self.id = id
         self.name = name
@@ -174,6 +202,10 @@ struct Show: Identifiable, Hashable, Codable {
         self.nextEpisodeEvidence = nextEpisodeEvidence
         self.evidenceFetchedAt = evidenceFetchedAt
         self.sampleSnapshotDate = sampleSnapshotDate
+        self.firstAirDate = firstAirDate
+        self.cast = cast
+        self.networks = networks
+        self.creators = creators
     }
 
     var bingeableState: BingeableState {
@@ -195,12 +227,4 @@ nonisolated enum WatchAvailability: Equatable, Sendable {
         guard case let .regional(_, providers, _) = self else { return [] }
         return providers
     }
-
-    func prioritizing(_ preferredIDs: Set<Int>) -> WatchAvailability {
-        guard !preferredIDs.isEmpty, case let .regional(country, providers, link) = self else { return self }
-        let preferred = providers.filter { preferredIDs.contains($0.id) }
-        let others = providers.filter { !preferredIDs.contains($0.id) }
-        return .regional(country: country, providers: preferred + others, link: link)
-    }
-
 }

@@ -235,8 +235,8 @@ struct ReloadChurnTests {
     @Test("Show Detail doesn't refresh again while a successful refresh left evidence old, and keeps episodes while refreshing")
     func showDetailWaitsTheWindow() async throws {
         let clock = TestClock()
-        // A settled ended show checked 10 days ago: older than its 7-day window.
-        let function = FollowUpFunction(showID: 8201, seasons: 2, checkedAt: .now.addingTimeInterval(-10 * 86400))
+        // A settled ended show checked 33 days ago: older than the closed tier's 32-day lease.
+        let function = FollowUpFunction(showID: 8201, seasons: 2, checkedAt: .now.addingTimeInterval(-33 * 86400))
         let repository = repository(for: function)
         let model = ShowDetailViewModel(seedShow: seed(8201), now: { clock.now })
         await model.load(using: repository)
@@ -244,13 +244,13 @@ struct ReloadChurnTests {
         #expect(!WatchGuideRelease.hasFreshEvidence(model.show))
         #expect(model.seasonEpisodesByNumber.count == 2)
 
-        // Activations inside the window don't reload.
+        // Activations inside the settled show's 7-day retry window don't reload.
         await model.load(using: repository)
         clock.advance(6 * 86400)
         await model.load(using: repository)
         #expect(function.detailCalls == 1)
 
-        // Past the window it refreshes once, without blanking the loaded episodes first.
+        // Past the retry window it refreshes once, without blanking the loaded episodes first.
         clock.advance(2 * 86400)
         let shownDuringRefresh = Counter()
         function.onDetail { await MainActor.run { shownDuringRefresh.set(model.seasonEpisodesByNumber.count) } }
@@ -263,7 +263,8 @@ struct ReloadChurnTests {
     @Test("Library doesn't re-hydrate a show whose successful refresh left evidence old until the window passes")
     func libraryWaitsTheWindow() async throws {
         let clock = TestClock()
-        let function = FollowUpFunction(showID: 8202, seasons: 2, checkedAt: .now.addingTimeInterval(-10 * 86400))
+        // Checked 33 days ago: past the closed tier's 32-day lease, so the refresh leaves evidence old.
+        let function = FollowUpFunction(showID: 8202, seasons: 2, checkedAt: .now.addingTimeInterval(-33 * 86400))
         let repository = repository(for: function)
         let model = LibraryViewModel(now: { clock.now })
         model.load(tracked: tracked(8202), repository: repository)
@@ -276,6 +277,7 @@ struct ReloadChurnTests {
         }
         #expect(function.detailCalls == 1)
 
+        // Past the settled show's 7-day retry window.
         clock.advance(8 * 86400)
         model.load(tracked: tracked(8202), repository: repository)
         await model.waitForHydrationForTesting()
@@ -291,7 +293,8 @@ struct ReloadChurnTests {
         #expect(!WatchGuideRelease.automaticRefreshDue(show, lastRefresh: nil))
         show = TMDBShowRepository.mapDetail(
             try! JSONDecoder.snakeCase.decode(TMDBShowDetailDTO.self, from: Data(#"{"id":1,"name":"x","overview":"","genres":[],"status":"Returning Series"}"#.utf8)),
-            fetchedAt: .now.addingTimeInterval(-2 * 86400)
+            // Open tier (no air dates): 10 days is past its 9-day lease.
+            fetchedAt: .now.addingTimeInterval(-10 * 86400)
         )
         #expect(WatchGuideRelease.automaticRefreshDue(show, lastRefresh: nil))
         #expect(!WatchGuideRelease.automaticRefreshDue(show, lastRefresh: .now.addingTimeInterval(-3600)))
@@ -506,7 +509,7 @@ struct SavedCopyFallbackTests {
 struct AirDateRefreshTests {
     @Test("An ongoing show passing its air date after a fresh refresh refreshes once, then waits 6 hours")
     func airDateTriggersOneRefresh() async throws {
-        // Tomorrow (UTC), so the air date falls inside the 1-day freshness window.
+        // Tomorrow (UTC), so the air date falls inside the airing tier's 2-day lease and cuts it off.
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = .gmt
         let tomorrow = calendar.date(byAdding: .day, value: 1, to: .now)!
@@ -558,9 +561,9 @@ struct LibraryBatchIsolationTests {
         await model.waitForHydrationForTesting()
         #expect(function.seasonCalls.count == 4)
 
-        // Past the settled show's 7-day window it re-hydrates. Seasons 1 and 3 are still cached
+        // Past the closed tier's 32-day lease it re-hydrates. Seasons 1 and 3 are still cached
         // (the repository's cache follows the real clock), and season 2 is asked for once, not twice.
-        clock.advance(8 * 86400)
+        clock.advance(33 * 86400)
         model.load(tracked: tracked(8701), repository: repository)
         await model.waitForHydrationForTesting()
         #expect(function.detailCalls == 2)
