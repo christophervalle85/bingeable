@@ -158,6 +158,9 @@ struct ShowDetailOpeningTests {
         let store = ShowDetailSnapshotStore()
         let repository = CountingRepository(show: show(), episodes: [1: episodes(season: 1)], failingSeasons: [2])
         let model = ShowDetailViewModel(seedShow: show(), snapshots: store, sleep: ManualSleeper().sleep)
+        // Stored after init (as another open copy of the screen would), so this load still runs.
+        store.store(completeSnapshot())
+        #expect(store.snapshot(for: 9201) != nil)
 
         await model.load(using: repository)
         await model.loadWatchAvailability(using: repository)
@@ -165,6 +168,71 @@ struct ShowDetailOpeningTests {
         #expect(model.failedSeasons == [2])
         #expect(model.isRevealed)
         #expect(store.snapshot(for: 9201) == nil)
+    }
+
+    @Test("A cancelled load leaves the reveal, the checking state and the store alone")
+    func cancelledLoadChangesNothing() async {
+        let store = ShowDetailSnapshotStore()
+        let gate = ManualSleeper()
+        let repository = CountingRepository(show: show(), episodes: [1: episodes(season: 1), 2: episodes(season: 2)], detailGate: gate)
+        let model = ShowDetailViewModel(seedShow: show(), snapshots: store, sleep: ManualSleeper().sleep)
+        store.store(completeSnapshot())
+        let providers = Task { await model.loadWatchAvailability(using: repository) }
+        await providers.value
+
+        let load = Task { await model.load(using: repository) }
+        await gate.waitForRequests(1)
+        load.cancel()
+        await load.value
+
+        #expect(!model.isRevealed)
+        #expect(model.isCheckingDetails)
+        #expect(!model.isLoading)
+        #expect(model.seasonEpisodesByNumber.isEmpty)
+        #expect(store.snapshot(for: 9201) != nil)
+        #expect(await repository.seasonRequests.isEmpty)
+    }
+
+    @Test("Providers that arrive after the load store the snapshot again, with them")
+    func lateProvidersRestoreSnapshot() async {
+        let store = ShowDetailSnapshotStore()
+        let providerGate = ManualSleeper()
+        let repository = CountingRepository(
+            show: show(), episodes: [1: episodes(season: 1), 2: episodes(season: 2)],
+            availability: netflix, providerGate: providerGate
+        )
+        let model = ShowDetailViewModel(seedShow: show(), snapshots: store, sleep: ManualSleeper().sleep)
+        let providers = Task { await model.loadWatchAvailability(using: repository) }
+        await providerGate.waitForRequests(1)
+
+        await model.load(using: repository)
+        #expect(store.snapshot(for: 9201) != nil)
+        #expect(store.snapshot(for: 9201)?.watchAvailability == nil)
+
+        await providerGate.releaseAll()
+        await providers.value
+        #expect(store.snapshot(for: 9201)?.watchAvailability == netflix)
+        #expect(store.snapshot(for: 9201)?.episodesBySeason.keys.sorted() == [1, 2])
+    }
+
+    @Test("Pull-to-refresh on a screen opened from a snapshot fetches and stores the result")
+    func refreshAfterSnapshotStores() async {
+        let store = ShowDetailSnapshotStore()
+        store.store(completeSnapshot())
+        let repository = CountingRepository(
+            show: show(name: "Refreshed name"), episodes: [1: episodes(season: 1), 2: episodes(season: 2)],
+            availability: netflix
+        )
+        let model = ShowDetailViewModel(seedShow: show(), snapshots: store, sleep: ManualSleeper().sleep)
+        #expect(model.isRevealed)
+
+        await model.load(using: repository, force: true)
+        await model.loadWatchAvailability(using: repository, force: true)
+
+        #expect(await repository.seasonRequests.sorted() == [1, 2])
+        #expect(model.show.name == "Refreshed name")
+        #expect(store.snapshot(for: 9201)?.show.name == "Refreshed name")
+        #expect(store.snapshot(for: 9201)?.watchAvailability == netflix)
     }
 
     @Test("An upcoming default season loads after the reveal, and an empty one settles instead of loading forever")
@@ -246,10 +314,20 @@ struct ShowDetailOpeningTests {
 
     // MARK: - Fixtures
 
+    private func completeSnapshot() -> ShowDetailSnapshot {
+        ShowDetailSnapshot(
+            show: show(),
+            episodesBySeason: [1: episodes(season: 1), 2: episodes(season: 2)],
+            lastRefreshAt: .now,
+            watchAvailability: nil
+        )
+    }
+
     private let netflix = WatchAvailability.regional(country: "US", providers: [WatchProvider(id: 8, name: "Netflix", logoPath: nil)], link: nil)
 
     private func show(
         id: Int = 9201,
+        name: String = "Opening show",
         evidenceFetchedAt: Date = .now,
         status: ShowStatus = .ended,
         seasons: [ShowSeason]? = nil,
@@ -258,7 +336,7 @@ struct ShowDetailOpeningTests {
     ) -> Show {
         Show(
             id: id,
-            name: "Opening show",
+            name: name,
             posterPath: posterPath,
             overview: "A show.",
             genres: [],
