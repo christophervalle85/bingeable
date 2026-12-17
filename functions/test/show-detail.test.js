@@ -649,6 +649,50 @@ test("a retry with too little time left, or a failed release, serves the first c
   assert.deepEqual(stuck.logs.storeFailure, [{kind: "detail", operation: "release"}]);
 });
 
+test("a second claim that has to wait goes ahead once the other request's lease frees", async () => {
+  const h = fallbackHarness({tmdb: fakeTMDB({detail: oversizeWithCredits()})});
+  const claim = h.store.claim.bind(h.store);
+  let claims = 0;
+  // Another request takes the lease between our release and our next claim.
+  h.store.claim = async input => (++claims === 2 || claims === 3 ? {state: "wait"} : claim(input));
+  const response = await call(h.handler, detailBody());
+  assert.equal(response.code, 200);
+  assert.equal(response.body.stale, false);
+  assert.equal(Object.hasOwn(response.body.payload, "credits"), false);
+  assert.deepEqual(h.tmdb.calls.detail.map(input => input.credits), [true, false]);
+  assert.equal(claims, 4);
+  assert.deepEqual(h.logs.creditsFallback, [{showID: 1399}]);
+});
+
+test("a second claim that waits too long ends like the first fill: 503 without a copy, stale with one", async () => {
+  const alwaysWait = store => {
+    const claim = store.claim.bind(store);
+    let claims = 0;
+    store.claim = async input => (++claims === 1 ? claim(input) : {state: "wait"});
+    return () => claims;
+  };
+  // Nothing cached: the request fails as the too-large first fill would have.
+  const empty = fallbackHarness({tmdb: fakeTMDB({detail: oversizeWithCredits()})});
+  const emptyClaims = alwaysWait(empty.store);
+  const failed = await call(empty.handler, detailBody());
+  assert.equal(failed.code, 503);
+  assert.equal(empty.tmdb.calls.detail.length, 1);
+  // The retry shares the request's wait schedule, which the first claim started.
+  assert.equal(emptyClaims(), timing.WAIT_MS.length + 1);
+
+  // A cached copy past its fresh window is served stale instead.
+  const clock = {now: instant};
+  const seed = fallbackHarness({clock});
+  await call(seed.handler, detailBody());
+  clock.now = instant + limits.DETAIL_TTL + HOUR;
+  const later = fallbackHarness({store: seed.store, clock, tmdb: fakeTMDB({detail: oversizeWithCredits()})});
+  alwaysWait(seed.store);
+  const stale = await call(later.handler, detailBody());
+  assert.equal(stale.code, 200);
+  assert.equal(stale.body.stale, true);
+  assert.equal(later.tmdb.calls.detail.length, 1);
+});
+
 test("a seasons request whose detail miss is too large with credits still gets its seasons", async () => {
   const {handler, tmdb, store} = fallbackHarness({tmdb: fakeTMDB({detail: oversizeWithCredits()})});
   const seasons = await call(handler, seasonsBody([1]));
