@@ -232,9 +232,9 @@ private struct ShowDetailBackButton: View {
     var body: some View {
         Button(action: action) {
             Image(systemName: "chevron.left")
-                .font(.system(size: 17, weight: .semibold))
+                .font(.system(size: 18, weight: .semibold))
                 .foregroundStyle(.white)
-                .frame(width: 34, height: 34)
+                .frame(width: 40, height: 40)
                 .background(Circle().fill(.black.opacity(0.32 * coverShade)))
                 .frame(width: 44, height: 44)
                 .contentShape(Rectangle())
