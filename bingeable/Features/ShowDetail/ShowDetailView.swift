@@ -121,7 +121,18 @@ private struct ShowDetailScreen: View {
         .toolbarBackgroundVisibility(isPastCover ? .visible : .hidden, for: .navigationBar)
         .toolbarColorScheme(isPastCover ? .light : .dark, for: .navigationBar)
         .navigationBarTitleDisplayMode(.inline)
-        .navigationTitle(isPastCover ? viewModel.show.name : "")
+        // The screen keeps its name for VoiceOver and the back menu; only the visible title waits
+        // until the cover has scrolled away.
+        .navigationTitle(viewModel.show.name)
+        .toolbar {
+            ToolbarItem(placement: .principal) {
+                Text(viewModel.show.name)
+                    .font(.headline)
+                    .lineLimit(1)
+                    .opacity(isPastCover ? 1 : 0)
+                    .accessibilityHidden(!isPastCover)
+            }
+        }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             if let undo { ShowDetailUndoBar(change: undo, undo: $undo) }
         }

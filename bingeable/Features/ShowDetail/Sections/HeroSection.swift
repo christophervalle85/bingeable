@@ -57,7 +57,8 @@ struct ShowDetailHeroSection: View {
                 ProgressView()
                     .tint(.white)
                     .padding(.top, 12)
-                    .accessibilityLabel("Refreshing")
+                    // The system refresh control already announces the refresh.
+                    .accessibilityHidden(true)
             }
         }
     }
