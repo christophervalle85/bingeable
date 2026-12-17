@@ -185,6 +185,45 @@ struct ShowDetailOpeningTests {
         #expect(!model.isCheckingDetails)
     }
 
+    @Test("A load skipped for a 429 after a cancelled first load stops checking")
+    func rateLimitedAfterCancelStopsChecking() async {
+        let gate = ManualSleeper()
+        let repository = CountingRepository(
+            show: show(), episodes: [:], detailGate: gate,
+            detailError: CatalogShowDetailError.rateLimited(retryAfter: 60)
+        )
+        let model = ShowDetailViewModel(seedShow: show(), sleep: ManualSleeper().sleep)
+        let first = Task { await model.load(using: repository) }
+        await gate.waitForRequests(1)
+        first.cancel()
+        await first.value
+        #expect(model.isCheckingDetails)
+
+        await model.load(using: repository)
+
+        #expect(!model.isCheckingDetails)
+        #expect(await repository.calls == 1)
+    }
+
+    @Test("A seed without a backdrop opens on the snapshot's backdrop; a seed with one keeps its own")
+    func snapshotBackdropFillsPosterSeed() {
+        let store = ShowDetailSnapshotStore()
+        store.store(ShowDetailSnapshot(
+            show: show(backdropPath: "/snapshot-backdrop.jpg"),
+            episodesBySeason: [1: episodes(season: 1), 2: episodes(season: 2)],
+            lastRefreshAt: .now,
+            watchAvailability: nil
+        ))
+
+        let librarySeed = show(backdropPath: nil, posterPath: "/poster.jpg")
+        let fromLibrary = ShowDetailViewModel(seedShow: librarySeed, snapshots: store, sleep: ManualSleeper().sleep)
+        #expect(fromLibrary.isRevealed)
+        #expect(fromLibrary.heroArtworkPath == "/snapshot-backdrop.jpg")
+
+        let fromDiscover = ShowDetailViewModel(seedShow: show(backdropPath: "/seed-backdrop.jpg"), snapshots: store, sleep: ManualSleeper().sleep)
+        #expect(fromDiscover.heroArtworkPath == "/seed-backdrop.jpg")
+    }
+
     @Test("The store keeps at most 24 shows and 5,000 episodes, dropping the oldest")
     func storeLimits() {
         let store = ShowDetailSnapshotStore()
@@ -262,6 +301,7 @@ private actor CountingRepository: ShowRepository {
     let episodes: [Int: [ShowEpisode]]
     let failingSeasons: Set<Int>
     let detailGate: ManualSleeper?
+    let detailError: (any Error)?
     let availability: WatchAvailability
     let providerGate: ManualSleeper?
     private(set) var calls = 0
@@ -272,6 +312,7 @@ private actor CountingRepository: ShowRepository {
         episodes: [Int: [ShowEpisode]],
         failingSeasons: Set<Int> = [],
         detailGate: ManualSleeper? = nil,
+        detailError: (any Error)? = nil,
         availability: WatchAvailability = .unconfirmed,
         providerGate: ManualSleeper? = nil
     ) {
@@ -279,6 +320,7 @@ private actor CountingRepository: ShowRepository {
         self.episodes = episodes
         self.failingSeasons = failingSeasons
         self.detailGate = detailGate
+        self.detailError = detailError
         self.availability = availability
         self.providerGate = providerGate
     }
@@ -288,7 +330,15 @@ private actor CountingRepository: ShowRepository {
     func searchShows(query: String) async throws -> [Show] { calls += 1; return [] }
     func showDetail(showID: Int) async throws -> Show {
         calls += 1
-        if let detailGate { try await detailGate.sleep(nanoseconds: 0) }
+        if let detailGate {
+            // With a detail error set, a cancelled wait still answers with that error.
+            do {
+                try await detailGate.sleep(nanoseconds: 0)
+            } catch {
+                if detailError == nil { throw error }
+            }
+        }
+        if let detailError { throw detailError }
         return show
     }
     func watchProviders(showID: Int) async throws -> [WatchProvider] { calls += 1; return [] }

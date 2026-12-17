@@ -8,7 +8,7 @@ struct ShowDetailSeasonsTests {
     private let now = Date(timeIntervalSince1970: 1_800_000_000)
     private var day: TimeInterval { 86_400 }
 
-    @Test("Chips show complete, airing, upcoming, failed and unclaimed seasons")
+    @Test("Chips show complete, airing, upcoming, failed and unclaimed seasons; undated seasons aren't upcoming")
     func chipStates() {
         let show = show(seasons: [
             season(1, airDate: now.addingTimeInterval(-400 * day)),
@@ -16,7 +16,8 @@ struct ShowDetailSeasonsTests {
             season(3, airDate: now.addingTimeInterval(-20 * day)),
             season(4, airDate: now.addingTimeInterval(-10 * day)),
             season(5, airDate: now.addingTimeInterval(90 * day)),
-            season(6, airDate: nil)
+            season(6, airDate: nil),
+            season(7, airDate: nil)
         ])
         let airing = [
             episode(1, aired: now.addingTimeInterval(-20 * day)),
@@ -24,14 +25,15 @@ struct ShowDetailSeasonsTests {
         ]
         let chips = ShowDetailPresentation.seasonChips(
             show: show,
-            episodesBySeason: [3: airing],
+            episodesBySeason: [3: airing, 6: airing],
             verifiedSeasons: [1],
             failedSeasons: [4],
             now: now
         )
 
-        #expect(chips.map(\.state) == [.complete, .released, .airing, .failed, .upcoming, .upcoming])
-        #expect(chips.map(\.title) == ["Season 1", "Season 2", "Season 3", "Season 4", "Season 5", "Season 6"])
+        // Undated seasons count as released, like `releasedSeasons`: their episodes decide the state.
+        #expect(chips.map(\.state) == [.complete, .released, .airing, .failed, .upcoming, .airing, .released])
+        #expect(chips.map(\.title) == ["Season 1", "Season 2", "Season 3", "Season 4", "Season 5", "Season 6", "Season 7"])
         #expect(chips.first?.stateDescription == "Complete")
         #expect(chips[1].stateDescription == nil)
     }

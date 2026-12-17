@@ -77,11 +77,16 @@ final class ShowDetailViewModel: ObservableObject {
         }
     }
 
+    /// Only called from `init`, before the first frame, so changing the hero here never swaps a
+    /// drawn image.
     private func apply(_ snapshot: ShowDetailSnapshot) {
-        show = snapshot.show
-        if heroArtworkPath == nil {
+        // Library seeds carry a poster but no backdrop; the snapshot's backdrop is the better hero.
+        if Self.nonEmpty(show.backdropPath) == nil, let backdrop = Self.nonEmpty(snapshot.show.backdropPath) {
+            heroArtworkPath = backdrop
+        } else if heroArtworkPath == nil {
             heroArtworkPath = Self.artworkPath(for: snapshot.show)
         }
+        show = snapshot.show
         seasonEpisodesByNumber = snapshot.episodesBySeason
         lastRefreshAt = snapshot.lastRefreshAt
         watchAvailability = snapshot.watchAvailability
@@ -175,7 +180,16 @@ final class ShowDetailViewModel: ObservableObject {
         }
 
         let start = now()
-        if !force, let notBefore = automaticLoadNotBefore, start < notBefore { return }
+        if !force, let notBefore = automaticLoadNotBefore, start < notBefore {
+            // A first load cancelled after a 429 never cleared the checking state; this one won't
+            // fetch, so settle it here or the facts would read "checking" until a refresh.
+            if !hasLoaded {
+                isCheckingDetails = false
+                contentReady = true
+                revealIfReady()
+            }
+            return
+        }
         let expired = WatchGuideRelease.automaticRefreshDue(show, lastRefresh: lastRefreshAt, asOf: start)
         guard !Task.isCancelled, !hasLoaded || force || expired else { return }
         // Loaded episodes stay on screen until replacements arrive; a refresh refetches them.
@@ -325,7 +339,11 @@ final class ShowDetailViewModel: ObservableObject {
     }
 
     private static func artworkPath(for show: Show) -> String? {
-        [show.backdropPath, show.posterPath].compactMap { $0 }.first { !$0.isEmpty }
+        nonEmpty(show.backdropPath) ?? nonEmpty(show.posterPath)
+    }
+
+    private static func nonEmpty(_ path: String?) -> String? {
+        path.flatMap { $0.isEmpty ? nil : $0 }
     }
 
     private func noteRateLimit(_ error: any Error) {

@@ -129,7 +129,9 @@ extension ShowDetailPresentation {
                 state = .failed
             } else if verifiedSeasons.contains(number) {
                 state = .complete
-            } else if season.airDate.map({ $0 > now }) != false {
+            } else if let premiere = season.airDate, premiere > now {
+                // A season with no date counts as released, as in `releasedSeasons`; its
+                // episodes decide whether it's airing.
                 state = .upcoming
             } else if let episodes = episodesBySeason[number] {
                 let aired = episodes.filter { isAired($0, now: now) }
