@@ -26,10 +26,12 @@ struct bingeableApp: App {
     @StateObject private var libraryStore: LibraryStore
     @StateObject private var recentSearchStore: RecentSearchStore
     @StateObject private var profileSettingsStore: ProfileSettingsStore
+    @StateObject private var libraryViewModel: LibraryViewModel
     @Environment(\.scenePhase) private var scenePhase
 
     private let modelContainer: ModelContainer
     private let libraryScopeSubscription: AnyCancellable
+    private let libraryRefreshCoordinator: LibraryRefreshCoordinator
 
     init() {
         FirebaseBootstrap.configureIfAvailable()
@@ -45,7 +47,26 @@ struct bingeableApp: App {
         let environment = ProcessInfo.processInfo.environment
 
         libraryStore.configure(syncService: appContainer.librarySyncService)
+
+        let libraryViewModel = LibraryViewModel(retryHold: appContainer.retryAfterHold)
+        let readinessStore = LibraryReadinessStore()
+        if environment["UI_TEST_RESET_LIBRARY"] == "1" {
+            readinessStore.removeAll(except: nil)
+            readinessStore.remove(scopeID: LibraryStore.guestScopeID)
+        }
+        let libraryRefreshCoordinator = LibraryRefreshCoordinator(
+            viewModel: libraryViewModel,
+            libraryStore: libraryStore,
+            repository: appContainer.showRepository,
+            persistence: readinessStore,
+            isEnabled: !AppConfiguration.isRunningUnderXCTest && !AppConfiguration.isRunningInPreviewHost,
+            now: { .now },
+            sleep: { try await Task.sleep(nanoseconds: $0) }
+        )
+        self.libraryRefreshCoordinator = libraryRefreshCoordinator
+
         // The sink holds the observer, and the subscription lives as long as the app.
+        // Its first value arrives during init, so the Library's saved state loads before the first frame.
         let artworkScopeObserver = ArtworkScopeObserver(clearer: NukeArtworkCacheClearer())
         libraryScopeSubscription = appContainer.sessionManager.$authState
             .map(\.libraryScopeIdentifier)
@@ -53,6 +74,7 @@ struct bingeableApp: App {
             .sink { scopeID in
                 libraryStore.setActiveScope(scopeID)
                 artworkScopeObserver.scopeDidChange(to: scopeID)
+                libraryRefreshCoordinator.scopeDidChange(to: libraryStore.activeScopeID)
             }
 
         if environment["UI_TEST_RESET_LIBRARY"] == "1" {
@@ -76,6 +98,7 @@ struct bingeableApp: App {
         _libraryStore = StateObject(wrappedValue: libraryStore)
         _recentSearchStore = StateObject(wrappedValue: recentSearchStore)
         _profileSettingsStore = StateObject(wrappedValue: profileSettingsStore)
+        _libraryViewModel = StateObject(wrappedValue: libraryViewModel)
     }
 
     var body: some Scene {
@@ -86,10 +109,12 @@ struct bingeableApp: App {
                 .environmentObject(libraryStore)
                 .environmentObject(recentSearchStore)
                 .environmentObject(profileSettingsStore)
+                .environmentObject(libraryViewModel)
                 .onChange(of: scenePhase, initial: true) { _, phase in
                     if phase == .active {
                         appContainer.prewarmCatalogCredentials()
                     }
+                    libraryRefreshCoordinator.scenePhaseDidChange(phase)
                 }
         }
         .modelContainer(modelContainer)

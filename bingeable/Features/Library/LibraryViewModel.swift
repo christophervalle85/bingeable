@@ -149,7 +149,7 @@ final class LibraryViewModel: ObservableObject {
         }
     }
 
-    struct GuideItem: Identifiable {
+    struct GuideItem: Identifiable, Equatable {
         let show: Show
         let shelf: LibraryShelf
         let release: String
@@ -157,9 +157,16 @@ final class LibraryViewModel: ObservableObject {
         let nextDate: Date?
 
         var id: Int { show.id }
+
+        /// Compares what a card shows, so a refresh that only renews the evidence time publishes nothing.
+        static func == (lhs: GuideItem, rhs: GuideItem) -> Bool {
+            lhs.show.id == rhs.show.id && lhs.show.name == rhs.show.name && lhs.show.posterPath == rhs.show.posterPath
+                && lhs.show.sampleSnapshotDate == rhs.show.sampleSnapshotDate && lhs.shelf == rhs.shelf
+                && lhs.release == rhs.release && lhs.isReady == rhs.isReady && lhs.nextDate == rhs.nextDate
+        }
     }
 
-    struct GuideSection: Identifiable {
+    struct GuideSection: Identifiable, Equatable {
         let group: GuideGroup
         let items: [GuideItem]
 
@@ -190,6 +197,11 @@ final class LibraryViewModel: ObservableObject {
     @Published private(set) var summary = LibrarySummary()
     @Published private(set) var isHydrating = false
     @Published private(set) var hydrationErrorMessage: String?
+    /// Bumped when a refresh (not seeding, a scope change or a filter) changes `guideSections`.
+    @Published private(set) var refreshRevision = 0
+
+    /// Called on the main actor after each successful refresh of one show, for saving.
+    var onEntryRefreshed: ((Int, LibraryReadinessEntry) -> Void)?
 
     private var trackedShows: [TrackedShow] = []
     private var hydratedShowsByID: [Int: Show] = [:]
@@ -200,51 +212,233 @@ final class LibraryViewModel: ObservableObject {
     /// When each show's detail was last fetched successfully. Evidence can stay old after a
     /// successful fetch, so this gates the next automatic re-hydration of that show.
     private var lastHydratedAt: [Int: Date] = [:]
-    /// After a 429, automatic retries and expiry refreshes wait until this time.
-    private var automaticRetryNotBefore: Date?
+    /// After a 429, automatic retries and expiry refreshes wait for this app-wide hold.
+    private let retryHold: RetryAfterHold
+    /// When each show's last attempted refresh failed. It isn't retried before its
+    /// `refreshRetryWindow` has passed (a 429 is governed by the Retry-After hold instead).
+    private var failedAt: [Int: Date] = [:]
+    /// Shows queued in the running refresh and not yet processed.
+    private var queuedInRun: Set<Int> = []
+    /// Saved shows with expired evidence, seeded before this scope's first refresh run. They
+    /// keep their saved group until that run ends (the coordinator starts it on activation), so
+    /// the first frame matches the last session. Shows the run didn't refresh then fall back.
+    private var awaitingFirstRun: Set<Int> = []
+    private var firstRunEnded = false
     /// Shows displayed from the saved copy because their detail fetch failed. Retries refetch them.
     private var savedCopyIDs: Set<Int> = []
+    /// When each show's completed seasons were last verified (or reused from a verification).
+    private var seasonsVerifiedAt: [Int: Date] = [:]
+    /// The group and caption from the last successful refresh. They are shown while the show's
+    /// evidence is fresh, or while it is queued in a running refresh after its evidence expired;
+    /// otherwise the current data decides (`guideDisplay`).
+    private var savedDisplay: [Int: SavedDisplay] = [:]
+    /// Shows whose saved detail is due again; they are refetched instead of reused.
+    private var dueIDs: Set<Int> = []
+    /// Bumped by `reset()`, so results from a run that started before it are dropped.
+    private var generation = 0
     private let now: () -> Date
 
-    init(now: @escaping () -> Date = { .now }) {
+    private struct SavedDisplay {
+        let state: BingeableState
+        let release: String
+    }
+
+    /// Results of one show's refresh within a hydration run.
+    private struct HydrationResult: Sendable {
+        let showID: Int
+        let show: Show?
+        let seasons: WatchGuideRelease.SeasonVerification?
+        let refresh: ShowDetailRefresh?
+        /// The saved completed seasons were kept because the detail didn't change.
+        var reusedSeasons = false
+    }
+
+    init(now: @escaping () -> Date = { .now }, retryHold: RetryAfterHold = RetryAfterHold()) {
         self.now = now
+        self.retryHold = retryHold
     }
 
     deinit {
         hydrationTask?.cancel()
     }
 
-    func load(tracked: [TrackedShow], repository: any ShowRepository) {
+    /// Shows the tracked list and refreshes what needs it: shows never loaded, failed ones, ones
+    /// missing season checks, and saved shows whose detail is due (`LibraryRefreshPolicy`). Due
+    /// shows keep their saved group while they are queued. `limit` caps how many saved shows one
+    /// run refreshes; shows with nothing saved are always included. `skipFreshDue` (Low Power or
+    /// Low Data Mode) leaves out saved shows that are due by age but still have fresh evidence.
+    /// `respectingBackoff` (automatic passes) retries a failed show only once its
+    /// `refreshRetryWindow` has passed; otherwise every failed show is retried.
+    func load(
+        tracked: [TrackedShow], repository: any ShowRepository, limit: Int? = nil,
+        skipFreshDue: Bool = false, respectingBackoff: Bool = false, priority: TaskPriority? = nil
+    ) {
         let sorted = tracked.sorted { $0.updatedAt > $1.updatedAt }
         let start = now()
-        let retryAllowed = automaticRetryNotBefore.map { start >= $0 } ?? true
-        let expiredIDs = !retryAllowed ? [] : sorted.compactMap { entry -> Int? in
-            guard let cached = hydratedShowsByID[entry.id],
-                  WatchGuideRelease.automaticRefreshDue(cached, lastRefresh: lastHydratedAt[entry.id], asOf: start)
-            else { return nil }
-            return entry.id
+        let retryAllowed = !retryHold.isHeld(at: start)
+        let newlyDue = !retryAllowed ? [] : sorted.compactMap { tracked -> Int? in
+            isDetailDue(tracked.id, at: start) && !dueIDs.contains(tracked.id) ? tracked.id : nil
         }
         if sorted == trackedShows && isHydrating {
-            let newlyExpired = Set(expiredIDs).subtracting(expiriesDuringHydration)
-            if !newlyExpired.isEmpty {
-                expiriesDuringHydration.formUnion(newlyExpired)
-                for id in newlyExpired { completedSeasonsByID[id] = nil }
-                rebuildSections()
-            }
+            let waiting = Set(newlyDue).subtracting(expiriesDuringHydration)
+            expiriesDuringHydration.formUnion(waiting)
             return
         }
-        guard sorted != trackedShows || !expiredIDs.isEmpty || (retryAllowed && !failedHydrationIDs.isEmpty && !isHydrating)
-        else { return }
-        for id in expiredIDs {
-            hydratedShowsByID[id] = nil
-            completedSeasonsByID[id] = nil
+        dueIDs.formUnion(newlyDue)
+        let hasPendingWork = sorted.contains { !failedHydrationIDs.contains($0.id) && needsMetadata($0) }
+        // Failed shows are retried outside a Retry-After hold; an automatic pass also waits
+        // for each one's back-off.
+        let retryIDs: Set<Int> = !retryAllowed ? []
+            : respectingBackoff ? failedHydrationIDs.filter { backoffEnded($0, at: start) }
+            : failedHydrationIDs
+        guard sorted != trackedShows || hasPendingWork || (!retryIDs.isEmpty && !isHydrating) else {
+            // No run starts (and none is running: that case returned above).
+            if endFirstRun(), rebuildGuideSections() { refreshRevision += 1 }
+            return
         }
-        let retryIDs = retryAllowed ? failedHydrationIDs : []
-        if retryAllowed { failedHydrationIDs.removeAll() }
-
         trackedShows = sorted
+        let wasAwaitingFirstRun = !awaitingFirstRun.isEmpty
+        startHydration(using: repository, retryIDs: retryIDs, holding: !retryAllowed, limit: limit,
+                       skipFreshDue: skipFreshDue, priority: priority)
+        // After the queue is set, so queued shows keep their saved group.
+        let changed = rebuildSections()
+        // A run with nothing to fetch ended the first-run wait at once; animate the fallback.
+        if changed, wasAwaitingFirstRun, awaitingFirstRun.isEmpty { refreshRevision += 1 }
+    }
+
+    /// Replaces the shown library with saved entries, without network calls or animation.
+    /// Entries for shows that aren't tracked are ignored.
+    func seed(_ entries: [Int: LibraryReadinessEntry], tracked: [TrackedShow]) {
+        trackedShows = tracked.sorted { $0.updatedAt > $1.updatedAt }
+        for show in trackedShows {
+            guard let entry = entries[show.id] else { continue }
+            // Saved entries carry no overview; the library row has it.
+            hydratedShowsByID[show.id] = entry.show.overview.isEmpty ? entry.show.with(overview: show.overview) : entry.show
+            completedSeasonsByID[show.id] = entry.completedSeasons
+            seasonsVerifiedAt[show.id] = entry.seasonsVerifiedAt
+            lastHydratedAt[show.id] = entry.lastCheckedAt
+            savedDisplay[show.id] = SavedDisplay(state: entry.savedState, release: entry.savedRelease)
+            if !firstRunEnded, !WatchGuideRelease.hasFreshEvidence(entry.show, asOf: now()) {
+                awaitingFirstRun.insert(show.id)
+            }
+            failedHydrationIDs.remove(show.id)
+            failedAt[show.id] = nil
+            savedCopyIDs.remove(show.id)
+        }
         rebuildSections()
-        startHydration(using: repository, retryIDs: retryIDs, holding: !retryAllowed)
+    }
+
+    /// Forgets everything shown and stops any refresh (sign-out or account switch). A Retry-After
+    /// hold is kept: it applies to the install, not the account.
+    func reset() {
+        generation += 1
+        hydrationTask?.cancel()
+        hydrationTask = nil
+        isHydrating = false
+        hydrationErrorMessage = nil
+        trackedShows = []
+        hydratedShowsByID = [:]
+        completedSeasonsByID = [:]
+        failedHydrationIDs = []
+        expiriesDuringHydration = []
+        lastHydratedAt = [:]
+        savedCopyIDs = []
+        seasonsVerifiedAt = [:]
+        savedDisplay = [:]
+        dueIDs = []
+        failedAt = [:]
+        queuedInRun = []
+        awaitingFirstRun = []
+        firstRunEnded = false
+        rebuildSections()
+    }
+
+    /// Stops the current refresh run. Shows it didn't reach stay queued for the next one.
+    func pauseHydration() {
+        hydrationTask?.cancel()
+        hydrationTask = nil
+        isHydrating = false
+        for id in expiriesDuringHydration { dueIDs.insert(id) }
+        expiriesDuringHydration.removeAll()
+        // Not rebuilt here: a resumed pass re-queues the shows before the next publish.
+        // `awaitingFirstRun` is kept, so a quick background and return doesn't flash.
+        queuedInRun.removeAll()
+    }
+
+    /// Ends the seeded shows' wait for the scope's first run. Returns whether any were waiting.
+    private func endFirstRun() -> Bool {
+        firstRunEnded = true
+        guard !awaitingFirstRun.isEmpty else { return false }
+        awaitingFirstRun.removeAll()
+        return true
+    }
+
+    /// The earliest time a tracked show needs a refresh, or nil with no tracked shows. A failed
+    /// show is due when its back-off ends.
+    func nextDueDate() -> Date? {
+        let current = now()
+        return trackedShows.map { tracked in
+            if failedHydrationIDs.contains(tracked.id) { return backoffEnd(tracked.id) ?? current }
+            guard !needsMetadata(tracked), let entry = entry(for: tracked.id) else { return current }
+            return LibraryRefreshPolicy.dueAt(entry, shelf: tracked.shelf, now: current)
+        }.min()
+    }
+
+    /// After a 429, automatic refreshes wait until this time.
+    var retryNotBefore: Date? { retryHold.notBefore }
+
+    private func backoffEnd(_ showID: Int) -> Date? {
+        guard let failed = failedAt[showID] else { return nil }
+        let show = hydratedShowsByID[showID] ?? trackedShows.first { $0.id == showID }?.asSeedShow
+        return failed.addingTimeInterval(show.map(WatchGuideRelease.refreshRetryWindow) ?? 6 * 3_600)
+    }
+
+    private func backoffEnded(_ showID: Int, at time: Date) -> Bool {
+        backoffEnd(showID).map { time >= $0 } ?? true
+    }
+
+    /// Whether a refresh run is in progress.
+    var isRefreshing: Bool { isHydrating && hydrationTask != nil }
+
+    func waitForHydration() async {
+        await hydrationTask?.value
+    }
+
+    /// What is known about a show, in the saved-entry shape the refresh policy reads.
+    private func entry(for showID: Int) -> LibraryReadinessEntry? {
+        guard let show = hydratedShowsByID[showID], let checked = lastHydratedAt[showID] else { return nil }
+        let seasons = completedSeasonsByID[showID]
+        let display = savedDisplay[showID] ?? liveDisplay(for: showID)
+        return LibraryReadinessEntry(
+            show: show, completedSeasons: seasons, seasonsVerifiedAt: seasonsVerifiedAt[showID],
+            lastCheckedAt: checked, savedState: display.state, savedRelease: display.release
+        )
+    }
+
+    /// Whether a show's saved detail should be fetched again. Missing season checks alone don't
+    /// count here: those reuse the saved detail (see `needsMetadata`).
+    private func isDetailDue(_ showID: Int, at time: Date) -> Bool {
+        guard !savedCopyIDs.contains(showID), let entry = entry(for: showID) else { return false }
+        return LibraryRefreshPolicy.dueAt(entry, shelf: .finished, now: time) <= time
+    }
+
+    /// Whether a show in `tracked` lacks data it needs now (nothing saved, only a saved copy, or
+    /// seasons for an active shelf) and isn't waiting out a failure's back-off or a Retry-After
+    /// hold. Such a library change is refreshed without waiting for the pass gap.
+    func needsPromptRefresh(_ tracked: [TrackedShow]) -> Bool {
+        let time = now()
+        return tracked.contains { show in
+            let missing = hydratedShowsByID[show.id] == nil || savedCopyIDs.contains(show.id)
+                || (show.shelf != .finished && completedSeasonsByID[show.id] == nil)
+            guard missing else { return false }
+            guard failedHydrationIDs.contains(show.id) else { return true }
+            return backoffEnded(show.id, at: time) && !retryHold.isHeld(at: time)
+        }
+    }
+
+    private func needsMetadata(_ tracked: TrackedShow) -> Bool {
+        savedCopyIDs.contains(tracked.id) || dueIDs.contains(tracked.id) || hydratedShowsByID[tracked.id] == nil
+            || (tracked.shelf != .finished && completedSeasonsByID[tracked.id] == nil)
     }
 
     func move(showID: Int, to shelf: LibraryShelf, using store: LibraryStore, repository: any ShowRepository) {
@@ -257,8 +451,12 @@ final class LibraryViewModel: ObservableObject {
         hydratedShowsByID[showID] = nil
         completedSeasonsByID[showID] = nil
         failedHydrationIDs.remove(showID)
+        failedAt[showID] = nil
         lastHydratedAt[showID] = nil
         savedCopyIDs.remove(showID)
+        seasonsVerifiedAt[showID] = nil
+        savedDisplay[showID] = nil
+        dueIDs.remove(showID)
         load(tracked: store.allTrackedShows(), repository: repository)
     }
 
@@ -266,33 +464,85 @@ final class LibraryViewModel: ObservableObject {
         await hydrationTask?.value
     }
 
-    private func startHydration(using repository: any ShowRepository, retryIDs: Set<Int>, holding: Bool) {
+    private func startHydration(
+        using repository: any ShowRepository, retryIDs: Set<Int>, holding: Bool, limit: Int?,
+        skipFreshDue: Bool, priority: TaskPriority?
+    ) {
         hydrationTask?.cancel()
         hydrationTask = nil
+        queuedInRun.removeAll()
 
-        let needingMetadata: [TrackedShow]
+        var needingMetadata: [TrackedShow]
         if holding {
             // During a Retry-After hold, a tracked-list change hydrates only shows never tried;
             // the ones the refused run failed or skipped wait for the hold to end.
             needingMetadata = trackedShows.filter { hydratedShowsByID[$0.id] == nil && !failedHydrationIDs.contains($0.id) }
         } else {
-            hydrationErrorMessage = nil
-            needingMetadata = trackedShows.filter { tracked in
-                // A show still on its saved copy is refetched, including after a remove and Undo.
-                retryIDs.contains(tracked.id) || savedCopyIDs.contains(tracked.id) || hydratedShowsByID[tracked.id] == nil ||
-                    (tracked.shelf != .finished && completedSeasonsByID[tracked.id] == nil)
+            // A show still on its saved copy is refetched, including after a remove and Undo.
+            // The error banner stays until this run ends and replaces it.
+            needingMetadata = trackedShows.filter {
+                retryIDs.contains($0.id) || (!failedHydrationIDs.contains($0.id) && needsMetadata($0))
+            }
+            if skipFreshDue {
+                let time = now()
+                needingMetadata.removeAll { tracked in
+                    isOnlyDueByAge(tracked, retryIDs: retryIDs)
+                        && hydratedShowsByID[tracked.id].map { WatchGuideRelease.hasFreshEvidence($0, asOf: time) } == true
+                }
             }
         }
+        needingMetadata = prioritized(needingMetadata, limit: limit)
+        // Only shows this run fetches lose their failed mark; ones the cap left out keep it and
+        // their back-off.
+        failedHydrationIDs.subtract(needingMetadata.lazy.map(\.id).filter(retryIDs.contains))
 
         guard !needingMetadata.isEmpty else {
             isHydrating = false
+            // Nothing to fetch: this counts as the run ending. The caller rebuilds.
+            _ = endFirstRun()
             return
         }
 
         isHydrating = true
+        queuedInRun = Set(needingMetadata.map(\.id))
 
-        hydrationTask = Task { [weak self] in
+        hydrationTask = Task(priority: priority) { [weak self] in
             await self?.hydrate(tracked: needingMetadata, repository: repository)
+        }
+    }
+
+    /// Queued only because its saved detail is due by age, not to fill in missing data.
+    private func isOnlyDueByAge(_ tracked: TrackedShow, retryIDs: Set<Int>) -> Bool {
+        dueIDs.contains(tracked.id) && !retryIDs.contains(tracked.id) && !savedCopyIDs.contains(tracked.id)
+            && hydratedShowsByID[tracked.id] != nil
+            && (tracked.shelf == .finished || completedSeasonsByID[tracked.id] != nil)
+    }
+
+    /// Unsaved shows first, then expired ones, then by due time; the Finished shelf last.
+    /// `limit` applies to saved shows only.
+    private func prioritized(_ shows: [TrackedShow], limit: Int?) -> [TrackedShow] {
+        let time = now()
+        let keyed = shows.map { tracked -> (show: TrackedShow, saved: Bool, expired: Bool, due: Date) in
+            let entry = entry(for: tracked.id)
+            let expired = entry.map { !WatchGuideRelease.hasFreshEvidence($0.show, asOf: time) } ?? true
+            let due = entry.map { LibraryRefreshPolicy.dueAt($0, shelf: tracked.shelf, now: time) } ?? time
+            return (tracked, entry != nil, expired, due)
+        }
+        let ordered = keyed.enumerated().sorted { lhs, rhs in
+            let left = lhs.element, right = rhs.element
+            let leftFinished = left.show.shelf == .finished, rightFinished = right.show.shelf == .finished
+            if leftFinished != rightFinished { return !leftFinished }
+            if left.saved != right.saved { return !left.saved }
+            if left.expired != right.expired { return left.expired }
+            if left.due != right.due { return left.due < right.due }
+            return lhs.offset < rhs.offset
+        }.map(\.element)
+        guard let limit else { return ordered.map(\.show) }
+        var savedCount = 0
+        return ordered.compactMap { item in
+            guard item.saved else { return item.show }
+            savedCount += 1
+            return savedCount <= limit ? item.show : nil
         }
     }
 
@@ -300,6 +550,7 @@ final class LibraryViewModel: ObservableObject {
         var failureCount = 0
         var refused = false
         var unprocessedIDs = Set(tracked.map(\.id))
+        let runGeneration = generation
 
         for chunk in tracked.chunked(into: 4) {
             guard !Task.isCancelled else { return }
@@ -307,17 +558,20 @@ final class LibraryViewModel: ObservableObject {
             if refused {
                 for entry in chunk {
                     failedHydrationIDs.insert(entry.id)
+                    queuedInRun.remove(entry.id)
                     failureCount += 1
                 }
                 continue
             }
 
-            await withTaskGroup(of: (Int, Show?, WatchGuideRelease.SeasonVerification?, ShowDetailRefresh?).self) { group in
+            await withTaskGroup(of: HydrationResult.self) { group in
                 for entry in chunk {
                     let showID = entry.id
                     let shouldCheckSeasons = entry.shelf != .finished
-                    // A saved copy shown after a failed fetch is refetched, not reused.
-                    let cached = savedCopyIDs.contains(showID) ? nil : hydratedShowsByID[showID]
+                    // A saved copy shown after a failed fetch, or a due show, is refetched, not reused.
+                    let cached = savedCopyIDs.contains(showID) || dueIDs.contains(showID) ? nil : hydratedShowsByID[showID]
+                    let saved = self.entry(for: showID)
+                    let time = now()
                     group.addTask {
                         do {
                             let detail: Show
@@ -339,78 +593,133 @@ final class LibraryViewModel: ObservableObject {
                                 if let delay = ShowDetailRefusal.automaticRetryDelay(after: fallbackError) {
                                     seasons.retryAfter = max(seasons.retryAfter ?? delay, delay)
                                 }
-                                return (showID, detail, seasons, refresh)
+                                return HydrationResult(showID: showID, show: detail, seasons: seasons, refresh: refresh)
                             }
-                            let seasons = shouldCheckSeasons
-                                ? await WatchGuideRelease.verifySeasons(for: detail, using: repository)
-                                : nil
-                            return (showID, detail, seasons, refresh)
+                            guard shouldCheckSeasons else {
+                                return HydrationResult(showID: showID, show: detail, seasons: nil, refresh: refresh)
+                            }
+                            // An unchanged detail keeps recently verified seasons without season calls.
+                            if refresh != nil, let saved, let completed = saved.completedSeasons,
+                               LibraryRefreshPolicy.canReuseSeasons(saved: saved, refreshed: detail, asOf: time) {
+                                return HydrationResult(
+                                    showID: showID, show: detail, seasons: .init(completed: completed), refresh: refresh, reusedSeasons: true
+                                )
+                            }
+                            let seasons = await WatchGuideRelease.verifySeasons(for: detail, using: repository)
+                            return HydrationResult(showID: showID, show: detail, seasons: seasons, refresh: refresh)
                         } catch {
                             let refusal = WatchGuideRelease.SeasonVerification(
                                 needsRetry: true,
                                 refused: ShowDetailRefusal.stopsSeasonLoop(error),
                                 retryAfter: ShowDetailRefusal.automaticRetryDelay(after: error)
                             )
-                            return (showID, nil, refusal, nil)
+                            return HydrationResult(showID: showID, show: nil, seasons: refusal, refresh: nil)
                         }
                     }
                 }
 
-                for await (showID, hydratedShow, seasons, refresh) in group {
-                    guard !Task.isCancelled else { return }
-
-                    unprocessedIDs.remove(showID)
-                    if seasons?.refused == true {
-                        refused = true
-                        // Mark the rest now: a tracked-list change can cancel this run before it
-                        // reaches them, and the Retry-After hold must keep them waiting too.
-                        failedHydrationIDs.formUnion(unprocessedIDs)
-                    }
-                    if let delay = seasons?.retryAfter {
-                        let until = now().addingTimeInterval(delay)
-                        automaticRetryNotBefore = max(automaticRetryNotBefore ?? until, until)
-                    }
-                    if let refresh {
-                        if refresh.isFetched {
-                            lastHydratedAt[showID] = now()
-                            savedCopyIDs.remove(showID)
-                        } else {
-                            savedCopyIDs.insert(showID)
-                        }
-                    }
-                    if let hydratedShow {
-                        hydratedShowsByID[showID] = hydratedShow
-                        completedSeasonsByID[showID] = seasons?.completed
-                    }
-                    if hydratedShow == nil || seasons?.needsRetry == true {
-                        failedHydrationIDs.insert(showID)
+                for await result in group {
+                    guard !Task.isCancelled, generation == runGeneration else { return }
+                    if apply(result, unprocessedIDs: &unprocessedIDs, refused: &refused) {
                         failureCount += 1
-                    } else {
-                        // It may have been marked by an earlier refusal in this run while in flight.
-                        failedHydrationIDs.remove(showID)
                     }
-
-                    rebuildSections()
+                    rebuildListSections()
                 }
             }
+
+            // The guide publishes once per chunk at most, and not when nothing visible changed.
+            guard !Task.isCancelled, generation == runGeneration else { return }
+            if rebuildGuideSections() { refreshRevision += 1 }
         }
 
-        if Task.isCancelled {
+        if Task.isCancelled || generation != runGeneration {
             return
         }
 
         isHydrating = false
+        queuedInRun.removeAll()
+        _ = endFirstRun()
+        if rebuildGuideSections() { refreshRevision += 1 }
 
-        if failureCount > 0 {
-            hydrationErrorMessage = "Some statuses could not be refreshed right now. Showing saved library data."
-        }
+        // Replaced, not cleared at the start, so the banner doesn't blink during a pass.
+        let hasFailures = failureCount > 0 || trackedShows.contains { failedHydrationIDs.contains($0.id) }
+        hydrationErrorMessage = hasFailures
+            ? "Some statuses could not be refreshed right now. Showing saved library data."
+            : nil
         if !expiriesDuringHydration.isEmpty {
             expiriesDuringHydration.removeAll()
             load(tracked: trackedShows, repository: repository)
         }
     }
 
-    private func rebuildSections() {
+    /// Records one show's result. Returns true when it counts as a failure.
+    private func apply(_ result: HydrationResult, unprocessedIDs: inout Set<Int>, refused: inout Bool) -> Bool {
+        let showID = result.showID
+        let seasons = result.seasons
+        unprocessedIDs.remove(showID)
+        queuedInRun.remove(showID)
+        if seasons?.refused == true {
+            refused = true
+            // Mark the rest now: a tracked-list change can cancel this run before it
+            // reaches them, and the Retry-After hold must keep them waiting too.
+            failedHydrationIDs.formUnion(unprocessedIDs)
+        }
+        if let delay = seasons?.retryAfter {
+            retryHold.extend(until: now().addingTimeInterval(delay))
+        }
+
+        guard result.show != nil, seasons?.needsRetry != true else {
+            failedHydrationIDs.insert(showID)
+            // A 429 waits for the Retry-After hold; other failures back off.
+            failedAt[showID] = seasons?.refused == true ? nil : now()
+            // While the show's saved evidence is still within its lease, keep it as it was.
+            if let previous = hydratedShowsByID[showID], WatchGuideRelease.hasFreshEvidence(previous, asOf: now()) {
+                return true
+            }
+            if let refresh = result.refresh, !refresh.isFetched { savedCopyIDs.insert(showID) }
+            if let hydratedShow = result.show {
+                hydratedShowsByID[showID] = hydratedShow
+                completedSeasonsByID[showID] = seasons?.completed
+            }
+            // The current data decides from now on, as before saved state.
+            savedDisplay[showID] = nil
+            return true
+        }
+
+        if let refresh = result.refresh {
+            if refresh.isFetched {
+                lastHydratedAt[showID] = now()
+                savedCopyIDs.remove(showID)
+                dueIDs.remove(showID)
+            } else {
+                savedCopyIDs.insert(showID)
+            }
+        }
+        if let hydratedShow = result.show {
+            hydratedShowsByID[showID] = hydratedShow
+            completedSeasonsByID[showID] = seasons?.completed
+        }
+        // It may have been marked by an earlier refusal in this run while in flight.
+        failedHydrationIDs.remove(showID)
+        failedAt[showID] = nil
+        if seasons != nil, !result.reusedSeasons { seasonsVerifiedAt[showID] = now() }
+        if seasons == nil { seasonsVerifiedAt[showID] = nil }
+
+        let display = liveDisplay(for: showID)
+        savedDisplay[showID] = display
+        if let entry = entry(for: showID) { onEntryRefreshed?(showID, entry) }
+        return false
+    }
+
+    /// Returns true when `guideSections` changed. Unchanged values aren't republished.
+    @discardableResult
+    private func rebuildSections() -> Bool {
+        rebuildListSections()
+        return rebuildGuideSections()
+    }
+
+    /// `sections` and `summary`, the status-bucket list.
+    private func rebuildListSections() {
         let normalizedQuery = searchQuery
             .trimmingCharacters(in: .whitespacesAndNewlines)
 
@@ -448,47 +757,82 @@ final class LibraryViewModel: ObservableObject {
             )
         }
 
-        sections = orderedSections
-        summary = makeSummary()
-        rebuildGuideSections()
+        if !Self.sameDisplay(sections, orderedSections) { sections = orderedSections }
+        let newSummary = makeSummary()
+        if newSummary != summary { summary = newSummary }
     }
 
-    private func rebuildGuideSections() {
+    /// `LibrarySection` equality includes the whole hydrated show; this compares what is listed.
+    private static func sameDisplay(_ lhs: [LibrarySection], _ rhs: [LibrarySection]) -> Bool {
+        lhs.count == rhs.count && zip(lhs, rhs).allSatisfy { left, right in
+            left.bucket == right.bucket && left.items.count == right.items.count
+                && zip(left.items, right.items).allSatisfy { $0.tracked == $1.tracked && $0.displayName == $1.displayName && $0.statusLabel == $1.statusLabel }
+        }
+    }
+
+    private func rebuildGuideSections() -> Bool {
         var groups: [GuideGroup: [GuideItem]] = [:]
         let now = Date.now
 
         for tracked in trackedShows where tracked.shelf != .finished {
             let show = hydratedShowsByID[tracked.id] ?? tracked.asSeedShow
-            let seasons = completedSeasonsByID[tracked.id] ?? []
-            let ready = BingeableEvaluator.evaluate(show: show, completedSeasons: seasons) == .ready
             let upcoming = show.nextEpisodeAirDate.flatMap { $0 > now ? $0 : nil }
-            let release = WatchGuideRelease.description(for: show, completedSeasons: seasons)
-                ?? upcoming.map { "Next episode \(DateParsing.mediumDateFormatter.string(from: $0))" }
-                ?? "Schedule unconfirmed"
+            let display = guideDisplay(for: tracked.id, show: show, now: now)
 
             let group: GuideGroup
             if tracked.shelf == .watching {
                 group = .watching
-            } else if ready {
-                group = .readyNow
-            } else if upcoming != nil {
-                group = .notYet
             } else {
-                group = .unknown
+                switch display.state {
+                case .ready: group = .readyNow
+                case .notYet: group = .notYet
+                case .tbd: group = .unknown
+                }
             }
 
             groups[group, default: []].append(GuideItem(
-                show: show, shelf: tracked.shelf, release: release, isReady: ready, nextDate: upcoming
+                show: show, shelf: tracked.shelf, release: display.release, isReady: display.state == .ready, nextDate: upcoming
             ))
         }
 
-        guideSections = GuideGroup.allCases.compactMap { group in
+        let rebuilt = GuideGroup.allCases.compactMap { group -> GuideSection? in
             guard let items = groups[group] else { return nil }
             let ordered = group == .notYet
                 ? items.sorted { ($0.nextDate ?? .distantFuture) < ($1.nextDate ?? .distantFuture) }
                 : items
             return GuideSection(group: group, items: ordered)
         }
+        guard rebuilt != guideSections else { return false }
+        guideSections = rebuilt
+        return true
+    }
+
+    /// The saved group and caption while the evidence is fresh, the show is queued in a running
+    /// refresh, or it is waiting for the scope's first run; otherwise what the current data supports.
+    private func guideDisplay(for showID: Int, show: Show, now: Date) -> SavedDisplay {
+        if let saved = savedDisplay[showID],
+           queuedInRun.contains(showID) || awaitingFirstRun.contains(showID)
+            || WatchGuideRelease.hasFreshEvidence(show, asOf: self.now()) {
+            return saved
+        }
+        return liveDisplay(for: show, completedSeasons: completedSeasonsByID[showID] ?? [], now: now)
+    }
+
+    private func liveDisplay(for showID: Int) -> SavedDisplay {
+        let show = hydratedShowsByID[showID] ?? trackedShows.first { $0.id == showID }?.asSeedShow
+        guard let show else { return SavedDisplay(state: .tbd, release: "Schedule unconfirmed") }
+        return liveDisplay(for: show, completedSeasons: completedSeasonsByID[showID] ?? [], now: .now)
+    }
+
+    /// The group (as a `BingeableState`) and caption the current data supports.
+    private func liveDisplay(for show: Show, completedSeasons: Set<Int>, now: Date) -> SavedDisplay {
+        let ready = BingeableEvaluator.evaluate(show: show, completedSeasons: completedSeasons) == .ready
+        let upcoming = show.nextEpisodeAirDate.flatMap { $0 > now ? $0 : nil }
+        let release = WatchGuideRelease.description(for: show, completedSeasons: completedSeasons)
+            ?? upcoming.map { "Next episode \(DateParsing.mediumDateFormatter.string(from: $0))" }
+            ?? "Schedule unconfirmed"
+        let state: BingeableState = ready ? .ready : upcoming != nil ? .notYet : .tbd
+        return SavedDisplay(state: state, release: release)
     }
 
     private func bucket(for tracked: TrackedShow) -> LibraryStatusBucket {

@@ -19,6 +19,7 @@ private final class PreviewDependencies: ObservableObject {
     let libraryStore: LibraryStore
     let recentSearchStore: RecentSearchStore
     let profileSettingsStore: ProfileSettingsStore
+    let libraryViewModel = LibraryViewModel()
 
     init() {
         self.appContainer = AppContainer()
@@ -45,6 +46,7 @@ private struct ContentPreviewRoot: View {
             .environmentObject(deps.libraryStore)
             .environmentObject(deps.recentSearchStore)
             .environmentObject(deps.profileSettingsStore)
+            .environmentObject(deps.libraryViewModel)
             .modelContainer(deps.modelContainer)
     }
 }
