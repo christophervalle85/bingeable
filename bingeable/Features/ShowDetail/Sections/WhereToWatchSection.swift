@@ -8,7 +8,7 @@ struct ShowDetailWhereToWatchSection: View {
     @State private var watchExpansionOverride: Bool?
 
     private var watchExpanded: Bool {
-        watchExpansionOverride ?? (viewModel.watchAvailability?.providers.isEmpty == false)
+        watchExpansionOverride ?? viewModel.whereToWatchStartsOpen
     }
 
     var body: some View {

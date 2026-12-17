@@ -8,20 +8,32 @@ import Testing
 struct ShowDetailOpeningTests {
     private let past = Date(timeIntervalSince1970: 1_650_000_000)
 
-    @Test("Sections reveal as soon as the detail and first seasons batch finish, before the limit")
+    @Test("Sections reveal once the detail, first seasons batch and providers finish, before the limit")
     func revealsWhenReady() async {
         let sleeper = ManualSleeper()
-        let repository = CountingRepository(show: show(), episodes: [1: episodes(season: 1), 2: episodes(season: 2)])
+        let providerGate = ManualSleeper()
+        let repository = CountingRepository(
+            show: show(), episodes: [1: episodes(season: 1), 2: episodes(season: 2)],
+            availability: netflix, providerGate: providerGate
+        )
         let model = ShowDetailViewModel(seedShow: show(), sleep: sleeper.sleep)
         let hold = Task { await model.holdForReveal() }
         await sleeper.waitForRequests(1)
         #expect(await sleeper.requested == [700_000_000])
         #expect(!model.isRevealed)
         #expect(model.isCheckingDetails)
+        let providers = Task { await model.loadWatchAvailability(using: repository) }
+        await providerGate.waitForRequests(1)
 
         await model.load(using: repository)
 
+        // Detail and seasons are in, but the provider lookup is still out and the limit hasn't passed.
+        #expect(!model.isRevealed)
+        await providerGate.releaseAll()
+        await providers.value
+
         #expect(model.isRevealed)
+        #expect(model.whereToWatchStartsOpen)
         #expect(!model.isCheckingDetails)
         #expect(model.verifiedSeasons.map(\.number) == [1, 2])
         // The limit is still pending; it must not matter once revealed.
@@ -57,6 +69,33 @@ struct ShowDetailOpeningTests {
         await load.value
         #expect(!model.isCheckingDetails)
         #expect(model.isFullSeries)
+    }
+
+    @Test("Providers arriving after the reveal fill in without opening Where to watch")
+    func lateProvidersKeepTheSectionClosed() async {
+        let sleeper = ManualSleeper()
+        let providerGate = ManualSleeper()
+        let repository = CountingRepository(
+            show: show(), episodes: [1: episodes(season: 1), 2: episodes(season: 2)],
+            availability: netflix, providerGate: providerGate
+        )
+        let model = ShowDetailViewModel(seedShow: show(), sleep: sleeper.sleep)
+        let hold = Task { await model.holdForReveal() }
+        let providers = Task { await model.loadWatchAvailability(using: repository) }
+        await providerGate.waitForRequests(1)
+        await model.load(using: repository)
+        #expect(!model.isRevealed)
+
+        await sleeper.waitForRequests(1)
+        await sleeper.releaseAll()
+        await hold.value
+        #expect(model.isRevealed)
+        #expect(!model.whereToWatchStartsOpen)
+
+        await providerGate.releaseAll()
+        await providers.value
+        #expect(model.watchAvailability == netflix)
+        #expect(!model.whereToWatchStartsOpen)
     }
 
     @Test("A fresh snapshot opens fully drawn at init and makes no repository calls")
@@ -107,6 +146,7 @@ struct ShowDetailOpeningTests {
         #expect(store.snapshot(for: 9201) == nil)
 
         await model.load(using: repository)
+        await model.loadWatchAvailability(using: repository)
 
         #expect(model.isRevealed)
         #expect(await repository.calls > 0)
@@ -120,6 +160,7 @@ struct ShowDetailOpeningTests {
         let model = ShowDetailViewModel(seedShow: show(), snapshots: store, sleep: ManualSleeper().sleep)
 
         await model.load(using: repository)
+        await model.loadWatchAvailability(using: repository)
 
         #expect(model.failedSeasons == [2])
         #expect(model.isRevealed)
@@ -141,7 +182,7 @@ struct ShowDetailOpeningTests {
         // Loaded and empty, so the section shows its "not listed yet" line instead of placeholders.
         #expect(model.seasonEpisodesByNumber[1] == [])
         #expect(model.failedSeasons.isEmpty)
-        #expect(model.isRevealed)
+        #expect(!model.isCheckingDetails)
     }
 
     @Test("The store keeps at most 24 shows and 5,000 episodes, dropping the oldest")
@@ -165,6 +206,8 @@ struct ShowDetailOpeningTests {
     }
 
     // MARK: - Fixtures
+
+    private let netflix = WatchAvailability.regional(country: "US", providers: [WatchProvider(id: 8, name: "Netflix", logoPath: nil)], link: nil)
 
     private func show(
         id: Int = 9201,
@@ -219,14 +262,25 @@ private actor CountingRepository: ShowRepository {
     let episodes: [Int: [ShowEpisode]]
     let failingSeasons: Set<Int>
     let detailGate: ManualSleeper?
+    let availability: WatchAvailability
+    let providerGate: ManualSleeper?
     private(set) var calls = 0
     private(set) var seasonRequests: [Int] = []
 
-    init(show: Show, episodes: [Int: [ShowEpisode]], failingSeasons: Set<Int> = [], detailGate: ManualSleeper? = nil) {
+    init(
+        show: Show,
+        episodes: [Int: [ShowEpisode]],
+        failingSeasons: Set<Int> = [],
+        detailGate: ManualSleeper? = nil,
+        availability: WatchAvailability = .unconfirmed,
+        providerGate: ManualSleeper? = nil
+    ) {
         self.show = show
         self.episodes = episodes
         self.failingSeasons = failingSeasons
         self.detailGate = detailGate
+        self.availability = availability
+        self.providerGate = providerGate
     }
 
     func trendingShows() async throws -> [Show] { calls += 1; return [] }
@@ -238,7 +292,11 @@ private actor CountingRepository: ShowRepository {
         return show
     }
     func watchProviders(showID: Int) async throws -> [WatchProvider] { calls += 1; return [] }
-    func watchAvailability(showID: Int) async throws -> WatchAvailability { calls += 1; return .unconfirmed }
+    func watchAvailability(showID: Int) async throws -> WatchAvailability {
+        calls += 1
+        if let providerGate { try await providerGate.sleep(nanoseconds: 0) }
+        return availability
+    }
     func clearCache() async {}
     func seasonEpisodes(showID: Int, seasonNumber: Int) async throws -> [ShowEpisode] {
         calls += 1

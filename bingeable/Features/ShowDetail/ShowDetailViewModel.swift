@@ -25,8 +25,13 @@ final class ShowDetailViewModel: ObservableObject {
     /// screen is open. A refreshed detail only fills it when the seed had no image at all.
     @Published private(set) var heroArtworkPath: String?
     /// False while the opening hold keeps the sections below the hero hidden. Turns true once the
-    /// detail and the first seasons batch have finished, or when `revealLimit` runs out.
+    /// detail, the first seasons batch and the provider lookup have finished, or when
+    /// `revealLimit` runs out.
     @Published private(set) var isRevealed = false
+    /// Whether "Where to watch" starts open: true when providers were listed at the reveal.
+    /// Fixed at that moment, so providers arriving later fill in without opening the section and
+    /// pushing Seasons and Cast down. The person's own toggles live in the view.
+    @Published private(set) var whereToWatchStartsOpen = false
     /// True until the first load finishes (success, saved copy or failure). Sections revealed
     /// before then show "checking" placeholders. A pull-to-refresh doesn't set it back.
     @Published private(set) var isCheckingDetails = true
@@ -35,6 +40,10 @@ final class ShowDetailViewModel: ObservableObject {
     static let revealLimit: Duration = .milliseconds(700)
 
     private var hasLoaded = false
+    /// The detail and first seasons batch are in (or failed); the reveal still waits for providers.
+    private var contentReady = false
+    /// The provider lookup has finished, either way.
+    private var providersSettled = false
     private var loadWaiters: [UUID: AsyncStream<Void>.Continuation] = [:]
     private var seasonsInFlight: Set<Int> = []
     private var providerTask: Task<Void, Never>?
@@ -79,7 +88,19 @@ final class ShowDetailViewModel: ObservableObject {
         selectedSeasonNumber = ShowDetailPresentation.defaultSeason(for: snapshot.show, now: now())
         hasLoaded = true
         isCheckingDetails = false
+        contentReady = true
+        providersSettled = snapshot.watchAvailability != nil
+        reveal()
+    }
+
+    private func reveal() {
+        guard !isRevealed else { return }
+        whereToWatchStartsOpen = watchAvailability?.providers.isEmpty == false
         isRevealed = true
+    }
+
+    private func revealIfReady() {
+        if contentReady, providersSettled { reveal() }
     }
 
     /// The opening hold's time limit. Call from the screen's `.task`; when it runs out before the
@@ -93,7 +114,7 @@ final class ShowDetailViewModel: ObservableObject {
         } catch {
             return
         }
-        isRevealed = true
+        reveal()
     }
 
     var releasedSeasons: [ShowSeason] {
@@ -170,7 +191,8 @@ final class ShowDetailViewModel: ObservableObject {
             loadWaiters.removeAll()
             if !Task.isCancelled {
                 isCheckingDetails = false
-                isRevealed = true
+                contentReady = true
+                revealIfReady()
             }
         }
         detailLookupFailed = false
@@ -217,8 +239,11 @@ final class ShowDetailViewModel: ObservableObject {
             return await group.contains(true)
         }
         // Detail and the first batch are in: shows with up to 8 seasons are complete, and the rest
-        // fill in below the fold.
-        if !Task.isCancelled { isRevealed = true }
+        // fill in below the fold. The reveal also waits for providers (see `revealIfReady`).
+        if !Task.isCancelled {
+            contentReady = true
+            revealIfReady()
+        }
         // The default selection can be an upcoming season (a show whose only listed season hasn't
         // premiered). It isn't in the released set, so load it here, after the reveal, or its
         // placeholder rows would never resolve.
@@ -273,6 +298,8 @@ final class ShowDetailViewModel: ObservableObject {
             }
             isLoadingProviders = false
             providerTask = nil
+            providersSettled = true
+            revealIfReady()
         }
         providerTask = lookup
         await lookup.value
