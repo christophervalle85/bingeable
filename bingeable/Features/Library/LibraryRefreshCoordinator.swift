@@ -21,6 +21,9 @@ import SwiftUI
     private let viewModel: LibraryViewModel
     private let libraryStore: LibraryStore
     private let repository: any ShowRepository
+    /// What passes fetch through: `repository` behind the pacer when one is given. Show Detail
+    /// and cache clearing use `repository` directly.
+    private let pacedRepository: any ShowRepository
     private let persistence: any LibraryReadinessPersisting
     private let isEnabled: Bool
     private let now: () -> Date
@@ -45,6 +48,9 @@ import SwiftUI
     private var passTask: Task<Void, Never>?
     /// A pass stopped by `.background`; the next `.active` resumes it without waiting for the gap.
     private var passWasInterrupted = false
+    /// The last pass ended under a Retry-After hold or with refused shows unfetched. It doesn't
+    /// count toward the pass gap: the next pass runs when the hold ends.
+    private var passWaitsForHold = false
     /// Clearing the previous account's detail cache; the new scope's first pass waits for it.
     private var cacheClearTask: Task<Void, Never>?
     private var timerTask: Task<Void, Never>?
@@ -56,11 +62,14 @@ import SwiftUI
     init(
         viewModel: LibraryViewModel, libraryStore: LibraryStore, repository: any ShowRepository,
         persistence: any LibraryReadinessPersisting, isEnabled: Bool,
-        now: @escaping () -> Date, sleep: @escaping @Sendable (UInt64) async throws -> Void
+        now: @escaping () -> Date, sleep: @escaping @Sendable (UInt64) async throws -> Void,
+        pacer: RequestPacer? = nil
     ) {
         self.viewModel = viewModel
         self.libraryStore = libraryStore
         self.repository = repository
+        // The app passes a pacer; without one (tests that don't exercise pacing) passes aren't paced.
+        pacedRepository = pacer.map { PacedShowRepository(base: repository, pacer: $0) } ?? repository
         self.persistence = persistence
         self.isEnabled = isEnabled
         self.now = now
@@ -133,6 +142,7 @@ import SwiftUI
 
         lastPassAt = nil
         passWasInterrupted = false
+        passWaitsForHold = false
         if phase == .active { runPass() }
     }
 
@@ -142,7 +152,8 @@ import SwiftUI
         switch phase {
         case .active:
             guard passTask == nil else { return }
-            if !passWasInterrupted, let lastPassAt, now() < lastPassAt.addingTimeInterval(Self.minimumPassGap) {
+            if !passWasInterrupted, !passWaitsForHold, let lastPassAt,
+               now() < lastPassAt.addingTimeInterval(Self.minimumPassGap) {
                 scheduleTimer()
             } else {
                 runPass()
@@ -229,7 +240,7 @@ import SwiftUI
 
     private func startLoad() {
         viewModel.load(
-            tracked: libraryStore.allTrackedShows(), repository: repository, limit: Self.maxSavedRefreshesPerPass,
+            tracked: libraryStore.allTrackedShows(), repository: pacedRepository, limit: Self.maxSavedRefreshesPerPass,
             skipFreshDue: isLowPowerMode() || isNetworkConstrained(), respectingBackoff: true, priority: .utility
         )
     }
@@ -237,7 +248,9 @@ import SwiftUI
     private func passDidFinish(_ generation: Int) {
         guard generation == self.generation else { return }
         passTask = nil
-        lastPassAt = now()
+        // A pass cut short by a 429 isn't a completed pass; the timer waits for the hold instead.
+        passWaitsForHold = viewModel.isWaitingForRetryAfter
+        if !passWaitsForHold { lastPassAt = now() }
         saveIfNeeded()
         scheduleTimer()
     }
@@ -249,7 +262,7 @@ import SwiftUI
         timerTask = nil
         guard phase == .active, let due = viewModel.nextDueDate() else { return }
         var target = due
-        if let lastPassAt { target = max(target, lastPassAt.addingTimeInterval(Self.minimumPassGap)) }
+        if let lastPassAt, !passWaitsForHold { target = max(target, lastPassAt.addingTimeInterval(Self.minimumPassGap)) }
         if let hold = viewModel.retryNotBefore { target = max(target, hold) }
         let delay = max(0, target.timeIntervalSince(now())) + Double.random(in: 0...Self.maxJitter)
         let sleep = sleep

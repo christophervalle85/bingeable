@@ -60,6 +60,29 @@ private actor FakeRepository: ShowRepository {
     }
 
     func fail(_ showID: Int, with error: (any Error)?) { detailFailures[showID] = error }
+    /// Calls to `refreshShowDetail` in the order they arrived, with the test clock's time when a
+    /// clock was given.
+    private(set) var detailCallTimes: [Date] = []
+    private var callClock: TestClock?
+    private var nthCallFailures: [Int: any Error] = [:]
+    private var everyCallFailure: (any Error)?
+    private var seasonFailures: [Int: any Error] = [:]
+    func record(with clock: TestClock) { callClock = clock }
+    /// Fails the `number`th detail call (1-based, in arrival order), whichever show it is for.
+    func failCall(_ number: Int, with error: any Error) { nthCallFailures[number] = error }
+    /// Fails every detail call, like a server that keeps refusing.
+    func failEveryCall(with error: (any Error)?) { everyCallFailure = error }
+    func failSeasons(_ showID: Int, with error: (any Error)?) { seasonFailures[showID] = error }
+    private var seasonFailureOnCall: (number: Int, error: any Error)?
+    /// Fails the season calls of whichever show gets the `number`th detail call.
+    func failSeasonsAfterCall(_ number: Int, with error: any Error) { seasonFailureOnCall = (number, error) }
+    func clearFailures() {
+        detailFailures.removeAll()
+        nthCallFailures.removeAll()
+        everyCallFailure = nil
+        seasonFailures.removeAll()
+        seasonFailureOnCall = nil
+    }
     /// Answers `refreshShowDetail` with the show and this fallback error, as the real repository
     /// does when a fetch fails and it serves its saved copy.
     func serveSavedCopy(_ showID: Int, fallbackError: (any Error)?) { fallbackErrors[showID] = fallbackError }
@@ -104,11 +127,14 @@ private actor FakeRepository: ShowRepository {
 
     private func detail(_ showID: Int) async throws -> ShowDetailRefresh {
         detailCalls.append(showID)
+        if let callClock { detailCallTimes.append(callClock.now) }
+        let number = detailCalls.count
+        if let failure = seasonFailureOnCall, failure.number == number { seasonFailures[showID] = failure.error }
         if !gateOpen {
             try await holdAtGate()
             gatedReturns += 1
         }
-        if let failure = detailFailures[showID] { throw failure }
+        if let failure = nthCallFailures[number] ?? everyCallFailure ?? detailFailures[showID] { throw failure }
         guard let show = details[showID] else { throw CatalogShowDetailError.notFound }
         return ShowDetailRefresh(show: show, fallbackError: fallbackErrors[showID])
     }
@@ -136,6 +162,7 @@ private actor FakeRepository: ShowRepository {
 
     func seasonEpisodes(showID: Int, seasonNumber: Int) async throws -> [ShowEpisode] {
         seasonCalls.append(showID)
+        if let failure = seasonFailures[showID] { throw failure }
         guard let count = airedSeasons[showID]?[seasonNumber] else { return [] }
         return (1...count).map { number in
             ShowEpisode(episodeNumber: number, name: "Episode \(number)", airDate: .distantPast, overview: "",
@@ -675,6 +702,250 @@ final class LibraryRefreshCoordinatorTests {
         coordinator.scenePhaseDidChange(.active)
         await idle(coordinator)
         #expect(await repository.detailCalls == [1])
+    }
+
+    // MARK: - Burst limit: a pass cut short by a Retry-After hold
+
+    enum CutPoint: String, CaseIterable, CustomTestStringConvertible {
+        case detailCall, seasonCall
+        var testDescription: String { rawValue }
+    }
+
+    @Test(
+        "First launch: a pass cut short by a 1-second Retry-After resumes at the hold's end, not 30 minutes later, and saves every show",
+        arguments: CutPoint.allCases
+    )
+    func cutShortPassResumesAtHoldEnd(cutPoint: CutPoint) async throws {
+        let shows = (1...7).map { endedShow($0, fetched: start - 60) }
+        let persistence = persisted("uid-alice", [])
+        track("uid-alice", shows, shelf: .waiting)
+        let repository = FakeRepository(shows)
+        let refusal = CatalogShowDetailError.rateLimited(retryAfter: 1)
+        switch cutPoint {
+        case .detailCall: await repository.failCall(3, with: refusal)
+        case .seasonCall: await repository.failSeasonsAfterCall(3, with: refusal)
+        }
+        let (viewModel, coordinator) = make(repository: repository, persistence: persistence)
+
+        coordinator.scopeDidChange(to: "uid-alice")
+        coordinator.scenePhaseDidChange(.active)
+        await idle(coordinator)
+        // The first chunk of four went out together; the 429 stopped the rest.
+        #expect(await repository.detailCalls.count == 4)
+        #expect(viewModel.retryNotBefore == start + 1)
+        #expect(groups(viewModel)[.unknown]?.isEmpty == false)
+
+        // The timer waits for the hold plus jitter, not the 30-minute pass gap.
+        try await waitUntil("the timer to sleep") { await sleeper.requested.count >= 1 }
+        let timer = Double(try #require(await sleeper.requested.last)) / 1e9
+        #expect(timer >= 1 && timer <= 1 + LibraryRefreshCoordinator.maxJitter)
+
+        await repository.clearFailures()
+        clock.advance(timer)
+        await sleeper.releaseAll()
+        try await waitUntil("the resumed pass to fetch the rest") {
+            Set(await repository.detailCalls) == Set(1...7)
+        }
+        await idle(coordinator)
+
+        // Shows already fetched aren't fetched again.
+        let calls = await repository.detailCalls
+        let repeated = Set(calls.filter { id in calls.filter { $0 == id }.count > 1 })
+        #expect(repeated.isSubset(of: [calls[2]]))
+        #expect(groups(viewModel)[.unknown] == nil)
+        #expect(viewModel.hydrationErrorMessage == nil)
+        persistence.store.flushForTesting()
+        #expect(Set(persistence.store.load(scopeID: "uid-alice").entries.keys) == Set(1...7))
+    }
+
+    @Test("A cut-short pass doesn't hold back an activation after its Retry-After ends")
+    func activationAfterAShortHoldResumes() async throws {
+        let shows = (1...7).map { endedShow($0, fetched: start - 60) }
+        track("uid-alice", shows, shelf: .waiting)
+        let repository = FakeRepository(shows)
+        await repository.failCall(3, with: CatalogShowDetailError.rateLimited(retryAfter: 1))
+        let (_, coordinator) = make(repository: repository, persistence: persisted("uid-alice", []))
+
+        coordinator.scopeDidChange(to: "uid-alice")
+        coordinator.scenePhaseDidChange(.active)
+        await idle(coordinator)
+        #expect(await repository.detailCalls.count == 4)
+        await repository.clearFailures()
+
+        // Back in the app 10 seconds later: the hold is over, the pass gap isn't.
+        clock.advance(10)
+        coordinator.scenePhaseDidChange(.background)
+        coordinator.scenePhaseDidChange(.active)
+        await idle(coordinator)
+        #expect(Set(await repository.detailCalls) == Set(1...7))
+    }
+
+    @Test("A completed pass keeps the 30-minute gap, also when it finishes the work of a cut-short one")
+    func completedPassKeepsTheGap() async throws {
+        // Fresh and not due until its next episode airs 5 minutes in.
+        let airsSoon = makeShow(1, status: .returningSeries, lastAired: start - 400 * day, next: start + 5 * 60,
+                                seasonAired: start - 500 * day, fetched: start - hour)
+        let unsaved = endedShow(2, fetched: start - 60)
+        let persistence = persisted("uid-alice", [entry(airsSoon, checked: start - hour, completed: [1])])
+        track("uid-alice", [airsSoon, unsaved], shelf: .waiting)
+        let repository = FakeRepository([airsSoon, unsaved])
+        await repository.fail(2, with: CatalogShowDetailError.rateLimited(retryAfter: 1))
+        let (_, coordinator) = make(repository: repository, persistence: persistence)
+
+        coordinator.scopeDidChange(to: "uid-alice")
+        coordinator.scenePhaseDidChange(.active)
+        await idle(coordinator)
+        #expect(await repository.detailCalls == [2])
+        await repository.clearFailures()
+
+        // Cut short: the timer is set for the hold's end.
+        try await waitUntil("the first timer") { await sleeper.requested.count >= 1 }
+        let first = Double(try #require(await sleeper.requested.last)) / 1e9
+        #expect(first <= 1 + LibraryRefreshCoordinator.maxJitter)
+        clock.advance(first)
+        await sleeper.releaseAll()
+        try await waitUntil("the resumed pass") { await repository.detailCalls == [2, 2] }
+        await idle(coordinator)
+
+        // That pass completed: show 1, due 5 minutes in, waits for the 30-minute gap.
+        try await waitUntil("the next timer") { await sleeper.requested.count >= 2 }
+        let second = Double(try #require(await sleeper.requested.last)) / 1e9
+        #expect(second >= LibraryRefreshCoordinator.minimumPassGap)
+        #expect(second <= LibraryRefreshCoordinator.minimumPassGap + LibraryRefreshCoordinator.maxJitter)
+
+        // An activation inside the gap starts nothing, though show 1 is due by then.
+        clock.advance(10 * 60)
+        coordinator.scenePhaseDidChange(.background)
+        coordinator.scenePhaseDidChange(.active)
+        await idle(coordinator)
+        #expect(await repository.detailCalls == [2, 2])
+    }
+
+    @Test("A server that keeps answering 429 gets no call before each hold ends")
+    func repeated429sAreNeverCalledInsideAHold() async throws {
+        let shows = (1...7).map { endedShow($0, fetched: start - 60) }
+        track("uid-alice", shows, shelf: .waiting)
+        let repository = FakeRepository(shows)
+        await repository.record(with: clock)
+        await repository.failEveryCall(with: CatalogShowDetailError.rateLimited(retryAfter: 60))
+        let (viewModel, coordinator) = make(repository: repository, persistence: persisted("uid-alice", []))
+
+        coordinator.scopeDidChange(to: "uid-alice")
+        coordinator.scenePhaseDidChange(.active)
+        await idle(coordinator)
+        var calls = await repository.detailCalls.count
+        var sleepsBefore = 0
+        #expect(calls == 4)
+
+        for round in 1...3 {
+            let holdEnd = try #require(viewModel.retryNotBefore)
+            try await waitUntil("timer \(round)") { await sleeper.requested.count > sleepsBefore }
+            let timer = Double(try #require(await sleeper.requested.last)) / 1e9
+            #expect(timer <= 60 + LibraryRefreshCoordinator.maxJitter, "round \(round)")
+
+            // Woken a second early: nothing.
+            clock.advance(holdEnd.timeIntervalSince(clock.now) - 1)
+            await sleeper.releaseAll()
+            for _ in 0..<20 { await Task.yield() }
+            await idle(coordinator)
+            #expect(await repository.detailCalls.count == calls, "round \(round)")
+
+            // An activation inside the hold: nothing either.
+            coordinator.scenePhaseDidChange(.background)
+            coordinator.scenePhaseDidChange(.active)
+            await idle(coordinator)
+            #expect(await repository.detailCalls.count == calls, "round \(round)")
+
+            // Past the hold an activation retries, and is refused again.
+            clock.advance(2)
+            sleepsBefore = await sleeper.requested.count
+            coordinator.scenePhaseDidChange(.background)
+            coordinator.scenePhaseDidChange(.active)
+            await idle(coordinator)
+            let total = await repository.detailCalls.count
+            #expect(total > calls && total - calls <= 4, "round \(round)")
+            let times = await repository.detailCallTimes
+            #expect(times.suffix(total - calls).allSatisfy { $0 >= holdEnd }, "round \(round)")
+            calls = total
+        }
+    }
+
+    @Test("A refusal without a Retry-After (503) doesn't cut a pass short: the 30-minute gap still applies")
+    func unavailableKeepsThePassGap() async throws {
+        let shows = (1...7).map { endedShow($0, fetched: start - 60) }
+        track("uid-alice", shows, shelf: .waiting)
+        let repository = FakeRepository(shows)
+        await repository.failEveryCall(with: CatalogShowDetailError.unavailable)
+        let (viewModel, coordinator) = make(repository: repository, persistence: persisted("uid-alice", []))
+
+        coordinator.scopeDidChange(to: "uid-alice")
+        coordinator.scenePhaseDidChange(.active)
+        await idle(coordinator)
+        // The 503 stopped the pass after the first chunk, and set no hold.
+        #expect(await repository.detailCalls.count == 4)
+        #expect(viewModel.retryNotBefore == nil)
+
+        try await waitUntil("the timer to sleep") { await sleeper.requested.count >= 1 }
+        let timer = Double(try #require(await sleeper.requested.last)) / 1e9
+        #expect(timer >= LibraryRefreshCoordinator.minimumPassGap)
+        #expect(timer <= LibraryRefreshCoordinator.minimumPassGap + LibraryRefreshCoordinator.maxJitter)
+
+        // Activations inside the gap make no calls.
+        for elapsed: TimeInterval in [10, 29 * 60] {
+            clock.advance(elapsed - (clock.now.timeIntervalSince(start)))
+            coordinator.scenePhaseDidChange(.background)
+            coordinator.scenePhaseDidChange(.active)
+            await idle(coordinator)
+            #expect(await repository.detailCalls.count == 4, "\(Int(elapsed)) s after the pass")
+        }
+
+        // Past the gap an activation tries again.
+        clock.advance(2 * 60)
+        coordinator.scenePhaseDidChange(.background)
+        coordinator.scenePhaseDidChange(.active)
+        await idle(coordinator)
+        #expect(await repository.detailCalls.count == 8)
+    }
+
+    @Test("A pass with a pacer waits its turn for detail and season calls; a Show Detail load on the unpaced repository doesn't")
+    func passIsPacedShowDetailIsNot() async throws {
+        let shows = (1...7).map { endedShow($0, fetched: start - 60) }
+        track("uid-alice", shows, shelf: .waiting)
+        let repository = FakeRepository(shows + [endedShow(99, fetched: start - 60)])
+        // The pacer's own sleeper, separate from the timer's, so its waits can be held.
+        let pacerSleeper = ManualSleeper()
+        let testClock = clock
+        let pacer = RequestPacer(burst: 2, perSecond: 1, now: { testClock.now }, sleep: pacerSleeper.sleep)
+        let (_, coordinator) = make(repository: repository, persistence: persisted("uid-alice", []), pacer: pacer)
+
+        coordinator.scopeDidChange(to: "uid-alice")
+        coordinator.scenePhaseDidChange(.active)
+        // Two requests go out; the other two detail calls of the first chunk wait for the pacer.
+        try await waitUntil("the pass to queue behind the pacer") { await pacerSleeper.pendingCount >= 2 }
+        for _ in 0..<20 { await Task.yield() }
+        let sent = await repository.detailCalls.count + repository.seasonCalls.count
+        #expect(sent == 2)
+
+        // Show Detail uses the repository directly: it goes out while the pass is waiting.
+        let detail = ShowDetailViewModel(seedShow: endedShow(99, fetched: start - 60), now: { testClock.now })
+        await bounded("the Show Detail load") { await detail.load(using: repository) }
+        #expect(await repository.detailCalls.contains(99))
+        #expect(await pacerSleeper.requested.count == (await pacerSleeper.pendingCount))
+
+        // Let the pacer go and the pass finishes every show, each call having taken a turn.
+        let releaser = Task {
+            while !Task.isCancelled {
+                await pacerSleeper.releaseAll()
+                try? await Task.sleep(for: .milliseconds(2))
+            }
+        }
+        await idle(coordinator)
+        releaser.cancel()
+        let passDetails = await repository.detailCalls.filter { $0 != 99 }
+        #expect(Set(passDetails) == Set(1...7))
+        let passRequests = passDetails.count + (await repository.seasonCalls.filter { $0 != 99 }.count)
+        // The first two were free; every later pass request waited.
+        #expect(await pacerSleeper.requested.count == passRequests - 2)
     }
 
     // MARK: - Review fix F1: saved groups are kept only while queued
@@ -1225,13 +1496,14 @@ final class LibraryRefreshCoordinatorTests {
 
     private func make(
         repository: FakeRepository, persistence: RecordingPersistence, isEnabled: Bool = true,
-        lowPowerMode: Bool = false, protectedDataAvailable: Bool = true, retryHold: RetryAfterHold = RetryAfterHold()
+        lowPowerMode: Bool = false, protectedDataAvailable: Bool = true, retryHold: RetryAfterHold = RetryAfterHold(),
+        pacer: RequestPacer? = nil
     ) -> (LibraryViewModel, LibraryRefreshCoordinator) {
         let clock = clock
         let viewModel = LibraryViewModel(now: { clock.now }, retryHold: retryHold)
         let coordinator = LibraryRefreshCoordinator(
             viewModel: viewModel, libraryStore: libraryStore, repository: repository, persistence: persistence,
-            isEnabled: isEnabled, now: { clock.now }, sleep: sleeper.sleep
+            isEnabled: isEnabled, now: { clock.now }, sleep: sleeper.sleep, pacer: pacer
         )
         // Pin device conditions so the simulator's state can't change a pass.
         coordinator.isLowPowerMode = { lowPowerMode }

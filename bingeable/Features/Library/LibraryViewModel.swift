@@ -217,6 +217,10 @@ final class LibraryViewModel: ObservableObject {
     /// When each show's last attempted refresh failed. It isn't retried before its
     /// `refreshRetryWindow` has passed (a 429 is governed by the Retry-After hold instead).
     private var failedAt: [Int: Date] = [:]
+    /// Shows a 429 left unfetched (the refused show and the rest of its run). Every 429 sets a hold
+    /// (`automaticRetryDelay` defaults a missing Retry-After to 60 s), and these shows are retried
+    /// when it ends. Refusals without a hold, such as a 503, don't count, so the pass gap applies.
+    private var waitingForHoldIDs: Set<Int> = []
     /// Shows queued in the running refresh and not yet processed.
     private var queuedInRun: Set<Int> = []
     /// Saved shows with expired evidence, seeded before this scope's first refresh run. They
@@ -323,6 +327,7 @@ final class LibraryViewModel: ObservableObject {
             }
             failedHydrationIDs.remove(show.id)
             failedAt[show.id] = nil
+            waitingForHoldIDs.remove(show.id)
             savedCopyIDs.remove(show.id)
         }
         rebuildSections()
@@ -347,6 +352,7 @@ final class LibraryViewModel: ObservableObject {
         savedDisplay = [:]
         dueIDs = []
         failedAt = [:]
+        waitingForHoldIDs = []
         queuedInRun = []
         awaitingFirstRun = []
         firstRunEnded = false
@@ -386,6 +392,13 @@ final class LibraryViewModel: ObservableObject {
 
     /// After a 429, automatic refreshes wait until this time.
     var retryNotBefore: Date? { retryHold.notBefore }
+
+    /// Whether a Retry-After hold is in place, or a 429 with a Retry-After left shows unfetched
+    /// (the hold may already have ended). Refusals without a hold don't count.
+    var isWaitingForRetryAfter: Bool {
+        retryHold.isHeld(at: now())
+            || trackedShows.contains { failedHydrationIDs.contains($0.id) && waitingForHoldIDs.contains($0.id) }
+    }
 
     private func backoffEnd(_ showID: Int) -> Date? {
         guard let failed = failedAt[showID] else { return nil }
@@ -452,6 +465,7 @@ final class LibraryViewModel: ObservableObject {
         completedSeasonsByID[showID] = nil
         failedHydrationIDs.remove(showID)
         failedAt[showID] = nil
+        waitingForHoldIDs.remove(showID)
         lastHydratedAt[showID] = nil
         savedCopyIDs.remove(showID)
         seasonsVerifiedAt[showID] = nil
@@ -666,17 +680,21 @@ final class LibraryViewModel: ObservableObject {
         }
         if let delay = seasons?.retryAfter {
             retryHold.extend(until: now().addingTimeInterval(delay))
+            if seasons?.refused == true { waitingForHoldIDs.formUnion(unprocessedIDs.union([showID])) }
         }
 
         guard result.show != nil, seasons?.needsRetry != true else {
             failedHydrationIDs.insert(showID)
+            if seasons?.retryAfter == nil { waitingForHoldIDs.remove(showID) }
             // A 429 waits for the Retry-After hold; other failures back off.
             failedAt[showID] = seasons?.refused == true ? nil : now()
             // While the show's saved evidence is still within its lease, keep it as it was.
             if let previous = hydratedShowsByID[showID], WatchGuideRelease.hasFreshEvidence(previous, asOf: now()) {
                 return true
             }
-            if let refresh = result.refresh, !refresh.isFetched { savedCopyIDs.insert(showID) }
+            // A detail fetched before its seasons failed is kept as checked, so the retry
+            // checks only the seasons instead of fetching the detail again.
+            if let refresh = result.refresh { noteRefresh(refresh, for: showID) }
             if let hydratedShow = result.show {
                 hydratedShowsByID[showID] = hydratedShow
                 completedSeasonsByID[showID] = seasons?.completed
@@ -686,15 +704,7 @@ final class LibraryViewModel: ObservableObject {
             return true
         }
 
-        if let refresh = result.refresh {
-            if refresh.isFetched {
-                lastHydratedAt[showID] = now()
-                savedCopyIDs.remove(showID)
-                dueIDs.remove(showID)
-            } else {
-                savedCopyIDs.insert(showID)
-            }
-        }
+        if let refresh = result.refresh { noteRefresh(refresh, for: showID) }
         if let hydratedShow = result.show {
             hydratedShowsByID[showID] = hydratedShow
             completedSeasonsByID[showID] = seasons?.completed
@@ -702,6 +712,7 @@ final class LibraryViewModel: ObservableObject {
         // It may have been marked by an earlier refusal in this run while in flight.
         failedHydrationIDs.remove(showID)
         failedAt[showID] = nil
+        waitingForHoldIDs.remove(showID)
         if seasons != nil, !result.reusedSeasons { seasonsVerifiedAt[showID] = now() }
         if seasons == nil { seasonsVerifiedAt[showID] = nil }
 
@@ -709,6 +720,16 @@ final class LibraryViewModel: ObservableObject {
         savedDisplay[showID] = display
         if let entry = entry(for: showID) { onEntryRefreshed?(showID, entry) }
         return false
+    }
+
+    private func noteRefresh(_ refresh: ShowDetailRefresh, for showID: Int) {
+        if refresh.isFetched {
+            lastHydratedAt[showID] = now()
+            savedCopyIDs.remove(showID)
+            dueIDs.remove(showID)
+        } else {
+            savedCopyIDs.insert(showID)
+        }
     }
 
     /// Returns true when `guideSections` changed. Unchanged values aren't republished.
