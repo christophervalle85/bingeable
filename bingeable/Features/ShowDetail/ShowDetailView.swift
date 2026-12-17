@@ -27,6 +27,12 @@ struct ShowDetailView: View {
         _viewModel = StateObject(wrappedValue: ShowDetailViewModel(seedShow: seedShow))
     }
 
+    /// Loads with the app-wide Retry-After hold, shared with the Library's refreshes.
+    private func load(force: Bool = false) async {
+        viewModel.retryHold = appContainer.retryAfterHold
+        await viewModel.load(using: appContainer.showRepository, force: force)
+    }
+
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 0) {
@@ -63,7 +69,7 @@ struct ShowDetailView: View {
                                 .foregroundStyle(WatchGuide.muted)
                             Spacer()
                             Button("Retry") {
-                                Task { await viewModel.load(using: appContainer.showRepository, force: true) }
+                                Task { await load(force: true) }
                             }
                         }
                         .font(.footnote)
@@ -86,7 +92,7 @@ struct ShowDetailView: View {
             if let undo { undoBar(undo) }
         }
         .refreshReadiness(for: [viewModel.show]) {
-            await viewModel.load(using: appContainer.showRepository)
+            await load()
         }
         .task(id: sessionManager.profileScopeIdentifier) {
             _ = profileSettings.load(scope: profileScope)
@@ -96,7 +102,7 @@ struct ShowDetailView: View {
             await viewModel.loadWatchAvailability(using: appContainer.showRepository)
         }
         .refreshable {
-            await viewModel.load(using: appContainer.showRepository, force: true)
+            await load(force: true)
             await viewModel.loadWatchAvailability(using: appContainer.showRepository, force: true)
         }
     }

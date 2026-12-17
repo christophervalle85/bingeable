@@ -15,6 +15,8 @@ final class AppContainer: ObservableObject {
     /// Tokens for the catalog functions, shared by Search and Show Detail so a 401 refresh
     /// is shared too.
     let catalogCredentials: CatalogRequestCredentials
+    /// One Retry-After hold for show-detail loads, shared by the Library and Show Detail.
+    let retryAfterHold = RetryAfterHold()
     /// Nil when no catalog function is in use, and in previews, UI-test fixture runs and
     /// unit tests; those send no tokens and never create an anonymous identity.
     private let firebaseCatalogCredentials: FirebaseCatalogCredentialProvider?
