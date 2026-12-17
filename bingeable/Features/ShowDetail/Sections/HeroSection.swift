@@ -22,11 +22,11 @@ struct ShowDetailHeroSection: View {
                     .foregroundStyle(.white.opacity(0.86))
             }
 
-            // One fixed line, so the cover never changes height when the status settles. At
-            // accessibility sizes it may wrap rather than truncate.
-            Text(releaseDescription)
+            // A fixed slot, so the cover never changes height when the status settles: one line,
+            // or two reserved lines from xLarge, where one line would truncate. At accessibility
+            // sizes it wraps freely rather than truncate.
+            statusLineSlot(Text(releaseDescription))
                 .font(.subheadline.weight(.semibold))
-                .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
                 .minimumScaleFactor(0.85)
                 .contentTransition(reduceMotion ? .opacity : .numericText())
                 .animation(reduceMotion ? .easeInOut(duration: 0.2) : .smooth(duration: 0.45), value: releaseDescription)
@@ -52,6 +52,17 @@ struct ShowDetailHeroSection: View {
                     }
             }
             .accessibilityHidden(true)
+        }
+    }
+
+    @ViewBuilder
+    private func statusLineSlot(_ text: Text) -> some View {
+        if dynamicTypeSize.isAccessibilitySize {
+            text.lineLimit(nil)
+        } else if dynamicTypeSize >= .xLarge {
+            text.lineLimit(2, reservesSpace: true)
+        } else {
+            text.lineLimit(1)
         }
     }
 

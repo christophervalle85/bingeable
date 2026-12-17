@@ -227,12 +227,4 @@ nonisolated enum WatchAvailability: Equatable, Sendable {
         guard case let .regional(_, providers, _) = self else { return [] }
         return providers
     }
-
-    func prioritizing(_ preferredIDs: Set<Int>) -> WatchAvailability {
-        guard !preferredIDs.isEmpty, case let .regional(country, providers, link) = self else { return self }
-        let preferred = providers.filter { preferredIDs.contains($0.id) }
-        let others = providers.filter { !preferredIDs.contains($0.id) }
-        return .regional(country: country, providers: preferred + others, link: link)
-    }
-
 }

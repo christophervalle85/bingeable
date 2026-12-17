@@ -72,13 +72,6 @@ final class AppContainer: ObservableObject {
         }
     }
 
-    /// Clears the show caches: the repository's lists, detail and episodes, and the remembered
-    /// Show Detail screens.
-    func clearCache() async {
-        showDetailSnapshots.removeAll()
-        await showRepository.clearCache()
-    }
-
     /// The `showDetail` function when the flag is on; nil keeps the repository on its TMDB client.
     nonisolated static func makeDetailSource(
         usesCatalog: Bool,

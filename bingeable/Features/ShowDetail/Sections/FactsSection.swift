@@ -4,6 +4,7 @@ import SwiftUI
 /// is present from the reveal, so nothing below moves when the seasons settle.
 struct ShowDetailFactsSection: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ObservedObject var viewModel: ShowDetailViewModel
 
     var body: some View {
@@ -64,7 +65,10 @@ struct ShowDetailFactsSection: View {
                 .font(.system(.title3, design: .serif))
                 .monospacedDigit()
                 .foregroundStyle(data.value == nil ? WatchGuide.muted : WatchGuide.ink)
-                .contentTransition(.numericText())
+                // Values change outside any animation (a refresh just publishes them), so the
+                // transition needs its own. Reduce Motion gets a cross-fade instead of rolling digits.
+                .contentTransition(reduceMotion ? .opacity : .numericText())
+                .animation(reduceMotion ? .easeInOut(duration: 0.2) : .smooth(duration: 0.45), value: data.value)
             Text(data.label)
                 .font(.caption)
                 .foregroundStyle(WatchGuide.muted)
