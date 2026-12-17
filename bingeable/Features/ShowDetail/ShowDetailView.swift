@@ -24,6 +24,7 @@ private struct ShowDetailScreen: View {
     @State private var undo: ShowDetailShelfChange?
     /// The scroll view's height and the bars' height above it, for sizing the cover.
     @Environment(\.displayScale) private var displayScale
+    @Environment(\.dismiss) private var dismiss
     @State private var viewport = Viewport()
     /// The cover's laid-out height (it grows past its minimum at large text sizes).
     @State private var heroHeight: CGFloat = 0
@@ -156,10 +157,17 @@ private struct ShowDetailScreen: View {
         .toolbarBackgroundVisibility(barProgress > 0 ? .visible : .hidden, for: .navigationBar)
         .toolbarColorScheme(.dark, for: .navigationBar)
         .navigationBarTitleDisplayMode(.inline)
+        // The system's glass back button stood out as a pale disc on the dark bar; this one is a
+        // white chevron that blends in (swipe-back stays on, see SwipeBackGesture.swift).
+        .navigationBarBackButtonHidden(true)
         // The screen keeps its name for VoiceOver and the back menu; only the visible title waits
         // until the cover has scrolled away.
         .navigationTitle(viewModel.show.name)
         .toolbar {
+            ToolbarItem(placement: .topBarLeading) {
+                ShowDetailBackButton(coverShade: 1 - barProgress) { dismiss() }
+            }
+            .sharedBackgroundVisibility(.hidden)
             ToolbarItem(placement: .principal) {
                 Text(viewModel.show.name)
                     .font(.headline)
@@ -212,5 +220,26 @@ private struct ShowDetailScreen: View {
         case .footer:
             ShowDetailFooterSection(viewModel: viewModel)
         }
+    }
+}
+
+/// A white chevron. Over the cover it sits on a small dark circle so it reads on bright pictures;
+/// the circle fades out (`coverShade` 1 → 0) as the bar takes on the cover's colour.
+private struct ShowDetailBackButton: View {
+    let coverShade: CGFloat
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: "chevron.left")
+                .font(.system(size: 17, weight: .semibold))
+                .foregroundStyle(.white)
+                .frame(width: 34, height: 34)
+                .background(Circle().fill(.black.opacity(0.32 * coverShade)))
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Back")
     }
 }
