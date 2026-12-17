@@ -614,8 +614,38 @@ actor TMDBShowRepository: ShowRepository {
             declaredEpisodeCount: dto.numberOfEpisodes,
             nextEpisodeEvidence: nextEpisodeEvidence,
             evidenceFetchedAt: fetchedAt,
-            sampleSnapshotDate: sampleSnapshotDate
+            sampleSnapshotDate: sampleSnapshotDate,
+            firstAirDate: DateParsing.parseTMDBDate(dto.firstAirDate),
+            cast: dto.credits.map { credits in
+                Array((credits.cast ?? []).compactMap { member -> CastMember? in
+                    guard let name = displayName(member.name) else { return nil }
+                    return CastMember(
+                        id: member.id,
+                        name: name,
+                        character: member.character.flatMap(displayName),
+                        profilePath: member.profilePath.flatMap(TMDBImagePath.validated)
+                    )
+                }.prefix(12))
+            },
+            networks: dto.networks.map { networks in
+                Array(networks.compactMap { network -> ShowNetwork? in
+                    guard let name = displayName(network.name) else { return nil }
+                    return ShowNetwork(id: network.id, name: name, logoPath: network.logoPath.flatMap(TMDBImagePath.validated))
+                }.prefix(5))
+            },
+            creators: dto.createdBy.map { creators in
+                Array(creators.compactMap { creator -> ShowCreator? in
+                    displayName(creator.name).map { ShowCreator(id: creator.id, name: $0) }
+                }.prefix(5))
+            }
         )
+    }
+
+    /// Trimmed and cut to 120 characters, as the function cuts its text; nil when empty.
+    nonisolated private static func displayName(_ value: String) -> String? {
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        return String(trimmed.prefix(120))
     }
 
     nonisolated static func mapSeasonEpisodes(

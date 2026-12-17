@@ -1,15 +1,64 @@
 import SwiftUI
 
+/// Show Detail, opened from Discover, Search and Library. Reads the snapshot store from the
+/// container so the screen's view model can start from a recently loaded copy of the show.
 struct ShowDetailView: View {
     @EnvironmentObject private var appContainer: AppContainer
-    @EnvironmentObject private var libraryStore: LibraryStore
+    let seedShow: Show
+
+    init(seedShow: Show) {
+        self.seedShow = seedShow
+    }
+
+    var body: some View {
+        ShowDetailScreen(seedShow: seedShow, snapshots: appContainer.showDetailSnapshots)
+    }
+}
+
+private struct ShowDetailScreen: View {
+    @EnvironmentObject private var appContainer: AppContainer
     @EnvironmentObject private var sessionManager: SessionManager
     @EnvironmentObject private var profileSettings: ProfileSettingsStore
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
-    @ScaledMetric(relativeTo: .largeTitle) private var titleSize = 48.0
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @StateObject private var viewModel: ShowDetailViewModel
-    @State private var watchExpansionOverride: Bool?
-    @State private var undo: ShelfChange?
+    @State private var undo: ShowDetailShelfChange?
+    /// The scroll view's height and the bars' height above it, for sizing the cover.
+    @Environment(\.displayScale) private var displayScale
+    @Environment(\.dismiss) private var dismiss
+    @State private var viewport = Viewport()
+    /// The cover's laid-out height (it grows past its minimum at large text sizes).
+    @State private var heroHeight: CGFloat = 0
+    /// True once the cover has scrolled under the navigation bar, which then turns solid and
+    /// shows the show's name.
+    @State private var barProgress: CGFloat = 0
+    /// How far the cover colour runs below the navigation bar, so the back button isn't sitting
+    /// on the bar's bottom edge.
+    private static let barExtension: CGFloat = 6
+    /// The cover's bottom-edge colour, which the bar takes on past the cover. Ink until known.
+    @State private var barColor: Color?
+    /// The system refresh spinner sits behind the cover, so the cover shows its own.
+    @State private var isRefreshing = false
+
+    private nonisolated struct Viewport: Equatable {
+        var width: CGFloat = 0
+        var height: CGFloat = 0
+        var topInset: CGFloat = 0
+    }
+
+    /// The cover's picture, as the cover itself loads it.
+    private var coverSource: WatchGuideArtwork.Source {
+        ShowDetailCoverImage.source(
+            path: viewModel.heroArtworkPath,
+            isBackdrop: viewModel.heroArtworkIsBackdrop,
+            width: viewport.width,
+            scale: displayScale
+        )
+    }
+
+    /// About 0.6 of the screen, within limits that keep phones in landscape and iPads sensible.
+    private var coverHeight: CGFloat {
+        min(max(viewport.height * 0.6, 380), 720)
+    }
 
     private var profileScope: ProfileScopeKey {
         ProfileScopeKey(identifier: sessionManager.profileScopeIdentifier)
@@ -19,12 +68,9 @@ struct ShowDetailView: View {
         profileSettings.currentScope == profileScope ? profileSettings.currentSettings.subscribedProviderIDs : []
     }
 
-    private var watchExpanded: Bool {
-        watchExpansionOverride ?? (viewModel.watchAvailability?.providers.isEmpty == false)
-    }
-
-    init(seedShow: Show) {
-        _viewModel = StateObject(wrappedValue: ShowDetailViewModel(seedShow: seedShow))
+    /// The view model is made once per screen; a fresh snapshot, if any, is read at that moment.
+    init(seedShow: Show, snapshots: ShowDetailSnapshotStore) {
+        _viewModel = StateObject(wrappedValue: ShowDetailViewModel(seedShow: seedShow, snapshots: snapshots))
     }
 
     /// Loads with the app-wide Retry-After hold, shared with the Library's refreshes.
@@ -36,60 +82,112 @@ struct ShowDetailView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 0) {
-                hero
-                VStack(alignment: .leading, spacing: 20) {
-                    if let sampleDate = viewModel.show.sampleSnapshotDate {
-                        Text("Sample catalog · \(sampleDate.formatted(date: .abbreviated, time: .omitted))")
-                            .font(.footnote)
-                            .foregroundStyle(WatchGuide.muted)
-                    }
-                    if !viewModel.commitmentSeasons.isEmpty {
-                        commitment
-                    }
-
-                    if !viewModel.show.overview.isEmpty {
-                        Text(viewModel.show.overview)
-                            .font(.body)
-                            .lineSpacing(4)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-
-                    VStack(alignment: .leading, spacing: 0) {
-                        if !viewModel.releasedSeasons.isEmpty {
+                ShowDetailHeroSection(
+                    viewModel: viewModel,
+                    undo: $undo,
+                    coverHeight: coverHeight,
+                    topInset: viewport.topInset,
+                    isRefreshing: isRefreshing
+                )
+                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { heroHeight = $0 }
+                let order = ShowDetailPresentation.sectionOrder(
+                    hasCast: viewModel.show.cast?.isEmpty == false,
+                    hasFooter: ShowDetailFooterSection.hasContent(viewModel)
+                )
+                VStack(alignment: .leading, spacing: 0) {
+                    ForEach(order, id: \.self) { section in
+                        sectionView(section)
+                            .padding(.vertical, section == .whereToWatch ? 6 : 18)
+                        if section != order.last {
                             Divider()
-                            seasonGuide
                         }
-                        Divider()
-                        whereToWatch
-                    }
-
-                    if viewModel.detailLookupFailed {
-                        HStack {
-                            Text("Show details couldn’t refresh.")
-                                .foregroundStyle(WatchGuide.muted)
-                            Spacer()
-                            Button("Retry") {
-                                Task { await load(force: true) }
-                            }
-                        }
-                        .font(.footnote)
                     }
                 }
                 .frame(maxWidth: 640, alignment: .leading)
                 .padding(.horizontal, 16)
-                .padding(.vertical, 16)
+                .padding(.bottom, 16)
                 .frame(maxWidth: .infinity)
+                // The opening hold: everything below the cover stays invisible, untappable and
+                // out of VoiceOver until the data is in (or the time limit passes), then appears
+                // at once. Only the opacity animates, so no section slides into place.
+                .animation(reduceMotion ? nil : .easeOut(duration: 0.25)) { content in
+                    content.opacity(viewModel.isRevealed ? 1 : 0)
+                }
+                .allowsHitTesting(viewModel.isRevealed)
+                .accessibilityHidden(!viewModel.isRevealed)
+                // Outside the hold's fade, so the dark screen background never shows through.
+                .background(WatchGuide.paper)
             }
         }
-        .background(WatchGuide.paper.ignoresSafeArea())
+        .onGeometryChange(for: Viewport.self) { proxy in
+            Viewport(
+                width: proxy.size.width,
+                height: proxy.size.height + proxy.safeAreaInsets.top,
+                topInset: proxy.safeAreaInsets.top
+            )
+        } action: { viewport = $0 }
+        // Follows the finger rather than animating on its own: the bar's colour builds up as the
+        // cover's dark bottom edge slides under it.
+        .onScrollGeometryChange(for: CGFloat.self) { geometry in
+            ShowDetailCoverTint.barProgress(
+                scrolled: geometry.contentOffset.y + geometry.contentInsets.top,
+                coverHeight: heroHeight
+            )
+        } action: { _, progress in
+            barProgress = progress
+        }
+        // Over the cover the bar is clear: no title, light controls, and no edge blur on the
+        // image. Past it, the bar takes the colour of the cover's bottom edge with the show's name
+        // in white, so the cover seems to scroll straight into the bar.
+        .scrollEdgeEffectHidden(true, for: .top)
+        // The bar's colour carries on a few points below it.
+        .safeAreaInset(edge: .top, spacing: 0) {
+            (barColor ?? WatchGuide.ink)
+                .opacity(barProgress)
+                .frame(height: Self.barExtension)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+        }
+        // Dark above the middle, so pulling down past the cover shows the cover's colour (and the
+        // clear bar's light back button stays readable); paper below for the end of the page.
+        .background {
+            VStack(spacing: 0) {
+                WatchGuide.ink
+                WatchGuide.paper
+            }
+            .ignoresSafeArea()
+        }
         .foregroundStyle(WatchGuide.ink)
+        // The clock and icons sit on the dark cover, then on the dark bar: white for the whole
+        // screen, back to dark when it's left.
+        .background(LightStatusBar().frame(width: 0, height: 0).accessibilityHidden(true))
         .toolbar(.visible, for: .navigationBar)
-        .toolbarBackground(WatchGuide.paper, for: .navigationBar)
-        .toolbarBackground(.visible, for: .navigationBar)
+        .toolbarBackground((barColor ?? WatchGuide.ink).opacity(barProgress), for: .navigationBar)
+        .toolbarBackgroundVisibility(barProgress > 0 ? .visible : .hidden, for: .navigationBar)
+        .toolbarColorScheme(.dark, for: .navigationBar)
         .navigationBarTitleDisplayMode(.inline)
-        .navigationTitle("Bingeable")
+        // The system's glass back button stood out as a pale disc on the dark bar; this one is a
+        // white chevron that blends in (swipe-back stays on, see SwipeBackGesture.swift).
+        .navigationBarBackButtonHidden(true)
+        // The screen keeps its name for VoiceOver and the back menu; only the visible title waits
+        // until the cover has scrolled away.
+        .navigationTitle(viewModel.show.name)
+        .toolbar {
+            ToolbarItem(placement: .topBarLeading) {
+                ShowDetailBackButton(coverShade: 1 - barProgress) { dismiss() }
+            }
+            .sharedBackgroundVisibility(.hidden)
+            ToolbarItem(placement: .principal) {
+                Text(viewModel.show.name)
+                    .font(.headline)
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+                    .opacity(barProgress)
+                    .accessibilityHidden(barProgress < 1)
+            }
+        }
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            if let undo { undoBar(undo) }
+            if let undo { ShowDetailUndoBar(change: undo, undo: $undo) }
         }
         .refreshReadiness(for: [viewModel.show]) {
             await load()
@@ -99,330 +197,58 @@ struct ShowDetailView: View {
             undo = nil
         }
         .task {
+            await viewModel.holdForReveal()
+        }
+        .task(id: coverSource) {
+            barColor = await ShowDetailCoverTint.barColor(for: coverSource)
+        }
+        .task {
             await viewModel.loadWatchAvailability(using: appContainer.showRepository)
         }
         .refreshable {
+            isRefreshing = true
+            defer { isRefreshing = false }
             await load(force: true)
             await viewModel.loadWatchAvailability(using: appContainer.showRepository, force: true)
         }
     }
 
-    private var hero: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Spacer(minLength: 135)
-            Text(viewModel.show.name)
-                .font(.system(size: titleSize, weight: .regular, design: .serif))
-                .tracking(-1.5)
-                .accessibilityAddTraits(.isHeader)
-
-            if !viewModel.show.genres.isEmpty {
-                Text(viewModel.show.genres.prefix(2).map(\.name).joined(separator: ", "))
-                    .font(.subheadline)
-                    .foregroundStyle(.white.opacity(0.86))
-            }
-
-            Text(releaseDescription)
-                .font(.subheadline.weight(.semibold))
-            shelfControl
-                .padding(.top, 7)
-        }
-        .foregroundStyle(.white)
-        .frame(maxWidth: 640, minHeight: 400, alignment: .bottomLeading)
-        .padding(.horizontal, 20)
-        .padding(.bottom, 22)
-        .frame(maxWidth: .infinity)
-        .background {
-            GeometryReader { proxy in
-                WatchGuideArtwork(path: viewModel.firstEpisodeArtwork ?? viewModel.show.backdropPath ?? viewModel.show.posterPath, wide: true)
-                    .frame(width: proxy.size.width, height: proxy.size.height)
-                    .clipped()
-                    .overlay {
-                        LinearGradient(stops: [
-                            .init(color: .black.opacity(0.13), location: 0),
-                            .init(color: .black.opacity(0.38), location: 0.4),
-                            .init(color: .black.opacity(0.94), location: 1)
-                        ], startPoint: .top, endPoint: .bottom)
-                    }
-            }
-            .accessibilityHidden(true)
-        }
-    }
-
-    private var releaseDescription: String {
-        let show = viewModel.show
-        let seasons = Set(viewModel.verifiedSeasons.map(\.number))
-        if viewModel.isFullSeries { return "The whole series is out." }
-        let seasonFact = WatchGuideRelease.description(for: show, completedSeasons: seasons)
-        let lifecycle: String?
-        switch show.status {
-        case .ended: lifecycle = "Ended"
-        case .canceled: lifecycle = "Canceled"
-        case .returningSeries, .inProduction: lifecycle = "Ongoing"
-        case .planned, .pilot: lifecycle = "Upcoming"
-        default: lifecycle = nil
-        }
-        if !seasons.isEmpty, let seasonFact {
-            return [seasonFact, lifecycle].compactMap { $0 }.joined(separator: " · ")
-        }
-        if let next = show.nextEpisodeAirDate, next > .now {
-            return "Next episode \(DateParsing.mediumDateFormatter.string(from: next))"
-        }
-        return [lifecycle, "Season readiness unconfirmed"].compactMap { $0 }.joined(separator: " · ")
-    }
-
     @ViewBuilder
-    private var shelfControl: some View {
-        if let shelf = libraryStore.shelf(for: viewModel.show.id) {
-            Menu {
-                ForEach(LibraryShelf.allCases.filter { $0 != shelf }) { destination in
-                    Button("Move to \(destination.title)", systemImage: destination.systemImage) {
-                        changeShelf(to: destination)
-                    }
-                }
-                Button("Remove from Library", systemImage: "trash", role: .destructive) {
-                    changeShelf(to: nil)
-                }
-            } label: {
-                shelfLabel("Saved in \(shelf.title)", icon: "bookmark.fill")
-            }
-            .buttonStyle(.plain)
-            .accessibilityIdentifier("detail-library-section")
-        } else {
-            Button {
-                libraryStore.upsert(show: viewModel.show, shelf: .waiting)
-                undo = nil
-            } label: {
-                shelfLabel("Save to Waiting", icon: "plus")
-            }
-            .buttonStyle(.plain)
-            .accessibilityIdentifier("detail-library-section")
+    private func sectionView(_ section: ShowDetailSection) -> some View {
+        switch section {
+        case .facts:
+            ShowDetailFactsSection(viewModel: viewModel)
+        case .synopsis:
+            ShowDetailSynopsisSection(viewModel: viewModel)
+        case .whereToWatch:
+            ShowDetailWhereToWatchSection(viewModel: viewModel, selectedServices: selectedServices)
+        case .seasons:
+            ShowDetailSeasonsSection(viewModel: viewModel)
+        case .cast:
+            ShowDetailCastSection(cast: viewModel.show.cast ?? [])
+        case .footer:
+            ShowDetailFooterSection(viewModel: viewModel)
         }
     }
+}
 
-    private func shelfLabel(_ title: String, icon: String) -> some View {
-        Label(title, systemImage: icon)
-            .font(.subheadline.weight(.bold))
-            .foregroundStyle(WatchGuide.ink)
-            .frame(maxWidth: .infinity, minHeight: 48)
-            .padding(.horizontal, 10)
-            .background(WatchGuide.paper, in: RoundedRectangle(cornerRadius: 12))
-    }
+/// A white chevron. Over the cover it sits on a small dark circle so it reads on bright pictures;
+/// the circle fades out (`coverShade` 1 → 0) as the bar takes on the cover's colour.
+private struct ShowDetailBackButton: View {
+    let coverShade: CGFloat
+    let action: () -> Void
 
-    private struct ShelfChange {
-        let original: TrackedShow
-        let destination: LibraryShelf?
-        let scope: String
-    }
-
-    private func changeShelf(to destination: LibraryShelf?) {
-        guard let original = libraryStore.trackedShow(for: viewModel.show.id) else { return }
-        undo = ShelfChange(original: original, destination: destination, scope: libraryStore.activeScopeID)
-        if let destination {
-            libraryStore.move(showID: original.id, to: destination)
-        } else {
-            libraryStore.remove(showID: original.id)
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: "chevron.left")
+                .font(.system(size: 18, weight: .semibold))
+                .foregroundStyle(.white)
+                .frame(width: 40, height: 40)
+                .background(Circle().fill(.black.opacity(0.32 * coverShade)))
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
         }
-    }
-
-    private func undoBar(_ change: ShelfChange) -> some View {
-        HStack(spacing: 12) {
-            Text(change.destination.map { "Moved to \($0.title)." } ?? "Removed from Library.")
-                .font(.subheadline)
-                .frame(maxWidth: .infinity, alignment: .leading)
-            Button("Undo") {
-                defer { undo = nil }
-                guard change.scope == libraryStore.activeScopeID,
-                      libraryStore.shelf(for: change.original.id) == change.destination else { return }
-                if change.destination == nil {
-                    libraryStore.upsert(show: change.original.asSeedShow, shelf: change.original.shelf, addedAt: change.original.addedAt)
-                } else {
-                    libraryStore.move(showID: change.original.id, to: change.original.shelf)
-                }
-            }
-            .font(.subheadline.bold())
-            .frame(minWidth: 44, minHeight: 44)
-            Button {
-                undo = nil
-            } label: {
-                Image(systemName: "xmark")
-                    .frame(width: 44, height: 44)
-            }
-            .accessibilityLabel("Dismiss")
-        }
-        .padding(.leading, 16)
-        .background(reduceTransparency ? AnyShapeStyle(WatchGuide.paper) : AnyShapeStyle(.regularMaterial))
-    }
-
-    private var commitment: some View {
-        let seasons = viewModel.commitmentSeasons
-        let runtimes = seasons.compactMap(\.runtimeMinutes)
-        return VStack(alignment: .leading, spacing: 10) {
-            Divider()
-            if viewModel.show.status != .ended, let season = seasons.last {
-                Text(seasons.count > 1 ? "Seasons 1–\(season.number)" : "Season \(season.number)")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(WatchGuide.muted)
-            }
-            HStack(alignment: .top, spacing: 18) {
-                metric(seasons.reduce(0) { $0 + $1.episodeCount }.formatted(), label: "Episodes")
-                if runtimes.count == seasons.count {
-                    let minutes = runtimes.reduce(0, +)
-                    let duration = Duration.seconds(minutes * 60).formatted(.units(allowed: [.hours, .minutes], width: .abbreviated))
-                    metric(duration, label: "Listed runtime")
-                }
-            }
-            Divider()
-        }
-    }
-
-    private func metric(_ value: String, label: String) -> some View {
-        VStack(alignment: .leading, spacing: 3) {
-            Text(value).font(.system(.title2, design: .serif))
-            Text(label).font(.caption).foregroundStyle(WatchGuide.muted)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .accessibilityElement(children: .combine)
-    }
-
-    private var seasonGuide: some View {
-        DisclosureGroup {
-            VStack(alignment: .leading, spacing: 12) {
-                ForEach(viewModel.verifiedSeasons) { season in
-                    HStack(alignment: .firstTextBaseline) {
-                        Text("Season \(season.number)")
-                        Spacer()
-                        VStack(alignment: .trailing, spacing: 2) {
-                            Text("\(season.episodeCount) episodes")
-                            Text("Finale \(DateParsing.mediumDateFormatter.string(from: season.finale))")
-                        }
-                        .foregroundStyle(WatchGuide.muted)
-                    }
-                    .font(.footnote)
-                }
-                episodeExplorer
-            }
-            .padding(.bottom, 12)
-        } label: {
-            sectionTitle("Season guide")
-        }
-    }
-
-    private var episodeExplorer: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Menu {
-                ForEach(viewModel.releasedSeasons) { season in
-                    Button("Season \(season.seasonNumber)") {
-                        Task { await viewModel.selectSeason(season.seasonNumber, using: appContainer.showRepository) }
-                    }
-                }
-            } label: {
-                Label("Episodes by season", systemImage: "list.bullet")
-                    .font(.subheadline.weight(.semibold))
-                    .frame(minHeight: 44)
-            }
-            .accessibilityLabel("Season selector")
-
-            if let selected = viewModel.selectedSeasonNumber {
-                Text("Season \(selected)")
-                    .font(.caption.weight(.semibold))
-                if viewModel.failedSeasons.contains(selected) {
-                    Button("Retry episodes") {
-                        Task { await viewModel.selectSeason(selected, using: appContainer.showRepository) }
-                    }
-                } else if let episodes = viewModel.seasonEpisodesByNumber[selected] {
-                    let aired = episodes.filter { $0.airDate.map { $0 <= .now } == true }
-                    if aired.isEmpty {
-                        Text("No aired episodes are listed.").font(.footnote)
-                    }
-                    ForEach(aired) { episode in
-                        if episode.overview.isEmpty {
-                            episodeLabel(episode)
-                        } else {
-                            DisclosureGroup {
-                                Text(episode.overview).font(.footnote).padding(.vertical, 6)
-                            } label: {
-                                episodeLabel(episode)
-                            }
-                        }
-                    }
-                } else {
-                    ProgressView().accessibilityLabel("Loading episodes")
-                }
-            }
-        }
-    }
-
-    private func episodeLabel(_ episode: ShowEpisode) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 8) {
-            Text("E\(episode.episodeNumber)").foregroundStyle(WatchGuide.muted)
-            Text(episode.name)
-        }
-        .font(.subheadline)
-        .frame(minHeight: 44, alignment: .leading)
-    }
-
-    private var whereToWatch: some View {
-        DisclosureGroup(isExpanded: Binding(get: { watchExpanded }, set: { watchExpansionOverride = $0 })) {
-            VStack(alignment: .leading, spacing: 12) {
-                if viewModel.isLoadingProviders {
-                    ProgressView().accessibilityLabel("Checking streaming availability")
-                } else if viewModel.providerLookupFailed {
-                    Text("Availability couldn’t be checked.")
-                    Button("Retry") {
-                        Task { await viewModel.loadWatchAvailability(using: appContainer.showRepository, force: true) }
-                    }
-                } else if case let .regional(country, providers, link)? = viewModel.watchAvailability?.prioritizing(selectedServices) {
-                    regionalProviders(country: country, providers: providers, link: link)
-                } else if viewModel.watchAvailability == .unconfirmed {
-                    Text("Streaming availability is unconfirmed for your region.")
-                } else {
-                    ProgressView().accessibilityLabel("Checking streaming availability")
-                }
-            }
-            .font(.footnote)
-            .foregroundStyle(WatchGuide.muted)
-            .padding(.bottom, 12)
-        } label: {
-            sectionTitle("Where to watch")
-                .accessibilityIdentifier("detail-providers-section")
-        }
-    }
-
-    private func regionalProviders(country: String, providers: [WatchProvider], link: URL?) -> some View {
-        let name = Locale.current.localizedString(forRegionCode: country) ?? country
-        return VStack(alignment: .leading, spacing: 10) {
-            if providers.isEmpty {
-                Text("No subscription options listed for \(name).")
-            } else {
-                Text(name).fontWeight(.semibold)
-                if !selectedServices.isEmpty, !providers.contains(where: { selectedServices.contains($0.id) }) {
-                    Text("None of your services are listed.")
-                }
-                ForEach(providers) { provider in
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(provider.name)
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(WatchGuide.ink)
-                        if selectedServices.contains(provider.id) {
-                            Text("One of your services").foregroundStyle(WatchGuide.green)
-                        }
-                    }
-                    .accessibilityElement(children: .combine)
-                    .accessibilityIdentifier("detail-provider-\(provider.id)")
-                }
-            }
-            if let link {
-                Link("View streaming options", destination: link).frame(minHeight: 44)
-            }
-            Text("Streaming data by JustWatch").font(.caption)
-        }
-    }
-
-    private func sectionTitle(_ title: String) -> some View {
-        Text(title)
-            .font(.subheadline.weight(.semibold))
-            .foregroundStyle(WatchGuide.ink)
-            .frame(minHeight: 44, alignment: .leading)
-            .accessibilityAddTraits(.isHeader)
+        .buttonStyle(.plain)
+        .accessibilityLabel("Back")
     }
 }
