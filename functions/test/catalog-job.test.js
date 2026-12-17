@@ -1766,7 +1766,7 @@ test("a contradictory page breaks detail coverage for its day", async () => {
   assert.equal(store.readDocument(detailShowPath(12)).changedAt, dayEnd);
 });
 
-// ---- Show Detail change invalidation: revision 3 hardening (qa_engineer) ---
+// ---- Show Detail change invalidation: revision 3 hardening ---
 
 const pagesOf = (count, first = 1000) => Array.from({length: count}, (_, i) => [first + i * 2, first + i * 2 + 1]);
 const coverageOf = store => {
