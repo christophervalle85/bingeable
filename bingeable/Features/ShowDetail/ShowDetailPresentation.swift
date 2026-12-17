@@ -102,13 +102,13 @@ extension ShowDetailPresentation {
         var id: Int { number }
         var title: String { "Season \(number)" }
 
-        /// The word shown on the chip after the title, for states that need saying. Complete and
-        /// released seasons show none; a failed season keeps its warning icon.
+        /// The word shown on the chip after the title: only an upcoming season gets one. Airing,
+        /// complete and released seasons show none (VoiceOver still reads their state); a failed
+        /// season keeps its warning icon.
         var badge: String? {
             switch state {
-            case .airing: "Airing"
             case .upcoming: "Upcoming"
-            case .complete, .released, .failed: nil
+            case .airing, .complete, .released, .failed: nil
             }
         }
 

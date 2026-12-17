@@ -104,10 +104,10 @@ struct ShowDetailSeasonsTests {
         #expect(ShowDetailPresentation.reservedRows(for: season(1, airDate: now, episodes: nil)) == 6)
     }
 
-    @Test("Airing and upcoming seasons say so in words on the chip; others show no word")
+    @Test("Only upcoming seasons show a word on the chip")
     func chipBadges() {
         typealias Chip = ShowDetailPresentation.SeasonChip
-        #expect(Chip(number: 1, state: .airing).badge == "Airing")
+        #expect(Chip(number: 1, state: .airing).badge == nil)
         #expect(Chip(number: 2, state: .upcoming).badge == "Upcoming")
         #expect(Chip(number: 3, state: .complete).badge == nil)
         #expect(Chip(number: 4, state: .released).badge == nil)

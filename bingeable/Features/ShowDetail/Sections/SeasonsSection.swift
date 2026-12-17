@@ -167,8 +167,8 @@ private struct SeasonChipRow: View {
                     // A word rather than an icon, so it needs no explaining. VoiceOver hears it
                     // through the chip's value.
                     Text(badge)
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(isSelected ? WatchGuide.paper.opacity(0.72) : WatchGuide.muted)
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(isSelected ? WatchGuide.paper.opacity(0.85) : WatchGuide.ink.opacity(0.7))
                 }
                 if let symbol = symbol(for: chip.state) {
                     Image(systemName: symbol)
@@ -194,7 +194,7 @@ private struct SeasonChipRow: View {
 
     private func symbol(for state: ShowDetailPresentation.SeasonChip.State) -> String? {
         switch state {
-        // Complete seasons carry no mark (VoiceOver still reads "Complete"); airing and upcoming
+        // Complete and airing seasons carry no mark (VoiceOver still reads their state); upcoming
         // seasons say so in words.
         case .complete, .released, .airing, .upcoming: nil
         case .failed: "exclamationmark.triangle"
@@ -296,8 +296,8 @@ private struct EpisodeRowView: View {
                 .strokeBorder(WatchGuide.ink.opacity(0.12), style: StrokeStyle(lineWidth: 1, dash: [4, 3]))
                 .overlay {
                     Text("Upcoming")
-                        .font(.caption2.weight(.medium))
-                        .foregroundStyle(WatchGuide.muted)
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(WatchGuide.ink.opacity(0.7))
                 }
                 .frame(width: Self.stillSize.width, height: Self.stillSize.height)
                 .accessibilityHidden(true)
