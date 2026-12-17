@@ -109,10 +109,7 @@ private struct ShowDetailCoverArtwork: View {
     }
 
     var body: some View {
-        // w1280 exists for backdrops only; posters stay at w780. Before the first real layout
-        // pass the width can be 0, which would start a w780 download and then a w1280 one.
-        let pixelWidth = isBackdrop ? Int(size.width * displayScale) : 780
-        let source = size.width > 0 ? WatchGuideArtwork.source(path: path, wide: true, pixelWidth: pixelWidth) : .none
+        let source = ShowDetailCoverImage.source(path: path, isBackdrop: isBackdrop, width: size.width, scale: displayScale)
         ZStack(alignment: .top) {
             WatchGuide.ink
             switch source {
@@ -138,7 +135,8 @@ private struct ShowDetailCoverArtwork: View {
             LinearGradient(stops: [
                 .init(color: .clear, location: 0.35),
                 .init(color: .black.opacity(0.55), location: 0.7),
-                .init(color: .black.opacity(0.82), location: 1)
+                // The collapsed navigation bar matches this edge (ShowDetailCoverTint).
+                .init(color: .black.opacity(ShowDetailCoverTint.titleShadeAtEdge), location: 1)
             ], startPoint: .top, endPoint: .bottom)
         }
         .frame(width: size.width, height: size.height)
@@ -165,7 +163,7 @@ struct ShowDetailCoverLayers: View {
                 .scaledToFill()
                 .frame(width: size.width, height: size.height)
                 .blur(radius: 36, opaque: true)
-                .overlay(Color.black.opacity(0.3))
+                .overlay(Color.black.opacity(ShowDetailCoverTint.blurShade))
                 .clipped()
             image
                 .resizable()

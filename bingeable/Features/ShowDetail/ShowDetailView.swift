@@ -23,18 +23,32 @@ private struct ShowDetailScreen: View {
     @StateObject private var viewModel: ShowDetailViewModel
     @State private var undo: ShowDetailShelfChange?
     /// The scroll view's height and the bars' height above it, for sizing the cover.
+    @Environment(\.displayScale) private var displayScale
     @State private var viewport = Viewport()
     /// The cover's laid-out height (it grows past its minimum at large text sizes).
     @State private var heroHeight: CGFloat = 0
     /// True once the cover has scrolled under the navigation bar, which then turns solid and
     /// shows the show's name.
     @State private var isPastCover = false
+    /// The cover's bottom-edge colour, which the bar takes on past the cover. Ink until known.
+    @State private var barColor: Color?
     /// The system refresh spinner sits behind the cover, so the cover shows its own.
     @State private var isRefreshing = false
 
     private nonisolated struct Viewport: Equatable {
+        var width: CGFloat = 0
         var height: CGFloat = 0
         var topInset: CGFloat = 0
+    }
+
+    /// The cover's picture, as the cover itself loads it.
+    private var coverSource: WatchGuideArtwork.Source {
+        ShowDetailCoverImage.source(
+            path: viewModel.heroArtworkPath,
+            isBackdrop: viewModel.heroArtworkIsBackdrop,
+            width: viewport.width,
+            scale: displayScale
+        )
     }
 
     /// About 0.6 of the screen, within limits that keep phones in landscape and iPads sensible.
@@ -96,7 +110,11 @@ private struct ShowDetailScreen: View {
             }
         }
         .onGeometryChange(for: Viewport.self) { proxy in
-            Viewport(height: proxy.size.height + proxy.safeAreaInsets.top, topInset: proxy.safeAreaInsets.top)
+            Viewport(
+                width: proxy.size.width,
+                height: proxy.size.height + proxy.safeAreaInsets.top,
+                topInset: proxy.safeAreaInsets.top
+            )
         } action: { viewport = $0 }
         .onScrollGeometryChange(for: Bool.self) { geometry in
             heroHeight > 0 && geometry.contentOffset.y + geometry.contentInsets.top >= heroHeight - 1
@@ -104,8 +122,8 @@ private struct ShowDetailScreen: View {
             withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) { isPastCover = past }
         }
         // Over the cover the bar is clear: no title, light controls, and no edge blur on the
-        // image. Past it, the bar is a see-through frosted blur with the show's name, so the page
-        // scrolls softly under it instead of under a flat block of paper.
+        // image. Past it, the bar takes the colour of the cover's bottom edge with the show's name
+        // in white, so the cover seems to scroll straight into the bar.
         // The bar's own frost does the blurring; the system edge effect on top of it greyed it.
         .scrollEdgeEffectHidden(true, for: .top)
         // Dark above the middle, so pulling down past the cover shows the cover's colour (and the
@@ -119,9 +137,9 @@ private struct ShowDetailScreen: View {
         }
         .foregroundStyle(WatchGuide.ink)
         .toolbar(.visible, for: .navigationBar)
-        .toolbarBackground(.ultraThinMaterial, for: .navigationBar)
+        .toolbarBackground(barColor ?? WatchGuide.ink, for: .navigationBar)
         .toolbarBackgroundVisibility(isPastCover ? .visible : .hidden, for: .navigationBar)
-        .toolbarColorScheme(isPastCover ? .light : .dark, for: .navigationBar)
+        .toolbarColorScheme(.dark, for: .navigationBar)
         .navigationBarTitleDisplayMode(.inline)
         // The screen keeps its name for VoiceOver and the back menu; only the visible title waits
         // until the cover has scrolled away.
@@ -130,6 +148,7 @@ private struct ShowDetailScreen: View {
             ToolbarItem(placement: .principal) {
                 Text(viewModel.show.name)
                     .font(.headline)
+                    .foregroundStyle(.white)
                     .lineLimit(1)
                     .opacity(isPastCover ? 1 : 0)
                     .accessibilityHidden(!isPastCover)
@@ -147,6 +166,9 @@ private struct ShowDetailScreen: View {
         }
         .task {
             await viewModel.holdForReveal()
+        }
+        .task(id: coverSource) {
+            barColor = await ShowDetailCoverTint.barColor(for: coverSource)
         }
         .task {
             await viewModel.loadWatchAvailability(using: appContainer.showRepository)
