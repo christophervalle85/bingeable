@@ -1,96 +1,267 @@
 import SwiftUI
 
-/// The collapsed season guide: verified seasons, then episodes by season.
-struct ShowDetailSeasonGuideSection: View {
+/// Season chips and the selected season's episodes, open on the page.
+struct ShowDetailSeasonsSection: View {
     @EnvironmentObject private var appContainer: AppContainer
     @ObservedObject var viewModel: ShowDetailViewModel
+    /// Seasons whose full list was asked for with "Show all".
+    @State private var showAllSeasons: Set<Int> = []
+
+    private var chips: [ShowDetailPresentation.SeasonChip] {
+        ShowDetailPresentation.seasonChips(
+            show: viewModel.show,
+            episodesBySeason: viewModel.seasonEpisodesByNumber,
+            verifiedSeasons: Set(viewModel.verifiedSeasons.map(\.number)),
+            failedSeasons: viewModel.failedSeasons
+        )
+    }
 
     var body: some View {
-        DisclosureGroup {
-            VStack(alignment: .leading, spacing: 12) {
-                if viewModel.releasedSeasons.isEmpty {
-                    Text(viewModel.isCheckingDetails ? "Checking seasons…" : "No released seasons are listed.")
-                        .font(.footnote)
-                        .foregroundStyle(WatchGuide.muted)
+        VStack(alignment: .leading, spacing: 12) {
+            ShowDetailSectionTitle("Seasons")
+            let chips = chips
+            if chips.isEmpty {
+                Text(viewModel.isCheckingDetails ? "Checking seasons…" : "No seasons are listed.")
+                    .font(.subheadline)
+                    .foregroundStyle(WatchGuide.muted)
+            } else {
+                SeasonChipRow(chips: chips, selected: viewModel.selectedSeasonNumber) { number in
+                    Task { await viewModel.selectSeason(number, using: appContainer.showRepository) }
                 }
-                ForEach(viewModel.verifiedSeasons) { season in
-                    HStack(alignment: .firstTextBaseline) {
-                        Text("Season \(season.number)")
-                        Spacer()
-                        VStack(alignment: .trailing, spacing: 2) {
-                            Text("\(season.episodeCount) episodes")
-                            Text("Finale \(DateParsing.mediumDateFormatter.string(from: season.finale))")
-                        }
-                        .foregroundStyle(WatchGuide.muted)
-                    }
-                    .font(.footnote)
+                if let number = viewModel.selectedSeasonNumber,
+                   let season = WatchGuideRelease.regularSeasons(for: viewModel.show).first(where: { $0.seasonNumber == number }) {
+                    seasonContent(season)
                 }
-                episodeExplorer
             }
-            .padding(.bottom, 12)
-        } label: {
-            ShowDetailSectionTitle("Season guide")
+        }
+        .padding(.vertical, 12)
+    }
+
+    @ViewBuilder
+    private func seasonContent(_ season: ShowSeason) -> some View {
+        let number = season.seasonNumber
+        let episodes = viewModel.seasonEpisodesByNumber[number]
+        VStack(alignment: .leading, spacing: 4) {
+            Text(ShowDetailPresentation.seasonHeader(season, episodes: episodes))
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(WatchGuide.ink)
+                .accessibilityAddTraits(.isHeader)
+
+            if viewModel.failedSeasons.contains(number) {
+                HStack(spacing: 8) {
+                    Text("Couldn’t load Season \(number)")
+                        .foregroundStyle(WatchGuide.muted)
+                    Text("·").foregroundStyle(WatchGuide.muted).accessibilityHidden(true)
+                    Button("Retry") {
+                        Task { await viewModel.selectSeason(number, using: appContainer.showRepository) }
+                    }
+                    .fontWeight(.semibold)
+                    .frame(minHeight: 44)
+                    .accessibilityLabel("Retry Season \(number)")
+                }
+                .font(.subheadline)
+            } else if let episodes {
+                episodeList(episodes, season: number)
+            } else {
+                VStack(spacing: 0) {
+                    ForEach(0..<ShowDetailPresentation.reservedRows(for: season), id: \.self) { _ in
+                        EpisodeRowView.placeholder
+                    }
+                }
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel("Loading Season \(number) episodes")
+            }
         }
     }
 
     @ViewBuilder
-    private var episodeExplorer: some View {
-        if !viewModel.releasedSeasons.isEmpty {
-            explorer
+    private func episodeList(_ episodes: [ShowEpisode], season: Int) -> some View {
+        if episodes.isEmpty {
+            Text("No episodes are listed yet.")
+                .font(.subheadline)
+                .foregroundStyle(WatchGuide.muted)
+                .frame(minHeight: 44, alignment: .leading)
+        } else {
+            let rows = episodes.map { ShowDetailPresentation.episodeRow($0) }
+            let visible = ShowDetailPresentation.visibleRows(rows, showAll: showAllSeasons.contains(season))
+            LazyVStack(alignment: .leading, spacing: 0) {
+                ForEach(visible.rows) { row in
+                    EpisodeRowView(row: row)
+                        .id("\(season)-\(row.id)")
+                    Divider()
+                }
+            }
+            if visible.hiddenCount > 0 {
+                Button("Show all \(rows.count) episodes") {
+                    showAllSeasons.insert(season)
+                }
+                .font(.subheadline.weight(.semibold))
+                .frame(minHeight: 44)
+            }
+        }
+    }
+}
+
+/// Horizontally scrolling season chips. The selected chip is filled with ink.
+private struct SeasonChipRow: View {
+    let chips: [ShowDetailPresentation.SeasonChip]
+    let selected: Int?
+    let select: (Int) -> Void
+
+    var body: some View {
+        ScrollViewReader { proxy in
+            ScrollView(.horizontal) {
+                HStack(spacing: 8) {
+                    ForEach(chips) { chip in
+                        chipButton(chip)
+                            .id(chip.number)
+                    }
+                }
+            }
+            .scrollIndicators(.hidden)
+            .onAppear {
+                if let selected { proxy.scrollTo(selected) }
+            }
         }
     }
 
-    private var explorer: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Menu {
-                ForEach(viewModel.releasedSeasons) { season in
-                    Button("Season \(season.seasonNumber)") {
-                        Task { await viewModel.selectSeason(season.seasonNumber, using: appContainer.showRepository) }
-                    }
+    private func chipButton(_ chip: ShowDetailPresentation.SeasonChip) -> some View {
+        let isSelected = chip.number == selected
+        return Button {
+            select(chip.number)
+        } label: {
+            HStack(spacing: 6) {
+                Text(chip.title)
+                if let symbol = symbol(for: chip.state) {
+                    Image(systemName: symbol)
+                        .imageScale(.small)
+                        .foregroundStyle(isSelected ? WatchGuide.paper : symbolColor(for: chip.state))
                 }
+            }
+            .font(.subheadline.weight(.semibold))
+            .foregroundStyle(isSelected ? WatchGuide.paper : WatchGuide.ink)
+            .padding(.horizontal, 14)
+            .frame(minHeight: 44)
+            .background(isSelected ? WatchGuide.ink : Color.clear, in: Capsule())
+            .overlay {
+                Capsule().strokeBorder(WatchGuide.ink.opacity(isSelected ? 0 : 0.22))
+            }
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(chip.title)
+        .accessibilityValue(chip.stateDescription ?? "")
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
+    }
+
+    private func symbol(for state: ShowDetailPresentation.SeasonChip.State) -> String? {
+        switch state {
+        case .complete: "checkmark.circle.fill"
+        case .airing: "circle.lefthalf.filled"
+        case .upcoming: "calendar"
+        case .failed: "exclamationmark.triangle"
+        case .released: nil
+        }
+    }
+
+    private func symbolColor(for state: ShowDetailPresentation.SeasonChip.State) -> Color {
+        state == .complete ? WatchGuide.green : WatchGuide.muted
+    }
+}
+
+/// One episode: 16:9 still, "E3 · Title", air date and runtime. The summary stays hidden until
+/// the row is tapped, so nothing is spoiled by scrolling past.
+private struct EpisodeRowView: View {
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    let row: ShowDetailPresentation.EpisodeRow
+    @State private var isExpanded = false
+
+    static let stillSize = CGSize(width: 112, height: 63)
+
+    static var placeholder: some View {
+        HStack(alignment: .top, spacing: 12) {
+            RoundedRectangle(cornerRadius: 6)
+                .fill(WatchGuide.ink.opacity(0.08))
+                .frame(width: stillSize.width, height: stillSize.height)
+            VStack(alignment: .leading, spacing: 3) {
+                Text("E1 · An episode title").font(.subheadline.weight(.semibold))
+                Text("Jan 1, 2024 · 45 min").font(.caption)
+            }
+            .redacted(reason: .placeholder)
+            Spacer(minLength: 0)
+        }
+        .padding(.vertical, 10)
+    }
+
+    var body: some View {
+        if row.overview.isEmpty {
+            content
+                .accessibilityElement(children: .combine)
+        } else {
+            Button {
+                withAnimation(reduceMotion ? nil : .snappy(duration: 0.2)) { isExpanded.toggle() }
             } label: {
-                Label("Episodes by season", systemImage: "list.bullet")
-                    .font(.subheadline.weight(.semibold))
-                    .frame(minHeight: 44)
+                content.contentShape(Rectangle())
             }
-            .accessibilityLabel("Season selector")
-
-            if let selected = viewModel.selectedSeasonNumber {
-                Text("Season \(selected)")
-                    .font(.caption.weight(.semibold))
-                if viewModel.failedSeasons.contains(selected) {
-                    Button("Retry episodes") {
-                        Task { await viewModel.selectSeason(selected, using: appContainer.showRepository) }
-                    }
-                } else if let episodes = viewModel.seasonEpisodesByNumber[selected] {
-                    let aired = episodes.filter { $0.airDate.map { $0 <= .now } == true }
-                    if aired.isEmpty {
-                        Text("No aired episodes are listed.").font(.footnote)
-                    }
-                    ForEach(aired) { episode in
-                        if episode.overview.isEmpty {
-                            episodeLabel(episode)
-                        } else {
-                            DisclosureGroup {
-                                Text(episode.overview).font(.footnote).padding(.vertical, 6)
-                            } label: {
-                                episodeLabel(episode)
-                            }
-                        }
-                    }
-                } else {
-                    ProgressView().accessibilityLabel("Loading episodes")
-                }
-            }
+            .buttonStyle(.plain)
+            .accessibilityElement(children: .combine)
+            .accessibilityHint(isExpanded ? "Hides the episode summary" : "Shows the episode summary")
         }
     }
 
-    private func episodeLabel(_ episode: ShowEpisode) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 8) {
-            Text("E\(episode.episodeNumber)").foregroundStyle(WatchGuide.muted)
-            Text(episode.name)
+    private var content: some View {
+        let layout = dynamicTypeSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 8))
+            : AnyLayout(HStackLayout(alignment: .top, spacing: 12))
+        return layout {
+            still
+            HStack(alignment: .top, spacing: 8) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(row.title)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(row.isAired ? WatchGuide.ink : WatchGuide.muted)
+                    Text(row.detail)
+                        .font(.caption)
+                        .foregroundStyle(WatchGuide.muted)
+                    if isExpanded {
+                        Text(row.overview)
+                            .font(.footnote)
+                            .foregroundStyle(WatchGuide.ink)
+                            .lineSpacing(2)
+                            .padding(.top, 6)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                if !row.overview.isEmpty {
+                    Image(systemName: "chevron.down")
+                        .imageScale(.small)
+                        .foregroundStyle(WatchGuide.muted)
+                        .rotationEffect(.degrees(isExpanded ? 180 : 0))
+                        .accessibilityHidden(true)
+                }
+            }
         }
-        .font(.subheadline)
+        .padding(.vertical, 10)
         .frame(minHeight: 44, alignment: .leading)
+    }
+
+    @ViewBuilder
+    private var still: some View {
+        let shape = RoundedRectangle(cornerRadius: 6)
+        if row.isAired {
+            // TMDB stills come in w92, w185 and w300; 185 px keeps the request on a listed size.
+            WatchGuideArtwork(path: row.stillPath, pixelWidth: 185)
+                .frame(width: Self.stillSize.width, height: Self.stillSize.height)
+                .clipShape(shape)
+                .accessibilityHidden(true)
+        } else {
+            // Unaired: an empty frame keeps the titles aligned, with no image to suggest it's out.
+            shape
+                .strokeBorder(WatchGuide.ink.opacity(0.12), style: StrokeStyle(lineWidth: 1, dash: [4, 3]))
+                .frame(width: Self.stillSize.width, height: Self.stillSize.height)
+                .accessibilityHidden(true)
+        }
     }
 }

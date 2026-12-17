@@ -73,3 +73,149 @@ extension ShowDetailPresentation {
         Duration.seconds(minutes * 60).formatted(.units(allowed: [.hours, .minutes], width: .abbreviated))
     }
 }
+
+// MARK: - Seasons and episodes
+
+extension ShowDetailPresentation {
+    /// Rows shown before "Show all N".
+    static let episodeRowLimit = 20
+    /// Most placeholder rows reserved while a season loads.
+    static let reservedRowLimit = 6
+
+    struct SeasonChip: Equatable, Identifiable {
+        enum State: Equatable {
+            /// Every episode verified as aired.
+            case complete
+            /// Some episodes have aired and more are scheduled.
+            case airing
+            /// Not out yet, or no air date listed.
+            case upcoming
+            /// Episodes couldn't load.
+            case failed
+            /// Out, but not verified either way; no claim is made.
+            case released
+        }
+
+        let number: Int
+        let state: State
+
+        var id: Int { number }
+        var title: String { "Season \(number)" }
+
+        /// What VoiceOver reads after the title.
+        var stateDescription: String? {
+            switch state {
+            case .complete: "Complete"
+            case .airing: "Airing"
+            case .upcoming: "Upcoming"
+            case .failed: "Couldn’t load"
+            case .released: nil
+            }
+        }
+    }
+
+    /// One chip per regular season, in order.
+    static func seasonChips(
+        show: Show,
+        episodesBySeason: [Int: [ShowEpisode]],
+        verifiedSeasons: Set<Int>,
+        failedSeasons: Set<Int>,
+        now: Date = .now
+    ) -> [SeasonChip] {
+        WatchGuideRelease.regularSeasons(for: show).map { season in
+            let number = season.seasonNumber
+            let state: SeasonChip.State
+            if failedSeasons.contains(number) {
+                state = .failed
+            } else if verifiedSeasons.contains(number) {
+                state = .complete
+            } else if season.airDate.map({ $0 > now }) != false {
+                state = .upcoming
+            } else if let episodes = episodesBySeason[number] {
+                let aired = episodes.filter { isAired($0, now: now) }
+                state = !aired.isEmpty && aired.count < episodes.count ? .airing : .released
+            } else if case let .announced(next, _)? = show.nextEpisodeEvidence, next == number {
+                state = .airing
+            } else {
+                state = .released
+            }
+            return SeasonChip(number: number, state: state)
+        }
+    }
+
+    /// Season 1 when it's listed, otherwise the first released season, otherwise the first one.
+    static func defaultSeason(for show: Show, now: Date = .now) -> Int? {
+        let regular = WatchGuideRelease.regularSeasons(for: show)
+        if regular.contains(where: { $0.seasonNumber == 1 }) { return 1 }
+        return (regular.first { $0.airDate.map { $0 <= now } != false } ?? regular.first)?.seasonNumber
+    }
+
+    /// "Season 3 · 10 episodes · Finale Dec 1".
+    static func seasonHeader(_ season: ShowSeason, episodes: [ShowEpisode]?, now: Date = .now) -> String {
+        var parts = ["Season \(season.seasonNumber)"]
+        if let count = episodes?.count ?? season.episodeCount, count > 0 {
+            parts.append(count == 1 ? "1 episode" : "\(count) episodes")
+        }
+        if let episodes, let last = episodes.last, let date = last.airDate {
+            let formatted = DateParsing.mediumDateFormatter.string(from: date)
+            parts.append(date <= now ? "Finale \(formatted)" : "Finale airs \(formatted)")
+        } else if episodes == nil, let premiere = season.airDate, premiere > now {
+            parts.append("Premieres \(DateParsing.mediumDateFormatter.string(from: premiere))")
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    struct EpisodeRow: Equatable, Identifiable {
+        let id: Int
+        /// "E3 · Title".
+        let title: String
+        /// "Dec 1, 2024 · 58 min", "Airs Dec 8, 2026" or "Date not announced".
+        let detail: String
+        let isAired: Bool
+        /// Nil for unaired episodes, which show no still.
+        let stillPath: String?
+        /// Hidden until the row is tapped. Empty when none is listed.
+        let overview: String
+    }
+
+    static func episodeRow(_ episode: ShowEpisode, now: Date = .now) -> EpisodeRow {
+        let aired = isAired(episode, now: now)
+        let name = episode.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let title = name.isEmpty ? "E\(episode.episodeNumber)" : "E\(episode.episodeNumber) · \(name)"
+        let detail: String
+        if let date = episode.airDate {
+            let formatted = DateParsing.mediumDateFormatter.string(from: date)
+            if aired {
+                let runtime = episode.runtimeMinutes.flatMap { $0 > 0 ? "\($0) min" : nil }
+                detail = [formatted, runtime].compactMap { $0 }.joined(separator: " · ")
+            } else {
+                detail = "Airs \(formatted)"
+            }
+        } else {
+            detail = "Date not announced"
+        }
+        return EpisodeRow(
+            id: episode.episodeNumber,
+            title: title,
+            detail: detail,
+            isAired: aired,
+            stillPath: aired ? episode.stillPath.flatMap { $0.isEmpty ? nil : $0 } : nil,
+            overview: aired ? episode.overview.trimmingCharacters(in: .whitespacesAndNewlines) : ""
+        )
+    }
+
+    /// The rows to draw: the first `episodeRowLimit` unless everything was asked for.
+    static func visibleRows<Row>(_ rows: [Row], showAll: Bool) -> (rows: [Row], hiddenCount: Int) {
+        guard !showAll, rows.count > episodeRowLimit else { return (rows, 0) }
+        return (Array(rows.prefix(episodeRowLimit)), rows.count - episodeRowLimit)
+    }
+
+    /// Placeholder rows to reserve while a season loads, so the list doesn't jump.
+    static func reservedRows(for season: ShowSeason) -> Int {
+        min(season.episodeCount ?? reservedRowLimit, reservedRowLimit)
+    }
+
+    static func isAired(_ episode: ShowEpisode, now: Date) -> Bool {
+        episode.airDate.map { $0 <= now } == true
+    }
+}

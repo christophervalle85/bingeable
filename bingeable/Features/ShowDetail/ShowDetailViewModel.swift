@@ -62,6 +62,7 @@ final class ShowDetailViewModel: ObservableObject {
         self.now = now
         self.sleep = sleep
         self.snapshots = snapshots
+        selectedSeasonNumber = ShowDetailPresentation.defaultSeason(for: seedShow, now: now())
         if let snapshot = snapshots?.freshSnapshot(for: seedShow.id, asOf: now()) {
             apply(snapshot)
         }
@@ -75,7 +76,7 @@ final class ShowDetailViewModel: ObservableObject {
         seasonEpisodesByNumber = snapshot.episodesBySeason
         lastRefreshAt = snapshot.lastRefreshAt
         watchAvailability = snapshot.watchAvailability
-        selectedSeasonNumber = releasedSeasons.first?.seasonNumber
+        selectedSeasonNumber = ShowDetailPresentation.defaultSeason(for: snapshot.show, now: now())
         hasLoaded = true
         isCheckingDetails = false
         isRevealed = true
@@ -197,13 +198,14 @@ final class ShowDetailViewModel: ObservableObject {
         }
 
         let seasonNumbers = releasedSeasons.map(\.seasonNumber)
-        // Drop episodes of seasons the refreshed detail no longer lists as released.
-        let released = Set(seasonNumbers)
-        if seasonEpisodesByNumber.keys.contains(where: { !released.contains($0) }) {
-            seasonEpisodesByNumber = seasonEpisodesByNumber.filter { released.contains($0.key) }
+        // Drop episodes of seasons the refreshed detail no longer lists. Upcoming seasons the
+        // viewer opened keep theirs; they never count toward readiness.
+        let listed = Set(WatchGuideRelease.regularSeasons(for: show).map(\.seasonNumber))
+        if seasonEpisodesByNumber.keys.contains(where: { !listed.contains($0) }) {
+            seasonEpisodesByNumber = seasonEpisodesByNumber.filter { listed.contains($0.key) }
         }
-        if !seasonNumbers.contains(selectedSeasonNumber ?? -1) {
-            selectedSeasonNumber = seasonNumbers.first
+        if !listed.contains(selectedSeasonNumber ?? -1) {
+            selectedSeasonNumber = ShowDetailPresentation.defaultSeason(for: show, now: now())
         }
 
         // Fetch the latest seasons and season 1 first. A bounded batch keeps long-running shows responsive.

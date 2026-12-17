@@ -52,7 +52,7 @@ private struct ShowDetailScreen: View {
 
                     VStack(alignment: .leading, spacing: 0) {
                         Divider()
-                        ShowDetailSeasonGuideSection(viewModel: viewModel)
+                        ShowDetailSeasonsSection(viewModel: viewModel)
                         Divider()
                         ShowDetailWhereToWatchSection(viewModel: viewModel, selectedServices: selectedServices)
                     }
