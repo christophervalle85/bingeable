@@ -126,6 +126,24 @@ struct ShowDetailOpeningTests {
         #expect(store.snapshot(for: 9201) == nil)
     }
 
+    @Test("An upcoming default season loads after the reveal, and an empty one settles instead of loading forever")
+    func upcomingSelectedSeasonLoads() async {
+        let premiere = Date.now.addingTimeInterval(30 * 86_400)
+        let upcoming = show(status: .planned, seasons: [ShowSeason(seasonNumber: 1, name: "Season 1", airDate: premiere, episodeCount: nil)])
+        let repository = CountingRepository(show: upcoming, episodes: [:])
+        let model = ShowDetailViewModel(seedShow: upcoming, sleep: ManualSleeper().sleep)
+        #expect(model.selectedSeasonNumber == 1)
+        #expect(model.releasedSeasons.isEmpty)
+
+        await model.load(using: repository)
+
+        #expect(await repository.seasonRequests == [1])
+        // Loaded and empty, so the section shows its "not listed yet" line instead of placeholders.
+        #expect(model.seasonEpisodesByNumber[1] == [])
+        #expect(model.failedSeasons.isEmpty)
+        #expect(model.isRevealed)
+    }
+
     @Test("The store keeps at most 24 shows and 5,000 episodes, dropping the oldest")
     func storeLimits() {
         let store = ShowDetailSnapshotStore()
@@ -148,22 +166,29 @@ struct ShowDetailOpeningTests {
 
     // MARK: - Fixtures
 
-    private func show(id: Int = 9201, evidenceFetchedAt: Date = .now) -> Show {
+    private func show(
+        id: Int = 9201,
+        evidenceFetchedAt: Date = .now,
+        status: ShowStatus = .ended,
+        seasons: [ShowSeason]? = nil,
+        backdropPath: String? = "/backdrop.jpg",
+        posterPath: String? = nil
+    ) -> Show {
         Show(
             id: id,
             name: "Opening show",
-            posterPath: nil,
+            posterPath: posterPath,
             overview: "A show.",
             genres: [],
-            status: .ended,
+            status: status,
             lastAirDate: past,
             nextEpisodeAirDate: nil,
             airedEpisodeCount: nil,
-            seasons: [
+            seasons: seasons ?? [
                 ShowSeason(seasonNumber: 1, name: "Season 1", airDate: past, episodeCount: 2),
                 ShowSeason(seasonNumber: 2, name: "Season 2", airDate: past.addingTimeInterval(86_400 * 30), episodeCount: 2)
             ],
-            backdropPath: "/backdrop.jpg",
+            backdropPath: backdropPath,
             declaredSeasonCount: 2,
             declaredEpisodeCount: 4,
             nextEpisodeEvidence: .noneScheduled,
@@ -195,6 +220,7 @@ private actor CountingRepository: ShowRepository {
     let failingSeasons: Set<Int>
     let detailGate: ManualSleeper?
     private(set) var calls = 0
+    private(set) var seasonRequests: [Int] = []
 
     init(show: Show, episodes: [Int: [ShowEpisode]], failingSeasons: Set<Int> = [], detailGate: ManualSleeper? = nil) {
         self.show = show
@@ -216,6 +242,7 @@ private actor CountingRepository: ShowRepository {
     func clearCache() async {}
     func seasonEpisodes(showID: Int, seasonNumber: Int) async throws -> [ShowEpisode] {
         calls += 1
+        seasonRequests.append(seasonNumber)
         if failingSeasons.contains(seasonNumber) { throw URLError(.timedOut) }
         return episodes[seasonNumber] ?? []
     }

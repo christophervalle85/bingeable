@@ -219,6 +219,12 @@ final class ShowDetailViewModel: ObservableObject {
         // Detail and the first batch are in: shows with up to 8 seasons are complete, and the rest
         // fill in below the fold.
         if !Task.isCancelled { isRevealed = true }
+        // The default selection can be an upcoming season (a show whose only listed season hasn't
+        // premiered). It isn't in the released set, so load it here, after the reveal, or its
+        // placeholder rows would never resolve.
+        if let selected = selectedSeasonNumber, !seasonNumbers.contains(selected), !refused, !Task.isCancelled {
+            refused = await loadEpisodes(for: selected, using: repository, force: refetch)
+        }
         // After a 429 or 503, stop instead of spending more of the allowance.
         for number in seasonNumbers.reversed() where !prioritized.contains(number) && !refused {
             guard !Task.isCancelled else { return }
