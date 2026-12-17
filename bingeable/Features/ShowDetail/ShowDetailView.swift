@@ -104,8 +104,10 @@ private struct ShowDetailScreen: View {
             withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) { isPastCover = past }
         }
         // Over the cover the bar is clear: no title, light controls, and no edge blur on the
-        // image. Past it, the bar is solid paper with the show's name.
-        .scrollEdgeEffectHidden(!isPastCover, for: .top)
+        // image. Past it, the bar is a see-through frosted blur with the show's name, so the page
+        // scrolls softly under it instead of under a flat block of paper.
+        // The bar's own frost does the blurring; the system edge effect on top of it greyed it.
+        .scrollEdgeEffectHidden(true, for: .top)
         // Dark above the middle, so pulling down past the cover shows the cover's colour (and the
         // clear bar's light back button stays readable); paper below for the end of the page.
         .background {
@@ -117,7 +119,7 @@ private struct ShowDetailScreen: View {
         }
         .foregroundStyle(WatchGuide.ink)
         .toolbar(.visible, for: .navigationBar)
-        .toolbarBackground(WatchGuide.paper, for: .navigationBar)
+        .toolbarBackground(.ultraThinMaterial, for: .navigationBar)
         .toolbarBackgroundVisibility(isPastCover ? .visible : .hidden, for: .navigationBar)
         .toolbarColorScheme(isPastCover ? .light : .dark, for: .navigationBar)
         .navigationBarTitleDisplayMode(.inline)
