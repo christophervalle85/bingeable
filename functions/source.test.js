@@ -37,12 +37,13 @@ test("only explicitly cosmetic changes can skip a readiness check", async () => 
     {changes: [{key: "season", items: [{time: "2026-12-02 20:00:00 UTC"}]}]},
     {changes: []}, {changes: [{key: "some_future_key"}]},
     {total_pages: 2, changes: [{key: "poster"}]},
+    {}, {changes: [{key: "episode", items: [{time: "invalid"}]}]},
   ]);
-  assert.equal((await source.changes(1396, window)).relevant, false);
+  assert.deepEqual(await source.changes(1396, window), {relevant: false, changedAt: null, historyOutcome: "cosmetic"});
   assert.deepEqual(await source.changes(1396, window),
-    {relevant: true, changedAt: "2026-12-02T20:00:00.000Z"});
-  for (let i = 0; i < 3; i++) {
-    assert.deepEqual(await source.changes(1396, window), {relevant: true, changedAt: null});
+    {relevant: true, changedAt: "2026-12-02T20:00:00.000Z", historyOutcome: "unscoped"});
+  for (const historyOutcome of ["empty", "malformed", "incomplete", "malformed", "malformed"]) {
+    assert.deepEqual(await source.changes(1396, window), {relevant: true, changedAt: null, historyOutcome});
   }
 });
 
@@ -75,7 +76,9 @@ test("only explicit episode and season identities narrow a relevant change", asy
     {changes: [{key: "future_key", items: [item({season_number: 2})]}]},
   ]);
   assert.deepEqual((await source.changes(1396, window)).affectedSeasons, []);
-  assert.deepEqual((await source.changes(1396, window)).affectedSeasons, [2, 3]);
+  const scoped = await source.changes(1396, window);
+  assert.deepEqual(scoped.affectedSeasons, [2, 3]);
+  assert.equal(scoped.historyOutcome, "scoped");
   assert.equal((await source.changes(1396, window)).affectedSeasons, undefined);
   assert.equal((await source.changes(1396, window)).affectedSeasons, undefined);
 });

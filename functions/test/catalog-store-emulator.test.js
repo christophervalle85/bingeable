@@ -253,3 +253,26 @@ test("with showEvidence both publishes fence by each show's lease and the browse
   await assert.rejects(store.publishBrowseCatalog("stale-token", later(4), {showEvidence: true}), /lease lost/);
   assert.deepEqual([...(await controlDoc()).browseVisible].sort(), [1, 2]);
 });
+
+test("a continued refresh commits all season parts before both Discover publications", {
+  skip: offline ? false : "Set FIRESTORE_EMULATOR_HOST to a loopback Firestore emulator",
+}, async t => {
+  const {title, tmdb} = require("./evidence-fixture.cjs");
+  const {BROWSE_MANIFEST_PATH} = require("../discover-browse");
+  const db = new Firestore({projectId: "demo-continuation-" + randomBytes(5).toString("hex")});
+  t.after(() => db.terminate());
+  const store = createFirestoreCatalogStore(db);
+  // Two batches of twenty seasons, then one season in the extra pass.
+  const seasons = Array.from({length: 41}, () => ({episodes: 1, airDate: "2025-01-01"}));
+  const world = tmdb({titles: [title(42, {status: "Ended", seasons})], ranking: [42]});
+  const report = await world.run(store, NOW, {publishBrowse: true, continueVisible: true});
+  assert.deepEqual(report.errors, []);
+  assert.equal(report.refresh.extraRequests, 1);
+  const work = await store.readWork(42);
+  assert.equal(work.stage, null);
+  assert.equal(Object.keys(work.active.parts).length, 41);
+  assert.equal((await store.readShow(42)).readinessV2.fullSeries, true);
+  for (const path of [DISCOVER_PATH, BROWSE_MANIFEST_PATH]) {
+    assert.equal((await db.doc(path).get()).data().publishedAt, NOW);
+  }
+});
