@@ -104,6 +104,16 @@ struct ShowDetailSeasonsTests {
         #expect(ShowDetailPresentation.reservedRows(for: season(1, airDate: now, episodes: nil)) == 6)
     }
 
+    @Test("Airing and upcoming seasons say so in words on the chip; others show no word")
+    func chipBadges() {
+        typealias Chip = ShowDetailPresentation.SeasonChip
+        #expect(Chip(number: 1, state: .airing).badge == "Airing")
+        #expect(Chip(number: 2, state: .upcoming).badge == "Upcoming")
+        #expect(Chip(number: 3, state: .complete).badge == nil)
+        #expect(Chip(number: 4, state: .released).badge == nil)
+        #expect(Chip(number: 5, state: .failed).badge == nil)
+    }
+
     @Test("The season summary gives the count, not the season name or the finale date")
     func seasonSummary() {
         let episodes = [episode(1, aired: now.addingTimeInterval(-8 * day)), episode(2, aired: now.addingTimeInterval(-day))]

@@ -163,6 +163,13 @@ private struct SeasonChipRow: View {
         } label: {
             HStack(spacing: 6) {
                 Text(chip.title)
+                if let badge = chip.badge {
+                    // A word rather than an icon, so it needs no explaining. VoiceOver hears it
+                    // through the chip's value.
+                    Text(badge)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(isSelected ? WatchGuide.paper.opacity(0.72) : WatchGuide.muted)
+                }
                 if let symbol = symbol(for: chip.state) {
                     Image(systemName: symbol)
                         .imageScale(.small)
@@ -187,10 +194,9 @@ private struct SeasonChipRow: View {
 
     private func symbol(for state: ShowDetailPresentation.SeasonChip.State) -> String? {
         switch state {
-        // Complete seasons carry no mark; VoiceOver still reads "Complete".
-        case .complete, .released: nil
-        case .airing: "circle.lefthalf.filled"
-        case .upcoming: "calendar"
+        // Complete seasons carry no mark (VoiceOver still reads "Complete"); airing and upcoming
+        // seasons say so in words.
+        case .complete, .released, .airing, .upcoming: nil
         case .failed: "exclamationmark.triangle"
         }
     }
@@ -284,9 +290,15 @@ private struct EpisodeRowView: View {
                 .clipShape(shape)
                 .accessibilityHidden(true)
         } else {
-            // Unaired: an empty frame keeps the titles aligned, with no image to suggest it's out.
+            // Unaired: a labelled empty frame keeps the titles aligned, with no image to suggest
+            // it's out. VoiceOver hears "Airs …" from the row's date line instead.
             shape
                 .strokeBorder(WatchGuide.ink.opacity(0.12), style: StrokeStyle(lineWidth: 1, dash: [4, 3]))
+                .overlay {
+                    Text("Upcoming")
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(WatchGuide.muted)
+                }
                 .frame(width: Self.stillSize.width, height: Self.stillSize.height)
                 .accessibilityHidden(true)
         }
