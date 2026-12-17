@@ -21,7 +21,7 @@ struct ShowDetailWhereToWatchSection: View {
                     Button("Retry") {
                         Task { await viewModel.loadWatchAvailability(using: appContainer.showRepository, force: true) }
                     }
-                } else if case let .regional(country, providers, link)? = viewModel.watchAvailability?.prioritizing(selectedServices) {
+                } else if case let .regional(country, providers, link)? = viewModel.watchAvailability {
                     regionalProviders(country: country, providers: providers, link: link)
                 } else if viewModel.watchAvailability == .unconfirmed {
                     Text("Streaming availability is unconfirmed for your region.")
@@ -40,31 +40,83 @@ struct ShowDetailWhereToWatchSection: View {
 
     private func regionalProviders(country: String, providers: [WatchProvider], link: URL?) -> some View {
         let name = Locale.current.localizedString(forRegionCode: country) ?? country
+        let arranged = WatchServiceGrouping.arrange(providers, subscribedProviderIDs: selectedServices)
         return VStack(alignment: .leading, spacing: 10) {
-            if providers.isEmpty {
+            if arranged.services.isEmpty && arranged.tvProviders.isEmpty {
                 Text("No subscription options listed for \(name).")
             } else {
                 Text(name).fontWeight(.semibold)
-                if !selectedServices.isEmpty, !providers.contains(where: { selectedServices.contains($0.id) }) {
+                if !selectedServices.isEmpty, !arranged.services.contains(where: { $0.isYours(selectedServices) }) {
                     Text("None of your services are listed.")
                 }
-                ForEach(providers) { provider in
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(provider.name)
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(WatchGuide.ink)
-                        if selectedServices.contains(provider.id) {
-                            Text("One of your services").foregroundStyle(WatchGuide.green)
-                        }
+                ForEach(arranged.services) { group in
+                    WatchServiceRow(group: group, isYours: group.isYours(selectedServices))
+                }
+                if !arranged.tvProviders.isEmpty {
+                    Text("With a TV provider")
+                        .padding(.top, 4)
+                    ForEach(arranged.tvProviders) { group in
+                        WatchServiceRow(group: group, isYours: false, muted: true)
                     }
-                    .accessibilityElement(children: .combine)
-                    .accessibilityIdentifier("detail-provider-\(provider.id)")
                 }
             }
             if let link {
                 Link("View streaming options", destination: link).frame(minHeight: 44)
             }
             Text("Streaming data by JustWatch").font(.caption)
+        }
+    }
+}
+
+/// A service with its logo (or its initial when there's no usable logo) and, when it applies,
+/// "One of your services".
+private struct WatchServiceRow: View {
+    @ScaledMetric(relativeTo: .subheadline) private var logoSize = 32.0
+    let group: WatchServiceGroup
+    let isYours: Bool
+    var muted = false
+
+    var body: some View {
+        HStack(spacing: 12) {
+            logo
+                .frame(width: logoSize, height: logoSize)
+                .clipShape(RoundedRectangle(cornerRadius: logoSize * 0.22, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: logoSize * 0.22, style: .continuous)
+                        .strokeBorder(WatchGuide.ink.opacity(0.1))
+                }
+                .opacity(muted ? 0.75 : 1)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(group.name)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(muted ? WatchGuide.muted : WatchGuide.ink)
+                if isYours {
+                    Text("One of your services").foregroundStyle(WatchGuide.green)
+                }
+                if !group.variantNames.isEmpty {
+                    Text("Also listed: \(group.variantNames.formatted(.list(type: .and)))")
+                        .font(.caption)
+                }
+            }
+        }
+        .frame(minHeight: 44, alignment: .leading)
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("detail-provider-\(group.providerIDs.first ?? 0)")
+    }
+
+    @ViewBuilder
+    private var logo: some View {
+        if let path = group.logoPath {
+            // 32 pt at up to 2x stays within TMDB's w92 logo size.
+            WatchGuideArtwork(path: path, pixelWidth: 92)
+        } else {
+            ZStack {
+                Rectangle().fill(WatchGuide.green.opacity(0.14))
+                Text(group.name.prefix(1).uppercased())
+                    .font(.system(.subheadline, design: .serif).weight(.semibold))
+                    .foregroundStyle(WatchGuide.green)
+            }
         }
     }
 }

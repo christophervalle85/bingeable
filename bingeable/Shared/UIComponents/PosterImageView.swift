@@ -10,7 +10,7 @@ struct WatchGuideArtwork: View {
             let asset = "sample-" + path.dropFirst("sample:".count)
             Image(wide ? asset + "-wide" : asset).resizable().scaledToFill()
         } else if let path, !path.isEmpty {
-            let size = wide ? "w780" : (pixelWidth <= 185 ? "w185" : pixelWidth <= 342 ? "w342" : "w500")
+            let size = wide ? "w780" : (pixelWidth <= 92 ? "w92" : pixelWidth <= 185 ? "w185" : pixelWidth <= 342 ? "w342" : "w500")
             let url = AppConfiguration.tmdbImageBaseURL.appendingPathComponent(size)
                 .appendingPathComponent(path.trimmingCharacters(in: CharacterSet(charactersIn: "/")))
             AsyncImage(url: url) { image in
