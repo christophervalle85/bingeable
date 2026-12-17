@@ -683,10 +683,11 @@ struct CatalogShowDetailRepositoryTests {
         var ongoing = FixtureShow.regular(id: 4030, seasons: 1, status: "Returning Series")
         ongoing.next = .scheduled(season: 2, episode: 1, airDate: "2031-01-01")
 
-        // Ongoing, fetched and checked 3 days ago: no fresh evidence.
-        let stale = FakeShowDetailFunction([ongoing], fetchedAt: now - 3 * day, checkedAt: now - 3 * day)
+        // Ongoing (open tier, next episode years away), fetched and checked 10 days ago: past
+        // the open tier's 9-day lease, so no fresh evidence.
+        let stale = FakeShowDetailFunction([ongoing], fetchedAt: now - 10 * day, checkedAt: now - 10 * day)
         let staleShow = try await catalogRepository(stale).showDetail(showID: 4030)
-        #expect(staleShow.evidenceFetchedAt == now - 3 * day)
+        #expect(staleShow.evidenceFetchedAt == now - 10 * day)
         #expect(!WatchGuideRelease.hasFreshEvidence(staleShow))
 
         // Finished, fetched 120 days ago but vouched for an hour ago by the changes feed: fresh.
@@ -695,8 +696,8 @@ struct CatalogShowDetailRepositoryTests {
         #expect(vouchedShow.evidenceFetchedAt == now - 3600)
         #expect(WatchGuideRelease.hasFreshEvidence(vouchedShow))
 
-        // Finished, last vouched 8 days ago: past the 7-day settled window.
-        let lapsed = FakeShowDetailFunction([.regular(id: 4032, seasons: 1)], fetchedAt: now - 120 * day, checkedAt: now - 8 * day)
+        // Finished, last vouched 33 days ago: past the closed tier's 32-day lease.
+        let lapsed = FakeShowDetailFunction([.regular(id: 4032, seasons: 1)], fetchedAt: now - 120 * day, checkedAt: now - 33 * day)
         #expect(!WatchGuideRelease.hasFreshEvidence(try await catalogRepository(lapsed).showDetail(showID: 4032)))
     }
 
@@ -1078,20 +1079,22 @@ struct CatalogShowDetailSettledTests {
         (ShowStatus.ended, true), (.canceled, true), (.returningSeries, false), (.inProduction, false)
     ])
     func settledWindow(_ status: ShowStatus, _ settled: Bool) {
-        let fetched = Date.now.addingTimeInterval(-3 * 86_400)
+        // 10 days: inside the closed tier's 32-day lease, past the open tier's 9-day lease.
+        let fetched = Date.now.addingTimeInterval(-10 * 86_400)
         let show = Show(id: 8001, name: "Settled", posterPath: nil, overview: "", genres: [], status: status, lastAirDate: nil,
                         nextEpisodeAirDate: nil, airedEpisodeCount: nil, nextEpisodeEvidence: .noneScheduled, evidenceFetchedAt: fetched)
         #expect(WatchGuideRelease.hasFreshEvidence(show) == settled)
-        #expect(WatchGuideRelease.evidenceExpiry(show) == fetched.addingTimeInterval((settled ? 7 : 1) * 86_400))
+        #expect(WatchGuideRelease.evidenceExpiry(show) == fetched.addingTimeInterval((settled ? 32 : 9) * 86_400))
     }
 
-    @Test("A canceled show with an announced episode is not settled")
+    @Test("A canceled show with an announced episode is not settled: it gets the open tier's 9-day lease")
     func canceledWithAnnouncedEpisode() {
-        let fetched = Date.now.addingTimeInterval(-3 * 86_400)
+        let fetched = Date.now.addingTimeInterval(-10 * 86_400)
         let show = Show(id: 8002, name: "Revived", posterPath: nil, overview: "", genres: [], status: .canceled, lastAirDate: nil,
                         nextEpisodeAirDate: nil, airedEpisodeCount: nil,
                         nextEpisodeEvidence: .announced(seasonNumber: 3, episodeNumber: 1), evidenceFetchedAt: fetched)
         #expect(!WatchGuideRelease.hasFreshEvidence(show))
+        #expect(WatchGuideRelease.evidenceExpiry(show) == fetched.addingTimeInterval(9 * 86_400))
     }
 }
 

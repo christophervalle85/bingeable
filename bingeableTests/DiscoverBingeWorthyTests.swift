@@ -140,7 +140,8 @@ struct DiscoverBingeWorthyTests {
             voteAverage: average,
             voteCount: votes,
             nextEpisodeEvidence: .noneScheduled,
-            evidenceFetchedAt: stale ? capturedAt.addingTimeInterval(-86_400 * 2) : capturedAt,
+            // Stale shows are returning (open tier): 10 days is past its 9-day lease.
+            evidenceFetchedAt: stale ? capturedAt.addingTimeInterval(-86_400 * 10) : capturedAt,
             sampleSnapshotDate: capturedAt
         )
     }
