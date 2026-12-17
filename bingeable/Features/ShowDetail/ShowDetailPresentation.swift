@@ -224,13 +224,18 @@ extension ShowDetailPresentation {
 
 /// The sections below the cover.
 enum ShowDetailSection: Hashable {
-    case facts, synopsis, whereToWatch, seasons, footer
+    case facts, synopsis, whereToWatch, seasons, cast, footer
 }
 
 extension ShowDetailPresentation {
-    /// Spec §4: key facts, synopsis, where to watch, seasons, then the footer when it has
-    /// something to say.
-    static func sectionOrder(hasFooter: Bool) -> [ShowDetailSection] {
-        [.facts, .synopsis, .whereToWatch, .seasons] + (hasFooter ? [.footer] : [])
+    /// Spec §4: key facts, synopsis, where to watch, seasons, cast when the detail lists it, then
+    /// the footer when it has something to say.
+    static func sectionOrder(hasCast: Bool = false, hasFooter: Bool) -> [ShowDetailSection] {
+        [.facts, .synopsis, .whereToWatch, .seasons] + (hasCast ? [.cast] : []) + (hasFooter ? [.footer] : [])
+    }
+
+    /// "Ryan Condal and George R. R. Martin".
+    static func names(_ names: [String], locale: Locale = .current) -> String {
+        names.formatted(.list(type: .and).locale(locale))
     }
 }

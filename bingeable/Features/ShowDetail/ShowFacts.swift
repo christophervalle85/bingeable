@@ -57,11 +57,12 @@ struct ShowFacts: Equatable {
         rating = RatingSummary(voteAverage: show.voteAverage, voteCount: show.voteCount)
     }
 
-    /// "2008–2013" for a finished show, "2022–" for one still running, "2019" when it began and
+    /// The start is the detail's first air date when it has one, otherwise the earliest regular
+    /// season's. "2008–2013" for a finished show, "2022–" for one still running, "2019" when it began and
     /// ended in one year, "Upcoming" before the first air date. Nil without any date.
     static func yearsAired(for show: Show, now: Date = .now) -> String? {
         let regular = (show.seasons ?? []).filter { $0.seasonNumber > 0 }
-        guard let start = regular.compactMap(\.airDate).min() else { return nil }
+        guard let start = show.firstAirDate ?? regular.compactMap(\.airDate).min() else { return nil }
         if start > now { return "Upcoming" }
         let startYear = year(of: start)
         let finished = show.status == .ended || show.status == .canceled

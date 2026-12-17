@@ -614,8 +614,43 @@ actor TMDBShowRepository: ShowRepository {
             declaredEpisodeCount: dto.numberOfEpisodes,
             nextEpisodeEvidence: nextEpisodeEvidence,
             evidenceFetchedAt: fetchedAt,
-            sampleSnapshotDate: sampleSnapshotDate
+            sampleSnapshotDate: sampleSnapshotDate,
+            firstAirDate: DateParsing.parseTMDBDate(dto.firstAirDate),
+            cast: dto.credits.map { credits in
+                Array((credits.cast ?? []).compactMap { member -> CastMember? in
+                    guard let name = displayName(member.name) else { return nil }
+                    return CastMember(
+                        id: member.id,
+                        name: name,
+                        character: member.character.flatMap(displayName),
+                        profilePath: member.profilePath.flatMap(imagePath)
+                    )
+                }.prefix(12))
+            },
+            networks: dto.networks.map { networks in
+                Array(networks.compactMap { network -> ShowNetwork? in
+                    guard let name = displayName(network.name) else { return nil }
+                    return ShowNetwork(id: network.id, name: name, logoPath: network.logoPath.flatMap(imagePath))
+                }.prefix(5))
+            },
+            creators: dto.createdBy.map { creators in
+                Array(creators.compactMap { creator -> ShowCreator? in
+                    displayName(creator.name).map { ShowCreator(id: creator.id, name: $0) }
+                }.prefix(5))
+            }
         )
+    }
+
+    /// Trimmed, non-empty and of a sensible length, or nil.
+    nonisolated private static func displayName(_ value: String) -> String? {
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.count <= 120 else { return nil }
+        return trimmed
+    }
+
+    /// A TMDB image path ("/abc123.jpg"), or nil for anything else.
+    nonisolated static func imagePath(_ value: String) -> String? {
+        value.wholeMatch(of: /\/[A-Za-z0-9_-]{1,64}\.(jpg|jpeg|png|svg)/) != nil ? value : nil
     }
 
     nonisolated static func mapSeasonEpisodes(

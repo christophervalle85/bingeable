@@ -46,7 +46,7 @@ struct ShowDetailFactsSection: View {
             Cell(value: commitment.map { $0.episodes.formatted() },
                  label: commitment.map { "Episodes · \($0.header)" } ?? "Verified episodes",
                  checking: facts.commitment == .checking),
-            Cell(value: commitment?.runtimeMinutes.map(ShowDetailPresentation.runtime(minutes:)), label: "Listed runtime",
+            Cell(value: commitment?.runtimeMinutes.map { ShowDetailPresentation.runtime(minutes: $0) }, label: "Listed runtime",
                  checking: facts.commitment == .checking)
         ]
     }

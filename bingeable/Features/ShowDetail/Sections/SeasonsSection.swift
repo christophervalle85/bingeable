@@ -87,7 +87,10 @@ struct ShowDetailSeasonsSection: View {
                 ForEach(visible.rows) { row in
                     EpisodeRowView(row: row)
                         .id("\(season)-\(row.id)")
-                    Divider()
+                    // The section's own divider follows the last row.
+                    if row.id != visible.rows.last?.id || visible.hiddenCount > 0 {
+                        Divider()
+                    }
                 }
             }
             if visible.hiddenCount > 0 {

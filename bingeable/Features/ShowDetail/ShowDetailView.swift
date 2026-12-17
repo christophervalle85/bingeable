@@ -40,7 +40,10 @@ private struct ShowDetailScreen: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 0) {
                 ShowDetailHeroSection(viewModel: viewModel, undo: $undo)
-                let order = ShowDetailPresentation.sectionOrder(hasFooter: ShowDetailFooterSection.hasContent(viewModel))
+                let order = ShowDetailPresentation.sectionOrder(
+                    hasCast: viewModel.show.cast?.isEmpty == false,
+                    hasFooter: ShowDetailFooterSection.hasContent(viewModel)
+                )
                 VStack(alignment: .leading, spacing: 0) {
                     ForEach(order, id: \.self) { section in
                         sectionView(section)
@@ -104,6 +107,8 @@ private struct ShowDetailScreen: View {
             ShowDetailWhereToWatchSection(viewModel: viewModel, selectedServices: selectedServices)
         case .seasons:
             ShowDetailSeasonsSection(viewModel: viewModel)
+        case .cast:
+            ShowDetailCastSection(cast: viewModel.show.cast ?? [])
         case .footer:
             ShowDetailFooterSection(viewModel: viewModel)
         }
