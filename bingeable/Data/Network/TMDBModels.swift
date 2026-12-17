@@ -87,6 +87,38 @@ nonisolated struct TMDBSeasonBatchDTO: Decodable {
 /// `credits.cast`, as the `showDetail` function projects it (at most 12, TMDB order).
 nonisolated struct TMDBCreditsDTO: Decodable {
     let cast: [TMDBCastMemberDTO]?
+
+    private enum CodingKeys: String, CodingKey { case cast }
+
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        cast = try values.decodeIfPresent(LossyList<TMDBCastMemberDTO>.self, forKey: .cast)?.elements
+    }
+}
+
+/// An array decoded one element at a time: elements that don't decode are skipped instead of
+/// failing the whole list. Still throws when the value isn't an array.
+nonisolated struct LossyList<Element: Decodable>: Decodable {
+    let elements: [Element]
+
+    init(from decoder: Decoder) throws {
+        var list = try decoder.unkeyedContainer()
+        var kept: [Element] = []
+        while !list.isAtEnd {
+            let index = list.currentIndex
+            if let element = try? list.decode(Element.self) {
+                kept.append(element)
+            } else if list.currentIndex == index {
+                // A failed decode doesn't move past the element; step over it.
+                guard (try? list.decode(Skipped.self)) != nil else { break }
+            }
+        }
+        elements = kept
+    }
+
+    private struct Skipped: Decodable {
+        init(from decoder: Decoder) throws {}
+    }
 }
 
 nonisolated struct TMDBCastMemberDTO: Decodable {
@@ -157,8 +189,8 @@ nonisolated struct TMDBShowDetailDTO: Decodable {
         seasons = try values.decodeIfPresent([TMDBSeasonDTO].self, forKey: .seasons)
         firstAirDate = try? values.decodeIfPresent(String.self, forKey: .firstAirDate)
         credits = try? values.decodeIfPresent(TMDBCreditsDTO.self, forKey: .credits)
-        networks = try? values.decodeIfPresent([TMDBNetworkDTO].self, forKey: .networks)
-        createdBy = try? values.decodeIfPresent([TMDBCreatorDTO].self, forKey: .createdBy)
+        networks = (try? values.decodeIfPresent(LossyList<TMDBNetworkDTO>.self, forKey: .networks))?.elements
+        createdBy = (try? values.decodeIfPresent(LossyList<TMDBCreatorDTO>.self, forKey: .createdBy))?.elements
     }
 }
 

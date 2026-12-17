@@ -91,8 +91,43 @@ struct ShowDetailCreditsTests {
         #expect(dto.name == "Game of Thrones")
         #expect(dto.firstAirDate == nil)
         #expect(dto.credits == nil)
-        #expect(dto.networks == nil)
+        // A list keeps the entries that decode; this one has none.
+        #expect(dto.networks?.isEmpty == true)
         #expect(dto.createdBy == nil)
+    }
+
+    @Test("One malformed cast member, network or creator is skipped, not the whole list")
+    func malformedEntriesSkipped() throws {
+        let dto = try decodeDetail("""
+          "credits": {"cast": [
+            {"id": 1, "name": "First", "character": "A", "profile_path": null},
+            {"id": "two", "name": "Bad ID"},
+            null,
+            {"id": 3, "name": "Third", "character": "C", "profile_path": "/third.webp"}
+          ]},
+          "networks": [{"name": "No ID"}, {"id": 49, "name": "HBO", "logo_path": "/hbo.svg"}],
+          "created_by": [{"id": 1, "name": "Creator"}, {"id": 2}]
+        """)
+        let show = TMDBShowRepository.mapDetail(dto)
+
+        #expect(show.cast?.map(\.name) == ["First", "Third"])
+        #expect(show.cast?.map(\.profilePath) == [nil, "/third.webp"])
+        #expect(show.networks == [ShowNetwork(id: 49, name: "HBO", logoPath: nil)])
+        #expect(show.creators?.map(\.name) == ["Creator"])
+    }
+
+    @Test("Over-long names are cut to 120 characters, not dropped")
+    func longNamesTruncated() throws {
+        let long = String(repeating: "Ab", count: 100)
+        let dto = try decodeDetail("""
+          "credits": {"cast": [{"id": 1, "name": "\(long)", "character": "  \(long)  ", "profile_path": null}]},
+          "created_by": [{"id": 2, "name": "\(long)"}]
+        """)
+        let show = TMDBShowRepository.mapDetail(dto)
+
+        #expect(show.cast?.first?.name == String(long.prefix(120)))
+        #expect(show.cast?.first?.character == String(long.prefix(120)))
+        #expect(show.creators?.first?.name.count == 120)
     }
 
     @Test("Cast is capped at 12, networks and creators at 5")

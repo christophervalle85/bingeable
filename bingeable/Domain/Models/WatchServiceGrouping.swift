@@ -5,11 +5,13 @@ import Foundation
 /// HBO Max Amazon Channel 1825), which read as duplicates on Show Detail.
 nonisolated struct WatchServiceGroup: Identifiable, Equatable, Sendable {
     let key: String
+    /// The row title: the service's name when its main listing is there, otherwise the name of
+    /// what is listed ("HBO Max Amazon Channel"), so the row never claims the service itself is.
     let name: String
     let logoPath: String?
     /// The listed IDs in this group, in TMDB order.
     let providerIDs: [Int]
-    /// Names of the listed tiers and channels other than `name`, e.g. "Netflix Standard with Ads".
+    /// Names of the other listed tiers and channels, e.g. "Netflix Standard with Ads".
     let variantNames: [String]
     /// Every ID known to be this service, listed or not. Matching "your services" against it
     /// means a Max subscription saved as 384 still matches a listing of 1899.
@@ -76,14 +78,15 @@ nonisolated enum WatchServiceGrouping {
             // The main listing's logo when it's there, otherwise the first valid one.
             let main = draft.members.first { $0.name.caseInsensitiveCompare(draft.name) == .orderedSame }
             let logo = ([main].compactMap { $0 } + draft.members)
-                .lazy.compactMap(\.logoPath).first(where: isValidLogoPath)
+                .lazy.compactMap(\.logoPath).first(where: TMDBImagePath.isValid)
             let ids = draft.members.map(\.id)
+            let title = main == nil ? draft.members[0].name : draft.name
             return WatchServiceGroup(
                 key: key,
-                name: draft.name,
+                name: title,
                 logoPath: logo,
                 providerIDs: ids,
-                variantNames: draft.members.map(\.name).filter { $0.caseInsensitiveCompare(draft.name) != .orderedSame },
+                variantNames: draft.members.map(\.name).filter { $0.caseInsensitiveCompare(title) != .orderedSame },
                 matchingIDs: draft.curatedIDs.union(ids)
             )
         }
@@ -112,10 +115,5 @@ nonisolated enum WatchServiceGrouping {
             return String(trimmed[..<range.lowerBound]).trimmingCharacters(in: .whitespaces)
         }
         return trimmed
-    }
-
-    /// TMDB image paths look like "/pbpMk2JmcoNnQwx5JGpXngfoWtp.jpg". Anything else isn't requested.
-    static func isValidLogoPath(_ path: String) -> Bool {
-        path.wholeMatch(of: /\/[A-Za-z0-9_-]{1,64}\.(jpg|jpeg|png|svg)/) != nil
     }
 }

@@ -45,9 +45,24 @@ struct WatchServiceGroupingTests {
             provider(9003, "Starz Roku Premium Channel")
         ])
 
-        #expect(groups.map(\.name) == ["Paramount Plus", "Paramount+", "Peacock Premium", "Starz"])
+        // Groups without their main listing are titled by what is listed.
+        #expect(groups.map(\.name) == ["Paramount Plus", "Paramount+ Amazon Channel", "Peacock Premium", "Starz Roku Premium Channel"])
         #expect(groups[0].providerIDs == [531, 1853])
         #expect(groups[2].providerIDs == [9001, 9002])
+    }
+
+    @Test("A channel listed without the service itself is titled by the channel, never as the service")
+    func channelOnlyRow() {
+        let groups = WatchServiceGrouping.groups(for: [provider(1825, "HBO Max Amazon Channel", logo: "/channel.jpg")])
+
+        #expect(groups.count == 1)
+        #expect(groups[0].name == "HBO Max Amazon Channel")
+        #expect(groups[0].variantNames.isEmpty)
+        #expect(groups[0].logoPath == "/channel.jpg")
+
+        let tiers = WatchServiceGrouping.groups(for: [provider(1796, "Netflix Standard with Ads"), provider(1825, "HBO Max Amazon Channel")])
+        #expect(tiers.map(\.name) == ["Netflix Standard with Ads", "HBO Max Amazon Channel"])
+        #expect(tiers.allSatisfy { $0.variantNames.isEmpty })
     }
 
     @Test("Names are never merged by prefix")
@@ -68,14 +83,21 @@ struct WatchServiceGroupingTests {
         #expect(arranged.tvProviders.first?.isTVProviderLogin == true)
     }
 
-    @Test("Only TMDB-shaped logo paths are requested")
+    @Test("Only TMDB-shaped image paths are requested, by the catalog functions' rule")
     func logoPathShape() {
-        #expect(WatchServiceGrouping.isValidLogoPath("/pbpMk2JmcoNnQwx5JGpXngfoWtp.jpg"))
-        #expect(WatchServiceGrouping.isValidLogoPath("/a-b_c.png"))
-        #expect(!WatchServiceGrouping.isValidLogoPath("pbpMk2.jpg"))
-        #expect(!WatchServiceGrouping.isValidLogoPath("/../../etc.jpg"))
-        #expect(!WatchServiceGrouping.isValidLogoPath("https://example.com/logo.jpg"))
-        #expect(!WatchServiceGrouping.isValidLogoPath("/logo.gif"))
+        #expect(TMDBImagePath.isValid("/pbpMk2JmcoNnQwx5JGpXngfoWtp.jpg"))
+        #expect(TMDBImagePath.isValid("/a-b_c.png"))
+        #expect(TMDBImagePath.isValid("/a.jpeg"))
+        #expect(TMDBImagePath.isValid("/logo.webp"))
+        #expect(TMDBImagePath.isValid("/" + String(repeating: "a", count: 160) + ".jpg"))
+        #expect(!TMDBImagePath.isValid("/" + String(repeating: "a", count: 161) + ".jpg"))
+        #expect(!TMDBImagePath.isValid("/logo.svg"))
+        #expect(!TMDBImagePath.isValid("pbpMk2.jpg"))
+        #expect(!TMDBImagePath.isValid("/../../etc.jpg"))
+        #expect(!TMDBImagePath.isValid("https://example.com/logo.jpg"))
+        #expect(!TMDBImagePath.isValid("/logo.gif"))
+        #expect(TMDBImagePath.validated("/ok.png") == "/ok.png")
+        #expect(TMDBImagePath.validated("/bad.svg") == nil)
 
         let groups = WatchServiceGrouping.groups(for: [provider(8, "Netflix", logo: "/../x.jpg"), provider(1796, "Netflix Standard with Ads", logo: "/ok.jpg")])
         #expect(groups.first?.logoPath == "/ok.jpg")

@@ -623,14 +623,14 @@ actor TMDBShowRepository: ShowRepository {
                         id: member.id,
                         name: name,
                         character: member.character.flatMap(displayName),
-                        profilePath: member.profilePath.flatMap(imagePath)
+                        profilePath: member.profilePath.flatMap(TMDBImagePath.validated)
                     )
                 }.prefix(12))
             },
             networks: dto.networks.map { networks in
                 Array(networks.compactMap { network -> ShowNetwork? in
                     guard let name = displayName(network.name) else { return nil }
-                    return ShowNetwork(id: network.id, name: name, logoPath: network.logoPath.flatMap(imagePath))
+                    return ShowNetwork(id: network.id, name: name, logoPath: network.logoPath.flatMap(TMDBImagePath.validated))
                 }.prefix(5))
             },
             creators: dto.createdBy.map { creators in
@@ -641,16 +641,11 @@ actor TMDBShowRepository: ShowRepository {
         )
     }
 
-    /// Trimmed, non-empty and of a sensible length, or nil.
+    /// Trimmed and cut to 120 characters, as the function cuts its text; nil when empty.
     nonisolated private static func displayName(_ value: String) -> String? {
         let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, trimmed.count <= 120 else { return nil }
-        return trimmed
-    }
-
-    /// A TMDB image path ("/abc123.jpg"), or nil for anything else.
-    nonisolated static func imagePath(_ value: String) -> String? {
-        value.wholeMatch(of: /\/[A-Za-z0-9_-]{1,64}\.(jpg|jpeg|png|svg)/) != nil ? value : nil
+        guard !trimmed.isEmpty else { return nil }
+        return String(trimmed.prefix(120))
     }
 
     nonisolated static func mapSeasonEpisodes(
