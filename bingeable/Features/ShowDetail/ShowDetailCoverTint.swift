@@ -17,6 +17,16 @@ enum ShowDetailCoverTint {
     /// What's left of the picture's colour at the cover's bottom edge.
     static var edgeBrightness: CGFloat { (1 - blurShade) * (1 - titleShadeAtEdge) }
 
+    /// How far the bar has taken on the cover colour, 0–1, for a scroll position. It builds up
+    /// over the last `fadeDistance` points of the cover passing under the bar, while the cover's
+    /// darkest edge is behind it, so there's no moment where the bar visibly switches. Rounded to
+    /// 0.05 steps, so the bar redraws at most 20 times across the fade.
+    static func barProgress(scrolled: CGFloat, coverHeight: CGFloat, fadeDistance: CGFloat = 80) -> CGFloat {
+        guard coverHeight > 0, fadeDistance > 0 else { return 0 }
+        let raw = (scrolled - (coverHeight - fadeDistance)) / fadeDistance
+        return (min(max(raw, 0), 1) * 20).rounded() / 20
+    }
+
     /// The bar colour for a picture, or nil if it can't be read.
     static func barColor(for image: UIImage) -> Color? {
         guard let average = averageOfLowerMiddle(image) else { return nil }

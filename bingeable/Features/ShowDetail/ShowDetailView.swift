@@ -29,7 +29,10 @@ private struct ShowDetailScreen: View {
     @State private var heroHeight: CGFloat = 0
     /// True once the cover has scrolled under the navigation bar, which then turns solid and
     /// shows the show's name.
-    @State private var isPastCover = false
+    @State private var barProgress: CGFloat = 0
+    /// How far the cover colour runs below the navigation bar, so the back button isn't sitting
+    /// on the bar's bottom edge.
+    private static let barExtension: CGFloat = 6
     /// The cover's bottom-edge colour, which the bar takes on past the cover. Ink until known.
     @State private var barColor: Color?
     /// The system refresh spinner sits behind the cover, so the cover shows its own.
@@ -116,16 +119,28 @@ private struct ShowDetailScreen: View {
                 topInset: proxy.safeAreaInsets.top
             )
         } action: { viewport = $0 }
-        .onScrollGeometryChange(for: Bool.self) { geometry in
-            heroHeight > 0 && geometry.contentOffset.y + geometry.contentInsets.top >= heroHeight - 1
-        } action: { _, past in
-            withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) { isPastCover = past }
+        // Follows the finger rather than animating on its own: the bar's colour builds up as the
+        // cover's dark bottom edge slides under it.
+        .onScrollGeometryChange(for: CGFloat.self) { geometry in
+            ShowDetailCoverTint.barProgress(
+                scrolled: geometry.contentOffset.y + geometry.contentInsets.top,
+                coverHeight: heroHeight
+            )
+        } action: { _, progress in
+            barProgress = progress
         }
         // Over the cover the bar is clear: no title, light controls, and no edge blur on the
         // image. Past it, the bar takes the colour of the cover's bottom edge with the show's name
         // in white, so the cover seems to scroll straight into the bar.
-        // The bar's own frost does the blurring; the system edge effect on top of it greyed it.
         .scrollEdgeEffectHidden(true, for: .top)
+        // The bar's colour carries on a few points below it.
+        .safeAreaInset(edge: .top, spacing: 0) {
+            (barColor ?? WatchGuide.ink)
+                .opacity(barProgress)
+                .frame(height: Self.barExtension)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+        }
         // Dark above the middle, so pulling down past the cover shows the cover's colour (and the
         // clear bar's light back button stays readable); paper below for the end of the page.
         .background {
@@ -137,8 +152,8 @@ private struct ShowDetailScreen: View {
         }
         .foregroundStyle(WatchGuide.ink)
         .toolbar(.visible, for: .navigationBar)
-        .toolbarBackground(barColor ?? WatchGuide.ink, for: .navigationBar)
-        .toolbarBackgroundVisibility(isPastCover ? .visible : .hidden, for: .navigationBar)
+        .toolbarBackground((barColor ?? WatchGuide.ink).opacity(barProgress), for: .navigationBar)
+        .toolbarBackgroundVisibility(barProgress > 0 ? .visible : .hidden, for: .navigationBar)
         .toolbarColorScheme(.dark, for: .navigationBar)
         .navigationBarTitleDisplayMode(.inline)
         // The screen keeps its name for VoiceOver and the back menu; only the visible title waits
@@ -150,8 +165,8 @@ private struct ShowDetailScreen: View {
                     .font(.headline)
                     .foregroundStyle(.white)
                     .lineLimit(1)
-                    .opacity(isPastCover ? 1 : 0)
-                    .accessibilityHidden(!isPastCover)
+                    .opacity(barProgress)
+                    .accessibilityHidden(barProgress < 1)
             }
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {

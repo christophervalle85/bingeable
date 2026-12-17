@@ -32,6 +32,20 @@ struct ShowDetailCoverTintTests {
         #expect(average.red < 0.05)
     }
 
+    @Test("The bar colour builds up over the cover's last 80 pt instead of switching at once")
+    func barFadesInWithTheScroll() {
+        func progress(_ scrolled: CGFloat) -> CGFloat {
+            ShowDetailCoverTint.barProgress(scrolled: scrolled, coverHeight: 500)
+        }
+        #expect(progress(0) == 0)
+        #expect(progress(420) == 0)      // the cover's last 80 pt start passing under the bar
+        #expect(progress(460) == 0.5)
+        #expect(progress(500) == 1)      // the cover's bottom edge reaches the bar's
+        #expect(progress(900) == 1)
+        #expect(progress(441) == 0.25)   // rounded to 0.05 steps
+        #expect(ShowDetailCoverTint.barProgress(scrolled: 300, coverHeight: 0) == 0)  // before layout
+    }
+
     @Test("The bar asks for the cover's own picture: w1280 backdrops, w780 posters, nothing before layout")
     func coverImageSource() {
         func size(_ source: WatchGuideArtwork.Source) -> String? {
