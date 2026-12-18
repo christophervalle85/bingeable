@@ -51,7 +51,7 @@ firebase deploy --only firestore:rules,firestore:indexes
 
 ## Unique usernames
 
-Each username has a `usernames/{name}` document holding `{uid, createdAt}`. The app adds `username` to `users/{uid}` and creates that document in the same batch, and the rules accept the pair only together. A client can't change or delete either one afterwards. A signed-in, non-anonymous user can `get` a name to check it: a free name returns not found, the caller's own name is readable, and a name held by someone else is denied.
+Each username has a `usernames/{name}` document holding `{uid, createdAt}`. The app adds `username` to `users/{uid}` and creates that document in one transaction, and the rules accept the pair only together. A client can't change or delete either one afterwards. A signed-in, non-anonymous user can `get` a name to check it: a free name returns not found, the caller's own name is readable, and a name held by someone else is denied.
 
 A new username is 3 to 20 characters of `a-z`, `0-9` and `_`. It starts with a letter, doesn't end with `_`, has no `__`, and isn't on the reserved list in `firestore.rules`. Usernames set before claims existed keep their original `^[a-z0-9_]{3,20}$` check until the migration below has run.
 
@@ -83,6 +83,8 @@ Do these in order for each project, development first. Each step against `bingea
 2. Run the migration as a dry run and check the counts.
 3. Run it again with `--apply`.
 4. Release the app version that claims usernames.
+
+Once the rules are deployed, older app builds can't save profile changes until they update.
 
 ## Catalog job
 

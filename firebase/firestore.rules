@@ -114,7 +114,7 @@ service cloud.firestore {
         && (resource == null || !("username" in resource.data));
     }
 
-    // A username is unique: it is added in the same batch as its usernames/{name}
+    // A username is unique: it is added in one transaction with its usernames/{name}
     // claim. A username set earlier keeps its original shape check.
     function usernameOK() {
       return !("username" in request.resource.data)
