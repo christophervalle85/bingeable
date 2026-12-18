@@ -3,7 +3,7 @@ import SwiftUI
 
 extension EditProfileModel: Identifiable {}
 
-/// Photo, name and username for a signed-in account, with Sign out at the bottom. It covers
+/// Photo and name for a signed-in account, with its username shown locked. It covers
 /// the whole screen, sliding in from the leading edge (a fade with Reduce Motion).
 ///
 /// Nothing is saved until Save. Cancel discards the draft. Swiping the page back toward the
@@ -21,7 +21,7 @@ struct EditProfilePanel: View {
     @Environment(\.displayScale) private var displayScale
     @AccessibilityFocusState private var isTitleFocused: Bool
 
-    private enum Field: Hashable { case name, username }
+    private enum Field: Hashable { case name }
 
     /// A drag of the page toward the leading edge. Resets on its own when the drag ends or
     /// the system cancels it.
@@ -37,14 +37,10 @@ struct EditProfilePanel: View {
     private var drag = PageDrag()
     @FocusState private var focusedField: Field?
     @State private var confirmingDiscard = false
-    @State private var confirmingUsername = false
 
     @State private var pickedPhoto: PhotosPickerItem?
     @State private var isLoadingPhoto = false
     @State private var photoLoadFailed = false
-    @State private var confirmingSignOut = false
-    @State private var isSigningOut = false
-    @State private var signOutMessage: String?
 
     private static let avatarSize: CGFloat = 120
 
@@ -101,22 +97,6 @@ struct EditProfilePanel: View {
                 Text(verbatim: "Keep editing")
             }
         }
-        .alert(
-            Text(verbatim: "Use @\(ProfileUsername.normalized(model.username)) as your username?"),
-            isPresented: $confirmingUsername
-        ) {
-            Button(role: .cancel) {} label: {
-                Text(verbatim: "Not yet")
-            }
-            Button {
-                Task { await save() }
-            } label: {
-                Text(verbatim: "Use this username")
-            }
-            .accessibilityIdentifier("edit-profile-confirm-username")
-        } message: {
-            Text(verbatim: "You can't change it later.")
-        }
     }
 
     // MARK: Page
@@ -139,8 +119,6 @@ struct EditProfilePanel: View {
                     nameField
                         .padding(.bottom, 22)
                     usernameField
-                    signOutArea
-                        .padding(.top, 48)
                 }
                 .frame(maxWidth: 520, alignment: .leading)
                 .padding(.horizontal, 24)
@@ -279,7 +257,7 @@ struct EditProfilePanel: View {
     private var nameField: some View {
         VStack(alignment: .leading, spacing: 6) {
             AuthField(label: "Name") {
-                TextField("Name", text: $model.displayName)
+                TextField("Name", text: $model.displayName, prompt: Text(verbatim: "Optional").foregroundStyle(WatchGuide.muted))
                     .textContentType(.name)
                     .submitLabel(.done)
                     .focused($focusedField, equals: .name)
@@ -292,38 +270,11 @@ struct EditProfilePanel: View {
         }
     }
 
+    /// Shown once the account's username is known; every account has one.
     @ViewBuilder
     private var usernameField: some View {
-        if model.isUsernameLocked {
+        if !model.username.isEmpty {
             lockedUsername
-        } else {
-            VStack(alignment: .leading, spacing: 6) {
-                AuthField(label: "Username") {
-                    HStack(spacing: 2) {
-                        Text(verbatim: "@")
-                            .foregroundStyle(WatchGuide.muted)
-                            .accessibilityHidden(true)
-                        TextField(
-                            "Username",
-                            text: $model.username,
-                            prompt: Text(verbatim: "username").foregroundStyle(WatchGuide.muted)
-                        )
-                        // Not `.username`: the account signs in with its email.
-                        .textContentType(.nickname)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                        .submitLabel(.done)
-                        .focused($focusedField, equals: .username)
-                        .accessibilityIdentifier("edit-profile-username")
-                    }
-                }
-                if let problem = model.usernameError {
-                    fieldNote(problem.message, isError: true)
-                        .accessibilityIdentifier("edit-profile-username-error")
-                } else {
-                    fieldNote("Optional. Letters, numbers and underscores. You can set it once.")
-                }
-            }
         }
     }
 
@@ -335,7 +286,7 @@ struct EditProfilePanel: View {
                 .font(.subheadline.weight(.semibold))
                 .accessibilityHidden(true)
             HStack(spacing: 10) {
-                Text(verbatim: "@\(model.lockedUsername)")
+                Text(verbatim: "@\(model.username)")
                     .foregroundStyle(WatchGuide.muted)
                 Spacer(minLength: 8)
                 Image(systemName: "lock.fill")
@@ -348,14 +299,10 @@ struct EditProfilePanel: View {
             .background(WatchGuide.ink.opacity(0.04), in: shape)
             .overlay { shape.strokeBorder(WatchGuide.ink.opacity(0.12)) }
             .accessibilityElement(children: .ignore)
-            .accessibilityLabel(Text(verbatim: "Username, @\(model.lockedUsername)"))
+            .accessibilityLabel(Text(verbatim: "Username, @\(model.username)"))
             .accessibilityHint(Text(verbatim: "Usernames can't be changed."))
             .accessibilityIdentifier("edit-profile-username-locked")
 
-            if let notice = model.usernameNotice {
-                fieldNote(notice, isError: true)
-                    .accessibilityIdentifier("edit-profile-username-notice")
-            }
             fieldNote("Usernames can't be changed.")
         }
     }
@@ -365,47 +312,6 @@ struct EditProfilePanel: View {
             .font(.footnote)
             .foregroundStyle(isError ? StampMark.color : WatchGuide.muted)
             .fixedSize(horizontal: false, vertical: true)
-    }
-
-    private var signOutArea: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            hairline
-            Button {
-                confirmingSignOut = true
-            } label: {
-                HStack(spacing: 10) {
-                    if isSigningOut { ProgressView().controlSize(.small) }
-                    Text(verbatim: "Sign out")
-                }
-                .font(.body.weight(.semibold))
-                .foregroundStyle(StampMark.color)
-                .frame(maxWidth: .infinity, minHeight: 50)
-                .overlay { Capsule().strokeBorder(StampMark.color.opacity(0.35)) }
-                .contentShape(Capsule())
-            }
-            .buttonStyle(.plain)
-            .disabled(isSigningOut || model.isSaving)
-            .padding(.top, 8)
-            .accessibilityIdentifier("edit-profile-sign-out")
-            .confirmationDialog(
-                Text(verbatim: "Sign out of Bingeable?"),
-                isPresented: $confirmingSignOut,
-                titleVisibility: .visible
-            ) {
-                Button(role: .destructive) {
-                    signOut()
-                } label: {
-                    Text(verbatim: "Sign out")
-                }
-                .accessibilityIdentifier("edit-profile-confirm-sign-out")
-            } message: {
-                Text(verbatim: "Your profile stays with your account and comes back when you sign in.")
-            }
-
-            if let signOutMessage {
-                fieldNote(signOutMessage)
-            }
-        }
     }
 
     // MARK: Showing and closing
@@ -490,14 +396,9 @@ struct EditProfilePanel: View {
         }
     }
 
-    /// A first username is confirmed before saving, since it can't be changed afterwards.
     private func saveTapped() {
         focusedField = nil
-        if model.choosesUsername {
-            confirmingUsername = true
-        } else {
-            Task { await save() }
-        }
+        Task { await save() }
     }
 
     private func save() async {
@@ -506,23 +407,7 @@ struct EditProfilePanel: View {
         case .saved, .scopeChanged:
             animateOut()
         case .failed:
-            if let notice = model.usernameNotice {
-                AccessibilityNotification.Announcement(notice).post()
-            }
-        }
-    }
-
-    private func signOut() {
-        isSigningOut = true
-        signOutMessage = nil
-        Task {
-            defer { isSigningOut = false }
-            do {
-                try await sessionManager.signOut()
-                // The scope change closes the page.
-            } catch {
-                signOutMessage = error.localizedDescription
-            }
+            break
         }
     }
 }

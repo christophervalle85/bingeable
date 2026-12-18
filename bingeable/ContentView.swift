@@ -44,6 +44,7 @@ private struct ContentPreviewRoot: View {
         ContentView()
             .environmentObject(deps.appContainer)
             .environmentObject(deps.appContainer.sessionManager)
+            .environmentObject(deps.appContainer.usernameGate)
             .environmentObject(deps.libraryStore)
             .environmentObject(deps.recentSearchStore)
             .environmentObject(deps.profileSettingsStore)

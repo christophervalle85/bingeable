@@ -62,7 +62,6 @@ struct ProfileSyncControllerTests {
         #expect(service.uploads.count == 1)
         #expect(upload.userID == uid)
         #expect(upload.upload.displayName == "Sam")
-        #expect(upload.upload.username == "sam_99")
         #expect(upload.upload.providerIDs == [8, 337])
         guard case let .replace(jpeg) = upload.upload.photo else {
             Issue.record("Expected the photo in the first upload")
@@ -127,93 +126,73 @@ struct ProfileSyncControllerTests {
         #expect(service.uploads.isEmpty)
     }
 
-    @Test("An account copy without a username keeps the one set on this device")
-    func accountCopyNeverClearsUsername() async {
+    @Test("A device username the account doesn't have is cleared, not sent", arguments: [
+        (nil, "uid-sam", false), ("", "uid-sam", true), ("Not Valid!", nil, true), (nil, "uid-other", false)
+    ] as [(String?, String?, Bool)])
+    func deviceUsernameIsCleared(remote: String?, localUID: String?, unsynced: Bool) async {
+        let store = ProfileTestSupport.makeStore()
+        store.applySynced(ProfileSettings(displayName: "Sam", avatarStyle: .classic, bio: "", subscribedProviderIDs: [],
+                                          username: "sam_99", accountUID: localUID, hasUnsyncedChanges: unsynced),
+                          scope: scope)
+        let service = FakeProfileSyncService()
+        let controller = ProfileSyncController(service: service, store: store)
+        controller.authStateDidChange(.signedIn(uid: uid, email: email))
+
+        service.send(serverSnapshot(RemoteProfile(displayName: "Remote Sam", username: remote, providerIDs: [8])))
+        #expect(store.storedSettings(for: scope)?.username == "")
+        // Unsynced edits to other fields may still be sent; a profile write has no username
+        // field at all (see the userFields tests).
+        try? await Task.sleep(for: .milliseconds(50))
+        #expect(store.storedSettings(for: scope)?.username == "")
+        if !unsynced { #expect(service.writes.isEmpty) }
+    }
+
+    @Test("A cached copy without a username doesn't clear one; a server copy does")
+    func cachedCopyKeepsUsernameUntilServerSays() {
         let store = ProfileTestSupport.makeStore()
         store.applySynced(ProfileSettings(displayName: "Sam", avatarStyle: .classic, bio: "", subscribedProviderIDs: [],
                                           username: "sam_99", accountUID: uid), scope: scope)
         let service = FakeProfileSyncService()
         let controller = ProfileSyncController(service: service, store: store)
         controller.authStateDidChange(.signedIn(uid: uid, email: email))
-
-        for username in [nil, "", "Not Valid!"] as [String?] {
-            service.send(serverSnapshot(RemoteProfile(displayName: "Remote Sam", username: username, providerIDs: [8])))
-            #expect(store.storedSettings(for: scope)?.username == "sam_99")
-            #expect(store.storedSettings(for: scope)?.displayName == "Remote Sam")
-        }
-    }
-
-    @Test("A username arriving for an account without one is taken")
-    func accountUsernameFillsAnEmptyOne() {
-        let store = ProfileTestSupport.makeStore()
-        let service = FakeProfileSyncService()
-        let controller = ProfileSyncController(service: service, store: store)
-        controller.authStateDidChange(.signedIn(uid: uid, email: email))
-        service.send(serverSnapshot(RemoteProfile(displayName: "Sam", username: "sam_99", providerIDs: [])))
+        service.send(ProfileDocumentSnapshot(profile: RemoteProfile(displayName: "Sam"), isFromCache: true,
+                                             hasPendingWrites: false))
         #expect(store.storedSettings(for: scope)?.username == "sam_99")
-    }
-
-    @Test("Synced usernames", arguments: [
-        ("sam_99", "uid-sam", false, nil, "sam_99"),
-        ("sam_99", "uid-sam", false, "", "sam_99"),
-        ("sam_99", "uid-sam", false, "Bad Name", "sam_99"),
-        ("sam_99", "uid-sam", false, "sam_99", "sam_99"),
-        ("", "uid-sam", false, "sam_99", "sam_99"),
-        ("", nil, false, nil, ""),
-        // Not stamped yet but an unsent edit on this device: kept.
-        ("sam_99", nil, true, nil, "sam_99"),
-        // Not stamped and not an edit: cleared to the account's (none).
-        ("sam_99", nil, false, nil, ""),
-        // Another account's copy is cleared, even with unsent edits.
-        ("sam_99", "uid-other", false, nil, ""),
-        ("sam_99", "uid-other", true, nil, ""),
-        // The account holds the username that was set first; it can't change there.
-        ("sam_local", "uid-sam", true, "sam_99", "sam_99")
-    ] as [(String, String?, Bool, String?, String)])
-    func syncedUsernameRule(local: String, localUID: String?, unsynced: Bool, remote: String?, expected: String) {
-        let settings = ProfileSettings(displayName: "Sam", avatarStyle: .classic, bio: "", subscribedProviderIDs: [],
-                                       username: local, accountUID: localUID, hasUnsyncedChanges: unsynced)
-        #expect(ProfileSyncController.syncedUsername(local: settings, remote: remote, accountUID: uid) == expected)
-    }
-
-    @Test("A copy stamped with another account's uid doesn't keep its username")
-    func otherAccountsUsernameIsCleared() async {
-        let store = ProfileTestSupport.makeStore()
-        store.applySynced(ProfileSettings(displayName: "Other", avatarStyle: .classic, bio: "", subscribedProviderIDs: [],
-                                          username: "other_name", accountUID: "uid-other"), scope: scope)
-        let service = FakeProfileSyncService()
-        let controller = ProfileSyncController(service: service, store: store)
-        controller.authStateDidChange(.signedIn(uid: uid, email: email))
-        service.send(serverSnapshot(RemoteProfile(displayName: "Sam", providerIDs: [])))
-
+        service.send(serverSnapshot(RemoteProfile(displayName: "Sam")))
         #expect(store.storedSettings(for: scope)?.username == "")
-        try? await Task.sleep(for: .milliseconds(50))
-        #expect(service.writes.allSatisfy { $0.upload.username == nil })
     }
 
-    @Test("An unsent username for this account is pushed even when a newer account copy arrives")
-    func unsyncedUsernameIsPushed() async throws {
+    @Test("The account's username replaces the device's", arguments: [
+        ("", "sam_99"), ("sam_local", "sam_99"), ("sam_99", "sam_99"), ("", "old.name"), ("sam_local", "")
+    ])
+    func accountUsernameWins(local: String, remote: String) {
         let store = ProfileTestSupport.makeStore()
-        let base = Date(timeIntervalSince1970: 1_000)
         store.applySynced(ProfileSettings(displayName: "Sam", avatarStyle: .classic, bio: "", subscribedProviderIDs: [],
-                                          accountUID: uid, serverUpdatedAt: base), scope: scope)
-        var edit = try #require(store.storedSettings(for: scope))
-        edit.username = "sam_99"
-        store.save(settings: edit, scope: scope)
-
+                                          username: local, accountUID: uid), scope: scope)
         let service = FakeProfileSyncService()
         let controller = ProfileSyncController(service: service, store: store)
         controller.authStateDidChange(.signedIn(uid: uid, email: email))
-        // Another device changed the name since; the account still has no username.
-        service.send(serverSnapshot(RemoteProfile(displayName: "Samantha", providerIDs: [8],
-                                                  updatedAt: base.addingTimeInterval(60))))
+        service.send(serverSnapshot(RemoteProfile(displayName: "Sam", username: remote, providerIDs: [])))
+        #expect(store.storedSettings(for: scope)?.username == ProfileUsername.sanitized(remote))
+    }
 
-        #expect(await ProfileTestSupport.waitUntil { service.writes.contains { $0.upload.username == "sam_99" } })
-        let write = try #require(service.writes.last)
-        #expect(write.upload.displayName == "Samantha", "The newer account copy is kept for the other fields.")
-        #expect(write.upload.providerIDs == [8])
-        #expect(await ProfileTestSupport.waitUntil { store.storedSettings(for: scope)?.hasUnsyncedChanges == false })
+    @Test("A name just claimed on this device survives a copy that predates the claim")
+    func claimedNameSurvivesOlderCopy() {
+        let store = ProfileTestSupport.makeStore()
+        let gate = AccountUsernameGate()
+        let service = FakeProfileSyncService()
+        let controller = ProfileSyncController(service: service, store: store, usernameGate: gate)
+        controller.authStateDidChange(.signedIn(uid: uid, email: email))
+        service.send(serverSnapshot(nil))
+        #expect(gate.status == .required)
+
+        gate.didClaim("sam_99", uid: uid)
+        var settings = store.storedSettings(for: scope) ?? .defaults(for: scope)
+        settings.username = "sam_99"
+        store.applySynced(settings, scope: scope)
+        service.send(serverSnapshot(RemoteProfile(displayName: "Sam")))
         #expect(store.storedSettings(for: scope)?.username == "sam_99")
+        #expect(gate.status == .satisfied)
     }
 
     @Test("Snapshots with this device's pending writes are ignored")
@@ -242,7 +221,7 @@ struct ProfileSyncControllerTests {
         let write = try #require(service.writes.first)
         #expect(write.userID == uid)
         #expect(write.documentExists)
-        #expect(write.upload == ProfileUpload(displayName: "Sam", username: nil, providerIDs: [9], photo: .unchanged))
+        #expect(write.upload == ProfileUpload(displayName: "Sam", providerIDs: [9], photo: .unchanged))
     }
 
     @Test("Before the document is known to exist, a write uses the create path")
@@ -621,18 +600,41 @@ struct ProfileSyncControllerTests {
 #if canImport(FirebaseFirestore)
     @Test("The first write is a full create; later writes keep createdAt")
     func firestorePayloads() {
-        let upload = ProfileUpload(displayName: "Sam", username: nil, providerIDs: [8], photo: .replace(Data([1])))
+        let upload = ProfileUpload(displayName: "Sam", providerIDs: [8], photo: .replace(Data([1])))
         let create = FirestoreProfileSyncService.userFields(upload, isNewDocument: true)
         let update = FirestoreProfileSyncService.userFields(upload, isNewDocument: false)
         #expect(Set(create.keys) == ["schemaVersion", "createdAt", "updatedAt", "displayName", "providerIDs", "photoUpdatedAt"])
         #expect(create["schemaVersion"] as? Int == 1)
-        // No username means "leave it": a username on the account is never removed.
+        // A profile write never carries a username; a merge leaves the account's as it is.
         #expect(Set(update.keys) == ["updatedAt", "displayName", "providerIDs", "photoUpdatedAt"])
-        let named = ProfileUpload(displayName: "Sam", username: "sam_99", providerIDs: [], photo: .unchanged)
-        #expect(FirestoreProfileSyncService.userFields(named, isNewDocument: false)["username"] as? String == "sam_99")
         #expect(!(create["updatedAt"] is Date))
         let photo = FirestoreProfileSyncService.photoFields(Data([1, 2]))
         #expect(Set(photo.keys) == ["schemaVersion", "jpeg", "updatedAt"])
+    }
+
+    @Test("An empty display name is left out of a new document and removed from an existing one, never sent as \"\"")
+    func emptyDisplayNameIsLeftOut() {
+        let upload = ProfileUpload(displayName: "", providerIDs: [8], photo: .unchanged)
+        let create = FirestoreProfileSyncService.userFields(upload, isNewDocument: true)
+        #expect(!create.keys.contains("displayName"))
+        #expect(!create.keys.contains("username"))
+        let update = FirestoreProfileSyncService.userFields(upload, isNewDocument: false)
+        // A field delete, never an empty string.
+        #expect(update.keys.contains("displayName"))
+        #expect(!(update["displayName"] is String))
+        #expect(!update.keys.contains("username"))
+    }
+
+    @Test("A claim writes the username with the fields a new user document needs")
+    func claimFields() {
+        let create = FirestoreUsernameService.userFields(name: "sam_99", isNewDocument: true)
+        #expect(Set(create.keys) == ["username", "updatedAt", "schemaVersion", "createdAt"])
+        #expect(create["username"] as? String == "sam_99")
+        let update = FirestoreUsernameService.userFields(name: "sam_99", isNewDocument: false)
+        #expect(Set(update.keys) == ["username", "updatedAt"])
+        let claim = FirestoreUsernameService.claimFields(uid: "uid-sam")
+        #expect(Set(claim.keys) == ["uid", "createdAt"])
+        #expect(claim["uid"] as? String == "uid-sam")
     }
 
     @Test("Received fields of the wrong type are ignored")

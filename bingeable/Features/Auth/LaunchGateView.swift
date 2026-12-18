@@ -1,15 +1,71 @@
+import Combine
 import SwiftUI
 
 struct LaunchGateView: View {
     @EnvironmentObject private var sessionManager: SessionManager
+    @EnvironmentObject private var usernameGate: AccountUsernameGate
+    @StateObject private var router = AuthRouter()
 
     var body: some View {
-        switch sessionManager.authState {
-        case .guestLocal, .signedIn:
-            MainTabView()
-        case .signedOut:
-            AuthEntryView()
+        Group {
+            switch Self.screen(for: sessionManager.authState, gate: usernameGate.status) {
+            case .app:
+                MainTabView()
+            case .auth:
+                AuthEntryView()
+            case .accountCheck:
+                AccountCheckView()
+            case let .chooseUsername(uid, email):
+                ChooseUsernameGateScreen(uid: uid, email: email)
+                    .id(uid)
+            }
         }
+        .environmentObject(router)
+    }
+
+    enum Screen: Equatable {
+        case app
+        case auth
+        case accountCheck
+        case chooseUsername(uid: String, email: String?)
+    }
+
+    /// A signed-in account can't reach the app until it has a username.
+    static func screen(for state: SessionManager.AuthState, gate: AccountUsernameGate.Status) -> Screen {
+        switch state {
+        case .signedOut:
+            return .auth
+        case .guestLocal:
+            return .app
+        case let .signedIn(uid, email):
+            switch gate {
+            case .notRequired, .satisfied: return .app
+            case .checking: return .accountCheck
+            case .required: return .chooseUsername(uid: uid, email: email)
+            }
+        }
+    }
+}
+
+/// Builds the model for "Choose your username" from the app's services.
+private struct ChooseUsernameGateScreen: View {
+    let uid: String
+    let email: String?
+
+    @EnvironmentObject private var appContainer: AppContainer
+    @EnvironmentObject private var profileSettingsStore: ProfileSettingsStore
+
+    var body: some View {
+        ChooseUsernameView(
+            model: ChooseUsernameModel(
+                uid: uid,
+                scope: ProfileScopeKey(accountUID: uid, email: email),
+                service: appContainer.usernameService,
+                store: profileSettingsStore,
+                gate: appContainer.usernameGate
+            ),
+            email: email
+        )
     }
 }
 
@@ -18,8 +74,16 @@ enum AuthRoute: Hashable {
     case signUp
 }
 
+/// Which auth screen to open when leaving guest mode from the You tab.
+@MainActor
+final class AuthRouter: ObservableObject {
+    /// Read once by the welcome screen, then cleared.
+    var pendingRoute: AuthRoute?
+}
+
 /// The welcome screen: what the app does, then create an account, sign in, or go on as a guest.
 private struct AuthEntryView: View {
+    @EnvironmentObject private var router: AuthRouter
     @State private var path: [AuthRoute] = []
 
     var body: some View {
@@ -36,6 +100,15 @@ private struct AuthEntryView: View {
         }
         .tint(WatchGuide.green)
         .preferredColorScheme(.light)
+        .onAppear {
+            // Opened from the You tab's Create account or Sign in: start on that screen,
+            // with Back leading to the welcome screen.
+            guard let route = router.pendingRoute else { return }
+            router.pendingRoute = nil
+            var transaction = Transaction()
+            transaction.disablesAnimations = true
+            withTransaction(transaction) { path = [route] }
+        }
     }
 }
 

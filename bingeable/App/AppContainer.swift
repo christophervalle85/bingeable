@@ -9,6 +9,10 @@ final class AppContainer: ObservableObject {
     let librarySyncService: any LibrarySyncServicing
     /// Syncs a signed-in account's profile with `users/{uid}`. A no-op in local-only runs.
     let profileSyncService: any ProfileSyncServicing
+    /// Checks and claims usernames. Unavailable in local-only runs.
+    let usernameService: any UsernameServicing
+    /// Whether the signed-in account still has to choose a username.
+    let usernameGate = AccountUsernameGate()
     let discoverCatalogRepository: (any DiscoverCatalogServing)?
     let discoverBrowseRepository: (any DiscoverBrowseServing)?
     let searchCatalogRepository: (any SearchCatalogServing)?
@@ -52,6 +56,7 @@ final class AppContainer: ObservableObject {
         let regionProvider = StoredRegionProvider()
         self.librarySyncService = useLocalOnlySync ? NoopLibrarySyncService() : FirestoreLibrarySyncService()
         self.profileSyncService = useLocalOnlySync ? NoopProfileSyncService() : FirestoreProfileSyncService()
+        self.usernameService = useLocalOnlySync ? UnavailableUsernameService() : FirestoreUsernameService()
 
         if useFixtureRepositoryForUITests
             || (AppConfiguration.isRunningInPreviewHost && AppConfiguration.discoverPreviewUseFixtureRepository) {

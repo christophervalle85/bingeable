@@ -254,13 +254,46 @@ final class YouViewUITests: WatchGuideUITestCase {
         XCTAssertTrue(identity(in: app).waitForExistence(timeout: 5))
     }
 
-    func testGuestSignInOpensTheAuthScreen() {
+    func testGuestSignInOpensSignIn() {
         let app = openYou(launchGuest())
         let signIn = app.buttons["you-sign-in"]
         XCTAssertTrue(signIn.waitForExistence(timeout: 5))
         signIn.tap()
+        let title = app.staticTexts["auth-title"]
+        XCTAssertTrue(title.waitForExistence(timeout: 6))
+        XCTAssertEqual(title.label, "Sign in")
+        back(app)
         XCTAssertTrue(app.buttons["auth-guest"].waitForExistence(timeout: 6))
-        XCTAssertTrue(app.buttons["auth-sign-in"].exists)
+    }
+
+    func testGuestAccountBlockOffersCreateAccountAndSignIn() {
+        let app = openYou(launchGuest())
+        let status = app.staticTexts["you-account-status"]
+        show(status, in: app)
+        XCTAssertEqual(status.label, "Not signed in")
+        let create = app.buttons["you-create-account"]
+        let signIn = app.buttons["you-account-sign-in"]
+        show(signIn, in: app)
+        XCTAssertTrue(create.isHittable)
+        XCTAssertFalse(app.buttons["you-sign-out"].exists)
+        let about = app.buttons["you-about"]
+        show(about, in: app)
+        XCTAssertLessThan(signIn.frame.maxY, about.frame.minY, "The block sits above About.")
+        capture("You tab Account block as a guest", app)
+
+        show(create, in: app)
+        create.tap()
+        let title = app.staticTexts["auth-title"]
+        XCTAssertTrue(title.waitForExistence(timeout: 6))
+        XCTAssertEqual(title.label, "Create account")
+
+        back(app)
+        app.buttons["auth-guest"].tap()
+        openYou(app)
+        show(signIn, in: app)
+        signIn.tap()
+        XCTAssertTrue(title.waitForExistence(timeout: 6))
+        XCTAssertEqual(title.label, "Sign in")
     }
 
     // MARK: Signed in
@@ -292,23 +325,29 @@ final class YouViewUITests: WatchGuideUITestCase {
         XCTAssertTrue(identity(in: app).exists)
     }
 
-    func testPanelShowsAUsernameAsLocked() throws {
+    func testPanelShowsTheUsernameLockedAndHasNoSignOut() throws {
         let app = try openYouSignedIn()
-        let hasUsername = identity(in: app).label.contains("@")
         app.buttons["you-edit-avatar"].tap()
         XCTAssertTrue(app.staticTexts["edit-profile-title"].waitForExistence(timeout: 5))
         let locked = app.descendants(matching: .any).matching(identifier: "edit-profile-username-locked").firstMatch
-        let field = app.textFields["edit-profile-username"]
-        if hasUsername {
-            XCTAssertTrue(locked.exists)
-            XCTAssertTrue(locked.label.hasPrefix("Username, @"))
-            XCTAssertFalse(field.exists)
-            XCTAssertTrue(app.staticTexts["Usernames can't be changed."].exists)
-        } else {
-            XCTAssertTrue(field.exists)
-            XCTAssertFalse(locked.exists)
-        }
+        XCTAssertTrue(locked.exists)
+        XCTAssertTrue(locked.label.hasPrefix("Username, @"))
+        XCTAssertFalse(app.textFields["edit-profile-username"].exists)
+        XCTAssertFalse(app.buttons["edit-profile-sign-out"].exists, "Sign out lives on the You tab.")
         capture("Edit profile username", app)
+    }
+
+    func testSignedInAccountBlockShowsEmailAndSignOut() throws {
+        let app = try openYouSignedIn()
+        let status = app.staticTexts["you-account-status"]
+        show(status, in: app)
+        XCTAssertTrue(status.label.hasPrefix("Signed in as "))
+        let signOut = app.buttons["you-sign-out"]
+        show(signOut, in: app)
+        XCTAssertFalse(app.buttons["you-create-account"].exists)
+        signOut.tap()
+        XCTAssertTrue(app.buttons["you-confirm-sign-out"].waitForExistence(timeout: 5), "Asks first")
+        capture("You tab Account block signed in", app)
     }
 
     func testSwipingBackClosesThePageAndAsksFirstWithAnEdit() throws {

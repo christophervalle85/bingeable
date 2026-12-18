@@ -54,10 +54,11 @@ nonisolated enum ProfileScopeKey: Hashable, Sendable {
         }
     }
 
+    /// An account has no name until one is chosen; the You tab shows its username instead.
     var defaultDisplayName: String {
         switch self {
-        case let .signedIn(email):
-            return email.split(separator: "@").first.map(String.init) ?? "Viewer"
+        case .signedIn:
+            return ""
         case .guest:
             return "Guest"
         case .signedOut:
@@ -96,55 +97,7 @@ enum ProfileAvatarStyle: String, Codable, CaseIterable, Identifiable {
     }
 }
 
-/// The handle shown with "@". Optional, not unique, only stored for accounts, and set once.
-nonisolated enum ProfileUsername {
-    static let minLength = 3
-    static let maxLength = 20
-
-    enum Problem: Equatable, Sendable {
-        case tooShort
-        case tooLong
-        case invalidCharacters
-
-        var message: String {
-            switch self {
-            case .tooShort:
-                return "Use at least \(ProfileUsername.minLength) characters."
-            case .tooLong:
-                return "Use \(ProfileUsername.maxLength) characters or fewer."
-            case .invalidCharacters:
-                return "Use only letters, numbers and underscores."
-            }
-        }
-    }
-
-    /// Trims and lowercases what was typed. An empty result means no username.
-    static func normalized(_ raw: String) -> String {
-        raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-    }
-
-    /// Why a typed username can't be saved, or nil when it can (including empty).
-    static func problem(with raw: String) -> Problem? {
-        let value = normalized(raw)
-        guard !value.isEmpty else { return nil }
-        let allowed = value.unicodeScalars.allSatisfy { scalar in
-            ("a"..."z").contains(scalar) || ("0"..."9").contains(scalar) || scalar == "_"
-        }
-        guard allowed else { return .invalidCharacters }
-        if value.count < minLength { return .tooShort }
-        if value.count > maxLength { return .tooLong }
-        return nil
-    }
-
-    /// The stored form of a username, or "" when it isn't valid.
-    static func sanitized(_ raw: String) -> String {
-        problem(with: raw) == nil ? normalized(raw) : ""
-    }
-}
-
 struct ProfileSettings: Codable, Equatable {
-    static let displayNameMaxLength = 32
-
     var displayName: String
     var avatarStyle: ProfileAvatarStyle
     /// No longer shown. Kept so settings saved by older versions round-trip.
@@ -235,10 +188,10 @@ struct ProfileSettings: Codable, Equatable {
         syncBaseline = try? container.decodeIfPresent(Date.self, forKey: .syncBaseline)
     }
 
-    /// Whether anything differs from the defaults for the scope.
+    /// Whether anything this device could send differs from the defaults for the scope.
+    /// The username isn't counted: it belongs to the account.
     func hasContent(for scope: ProfileScopeKey) -> Bool {
         displayName != scope.defaultDisplayName
-            || !username.isEmpty
             || !subscribedProviderIDs.isEmpty
             || photoFileName != nil
     }
@@ -264,9 +217,6 @@ struct ProfileSettingsChange {
 final class ProfileSettingsStore: ObservableObject {
     @Published private(set) var currentSettings: ProfileSettings = .defaults(for: .guest)
     private(set) var currentScope: ProfileScopeKey = .guest
-    /// A one-off message for an account's You tab, such as a username from sign-up that
-    /// couldn't be saved. Kept in memory only.
-    @Published private(set) var notice: (scope: ProfileScopeKey, text: String)?
 
     /// Emits after each user edit (save or service toggle), for account sync.
     let localChanges = PassthroughSubject<ProfileSettingsChange, Never>()
@@ -320,13 +270,11 @@ final class ProfileSettingsStore: ObservableObject {
     }
 
     /// Saves a user edit. For an account it stays marked unsynced until the account confirms it.
-    /// A username that is already set is kept whatever the edit holds.
+    /// An edit never changes the username: only the account's copy sets it.
     func save(settings: ProfileSettings, scope: ProfileScopeKey) {
         let previous = storedSettings(for: scope) ?? .defaults(for: scope)
         var edited = settings
-        if !previous.username.isEmpty {
-            edited.username = previous.username
-        }
+        edited.username = previous.username
         edited.hasUnsyncedChanges = true
         edited.editedAt = now()
         edited.serverUpdatedAt = previous.serverUpdatedAt
@@ -340,48 +288,6 @@ final class ProfileSettingsStore: ObservableObject {
         }
         let saved = write(edited, scope: scope, replacing: previous)
         localChanges.send(ProfileSettingsChange(scope: scope, previous: previous, current: saved))
-    }
-
-    /// Sets the username of an account that has none, such as one chosen at sign-up.
-    /// Returns false, changing nothing, when the scope isn't an account, the value isn't
-    /// valid, or a username is already set.
-    @discardableResult
-    func claimUsername(_ raw: String, for scope: ProfileScopeKey) -> Bool {
-        guard case .signedIn = scope else { return false }
-        let username = ProfileUsername.normalized(raw)
-        guard !username.isEmpty, ProfileUsername.problem(with: username) == nil else { return false }
-        var settings = storedSettings(for: scope) ?? .defaults(for: scope)
-        guard settings.username.isEmpty else { return false }
-        settings.username = username
-        save(settings: settings, scope: scope)
-        return true
-    }
-
-    /// Sets the username chosen on Create account for the account that was just created.
-    /// Anonymous and missing users are ignored.
-    @discardableResult
-    func claimUsername(_ raw: String, forNewAccount user: AuthSessionUser?) -> Bool {
-        guard let user, !user.isAnonymous else { return false }
-        return claimUsername(raw, for: ProfileScopeKey(accountUID: user.uid, email: user.email))
-    }
-
-    /// Saves the username chosen at sign-up, or leaves a notice on the You tab when it
-    /// can't be, saying where to set it instead. Returns whether it was saved.
-    @discardableResult
-    func saveSignUpUsername(_ raw: String, forNewAccount user: AuthSessionUser?) -> Bool {
-        if claimUsername(raw, forNewAccount: user) { return true }
-        logger.error("A username chosen at sign-up was not saved")
-        if let user, !user.isAnonymous {
-            notice = (
-                ProfileScopeKey(accountUID: user.uid, email: user.email),
-                "Your username wasn't saved. You can set it in Edit profile."
-            )
-        }
-        return false
-    }
-
-    func clearNotice() {
-        notice = nil
     }
 
     /// Stores a copy received from the account. It is not reported as a local change.
@@ -443,10 +349,10 @@ final class ProfileSettingsStore: ObservableObject {
     private func normalizedSettings(_ settings: ProfileSettings, for scope: ProfileScopeKey) -> ProfileSettings {
         let allowedIDs = Set(ProfileProviderOption.curatedOptions.map(\.id))
         let selectedIDs = settings.subscribedProviderIDs.intersection(allowedIDs)
-        let trimmedDisplayName = String(
-            settings.displayName.trimmingCharacters(in: .whitespacesAndNewlines)
-                .prefix(ProfileSettings.displayNameMaxLength)
-        ).trimmingCharacters(in: .whitespacesAndNewlines)
+        var storedName = ProfileDisplayName.normalized(settings.displayName)
+        // The account allows 64 UTF-16 units.
+        while storedName.utf16.count > ProfileDisplayName.storedMaxLength { storedName.removeLast() }
+        let trimmedDisplayName = storedName.trimmingCharacters(in: .whitespacesAndNewlines)
         let displayName = trimmedDisplayName.isEmpty ? scope.defaultDisplayName : trimmedDisplayName
         let bio = settings.bio.trimmingCharacters(in: .whitespacesAndNewlines)
 

@@ -30,10 +30,12 @@ nonisolated enum ProfilePhotoUpload: Equatable, Sendable {
     case remove
 }
 
+/// What a profile write sends. It never carries a username: that is set only by claiming
+/// one (see `UsernameServicing`), and a merged write leaves it as it is.
 nonisolated struct ProfileUpload: Equatable, Sendable {
+    /// "" means no name: the field is left out of a new document and removed from an
+    /// existing one, never stored as an empty string.
     var displayName: String
-    /// Nil leaves the account's username as it is. A username is never removed.
-    var username: String?
     var providerIDs: [Int]
     var photo: ProfilePhotoUpload
 }
@@ -193,7 +195,6 @@ final class FirestoreProfileSyncService: ProfileSyncServicing {
     /// A new document is written in full, as the rules require.
     nonisolated static func userFields(_ upload: ProfileUpload, isNewDocument: Bool) -> [String: Any] {
         var fields: [String: Any] = [
-            "displayName": upload.displayName,
             "providerIDs": upload.providerIDs,
             "updatedAt": FieldValue.serverTimestamp()
         ]
@@ -201,8 +202,10 @@ final class FirestoreProfileSyncService: ProfileSyncServicing {
             fields["schemaVersion"] = 1
             fields["createdAt"] = FieldValue.serverTimestamp()
         }
-        if let username = upload.username {
-            fields["username"] = username
+        if !upload.displayName.isEmpty {
+            fields["displayName"] = upload.displayName
+        } else if !isNewDocument {
+            fields["displayName"] = FieldValue.delete()
         }
         switch upload.photo {
         case .unchanged:
@@ -283,6 +286,8 @@ final class ProfileSyncController {
 
     private let service: any ProfileSyncServicing
     private let store: ProfileSettingsStore
+    /// Told what the account's username is, so the app can ask for one when it has none.
+    private let usernameGate: AccountUsernameGate?
     private let sleep: @Sendable (Duration) async throws -> Void
     private let now: () -> ContinuousClock.Instant
     private let logger = Logger(subsystem: "bingeable", category: "ProfileSync")
@@ -310,11 +315,13 @@ final class ProfileSyncController {
     init(
         service: any ProfileSyncServicing,
         store: ProfileSettingsStore,
+        usernameGate: AccountUsernameGate? = nil,
         sleep: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) },
         now: @escaping () -> ContinuousClock.Instant = { ContinuousClock.now }
     ) {
         self.service = service
         self.store = store
+        self.usernameGate = usernameGate
         self.sleep = sleep
         self.now = now
     }
@@ -338,6 +345,7 @@ final class ProfileSyncController {
     /// Stops syncing. Deletes this device's copy of the account's profile and
     /// photo when the account already holds all of it.
     func signOut() {
+        usernameGate?.end()
         guard let account else { return }
         stop()
         guard let settings = store.storedSettings(for: account.scope) else { return }
@@ -364,6 +372,10 @@ final class ProfileSyncController {
         lastWritten = nil
         photoRetryWaitsForNextStart = false
         let generation = generation
+        // Only a username already confirmed for this account lets the app in before the
+        // account's copy arrives.
+        let known = store.storedSettings(for: next.scope).flatMap { $0.accountUID == next.uid ? $0.username : nil }
+        usernameGate?.begin(uid: next.uid, knownUsername: known ?? "")
 
         localChangesSubscription = store.localChanges
             .filter { $0.scope == next.scope }
@@ -374,11 +386,14 @@ final class ProfileSyncController {
                 guard let self, self.generation == generation else { return }
                 switch result {
                 case let .success(snapshot): self.receive(snapshot, generation: generation)
-                case let .failure(error): self.logger.error("Profile listener failed: \(error.localizedDescription, privacy: .public)")
+                case let .failure(error):
+                    self.logger.error("Profile listener failed: \(error.localizedDescription, privacy: .public)")
+                    self.usernameGate?.listenerFailed(uid: next.uid)
                 }
             }
         } catch {
             logger.error("Profile sync unavailable: \(error.localizedDescription, privacy: .public)")
+            usernameGate?.syncUnavailable(uid: next.uid)
         }
     }
 
@@ -397,6 +412,14 @@ final class ProfileSyncController {
     // MARK: Receiving
 
     private func receive(_ snapshot: ProfileDocumentSnapshot, generation: Int) {
+        // Profile writes never touch the username, so every copy can report it.
+        if let account {
+            usernameGate?.accountReported(
+                username: ProfileUsername.sanitized(snapshot.profile?.username ?? ""),
+                fromServer: !snapshot.isFromCache && !snapshot.hasPendingWrites,
+                uid: account.uid
+            )
+        }
         // Pending writes are this device's own edits, already in the store.
         guard !snapshot.hasPendingWrites else { return }
         // A server copy that arrives while a write is queued or running can
@@ -412,6 +435,7 @@ final class ProfileSyncController {
             remoteDocumentExists = false
         }
         guard let account else { return }
+        reconcileUsername(with: snapshot, account: account)
         let local = store.storedSettings(for: account.scope)
         // A copy stamped with another uid is not this account's to send.
         let ownsLocal = local.map { $0.accountUID == nil || $0.accountUID == account.uid } ?? false
@@ -477,7 +501,7 @@ final class ProfileSyncController {
         let local = store.storedSettings(for: account.scope) ?? .defaults(for: account.scope)
         var merged = local
         merged.displayName = remote.displayName ?? account.scope.defaultDisplayName
-        merged.username = Self.syncedUsername(local: local, remote: remote.username, accountUID: account.uid)
+        // The username was already matched to the account's by `reconcileUsername`.
         let curated = Set(ProfileProviderOption.curatedOptions.map(\.id))
         merged.subscribedProviderIDs = Set(remote.providerIDs ?? []).intersection(curated)
         merged.accountUID = account.uid
@@ -486,16 +510,6 @@ final class ProfileSyncController {
             merged.hasUnsyncedChanges = false
             merged.hasUnsyncedPhoto = false
         }
-        // A username this account set on this device that the account doesn't have yet is
-        // sent, not just kept: it stays unsynced, based on this copy of the account.
-        let sendsUsername = !merged.username.isEmpty
-            && ProfileUsername.sanitized(remote.username ?? "").isEmpty
-        if sendsUsername, !merged.hasUnsyncedChanges {
-            merged.hasUnsyncedChanges = true
-            merged.syncBaseline = remote.updatedAt
-            merged.editedAt = merged.editedAt ?? Date()
-        }
-
         if remote.photoUpdatedAt != local.photoUpdatedAt || (discardingUnsynced && local.hasUnsyncedPhoto) {
             if awaitingOwnPhotoStamp, !discardingUnsynced, remote.photoUpdatedAt != nil {
                 // The server's stamp for the photo this device just sent.
@@ -512,7 +526,24 @@ final class ProfileSyncController {
         if merged != local {
             store.applySynced(merged, scope: account.scope)
         }
-        if sendsUsername { enqueuePush(generation: generation) }
+    }
+
+    /// The account's username, or one this device just claimed for it that the copy
+    /// doesn't show yet. "" when it has none.
+    private func accountUsername(_ remote: String?, account: Account) -> String {
+        let name = ProfileUsername.sanitized(remote ?? "")
+        return name.isEmpty ? (usernameGate?.claimedUsername(for: account.uid) ?? "") : name
+    }
+
+    /// Makes the device copy show the account's username. A device username the account
+    /// doesn't have is cleared, never sent. A cached copy without one isn't trusted to clear
+    /// it, since a claim from another device may not have reached the cache yet.
+    private func reconcileUsername(with snapshot: ProfileDocumentSnapshot, account: Account) {
+        guard var local = store.storedSettings(for: account.scope) else { return }
+        let name = accountUsername(snapshot.profile?.username, account: account)
+        guard local.username != name, !snapshot.isFromCache || !name.isEmpty else { return }
+        local.username = name
+        store.applySynced(local, scope: account.scope)
     }
 
     private func fetchPhoto(stamp: Date, generation: Int) {
@@ -679,29 +710,13 @@ final class ProfileSyncController {
     }
 
     private static func profile(_ remote: RemoteProfile, shows upload: ProfileUpload) -> Bool {
-        remote.displayName == upload.displayName
-            && remote.username == upload.username
+        (remote.displayName ?? "") == upload.displayName
             && Set(remote.providerIDs ?? []) == Set(upload.providerIDs)
-    }
-
-    /// The username to keep when the account's copy arrives.
-    ///
-    /// The account's own username wins, since it was set first and can't change there.
-    /// When the account has none, the device's is kept only if it belongs to this account
-    /// (stamped with its uid) or is an unsent edit not yet stamped with any uid; any other
-    /// copy's is cleared.
-    nonisolated static func syncedUsername(local: ProfileSettings, remote: String?, accountUID: String) -> String {
-        let accountUsername = ProfileUsername.sanitized(remote ?? "")
-        if !accountUsername.isEmpty { return accountUsername }
-        let belongsHere = local.accountUID == accountUID
-            || (local.accountUID == nil && local.hasUnsyncedChanges)
-        return belongsHere ? local.username : ""
     }
 
     static func upload(from settings: ProfileSettings, photo: ProfilePhotoUpload) -> ProfileUpload {
         ProfileUpload(
             displayName: settings.displayName,
-            username: settings.username.isEmpty ? nil : settings.username,
             providerIDs: settings.subscribedProviderIDs.sorted(),
             photo: photo
         )

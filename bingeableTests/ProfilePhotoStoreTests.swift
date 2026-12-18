@@ -115,31 +115,3 @@ struct ProfilePhotoStoreTests {
         #expect(photos.fileNames() == [kept])
     }
 }
-
-struct ProfileUsernameTests {
-
-    @Test("Valid usernames", arguments: ["", "abc", "sam_99", "SAM_99", "  padded  ", "___", String(repeating: "a", count: 20)])
-    func accepts(_ raw: String) {
-        #expect(ProfileUsername.problem(with: raw) == nil)
-    }
-
-    @Test("Invalid usernames give a reason", arguments: [
-        ("ab", ProfileUsername.Problem.tooShort),
-        (String(repeating: "a", count: 21), .tooLong),
-        ("sam.99", .invalidCharacters),
-        ("sam 99", .invalidCharacters),
-        ("sam-99", .invalidCharacters),
-        ("sâm", .invalidCharacters),
-        ("@sam", .invalidCharacters),
-        ("ｓａｍ", .invalidCharacters)
-    ])
-    func rejects(_ raw: String, problem: ProfileUsername.Problem) {
-        #expect(ProfileUsername.problem(with: raw) == problem)
-        #expect(ProfileUsername.sanitized(raw).isEmpty)
-    }
-
-    @Test("Usernames are stored trimmed and lowercase")
-    func normalizes() {
-        #expect(ProfileUsername.sanitized("  Sam_99 ") == "sam_99")
-    }
-}

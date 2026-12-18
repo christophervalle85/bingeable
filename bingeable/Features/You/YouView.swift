@@ -6,11 +6,16 @@ struct YouView: View {
     @EnvironmentObject private var sessionManager: SessionManager
     @EnvironmentObject private var profileSettingsStore: ProfileSettingsStore
     @EnvironmentObject private var regionSettings: RegionSettings
+    @EnvironmentObject private var authRouter: AuthRouter
     @Environment(\.dynamicTypeSize) private var typeSize
+    @Environment(\.displayScale) private var displayScale
 
     @State private var editing: EditProfileModel?
     @State private var isLeavingGuest = false
     @State private var signInMessage: String?
+    @State private var confirmingSignOut = false
+    @State private var isSigningOut = false
+    @State private var accountMessage: String?
 
     private var scope: ProfileScopeKey {
         ProfileScopeKey(identifier: sessionManager.profileScopeIdentifier)
@@ -43,6 +48,9 @@ struct YouView: View {
                 regionRow
                     .padding(.top, 22)
 
+                accountBlock
+                    .padding(.top, 30)
+
                 aboutLink
                     .padding(.top, 18)
                     .frame(maxWidth: .infinity)
@@ -57,6 +65,7 @@ struct YouView: View {
         .accessibilityIdentifier("you-tab")
         .onChange(of: scope, initial: true) {
             signInMessage = nil
+            accountMessage = nil
             if scope != .signedOut { _ = profileSettingsStore.load(scope: scope) }
         }
         // Presented without the system animation: the panel slides itself in from the
@@ -85,7 +94,7 @@ struct YouView: View {
                     }
                 }
             }
-            if let message = signInMessage ?? accountNotice {
+            if let message = signInMessage {
                 Text(verbatim: message)
                     .font(.footnote)
                     .foregroundStyle(WatchGuide.ink)
@@ -118,17 +127,36 @@ struct YouView: View {
         }
     }
 
+    /// The account's email, when signed in.
+    private var email: String? {
+        if case let .signedIn(_, email) = sessionManager.authState { email } else { nil }
+    }
+
+    /// The display name; without one, the @username, and before that arrives the email's name.
+    private var shownName: String {
+        if !settings.displayName.isEmpty { return settings.displayName }
+        guard isSignedIn else { return ProfileScopeKey.guest.defaultDisplayName }
+        if !settings.username.isEmpty { return "@\(settings.username)" }
+        return email?.split(separator: "@").first.map(String.init) ?? "You"
+    }
+
+    /// The handle under the name, unless the name already is the handle.
+    private var handle: String? {
+        guard isSignedIn, !settings.username.isEmpty, !settings.displayName.isEmpty else { return nil }
+        return "@\(settings.username)"
+    }
+
     /// Name and handle, read by VoiceOver as one element.
     private var nameAndHandle: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text(verbatim: settings.displayName)
+            Text(verbatim: shownName)
                 .font(.system(.largeTitle, design: .serif))
                 .tracking(-1.1)
                 .lineLimit(2)
                 .minimumScaleFactor(0.75)
                 .fixedSize(horizontal: false, vertical: true)
-            if isSignedIn, !settings.username.isEmpty {
-                Text(verbatim: "@\(settings.username)")
+            if let handle {
+                Text(verbatim: handle)
                     .font(.callout)
                     .foregroundStyle(WatchGuide.muted)
             }
@@ -139,22 +167,14 @@ struct YouView: View {
         .accessibilityIdentifier("you-identity")
     }
 
-    /// A message left for this account, such as a sign-up username that wasn't saved.
-    private var accountNotice: String? {
-        guard isSignedIn, let notice = profileSettingsStore.notice, notice.scope == scope else { return nil }
-        return notice.text
-    }
-
     private var identityLabel: String {
-        var parts = [settings.displayName]
-        if isSignedIn, !settings.username.isEmpty { parts.append("@\(settings.username)") }
-        return parts.joined(separator: ", ")
+        [shownName, handle].compactMap(\.self).joined(separator: ", ")
     }
 
     /// Guests only: signed in, the picture's pencil badge is the way into Edit profile.
     private var signInButton: some View {
         Button {
-            leaveGuest()
+            leaveGuest(to: .signIn)
         } label: {
             Label {
                 Text(verbatim: "Sign in")
@@ -269,6 +289,101 @@ struct YouView: View {
         return code.isEmpty ? "Not set" : RegionSettings.name(for: code)
     }
 
+    // MARK: Account
+
+    /// Who is signed in and how to leave; for a guest, the ways to get an account.
+    private var accountBlock: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Text(verbatim: "Account")
+                .font(.system(.title3, design: .serif))
+                .tracking(-0.4)
+                .accessibilityAddTraits(.isHeader)
+            Text(verbatim: isSignedIn ? "Signed in as \(email ?? "your account")" : "Not signed in")
+                .font(.subheadline)
+                .foregroundStyle(WatchGuide.muted)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.top, 4)
+                .padding(.bottom, 10)
+                .accessibilityIdentifier("you-account-status")
+
+            if isSignedIn {
+                accountRow("Sign out", identifier: "you-sign-out", isDestructive: true, isBusy: isSigningOut) {
+                    confirmingSignOut = true
+                }
+                .disabled(isSigningOut)
+                .confirmationDialog(
+                    Text(verbatim: "Sign out of Bingeable?"),
+                    isPresented: $confirmingSignOut,
+                    titleVisibility: .visible
+                ) {
+                    Button(role: .destructive) {
+                        signOut()
+                    } label: {
+                        Text(verbatim: "Sign out")
+                    }
+                    .accessibilityIdentifier("you-confirm-sign-out")
+                } message: {
+                    Text(verbatim: "Your profile and saved shows stay with your account and come back when you sign in.")
+                }
+            } else {
+                accountRow("Create account", identifier: "you-create-account", isBusy: false) {
+                    leaveGuest(to: .signUp)
+                }
+                .disabled(isLeavingGuest)
+                accountRow("Sign in", identifier: "you-account-sign-in", isBusy: false) {
+                    leaveGuest(to: .signIn)
+                }
+                .disabled(isLeavingGuest)
+            }
+
+            hairline
+
+            if let accountMessage {
+                Text(verbatim: accountMessage)
+                    .font(.footnote)
+                    .foregroundStyle(WatchGuide.ink)
+                    .padding(.top, 8)
+                    .accessibilityIdentifier("you-account-message")
+            }
+        }
+    }
+
+    private var hairline: some View {
+        Rectangle().fill(WatchGuide.ink.opacity(0.16)).frame(height: 1 / displayScale)
+    }
+
+    /// A full-width row with a hairline above, like Region. Destructive rows are rust and
+    /// have no chevron, since they don't open a screen.
+    private func accountRow(
+        _ title: String,
+        identifier: String,
+        isDestructive: Bool = false,
+        isBusy: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 12) {
+                Text(verbatim: title)
+                    .font(.body.weight(.semibold))
+                    .foregroundStyle(isDestructive ? StampMark.color : WatchGuide.ink)
+                Spacer(minLength: 8)
+                if isBusy {
+                    ProgressView().controlSize(.small)
+                } else if !isDestructive {
+                    Image(systemName: "chevron.forward")
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(WatchGuide.muted)
+                }
+            }
+            .padding(.vertical, 15)
+            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+            .overlay(alignment: .top) { hairline }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier(identifier)
+    }
+
     private var aboutLink: some View {
         NavigationLink {
             AboutView()
@@ -288,7 +403,6 @@ struct YouView: View {
 
     private func openEditor() {
         guard editing == nil else { return }
-        profileSettingsStore.clearNotice()
         var transaction = Transaction()
         transaction.disablesAnimations = true
         withTransaction(transaction) {
@@ -303,16 +417,32 @@ struct YouView: View {
         withTransaction(transaction) { editing = nil }
     }
 
-    /// Guests sign in from the auth screen; leaving the guest session returns there.
-    private func leaveGuest() {
+    /// Leaves guest mode for the auth screen, opened on Create account or Sign in.
+    private func leaveGuest(to route: AuthRoute) {
         isLeavingGuest = true
         signInMessage = nil
+        authRouter.pendingRoute = route
         Task {
             defer { isLeavingGuest = false }
             do {
                 try await sessionManager.signOut()
             } catch {
+                authRouter.pendingRoute = nil
                 signInMessage = error.localizedDescription
+            }
+        }
+    }
+
+    /// Signing out returns to the welcome screen.
+    private func signOut() {
+        isSigningOut = true
+        accountMessage = nil
+        Task {
+            defer { isSigningOut = false }
+            do {
+                try await sessionManager.signOut()
+            } catch {
+                accountMessage = error.localizedDescription
             }
         }
     }

@@ -196,13 +196,14 @@ struct ProfileSettingsStoreTests {
         let otherScope = ProfileScopeKey.signedIn("other@example.com")
         for photoName in ["../../secret.jpg", "\(ProfilePhotoStore.fileNamePrefix(for: otherScope))-\(UUID().uuidString).jpg",
                           "sam@example.com.jpg"] {
-            store.save(settings: ProfileSettings(displayName: String(repeating: "n", count: 40), avatarStyle: .classic,
-                                                 bio: "", subscribedProviderIDs: [], username: "no spaces",
-                                                 photoFileName: photoName), scope: scope)
+            store.applySynced(ProfileSettings(displayName: String(repeating: "n", count: 70), avatarStyle: .classic,
+                                              bio: "", subscribedProviderIDs: [], username: "no spaces",
+                                              photoFileName: photoName), scope: scope)
             let loaded = store.load(scope: scope)
             #expect(loaded.photoFileName == nil, "\(photoName)")
             #expect(loaded.username.isEmpty)
-            #expect(loaded.displayName.count == ProfileSettings.displayNameMaxLength)
+            // Kept to what the account allows, not cut to the app's own limit.
+            #expect(loaded.displayName.count == ProfileDisplayName.storedMaxLength)
         }
     }
 

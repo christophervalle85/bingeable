@@ -101,7 +101,8 @@ struct bingeableApp: App {
         // Show Detail lists the person's services first without the You tab being opened.
         let profileSyncController = ProfileSyncController(
             service: appContainer.profileSyncService,
-            store: profileSettingsStore
+            store: profileSettingsStore,
+            usernameGate: appContainer.usernameGate
         )
         self.profileSyncController = profileSyncController
         profileScopeSubscription = appContainer.sessionManager.$authState
@@ -131,6 +132,7 @@ struct bingeableApp: App {
             ContentView()
                 .environmentObject(appContainer)
                 .environmentObject(appContainer.sessionManager)
+                .environmentObject(appContainer.usernameGate)
                 .environmentObject(libraryStore)
                 .environmentObject(recentSearchStore)
                 .environmentObject(profileSettingsStore)
