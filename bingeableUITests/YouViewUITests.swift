@@ -1,0 +1,280 @@
+import XCTest
+import UIKit
+
+final class YouViewUITests: WatchGuideUITestCase {
+    func testYouTabSitsAfterLibraryAndLeavesOtherTabsWhereTheyWere() {
+        let app = launchGuest(seededShows: 18)
+        XCTAssertEqual(app.tabBars.buttons.allElementsBoundByIndex.map(\.label), ["Discover", "Search", "Library", "You"])
+        let you = app.tabBars.buttons["You"]
+        for tab in ["Discover", "Library", "Search"] {
+            let root = app.tabBars.buttons[tab]
+            root.tap()
+            XCTAssertTrue(root.isSelected)
+            XCTAssertTrue(app.staticTexts["app-wordmark"].waitForExistence(timeout: 5))
+            XCTAssertFalse(app.buttons["app-settings"].exists)
+            XCTAssertFalse(app.buttons["Settings"].exists)
+            XCTAssertFalse(app.buttons["library-profile-button"].exists)
+            var libraryAnchor: XCUIElement?
+            var libraryOffset: CGFloat?
+            if tab == "Library" {
+                let list = app.scrollViews["library-list"]
+                list.swipeUp()
+                let visible = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "library-row-")).allElementsBoundByIndex
+                guard let anchor = visible.first(where: { $0.isHittable && app.frame.insetBy(dx: 0, dy: 140).contains(CGPoint(x: $0.frame.midX, y: $0.frame.midY)) }) else {
+                    XCTFail("A scrolled Library should have a visible poster.")
+                    return
+                }
+                libraryAnchor = app.buttons[anchor.identifier]
+                libraryOffset = anchor.frame.midY
+            }
+            if tab == "Search" {
+                let field = app.textFields["search-query"]
+                field.tap()
+                // Submitting closes the keyboard, which otherwise covers the tab bar.
+                field.typeText("arc\n")
+                XCTAssertTrue(app.buttons["search-result-94605"].waitForExistence(timeout: 8))
+            }
+            XCTAssertTrue(you.wait(for: \.isHittable, toEqual: true, timeout: 5))
+            you.tap()
+            XCTAssertTrue(you.isSelected)
+            XCTAssertTrue(identity(in: app).waitForExistence(timeout: 5))
+            root.tap()
+            XCTAssertTrue(root.isSelected)
+            if let libraryAnchor, let libraryOffset {
+                XCTAssertEqual(libraryAnchor.frame.midY, libraryOffset, accuracy: 3)
+            }
+            if tab == "Search" {
+                XCTAssertEqual(app.textFields["search-query"].value as? String, "arc")
+                XCTAssertTrue(app.buttons["search-result-94605"].exists)
+            }
+        }
+    }
+
+    func testGuestSeesSilhouetteNameAndSignInOnly() {
+        let app = openYou(launchGuest())
+        let identity = identity(in: app)
+        XCTAssertEqual(identity.label, "Guest")
+        XCTAssertTrue(app.buttons["you-sign-in"].exists)
+        XCTAssertEqual(app.buttons["you-sign-in"].label, "Sign in")
+        XCTAssertFalse(app.buttons["you-edit-profile"].exists)
+        // Photos need an account; the guest's badge is decoration, not a picker.
+        XCTAssertFalse(app.buttons["you-add-photo"].exists)
+        XCTAssertTrue(app.staticTexts["Your services"].exists)
+        XCTAssertTrue(app.buttons["you-region-row"].exists)
+        capture("You tab as a guest", app)
+    }
+
+    func testMultipleServiceChoicesSaveImmediatelyAndIndependently() {
+        let app = openYou(launchGuest())
+        let providers = [
+            (8, "Netflix"), (15, "Hulu"), (384, "Max"), (9, "Prime Video"),
+            (350, "Apple TV+"), (337, "Disney+"), (386, "Peacock"), (531, "Paramount+")
+        ]
+        let serviceButtons = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "you-provider-"))
+        XCTAssertTrue(app.buttons["you-provider-8"].waitForExistence(timeout: 6))
+        XCTAssertEqual(serviceButtons.count, providers.count)
+        for (id, name) in providers {
+            let provider = app.buttons["you-provider-\(id)"]
+            XCTAssertEqual(provider.label, name)
+            assertSelected(provider, false)
+        }
+
+        let netflix = app.buttons["you-provider-8"]
+        let hulu = app.buttons["you-provider-15"]
+        XCTAssertEqual(netflix.frame.minY, hulu.frame.minY, accuracy: 1, "Tiles sit two to a row.")
+        netflix.tap()
+        hulu.tap()
+        assertSelected(netflix, true)
+        assertSelected(hulu, true)
+        capture("You tab with Netflix and Hulu selected", app)
+
+        app.terminate()
+        let relaunched = openYou(launchGuest(reset: false))
+        let savedNetflix = relaunched.buttons["you-provider-8"]
+        let savedHulu = relaunched.buttons["you-provider-15"]
+        assertSelected(savedNetflix, true)
+        assertSelected(savedHulu, true)
+        savedHulu.tap()
+        assertSelected(savedHulu, false)
+        assertSelected(savedNetflix, true)
+        relaunched.tabBars.buttons["Discover"].tap()
+        relaunched.tabBars.buttons["You"].tap()
+        assertSelected(savedHulu, false)
+        assertSelected(savedNetflix, true)
+    }
+
+    func testArcaneListsAllRegionalOffersAndPrioritizesAvailableSelectedServices() {
+        let app = launchGuest()
+        app.terminate()
+        app.launchEnvironment["UI_TEST_REGIONAL_OFFERS"] = "1"
+        app.launch()
+        app.tabBars.buttons["Search"].tap()
+        let search = app.textFields["search-query"]
+        search.tap()
+        search.typeText("Arcane\n")
+        let arcane = app.buttons["search-result-94605"]
+        XCTAssertTrue(arcane.waitForExistence(timeout: 8))
+
+        let scenarios: [(addedService: Int?, expectedOrder: [Int])] = [
+            (nil, [8, 337, 384]), (15, [8, 337, 384]), (337, [337, 8, 384])
+        ]
+        for (addedService, expectedOrder) in scenarios {
+            if let addedService {
+                openYou(app)
+                let provider = app.buttons["you-provider-\(addedService)"]
+                show(provider, in: app)
+                provider.tap()
+                assertSelected(provider, true)
+                app.tabBars.buttons["Search"].tap()
+            }
+            arcane.tap()
+            XCTAssertTrue(app.buttons["detail-library-section"].waitForExistence(timeout: 6))
+            let rows = expectedOrder.map { id in
+                app.descendants(matching: .any).matching(identifier: "detail-provider-\(id)").firstMatch
+            }
+            show(rows[2], in: app)
+            for row in rows { XCTAssertTrue(row.isHittable) }
+            XCTAssertLessThan(rows[0].frame.midY, rows[1].frame.midY)
+            XCTAssertLessThan(rows[1].frame.midY, rows[2].frame.midY)
+            let names = addedService == 337 ? ["Disney Plus", "Netflix", "HBO Max"] : ["Netflix", "Disney Plus", "HBO Max"]
+            for (row, name) in zip(rows, names) { XCTAssertTrue(row.label.hasPrefix(name)) }
+            XCTAssertEqual(rows.filter { $0.label.contains("One of your services") }.map(\.identifier),
+                           addedService == 337 ? ["detail-provider-337"] : [])
+            XCTAssertEqual(app.staticTexts["None of your services are listed."].exists, addedService == 15)
+            XCTAssertFalse(app.descendants(matching: .any).matching(identifier: "detail-provider-15").firstMatch.exists)
+            if addedService == 337 { capture("Arcane regional offers with Disney Plus selected", app) }
+            back(app)
+            XCTAssertTrue(arcane.isHittable)
+        }
+    }
+
+    func testChosenRegionChangesWhereToWatchAndIPhoneRegionRestoresIt() {
+        let app = openYou(launchGuest())
+        let row = app.buttons["you-region-row"]
+        show(row, in: app)
+        let deviceValue = row.value as? String
+        row.tap()
+
+        let useDevice = app.buttons["region-use-device"]
+        XCTAssertTrue(useDevice.waitForExistence(timeout: 5))
+        XCTAssertTrue(useDevice.label.hasPrefix("Use iPhone region"))
+        assertSelected(useDevice, true)
+        let field = app.searchFields.firstMatch
+        field.tap()
+        field.typeText("Indi")
+        let india = app.buttons["region-IN"]
+        XCTAssertTrue(india.waitForExistence(timeout: 5))
+        capture("Region picker searching for India", app)
+        india.tap()
+
+        XCTAssertTrue(row.waitForExistence(timeout: 5))
+        assertValue(row, "India")
+        capture("You tab with India chosen", app)
+
+        app.tabBars.buttons["Search"].tap()
+        let search = app.textFields["search-query"]
+        search.tap()
+        search.typeText("Arcane\n")
+        let arcane = app.buttons["search-result-94605"]
+        XCTAssertTrue(arcane.waitForExistence(timeout: 8))
+        arcane.tap()
+        let watch = app.buttons["detail-providers-section"]
+        XCTAssertTrue(watch.waitForExistence(timeout: 6))
+        show(watch, in: app)
+        watch.tap()
+        XCTAssertTrue(app.staticTexts["No streaming data for India yet."].waitForExistence(timeout: 6))
+        back(app)
+
+        openYou(app)
+        show(row, in: app)
+        row.tap()
+        XCTAssertTrue(useDevice.waitForExistence(timeout: 5))
+        assertSelected(useDevice, false)
+        useDevice.tap()
+        XCTAssertTrue(row.waitForExistence(timeout: 5))
+        XCTAssertEqual(row.value as? String, deviceValue)
+    }
+
+    func testAccessibilitySizeListsServicesInOneColumnAndKeepsAboutReachable() {
+        let app = launchGuest()
+        app.terminate()
+        app.launchArguments += ["-UIPreferredContentSizeCategoryName", UIContentSizeCategory.accessibilityExtraExtraExtraLarge.rawValue]
+        app.launch()
+        openYou(app)
+
+        let netflix = app.buttons["you-provider-8"]
+        let hulu = app.buttons["you-provider-15"]
+        XCTAssertTrue(netflix.waitForExistence(timeout: 6))
+        show(netflix, in: app)
+        XCTAssertEqual(netflix.frame.minX, hulu.frame.minX, accuracy: 1)
+        XCTAssertGreaterThan(hulu.frame.minY, netflix.frame.maxY)
+        netflix.tap()
+        assertSelected(netflix, true)
+        capture("You services at accessibility text size", app)
+
+        let paramount = app.buttons["you-provider-531"]
+        show(paramount, in: app)
+        paramount.tap()
+        assertSelected(paramount, true)
+        let region = app.buttons["you-region-row"]
+        let about = app.buttons["you-about"]
+        show(about, in: app)
+        show(region, in: app)
+        XCTAssertLessThan(paramount.frame.maxY, region.frame.minY)
+        show(about, in: app)
+        XCTAssertLessThan(region.frame.maxY, about.frame.minY)
+        XCTAssertLessThanOrEqual(about.frame.maxY, app.tabBars.firstMatch.frame.minY)
+        capture("You region and About at accessibility text size", app)
+    }
+
+    func testAboutShowsTheCatalogCredit() {
+        let app = openYou(launchGuest())
+        let about = app.buttons["you-about"]
+        show(about, in: app)
+        XCTAssertEqual(about.label, "About Bingeable")
+        about.tap()
+
+        let heading = app.staticTexts["about-heading"]
+        XCTAssertTrue(heading.waitForExistence(timeout: 5))
+        let logo = app.images["The Movie Database"]
+        let credit = app.descendants(matching: .any).matching(identifier: "about-catalog-credit").firstMatch
+        XCTAssertTrue(logo.isHittable)
+        XCTAssertTrue(credit.exists)
+        XCTAssertLessThan(heading.frame.maxY, logo.frame.minY)
+        XCTAssertLessThan(logo.frame.maxY, credit.frame.minY)
+        XCTAssertEqual(credit.label, "This product uses the TMDB API but is not endorsed or certified by TMDB.")
+        capture("About Bingeable credits", app)
+        back(app)
+        XCTAssertTrue(identity(in: app).waitForExistence(timeout: 5))
+    }
+
+    func testGuestSignInOpensTheAuthScreen() {
+        let app = openYou(launchGuest())
+        let signIn = app.buttons["you-sign-in"]
+        XCTAssertTrue(signIn.waitForExistence(timeout: 5))
+        signIn.tap()
+        XCTAssertTrue(app.buttons["Continue as Guest"].waitForExistence(timeout: 6))
+        XCTAssertTrue(app.buttons["Sign In"].exists)
+    }
+
+    // MARK: Helpers
+
+    @discardableResult
+    private func openYou(_ app: XCUIApplication) -> XCUIApplication {
+        app.tabBars.buttons["You"].tap()
+        XCTAssertTrue(identity(in: app).waitForExistence(timeout: 6))
+        return app
+    }
+
+    private func identity(in app: XCUIApplication) -> XCUIElement {
+        app.descendants(matching: .any).matching(identifier: "you-identity").firstMatch
+    }
+
+    private func assertSelected(_ element: XCUIElement, _ selected: Bool, file: StaticString = #filePath, line: UInt = #line) {
+        let state = XCTNSPredicateExpectation(
+            predicate: NSPredicate(format: "exists == true AND selected == %@", NSNumber(value: selected)),
+            object: element
+        )
+        XCTAssertEqual(XCTWaiter.wait(for: [state], timeout: 6), .completed, file: file, line: line)
+    }
+}

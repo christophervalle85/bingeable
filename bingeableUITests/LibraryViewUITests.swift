@@ -1,7 +1,7 @@
 import XCTest
 
 final class LibraryViewUITests: WatchGuideUITestCase {
-    func testMoveRemoveUndoAndWatchedArchive() {
+    func testMoveRemoveUndoAndFinishedSection() {
         let app = launchGuest()
         let bookmark = app.buttons["discover-save-94605"]
         XCTAssertTrue(bookmark.waitForExistence(timeout: 8))
@@ -28,34 +28,36 @@ final class LibraryViewUITests: WatchGuideUITestCase {
 
         menu.tap()
         app.buttons["Move to Finished"].tap()
+        // Finished sits at the end of the Library, collapsed.
+        let finished = app.descendants(matching: .any).matching(identifier: "library-finished-toggle").firstMatch
+        XCTAssertTrue(finished.waitForExistence(timeout: 6))
         XCTAssertTrue(poster.waitForNonExistence(timeout: 6))
-        app.buttons["library-profile-button"].tap()
-        XCTAssertTrue(app.staticTexts["profile-heading"].waitForExistence(timeout: 6))
-        XCTAssertFalse(app.buttons["app-settings"].exists)
-        let archived = app.buttons["profile-watched-94605"]
-        XCTAssertTrue(archived.waitForExistence(timeout: 6))
-        capture("Profile Watched archive", app)
-        archived.tap()
+        XCTAssertFalse(app.buttons["library-profile-button"].exists)
+        show(finished, in: app)
+        finished.tap()
+        XCTAssertTrue(poster.waitForExistence(timeout: 6))
+        assertValue(menu, "Finished")
+        capture("Library Finished section expanded", app)
+        poster.tap()
         XCTAssertTrue(app.buttons["detail-library-section"].waitForExistence(timeout: 6))
         XCTAssertTrue(app.staticTexts["Arcane"].exists)
         back(app)
-        XCTAssertTrue(archived.waitForExistence(timeout: 6))
+        XCTAssertTrue(poster.waitForExistence(timeout: 6))
 
-        archived.tap()
-        // A finished show offers "Save to Waiting", which takes it out of the archive.
+        poster.tap()
+        // A finished show offers "Save to Waiting", which takes it out of Finished.
         app.buttons["detail-library-section"].tap()
         back(app)
-        XCTAssertTrue(app.staticTexts["profile-watched-empty"].waitForExistence(timeout: 6))
-        XCTAssertFalse(archived.exists)
-        back(app)
+        XCTAssertTrue(finished.waitForNonExistence(timeout: 6))
         assertValue(menu, "Waiting")
     }
 
-    func testEmptyLibraryAndWatchedArchive() {
+    func testEmptyLibraryHasNoFinishedSectionOrProfileButton() {
         let app = launchGuest()
         app.tabBars.buttons["Library"].tap()
         XCTAssertTrue(app.staticTexts["Your library is empty"].waitForExistence(timeout: 6))
-        app.buttons["library-profile-button"].tap()
-        XCTAssertTrue(app.staticTexts["profile-watched-empty"].waitForExistence(timeout: 6))
+        XCTAssertFalse(app.descendants(matching: .any).matching(identifier: "library-finished-toggle").firstMatch.exists)
+        XCTAssertFalse(app.buttons["library-profile-button"].exists)
+        XCTAssertFalse(app.staticTexts.containing(NSPredicate(format: "label CONTAINS %@", "Profile")).firstMatch.exists)
     }
 }

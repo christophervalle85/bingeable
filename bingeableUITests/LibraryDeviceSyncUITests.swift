@@ -150,9 +150,9 @@ final class LibraryDeviceSyncUITests: WatchGuideUITestCase {
     }
 
     private func leaveGuest(in app: XCUIApplication) {
-        app.buttons["app-settings"].tap()
-        let signIn = app.buttons["profile-sign-out"]
-        show(signIn, in: app)
+        app.tabBars.buttons["You"].tap()
+        let signIn = app.buttons["you-sign-in"]
+        XCTAssertTrue(signIn.waitForExistence(timeout: 8))
         XCTAssertEqual(signIn.label, "Sign in")
         signIn.tap()
         XCTAssertTrue(app.buttons["Continue as Guest"].waitForExistence(timeout: 8))
