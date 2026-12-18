@@ -18,10 +18,15 @@ struct ProfileProviderOption: Identifiable, Hashable {
     ]
 }
 
-enum ProfileScopeKey: Hashable {
+nonisolated enum ProfileScopeKey: Hashable, Sendable {
     case signedIn(String)
     case guest
     case signedOut
+
+    /// The scope of a signed-in account. Matches `SessionManager.profileScopeIdentifier`.
+    init(accountUID uid: String, email: String?) {
+        self = .signedIn(email ?? uid)
+    }
 
     init(identifier: String) {
         switch identifier {
@@ -87,11 +92,112 @@ enum ProfileAvatarStyle: String, Codable, CaseIterable, Identifiable {
     }
 }
 
+/// The handle shown with "@". Optional, not unique, and only stored for accounts.
+nonisolated enum ProfileUsername {
+    static let minLength = 3
+    static let maxLength = 20
+
+    enum Problem: Equatable, Sendable {
+        case tooShort
+        case tooLong
+        case invalidCharacters
+
+        var message: String {
+            switch self {
+            case .tooShort:
+                return "Use at least \(ProfileUsername.minLength) characters."
+            case .tooLong:
+                return "Use \(ProfileUsername.maxLength) characters or fewer."
+            case .invalidCharacters:
+                return "Use only letters, numbers and underscores."
+            }
+        }
+    }
+
+    /// Trims and lowercases what was typed. An empty result means no username.
+    static func normalized(_ raw: String) -> String {
+        raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }
+
+    /// Why a typed username can't be saved, or nil when it can (including empty).
+    static func problem(with raw: String) -> Problem? {
+        let value = normalized(raw)
+        guard !value.isEmpty else { return nil }
+        let allowed = value.unicodeScalars.allSatisfy { scalar in
+            ("a"..."z").contains(scalar) || ("0"..."9").contains(scalar) || scalar == "_"
+        }
+        guard allowed else { return .invalidCharacters }
+        if value.count < minLength { return .tooShort }
+        if value.count > maxLength { return .tooLong }
+        return nil
+    }
+
+    /// The stored form of a username, or "" when it isn't valid.
+    static func sanitized(_ raw: String) -> String {
+        problem(with: raw) == nil ? normalized(raw) : ""
+    }
+}
+
 struct ProfileSettings: Codable, Equatable {
+    static let displayNameMaxLength = 32
+
     var displayName: String
     var avatarStyle: ProfileAvatarStyle
+    /// No longer shown. Kept so settings saved by older versions round-trip.
     var bio: String
     var subscribedProviderIDs: Set<Int>
+    var username: String
+    /// A file name inside the profile photo directory, never a path.
+    var photoFileName: String?
+    /// The account these settings were last synced with.
+    var accountUID: String?
+    /// The server time of the account photo this device last stored or sent.
+    var photoUpdatedAt: Date?
+
+    init(
+        displayName: String,
+        avatarStyle: ProfileAvatarStyle,
+        bio: String,
+        subscribedProviderIDs: Set<Int>,
+        username: String = "",
+        photoFileName: String? = nil,
+        accountUID: String? = nil,
+        photoUpdatedAt: Date? = nil
+    ) {
+        self.displayName = displayName
+        self.avatarStyle = avatarStyle
+        self.bio = bio
+        self.subscribedProviderIDs = subscribedProviderIDs
+        self.username = username
+        self.photoFileName = photoFileName
+        self.accountUID = accountUID
+        self.photoUpdatedAt = photoUpdatedAt
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case displayName
+        case avatarStyle
+        case bio
+        case subscribedProviderIDs
+        case username
+        case photoFileName
+        case accountUID
+        case photoUpdatedAt
+    }
+
+    // A failed decode discards every saved scope, so each key is optional and
+    // falls back to its default instead of throwing.
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        displayName = (try? container.decodeIfPresent(String.self, forKey: .displayName)) ?? ""
+        avatarStyle = (try? container.decodeIfPresent(ProfileAvatarStyle.self, forKey: .avatarStyle)) ?? .classic
+        bio = (try? container.decodeIfPresent(String.self, forKey: .bio)) ?? ""
+        subscribedProviderIDs = (try? container.decodeIfPresent(Set<Int>.self, forKey: .subscribedProviderIDs)) ?? []
+        username = (try? container.decodeIfPresent(String.self, forKey: .username)) ?? ""
+        photoFileName = try? container.decodeIfPresent(String.self, forKey: .photoFileName)
+        accountUID = try? container.decodeIfPresent(String.self, forKey: .accountUID)
+        photoUpdatedAt = try? container.decodeIfPresent(Date.self, forKey: .photoUpdatedAt)
+    }
 
     static func defaults(for scope: ProfileScopeKey) -> ProfileSettings {
         ProfileSettings(
@@ -103,10 +209,21 @@ struct ProfileSettings: Codable, Equatable {
     }
 }
 
+/// A user edit saved to the store. Synced copies applied from the account are not reported.
+struct ProfileSettingsChange {
+    let scope: ProfileScopeKey
+    let previous: ProfileSettings
+    let current: ProfileSettings
+}
+
 @MainActor
 final class ProfileSettingsStore: ObservableObject {
     @Published private(set) var currentSettings: ProfileSettings = .defaults(for: .guest)
     private(set) var currentScope: ProfileScopeKey = .guest
+
+    /// Emits after each user edit (save or service toggle), for account sync.
+    let localChanges = PassthroughSubject<ProfileSettingsChange, Never>()
+    let photoStore: ProfilePhotoStore
 
     private let defaults: UserDefaults
 
@@ -114,8 +231,9 @@ final class ProfileSettingsStore: ObservableObject {
         static let settingsByScope = "profile.settings.byScope.v1"
     }
 
-    init(defaults: UserDefaults = .standard) {
+    init(defaults: UserDefaults = .standard, photoStore: ProfilePhotoStore = ProfilePhotoStore()) {
         self.defaults = defaults
+        self.photoStore = photoStore
     }
 
     func load(scope: ProfileScopeKey) -> ProfileSettings {
@@ -133,12 +251,29 @@ final class ProfileSettingsStore: ObservableObject {
         return normalized
     }
 
+    /// The saved settings for a scope, without making it the current scope.
+    /// Nil when nothing has been saved for it.
+    func storedSettings(for scope: ProfileScopeKey) -> ProfileSettings? {
+        loadSettingsByScope()[scope.storageKey].map { normalizedSettings($0, for: scope) }
+    }
+
+    /// The local file for the settings' photo, if it is present on disk.
+    func photoURL(for settings: ProfileSettings, scope: ProfileScopeKey) -> URL? {
+        guard let name = settings.photoFileName, photoStore.isValidFileName(name, for: scope) else { return nil }
+        let url = photoStore.url(forFileName: name)
+        return FileManager.default.fileExists(atPath: url.path) ? url : nil
+    }
+
     func save(settings: ProfileSettings, scope: ProfileScopeKey) {
-        var byScope = loadSettingsByScope()
-        byScope[scope.storageKey] = normalizedSettings(settings, for: scope)
-        persist(byScope)
-        currentScope = scope
-        currentSettings = byScope[scope.storageKey] ?? ProfileSettings.defaults(for: scope)
+        let previous = storedSettings(for: scope) ?? .defaults(for: scope)
+        let saved = write(settings, scope: scope, replacing: previous)
+        localChanges.send(ProfileSettingsChange(scope: scope, previous: previous, current: saved))
+    }
+
+    /// Stores a copy received from the account. It is not reported as a local change.
+    func applySynced(_ settings: ProfileSettings, scope: ProfileScopeKey) {
+        let previous = storedSettings(for: scope) ?? .defaults(for: scope)
+        write(settings, scope: scope, replacing: previous)
     }
 
     func toggleProvider(_ id: Int, for scope: ProfileScopeKey) {
@@ -151,28 +286,72 @@ final class ProfileSettingsStore: ObservableObject {
         var byScope = loadSettingsByScope()
         byScope.removeValue(forKey: scope.storageKey)
         persist(byScope)
+        photoStore.deleteAll(for: scope)
         currentScope = scope
         currentSettings = ProfileSettings.defaults(for: scope)
     }
 
+    /// Deletes this device's copy of an account's profile and photo, for sign-out.
+    /// The account keeps its synced copy.
+    func removeDeviceCopy(for scope: ProfileScopeKey) {
+        var byScope = loadSettingsByScope()
+        byScope.removeValue(forKey: scope.storageKey)
+        persist(byScope)
+        photoStore.deleteAll(for: scope)
+        if currentScope == scope {
+            currentSettings = ProfileSettings.defaults(for: scope)
+        }
+    }
+
     func clearAll() {
         defaults.removeObject(forKey: Keys.settingsByScope)
+        photoStore.deleteAllFiles()
         currentScope = .guest
         currentSettings = .defaults(for: .guest)
+    }
+
+    @discardableResult
+    private func write(_ settings: ProfileSettings, scope: ProfileScopeKey, replacing previous: ProfileSettings) -> ProfileSettings {
+        var byScope = loadSettingsByScope()
+        let normalized = normalizedSettings(settings, for: scope)
+        byScope[scope.storageKey] = normalized
+        persist(byScope)
+        // The new file is already on disk, so the old one can go.
+        if let old = previous.photoFileName, old != normalized.photoFileName,
+           photoStore.isValidFileName(old, for: scope) {
+            photoStore.delete(fileName: old)
+        }
+        currentScope = scope
+        currentSettings = normalized
+        return normalized
     }
 
     private func normalizedSettings(_ settings: ProfileSettings, for scope: ProfileScopeKey) -> ProfileSettings {
         let allowedIDs = Set(ProfileProviderOption.curatedOptions.map(\.id))
         let selectedIDs = settings.subscribedProviderIDs.intersection(allowedIDs)
-        let trimmedDisplayName = settings.displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedDisplayName = String(
+            settings.displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+                .prefix(ProfileSettings.displayNameMaxLength)
+        ).trimmingCharacters(in: .whitespacesAndNewlines)
         let displayName = trimmedDisplayName.isEmpty ? scope.defaultDisplayName : trimmedDisplayName
         let bio = settings.bio.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        // Photos and usernames belong to accounts. Guests keep a name and services only.
+        let isAccount: Bool
+        if case .signedIn = scope { isAccount = true } else { isAccount = false }
+        let photoFileName = settings.photoFileName.flatMap { name in
+            isAccount && photoStore.isValidFileName(name, for: scope) ? name : nil
+        }
 
         return ProfileSettings(
             displayName: displayName,
             avatarStyle: settings.avatarStyle,
             bio: bio,
-            subscribedProviderIDs: selectedIDs
+            subscribedProviderIDs: selectedIDs,
+            username: isAccount ? ProfileUsername.sanitized(settings.username) : "",
+            photoFileName: photoFileName,
+            accountUID: isAccount ? settings.accountUID : nil,
+            photoUpdatedAt: isAccount ? settings.photoUpdatedAt : nil
         )
     }
 
