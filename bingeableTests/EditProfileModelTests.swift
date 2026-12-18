@@ -88,17 +88,77 @@ struct EditProfileModelTests {
         #expect(!reopened.choosesUsername)
     }
 
-    @Test("A username synced while the panel is open is kept over the one typed")
-    func usernameSyncedDuringEditWins() async {
+    @Test("A username synced while the panel is open is kept, and the panel says so instead of closing")
+    func usernameSyncedDuringEditWins() async throws {
         let store = ProfileTestSupport.makeStore()
         let model = EditProfileModel(store: store, scope: scope)
+        model.displayName = "Samantha"
         model.username = "typed_here"
         var synced = store.storedSettings(for: scope) ?? .defaults(for: scope)
         synced.username = "from_account"
         store.applySynced(synced, scope: scope)
 
+        #expect(await model.save(currentScope: { self.scope }) == .failed)
+        #expect(model.usernameNotice == "Your account already has @from_account.")
+        #expect(model.isUsernameLocked)
+        #expect(model.lockedUsername == "from_account")
+        #expect(store.storedSettings(for: scope)?.displayName != "Samantha", "Nothing is saved until Save again.")
+
+        // The rest of the draft is still there for a second Save.
+        #expect(model.canSave)
         #expect(await model.save(currentScope: { self.scope }) == .saved)
-        #expect(store.storedSettings(for: scope)?.username == "from_account")
+        let saved = try #require(store.storedSettings(for: scope))
+        #expect(saved.username == "from_account")
+        #expect(saved.displayName == "Samantha")
+    }
+
+    @Test("A username synced while the photo is prepared leaves no photo file behind")
+    func usernameSyncedDuringPhotoStepCleansUp() async {
+        let store = ProfileTestSupport.makeStore()
+        let model = EditProfileModel(store: store, scope: scope)
+        model.username = "typed_here"
+        model.choosePhoto(ProfileTestSupport.image(width: 64, height: 64))
+        var calls = 0
+        let result = await model.save(currentScope: {
+            calls += 1
+            if calls == 2 {
+                var synced = store.storedSettings(for: self.scope) ?? .defaults(for: self.scope)
+                synced.username = "from_account"
+                store.applySynced(synced, scope: self.scope)
+            }
+            return self.scope
+        })
+        #expect(result == .failed)
+        #expect(model.usernameNotice == "Your account already has @from_account.")
+        #expect(store.photoStore.fileNames().isEmpty)
+    }
+
+    @Test("Resetting the panel partway through a save still saves the draft, with its photo")
+    func resetDuringSaveKeepsDraft() async throws {
+        let store = ProfileTestSupport.makeStore()
+        let model = EditProfileModel(store: store, scope: scope)
+        model.displayName = "Samantha"
+        model.username = "sam_99"
+        model.choosePhoto(ProfileTestSupport.image(width: 64, height: 64))
+        var calls = 0
+        let result = await model.save(currentScope: {
+            calls += 1
+            if calls == 2 {
+                // After the photo has been stored, mid-save: Cancel and a field reset.
+                #expect(model.isSaving)
+                model.cancel()
+                model.displayName = "Reset"
+                model.username = ""
+            }
+            return self.scope
+        })
+        #expect(result == .saved)
+        let saved = try #require(store.storedSettings(for: scope))
+        #expect(saved.displayName == "Samantha")
+        #expect(saved.username == "sam_99")
+        let photo = try #require(saved.photoFileName)
+        #expect(store.photoStore.fileNames() == [photo], "The stored photo is the one the settings name.")
+        #expect(model.pendingPhoto != .unchanged, "Cancel is ignored while saving.")
     }
 
     @Test("Saving to the store never replaces or clears a set username")

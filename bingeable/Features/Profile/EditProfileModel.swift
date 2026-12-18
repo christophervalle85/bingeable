@@ -31,7 +31,11 @@ final class EditProfileModel {
     private(set) var photoErrorMessage: String?
 
     @ObservationIgnored private let store: ProfileSettingsStore
-    @ObservationIgnored private let original: ProfileSettings
+    /// The saved settings the draft started from. Replaced when a username turns out to
+    /// be set already, so the panel shows it locked.
+    private var original: ProfileSettings
+    /// Shown by the username when Save found the account already had one.
+    private(set) var usernameNotice: String?
 
     init(store: ProfileSettingsStore, scope: ProfileScopeKey) {
         self.store = store
@@ -112,7 +116,9 @@ final class EditProfileModel {
     }
 
     /// Discards the draft. The store is not touched.
+    /// Ignored while a save is running; the panel can't close then.
     func cancel() {
+        guard !isSaving else { return }
         pendingPhoto = .unchanged
         displayName = original.displayName
         username = original.username
@@ -122,11 +128,17 @@ final class EditProfileModel {
     func save(currentScope: @escaping @MainActor () -> ProfileScopeKey) async -> SaveResult {
         guard currentScope() == scope else { return .scopeChanged }
         guard canSave else { return .failed }
+        // The draft as it was when Save was tapped. Nothing below reads the editable
+        // fields again, so a reset partway through can't change what is saved.
+        let draftName = trimmedDisplayName
+        let draftPhoto = pendingPhoto
+        let draftUsername = choosesUsername ? ProfileUsername.normalized(username) : ""
+        if takeAccountUsernameIfSet(over: draftUsername) { return .failed }
         isSaving = true
         defer { isSaving = false }
 
         var newPhotoFileName: String?
-        if case let .replace(data) = pendingPhoto {
+        if case let .replace(data) = draftPhoto {
             do {
                 newPhotoFileName = try await store.photoStore.storePickedPhoto(data, for: scope)
             } catch {
@@ -139,20 +151,39 @@ final class EditProfileModel {
             return .scopeChanged
         }
 
+        // A username synced while the photo was being prepared.
+        if takeAccountUsernameIfSet(over: draftUsername) {
+            if let newPhotoFileName { store.photoStore.delete(fileName: newPhotoFileName) }
+            return .failed
+        }
+
         // Read after the photo step so a service toggled meanwhile is kept.
         var settings = store.storedSettings(for: scope) ?? original
-        settings.displayName = trimmedDisplayName
-        // A username already on the account, including one synced while the panel was open, stays.
-        if settings.username.isEmpty, !isUsernameLocked {
-            settings.username = ProfileUsername.normalized(username)
+        settings.displayName = draftName
+        if settings.username.isEmpty, !draftUsername.isEmpty {
+            settings.username = draftUsername
         }
-        switch pendingPhoto {
+        switch draftPhoto {
         case .unchanged: break
         case .remove: settings.photoFileName = nil
         case .replace: settings.photoFileName = newPhotoFileName
         }
         store.save(settings: settings, scope: scope)
         return .saved
+    }
+
+    /// When a username was typed but the account already has a different one (it synced
+    /// while the panel was open), keeps the account's, shows it locked with a notice, and
+    /// returns true so nothing is saved yet. The rest of the draft stays for another Save.
+    private func takeAccountUsernameIfSet(over draftUsername: String) -> Bool {
+        guard !draftUsername.isEmpty,
+              let stored = store.storedSettings(for: scope),
+              !stored.username.isEmpty,
+              stored.username != draftUsername else { return false }
+        original.username = stored.username
+        username = stored.username
+        usernameNotice = "Your account already has @\(stored.username)."
+        return true
     }
 
     private var trimmedDisplayName: String {
