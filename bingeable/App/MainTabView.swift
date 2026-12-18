@@ -16,6 +16,8 @@ struct MainTabView: View {
                 .tabItem { Label("Search", systemImage: "magnifyingglass") }
             root { LibraryView() }
                 .tabItem { Label("Library", systemImage: "bookmark") }
+            root { YouView() }
+                .tabItem { Label("You", systemImage: "person.crop.circle") }
         }
         .tint(WatchGuide.green)
         .preferredColorScheme(.light)
@@ -31,17 +33,12 @@ struct MainTabView: View {
                                 .frame(width: 34, height: 34)
                                 .accessibilityHidden(true)
                             Text("Bingeable").font(.title2.bold()).tracking(-1)
+                                .accessibilityAddTraits(.isHeader)
+                                .accessibilityIdentifier("app-wordmark")
                             Spacer()
-                            NavigationLink {
-                                SettingsView()
-                                    .toolbar(.visible, for: .navigationBar)
-                            } label: {
-                                Image(systemName: "gearshape")
-                                    .frame(width: 44, height: 44)
-                            }
-                            .accessibilityLabel("Settings")
-                            .accessibilityIdentifier("app-settings")
                         }
+                        // Keeps the bar the height it had with the 44 pt Settings button.
+                        .frame(minHeight: 44)
                         .padding(.horizontal, 16)
                         .padding(.vertical, 3)
                         Divider()
