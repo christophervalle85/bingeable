@@ -278,7 +278,7 @@ struct SessionManagerAnonymousTests {
         try await session.ensureCatalogIdentity()
         await settle { false }
 
-        try await session.signUp(email: "new@example.com", password: "secret1")
+        try await session.signUp(email: "new@example.com", password: "secret12")
         await settle { session.authState != .guestLocal }
 
         #expect(auth.log == ["anonymous.start", "anonymous.end", "email.signUp"])
@@ -692,6 +692,14 @@ final class FakeAuthAdapter: FirebaseAuthAdapting {
     var pendingReload: AuthSessionUser?
     /// `uid` or `uid+forced` for each `idToken` call made with a current user.
     private(set) var idTokenRequests: [String] = []
+    /// Thrown by the next email sign-ins and sign-ups while set.
+    var emailAuthError: Error?
+    /// Passwords exactly as the session passed them.
+    private(set) var receivedPasswords: [String] = []
+    /// Addresses passed to `sendPasswordReset`.
+    private(set) var passwordResetEmails: [String] = []
+    /// Thrown by the next password reset requests while set.
+    var passwordResetError: Error?
 
     private var listeners: [UUID: @Sendable (AuthSessionUser?) -> Void] = [:]
     private var anonymousGate: CheckedContinuation<Void, Never>?
@@ -719,7 +727,9 @@ final class FakeAuthAdapter: FirebaseAuthAdapting {
         }
     }
 
-    func signIn(email: String, password _: String) async throws {
+    func signIn(email: String, password: String) async throws {
+        receivedPasswords.append(password)
+        if let emailAuthError { throw emailAuthError }
         if holdsEmailSignIn {
             await withCheckedContinuation { continuation in
                 emailGate = continuation
@@ -731,7 +741,9 @@ final class FakeAuthAdapter: FirebaseAuthAdapting {
         setCurrentAndNotify(AuthSessionUser(uid: "uid_\(email)", email: email))
     }
 
-    func signUp(email: String, password _: String) async throws {
+    func signUp(email: String, password: String) async throws {
+        receivedPasswords.append(password)
+        if let emailAuthError { throw emailAuthError }
         log.append("email.signUp")
         setCurrentAndNotify(AuthSessionUser(uid: "uid_\(email)", email: email))
     }
@@ -774,6 +786,12 @@ final class FakeAuthAdapter: FirebaseAuthAdapting {
         signOutCount += 1
         log.append("signOut")
         setCurrentAndNotify(nil)
+    }
+
+    func sendPasswordReset(email: String) async throws {
+        passwordResetEmails.append(email)
+        log.append("passwordReset")
+        if let passwordResetError { throw passwordResetError }
     }
 
     func waitForHeldAnonymousSignIn() async {

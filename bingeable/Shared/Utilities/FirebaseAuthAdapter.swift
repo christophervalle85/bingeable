@@ -49,6 +49,8 @@ protocol FirebaseAuthAdapting {
     /// unmapped, so callers can tell offline and deleted users apart.
     func idToken(forceRefresh: Bool) async throws -> String?
     func signOut() throws
+    /// Asks Firebase to email a password reset link. Errors are the SDK's own, unmapped.
+    func sendPasswordReset(email: String) async throws
 }
 
 enum FirebaseAuthAdapterError: LocalizedError {
@@ -134,6 +136,13 @@ struct FirebaseAuthAdapter: FirebaseAuthAdapting {
         try Auth.auth().signOut()
     }
 
+    func sendPasswordReset(email: String) async throws {
+        guard FirebaseBootstrap.isConfigured else {
+            throw FirebaseAuthAdapterError.unavailable
+        }
+        try await Auth.auth().sendPasswordReset(withEmail: email)
+    }
+
     private func map(user: User?) -> AuthSessionUser? {
         guard let user else {
             return nil
@@ -171,5 +180,9 @@ struct FirebaseAuthAdapter: FirebaseAuthAdapting {
     }
 
     func signOut() throws {}
+
+    func sendPasswordReset(email _: String) async throws {
+        throw FirebaseAuthAdapterError.unavailable
+    }
 }
 #endif

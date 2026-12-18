@@ -24,12 +24,22 @@ final class SessionManager: ObservableObject {
         }
     }
 
-    enum AuthError: LocalizedError {
+    enum AuthError: LocalizedError, Equatable {
         case invalidEmail
-        case invalidPassword
+        /// Sign-in with an empty password.
+        case missingPassword
+        /// Sign-up with a password shorter than `minimumNewPasswordLength`.
+        case passwordTooShort
+        /// Firebase rejected the new password as too weak.
+        case weakPassword
         case emailAlreadyInUse
-        case accountNotFound
-        case wrongPassword
+        /// Wrong password, unknown account or invalid credential: one message for all three.
+        case credentialsMismatch
+        case userDisabled
+        case tooManyRequests
+        case network
+        /// A password reset link was sent a moment ago.
+        case resetCooldown
         case backendUnavailable
         case unknown
 
@@ -37,21 +47,37 @@ final class SessionManager: ObservableObject {
             switch self {
             case .invalidEmail:
                 return "Enter a valid email address."
-            case .invalidPassword:
-                return "Password must have at least 6 characters."
+            case .missingPassword:
+                return "Enter your password."
+            case .passwordTooShort:
+                return "Use at least \(SessionManager.minimumNewPasswordLength) characters for your password."
+            case .weakPassword:
+                return "That password is too easy to guess. Try a longer one."
             case .emailAlreadyInUse:
                 return "An account already exists for that email."
-            case .accountNotFound:
-                return "No account found for that email."
-            case .wrongPassword:
-                return "The password is incorrect."
+            case .credentialsMismatch:
+                return "That email and password don’t match."
+            case .userDisabled:
+                return "This account has been turned off."
+            case .tooManyRequests:
+                return "Too many tries. Wait a few minutes, then try again."
+            case .network:
+                return "You’re offline. Check your connection and try again."
+            case .resetCooldown:
+                return "A link was just sent. Wait a moment before sending another."
             case .backendUnavailable:
-                return "Authentication service is unavailable."
+                return "Sign-in isn’t available right now."
             case .unknown:
-                return "Authentication failed. Please try again."
+                return "Something went wrong. Try again."
             }
         }
     }
+
+    static let minimumNewPasswordLength = 8
+    /// How long the reset button stays off after a reset email is requested.
+    static let passwordResetCooldown: Duration = .seconds(30)
+    /// Shown after any reset request that reached Firebase, whether or not the account exists.
+    static let passwordResetSentMessage = "If an account exists for that email, a reset link is on its way."
 
     @Published private(set) var authState: AuthState = .signedOut
 
@@ -91,6 +117,9 @@ final class SessionManager: ObservableObject {
     /// real-account marker blocks anonymous sign-in.
     private var hasSeenProtectedData = false
     private var protectedDataObserver: AnyCancellable?
+    /// No reset email is requested before this instant. Kept here, not in the sheet, so
+    /// closing and reopening the sheet doesn't reset it.
+    private var passwordResetBlockedUntil: ContinuousClock.Instant?
 
     static let initialAnonymousSignInBackoff: Duration = .seconds(60)
     static let maxAnonymousSignInBackoff: Duration = .seconds(300)
@@ -259,7 +288,7 @@ final class SessionManager: ObservableObject {
     /// replaces the anonymous user if there is one (no account linking).
     func signIn(email: String, password: String) async throws {
         let normalizedEmail = try validateEmail(email)
-        let password = try validatePassword(password)
+        guard !password.isEmpty else { throw AuthError.missingPassword }
 
         try await performSerializedAuthOperation { [self] in
             clearGuestLocalFlag()
@@ -276,7 +305,7 @@ final class SessionManager: ObservableObject {
     /// replaces the anonymous user if there is one (no account linking).
     func signUp(email: String, password: String) async throws {
         let normalizedEmail = try validateEmail(email)
-        let password = try validatePassword(password)
+        guard password.count >= Self.minimumNewPasswordLength else { throw AuthError.passwordTooShort }
 
         try await performSerializedAuthOperation { [self] in
             clearGuestLocalFlag()
@@ -287,6 +316,44 @@ final class SessionManager: ObservableObject {
             }
             markRealAccountIfCurrent()
         }
+    }
+
+    /// Time left before another reset email can be requested, or nil when one can be.
+    var passwordResetCooldownRemaining: Duration? {
+        guard let passwordResetBlockedUntil else { return nil }
+        let remaining = passwordResetBlockedUntil - now()
+        return remaining > .zero ? remaining : nil
+    }
+
+    /// Asks Firebase to email a password reset link.
+    ///
+    /// Returns normally whenever the request reached Firebase, including when no account
+    /// uses the address, so callers show `passwordResetSentMessage` either way. Throws
+    /// `.invalidEmail` for a malformed address (Firebase isn't called), `.network` when
+    /// offline, and `.resetCooldown` within `passwordResetCooldown` of the last request.
+    ///
+    /// Doesn't change the signed-in user, guest mode or `authState`, so it doesn't wait in
+    /// the auth queue.
+    func sendPasswordReset(email: String) async throws {
+        let normalizedEmail = try validateEmail(email)
+        guard passwordResetCooldownRemaining == nil else { throw AuthError.resetCooldown }
+        // Blocks a second tap while this request is in flight.
+        passwordResetBlockedUntil = now() + Self.passwordResetCooldown
+        do {
+            try await authAdapter.sendPasswordReset(email: normalizedEmail)
+        } catch {
+            switch mapAuthError(error) {
+            case .network:
+                passwordResetBlockedUntil = nil
+                throw AuthError.network
+            case .invalidEmail:
+                passwordResetBlockedUntil = nil
+                throw AuthError.invalidEmail
+            default:
+                break
+            }
+        }
+        passwordResetBlockedUntil = now() + Self.passwordResetCooldown
     }
 
     /// Signs out a real account. In guest mode this only leaves guest mode and
@@ -459,41 +526,62 @@ final class SessionManager: ObservableObject {
         return normalized
     }
 
-    private func validatePassword(_ input: String) throws -> String {
-        let trimmed = input.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.count >= 6 else {
-            throw AuthError.invalidPassword
-        }
-        return trimmed
-    }
-
-    private func mapAuthError(_ error: Error) -> AuthError {
+    func mapAuthError(_ error: Error) -> AuthError {
         if error is FirebaseAuthAdapterError {
             return .backendUnavailable
         }
-
-#if canImport(FirebaseAuth)
-        let nsError = error as NSError
-        guard let code = AuthErrorCode(rawValue: nsError.code) else {
-            return .unknown
+        if CatalogCredentialFailure.isOffline(error) {
+            return .network
         }
 
-        switch code {
-        case .invalidEmail:
+        let nsError = error as NSError
+        guard nsError.domain == CatalogCredentialFailure.authErrorDomain else {
+            return .unknown
+        }
+        switch nsError.code {
+        case FirebaseAuthCode.invalidEmail:
             return .invalidEmail
-        case .emailAlreadyInUse:
+        case FirebaseAuthCode.emailAlreadyInUse:
             return .emailAlreadyInUse
-        case .userNotFound:
-            return .accountNotFound
-        case .wrongPassword, .invalidCredential:
-            return .wrongPassword
+        case FirebaseAuthCode.userNotFound, FirebaseAuthCode.wrongPassword, FirebaseAuthCode.invalidCredential:
+            return .credentialsMismatch
+        case FirebaseAuthCode.weakPassword:
+            return .weakPassword
+        case FirebaseAuthCode.userDisabled:
+            return .userDisabled
+        case FirebaseAuthCode.tooManyRequests:
+            return .tooManyRequests
+        case FirebaseAuthCode.networkError:
+            return .network
         default:
             return .unknown
         }
-#else
-        return .unknown
-#endif
     }
+}
+
+/// Firebase Auth error codes the session maps to its own messages.
+enum FirebaseAuthCode {
+#if canImport(FirebaseAuth)
+    static let invalidCredential = AuthErrorCode.invalidCredential.rawValue
+    static let userDisabled = AuthErrorCode.userDisabled.rawValue
+    static let emailAlreadyInUse = AuthErrorCode.emailAlreadyInUse.rawValue
+    static let invalidEmail = AuthErrorCode.invalidEmail.rawValue
+    static let wrongPassword = AuthErrorCode.wrongPassword.rawValue
+    static let tooManyRequests = AuthErrorCode.tooManyRequests.rawValue
+    static let userNotFound = AuthErrorCode.userNotFound.rawValue
+    static let networkError = AuthErrorCode.networkError.rawValue
+    static let weakPassword = AuthErrorCode.weakPassword.rawValue
+#else
+    static let invalidCredential = 17004
+    static let userDisabled = 17005
+    static let emailAlreadyInUse = 17007
+    static let invalidEmail = 17008
+    static let wrongPassword = 17009
+    static let tooManyRequests = 17010
+    static let userNotFound = 17011
+    static let networkError = 17020
+    static let weakPassword = 17026
+#endif
 }
 
 private struct DisabledFirebaseAuthAdapter: FirebaseAuthAdapting {
@@ -523,4 +611,6 @@ private struct DisabledFirebaseAuthAdapter: FirebaseAuthAdapting {
     }
 
     func signOut() throws {}
+
+    func sendPasswordReset(email _: String) async throws {}
 }
