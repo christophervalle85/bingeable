@@ -2,8 +2,7 @@ const assert = require("node:assert/strict");
 const net = require("node:net");
 const {after, test} = require("node:test");
 
-// Written from docs/specs/genre-discovery-intake.md ("Proposed behavior" 2 and
-// "Errors") and the phase 4 contract for source.discoverGenre. Every request
+// Genre discovery in the catalog source: source.discoverGenre and its errors. Every request
 // goes to a recording fake; real transport is blocked.
 let networkAttempts = 0;
 const originalConnect = net.Socket.prototype.connect;
@@ -129,7 +128,7 @@ test("discoverGenre rejects a genre or page that is not a positive integer witho
   assert.equal(source.requestCount, 0);
 });
 
-// ---- Batched seasons (docs/specs/catalog-check-throughput.md, Part 2) ----
+// ---- Batched seasons ----
 
 const {SEASON_BATCH_MAX_BYTES, SEASON_BATCH_TIMEOUT_MS, SEASON_TIMEOUT_MS, RESPONSE_MAX_BYTES} = require("../catalog-source");
 
@@ -361,7 +360,7 @@ test("a batch shares the run budget: HTTP errors keep their status and a 429 sto
   assert.equal(requests.length, 2);
 });
 
-// ---- Per-run request budget (docs/specs/catalog-dev-run-caps.md, AC3) --------
+// ---- Per-run request budget --------------------------------------------------
 
 test("AC3: the request budget defaults to 100, accepts up to 200 and rejects 201", async () => {
   const {source} = recordedSource([]);

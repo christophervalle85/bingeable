@@ -30,7 +30,7 @@ test("the size warning starts at 900 by the larger count", () => {
   assert.equal(nearAdmissionLimit(undefined), false);
 });
 
-// ---- Per-run caps (docs/specs/catalog-dev-run-caps.md) -----------------------
+// ---- Per-run caps ------------------------------------------------------------
 
 const PROJECTS = [DEV_PROJECT, "bingeable-prod", "demo-bingeable", "unknown-project", null, undefined, ""];
 
@@ -75,7 +75,7 @@ test("AC1b: the production caps are the source and job defaults", () => {
     catalogRunCaps(null).requests);
 });
 
-// ---- Search limits (docs/specs/search-budgets.md section 4.2) ----------------
+// ---- Search limits -----------------------------------------------------------
 
 const {SEARCH_LIMITS, DEV_SEARCH_LIMITS, searchLimits, searchLimitsProfile, validateSearchLimits} =
   require("../catalog-projects");
@@ -96,7 +96,7 @@ test("AC13: only the development project gets the development search limits", ()
   assert.equal(Object.isFrozen(SEARCH_LIMITS), true);
   assert.equal(Object.isFrozen(DEV_SEARCH_LIMITS), true);
   // Both profiles pass the store's validation, and the network hour cap stays
-  // within 20% of the hourly total (threat model C2).
+  // within 20% of the hourly total.
   for (const limits of [SEARCH_LIMITS, DEV_SEARCH_LIMITS]) {
     assert.equal(validateSearchLimits(limits), limits);
     assert.ok(limits.networkPerHour <= 0.2 * limits.upstreamPerHour);

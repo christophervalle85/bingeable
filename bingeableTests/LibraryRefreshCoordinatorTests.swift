@@ -6,8 +6,7 @@ import SwiftUI
 import Testing
 @testable import bingeable
 
-// Spec docs/specs/library-instant-load.md, P3: the app-level refresh owner. Acceptance criteria
-// 1, 2, 5 (coordinator part), 6, 7, 8, 9 and 12. Every test has its own SwiftData container,
+// The app-level refresh owner. Every test has its own SwiftData container,
 // readiness directory, clock, sleeper and repository; nothing touches the network.
 
 private let day: TimeInterval = 86_400

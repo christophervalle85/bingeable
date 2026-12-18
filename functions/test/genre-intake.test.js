@@ -1,8 +1,7 @@
 const assert = require("node:assert/strict");
 const {test} = require("node:test");
 
-// Written from docs/specs/genre-discovery-intake.md ("Proposed behavior" 3, 4
-// and 6) and the phase 4 interface contract. Pure functions only; no I/O.
+// Genre intake selection. Pure functions only; no I/O.
 const {
   INTAKE_GENRES, INTAKE_THRESHOLD, INTAKE_MAX_ADMISSIONS, MAX_GENRE_PAGE,
   INTAKE_WRITE_LIMIT, INTAKE_BYTE_LIMIT, HEADROOM_MAX_AGE_HOURS, INTAKE_TIME_RESERVE_MS,

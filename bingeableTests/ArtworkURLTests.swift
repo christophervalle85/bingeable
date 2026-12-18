@@ -2,7 +2,7 @@ import Foundation
 import Testing
 @testable import bingeable
 
-/// R2 in docs/specs/artwork-loading-nuke.md: size buckets, URL shape and path validation for TMDB artwork.
+/// Size buckets, URL shape and path validation for TMDB artwork.
 @MainActor
 struct ArtworkURLTests {
     private let validPath = "/abc123.jpg"

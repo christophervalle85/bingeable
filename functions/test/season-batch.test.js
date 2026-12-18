@@ -1,7 +1,6 @@
 "use strict";
 
-// Batched season fetches in the catalog job: docs/specs/catalog-check-throughput.md
-// rev 3, Part 2, acceptance criteria AC1-AC6. Every TMDB response comes from
+// Batched season fetches in the catalog job. Every TMDB response comes from
 // local fixtures through the production source adapter; real transport is blocked.
 const assert = require("node:assert/strict");
 const net = require("node:net");

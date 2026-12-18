@@ -2,8 +2,7 @@
 # Predeploy guard for Cloud Functions (firebase.json functions.predeploy).
 #
 # Fails the deploy if the dotenv files the Firebase CLI loads for deploys
-# would weaken the catalog caller checks
-# (docs/specs/catalog-abuse-protection.md), or leave the check mode implicit:
+# would weaken the catalog caller checks, or leave the check mode implicit:
 #   - FUNCTIONS_EMULATOR set to anything (it unlocks emulator-only behavior);
 #   - FIREBASE_AUTH_EMULATOR_HOST set to anything (unsigned ID tokens);
 #   - CALLER_CHECK_MODE set to anything but monitor or enforce (any case,

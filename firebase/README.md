@@ -251,7 +251,7 @@ While watching dev for three or more days (rollout step 9), look at:
 - `Search store retried` and `Search store failed`. Occasional retries are normal. A steady stream of `failed` lines is a Firestore problem, not a limit, though not every one means a failed request.
 - `Search TMDB breaker`. Each line is a TMDB 429 on a search miss. It should be rare. If it appears repeatedly, TMDB is throttling the project's outbound traffic, and Show Detail is blocked while the breaker is open.
 - Shard totals. In the `catalogSearchBudgets` collection, add up `hourCount` across the `upstream-shard-*` documents for the current hour. It should never exceed 600, and `dayCount` should never exceed 5,000. Ignore a shard whose `hourWindow` or `dayWindow` is older than the current hour or UTC day, because it counts as 0.
-- Threat-model item L1: the network limits are only as good as the trusted caller address. `forwarded` should account for nearly all `Search caller network source` counts, with the same `entries` value for real devices. If `socket` or `unknown` is common, or `forwarded` callers hit `network` refusals with only a few testers, the header layout isn't what the code assumes and callers may be sharing one network bucket. Don't trust the per-network limits until that is sorted out.
+- `Search caller network source`: `forwarded` should account for nearly all counts, with the same `entries` value for real devices. If `socket` or `unknown` is common, or a few testers hit `network` refusals, check the `X-Forwarded-For` layout against `functions/client-peer.js`.
 
 ### Rollback and emergency stop
 
@@ -309,4 +309,4 @@ Before every functions deploy, `scripts/check-functions-env.sh` checks the doten
 - neither `functions/.env` nor `functions/.env.<project-id>` sets `CALLER_CHECK_MODE` to `monitor` or `enforce`;
 - any `functions/.env*` file other than `.env.local` sets `CALLER_CHECK_MODE` to another value, or sets `FUNCTIONS_EMULATOR` or `FIREBASE_AUTH_EMULATOR_HOST`.
 
-Real iPhones send App Check tokens only after App Attest is registered for the app, which needs an Apple Developer Program team. Until then, only Debug builds with a registered App Check debug token send them, so keep `CALLER_CHECK_MODE=monitor` wherever real devices call the endpoints.
+Set `CALLER_CHECK_MODE` per project in its dotenv file. Use `monitor` while a release's devices can't yet send App Check tokens, and switch to `enforce` once they can.

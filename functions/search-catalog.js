@@ -261,7 +261,7 @@ function createSearchHandler({store, searchTMDB, guard, cache = null, now = Date
       clientKey: hash(peer?.network ?? "unknown-peer"),
       installBucket: verified ? hash("install:" + decision.installKey).slice(0, 3) : null,
       // A caller without a verified uid (monitor mode) has its own pool,
-      // whatever its token claims (threat model C1).
+      // whatever its token claims.
       pool: !verified ? "unverified" : decision.newInstall === true ? "new" : "established",
     };
     const {matches, cold} = await loadMatches(store, searchTMDB, input, key, admission, now, sleep, upstream);
@@ -325,7 +325,7 @@ function createSearchHandler({store, searchTMDB, guard, cache = null, now = Date
         if (decision?.status === 429 && decision.retryAfterSeconds) res.set("Retry-After", String(decision.retryAfterSeconds));
         return res.status(decision?.status ?? 503).json(decision?.body ?? {error: UNAVAILABLE});
       }
-      // Where the caller's network came from (threat model L1): source and
+      // Where the caller's network came from: source and
       // header entry count only, never the address.
       const peer = decision.peer ?? clientPeer(req);
       onCallerNetwork({source: peer?.source ?? "unknown", entries: peer?.entries ?? 0});

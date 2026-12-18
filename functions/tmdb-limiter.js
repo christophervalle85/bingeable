@@ -6,7 +6,7 @@ const {setTimeout: sleepFor} = require("node:timers/promises");
 const unrefSleep = ms => sleepFor(ms, undefined, {ref: false});
 
 /**
- * Per-instance limit on outbound TMDB calls from Search (threat model C3).
+ * Per-instance limit on outbound TMDB calls from Search.
  *
  * - Rate: call starts are spaced at least 1000 / `perSecond` ms apart, with
  *   no burst, so no 1-second window holds more than ceil(`perSecond`) starts
