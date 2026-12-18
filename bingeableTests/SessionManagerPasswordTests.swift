@@ -138,6 +138,40 @@ struct SessionManagerPasswordTests {
         #expect(auth.passwordResetEmails.count == 2)
     }
 
+    @Test("A reset that couldn't reach Firebase says so and can be retried at once")
+    func resetBackendUnavailable() async throws {
+        let auth = FakeAuthAdapter()
+        auth.passwordResetError = FirebaseAuthAdapterError.unavailable
+        let session = makeSession(auth)
+
+        await #expect(throws: SessionManager.AuthError.backendUnavailable) {
+            try await session.sendPasswordReset(email: "viewer@example.com")
+        }
+        #expect(session.passwordResetCooldownRemaining == nil)
+    }
+
+    @Test("A slow reset still blocks another request after 30 s, until it finishes")
+    func resetInFlightBlocksPastCooldown() async throws {
+        let auth = FakeAuthAdapter()
+        auth.holdsPasswordReset = true
+        let clock = SessionTestClock()
+        let session = makeSession(auth, clock: clock)
+
+        let first = Task { try await session.sendPasswordReset(email: "viewer@example.com") }
+        while auth.passwordResetEmails.isEmpty { await Task.yield() }
+
+        clock.advance(45)
+        #expect(session.passwordResetCooldownRemaining != nil)
+        await #expect(throws: SessionManager.AuthError.resetCooldown) {
+            try await session.sendPasswordReset(email: "viewer@example.com")
+        }
+        #expect(auth.passwordResetEmails.count == 1)
+
+        auth.releasePasswordReset()
+        try await first.value
+        #expect(session.passwordResetCooldownRemaining == .seconds(30))
+    }
+
     @Test("A malformed email is rejected before Firebase is asked", arguments: ["", "viewer", "viewer@example", "   "])
     func resetRejectsMalformedEmail(email: String) async {
         let auth = FakeAuthAdapter()

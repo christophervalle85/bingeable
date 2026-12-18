@@ -700,6 +700,9 @@ final class FakeAuthAdapter: FirebaseAuthAdapting {
     private(set) var passwordResetEmails: [String] = []
     /// Thrown by the next password reset requests while set.
     var passwordResetError: Error?
+    /// When true, `sendPasswordReset` waits until `releasePasswordReset()`.
+    var holdsPasswordReset = false
+    private var passwordResetGate: CheckedContinuation<Void, Never>?
 
     private var listeners: [UUID: @Sendable (AuthSessionUser?) -> Void] = [:]
     private var anonymousGate: CheckedContinuation<Void, Never>?
@@ -791,7 +794,15 @@ final class FakeAuthAdapter: FirebaseAuthAdapting {
     func sendPasswordReset(email: String) async throws {
         passwordResetEmails.append(email)
         log.append("passwordReset")
+        if holdsPasswordReset {
+            await withCheckedContinuation { passwordResetGate = $0 }
+        }
         if let passwordResetError { throw passwordResetError }
+    }
+
+    func releasePasswordReset() {
+        passwordResetGate?.resume()
+        passwordResetGate = nil
     }
 
     func waitForHeldAnonymousSignIn() async {

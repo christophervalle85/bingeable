@@ -120,6 +120,8 @@ final class SessionManager: ObservableObject {
     /// No reset email is requested before this instant. Kept here, not in the sheet, so
     /// closing and reopening the sheet doesn't reset it.
     private var passwordResetBlockedUntil: ContinuousClock.Instant?
+    /// True while a reset request is waiting on Firebase, however long it takes.
+    private var isPasswordResetInFlight = false
 
     static let initialAnonymousSignInBackoff: Duration = .seconds(60)
     static let maxAnonymousSignInBackoff: Duration = .seconds(300)
@@ -320,6 +322,7 @@ final class SessionManager: ObservableObject {
 
     /// Time left before another reset email can be requested, or nil when one can be.
     var passwordResetCooldownRemaining: Duration? {
+        if isPasswordResetInFlight { return Self.passwordResetCooldown }
         guard let passwordResetBlockedUntil else { return nil }
         let remaining = passwordResetBlockedUntil - now()
         return remaining > .zero ? remaining : nil
@@ -330,25 +333,28 @@ final class SessionManager: ObservableObject {
     /// Returns normally whenever the request reached Firebase, including when no account
     /// uses the address, so callers show `passwordResetSentMessage` either way. Throws
     /// `.invalidEmail` for a malformed address (Firebase isn't called), `.network` when
-    /// offline, and `.resetCooldown` within `passwordResetCooldown` of the last request.
+    /// offline, `.backendUnavailable` when the request couldn't be made, and `.resetCooldown`
+    /// while a request is in flight or within `passwordResetCooldown` of the last one.
     ///
     /// Doesn't change the signed-in user, guest mode or `authState`, so it doesn't wait in
     /// the auth queue.
     func sendPasswordReset(email: String) async throws {
         let normalizedEmail = try validateEmail(email)
         guard passwordResetCooldownRemaining == nil else { throw AuthError.resetCooldown }
-        // Blocks a second tap while this request is in flight.
-        passwordResetBlockedUntil = now() + Self.passwordResetCooldown
+        isPasswordResetInFlight = true
+        defer { isPasswordResetInFlight = false }
         do {
             try await authAdapter.sendPasswordReset(email: normalizedEmail)
+        } catch is CancellationError {
+            throw CancellationError()
         } catch {
             switch mapAuthError(error) {
             case .network:
-                passwordResetBlockedUntil = nil
                 throw AuthError.network
             case .invalidEmail:
-                passwordResetBlockedUntil = nil
                 throw AuthError.invalidEmail
+            case .backendUnavailable:
+                throw AuthError.backendUnavailable
             default:
                 break
             }
