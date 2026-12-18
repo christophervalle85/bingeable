@@ -16,11 +16,11 @@ const PRODUCTION_PROJECT = 'bingeable-prod';
 // Keep in step with reservedUsernames() and isValidNewUsername() in firebase/firestore.rules.
 const RESERVED_USERNAMES = new Set([
   'admin', 'bingeable', 'support', 'help', 'root', 'null', 'undefined',
-  'me', 'you', 'settings', 'moderator', 'staff', 'official',
+  'me', 'you', 'settings', 'moderator', 'mod', 'mods', 'team', 'staff', 'official',
   'netflix', 'hulu', 'hbo', 'hbomax', 'primevideo', 'prime', 'amazon', 'appletv', 'disney',
   'disneyplus', 'peacock', 'paramount', 'paramountplus',
 ]);
-const RESERVED_PREFIX = /^(bingeable|official|admin|support|staff|mod|team)/;
+const RESERVED_PREFIX = /^(bingeable|official|admin|support|staff)/;
 const NEW_USERNAME = /^[a-z][a-z0-9_]{1,18}[a-z0-9]$/;
 
 function isValidNewUsername(name) {

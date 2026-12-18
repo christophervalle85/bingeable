@@ -441,7 +441,8 @@ test('claims must carry the caller uid and the server time only', async () => {
 });
 
 test('new usernames follow the documented shape and avoid reserved names', async () => {
-  for (const username of ['abc', 'abcdefghij0123456789', 'my_admin', 'x_team', 'sam_99']) {
+  for (const username of ['abc', 'abcdefghij0123456789', 'my_admin', 'x_team', 'sam_99', 'modern', 'model',
+    'team_a', 'teamster']) {
     const user = await newProfile();
     await expectStatus(user, claim(user, username), 200, `accept ${username}`);
   }
@@ -450,9 +451,9 @@ test('new usernames follow the documented shape and avoid reserved names', async
   const shapes = ['ab', 'a'.repeat(21), '1abc', '_abc', 'abc_', 'a__b', 'Sam', 'SAM', 'sâm', 'sam.99', 'sam-99',
     'sam 99', 'ｓａｍ', 'саm'];
   const reserved = ['admin', 'bingeable', 'support', 'help', 'root', 'null', 'undefined', 'me', 'you', 'settings',
-    'moderator', 'staff', 'official', 'netflix', 'hulu', 'hbo', 'hbomax', 'primevideo', 'prime', 'amazon', 'appletv', 'disney',
+    'moderator', 'mod', 'mods', 'team', 'staff', 'official', 'netflix', 'hulu', 'hbo', 'hbomax', 'primevideo', 'prime', 'amazon', 'appletv', 'disney',
     'disneyplus', 'peacock', 'paramount', 'paramountplus'];
-  const prefixed = ['bingeable_fan', 'official_sam', 'admin2', 'supportdesk', 'staffpick', 'modern', 'team_a'];
+  const prefixed = ['bingeable_fan', 'official_sam', 'admin2', 'supportdesk', 'staffpick'];
   for (const username of [...shapes, ...reserved, ...prefixed]) {
     await expectStatus(user, claim(user, username), 403, `reject ${JSON.stringify(username)}`);
   }
@@ -556,3 +557,4 @@ test('a display name saved before the current checks does not block other edits'
   const fresh = await account();
   await expectStatus(fresh, [createProfile(fresh, { displayName: string('sam@home') })], 403, 'create with @');
 });
+

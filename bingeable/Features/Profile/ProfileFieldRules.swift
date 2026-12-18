@@ -12,14 +12,14 @@ nonisolated enum ProfileUsername {
     /// Names nobody can take. Keep in step with the server's list.
     static let reservedNames: Set<String> = [
         "admin", "bingeable", "support", "help", "root", "null", "undefined", "me", "you",
-        "settings", "moderator", "staff", "official",
+        "settings", "moderator", "mod", "mods", "team", "staff", "official",
         // Streaming services
         "netflix", "hulu", "hbo", "hbomax", "primevideo", "prime", "amazon", "appletv", "disney",
         "disneyplus", "peacock", "paramount", "paramountplus"
     ]
 
     /// Names can't start with these. Keep in step with the server's list.
-    static let reservedPrefixes = ["bingeable", "official", "admin", "support", "staff", "mod", "team"]
+    static let reservedPrefixes = ["bingeable", "official", "admin", "support", "staff"]
 
     enum Problem: Equatable, Sendable {
         case tooShort

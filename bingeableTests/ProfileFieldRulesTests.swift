@@ -8,7 +8,7 @@ struct ProfileUsernameRuleTests {
     @Test("Usernames the server accepts", arguments: [
         "abc", "sam_99", "SAM_99", "  padded  ", "@sam", "a1_b2", "x9z",
         "a" + String(repeating: "b", count: 19),
-        "helper", "rooted", "youtube", "maxine", "max", "teaspoon"
+        "helper", "rooted", "youtube", "maxine", "max", "teaspoon", "modern", "model", "teamster", "team_sam"
     ])
     func accepts(_ raw: String) {
         #expect(ProfileUsername.problem(with: raw) == nil)
@@ -45,8 +45,10 @@ struct ProfileUsernameRuleTests {
         ("admin2", .reserved),
         ("supportdesk", .reserved),
         ("staffpick", .reserved),
-        ("modsquad", .reserved),
-        ("team_sam", .reserved),
+        ("mod", .reserved),
+        ("mods", .reserved),
+        ("team", .reserved),
+        ("prime", .reserved),
         ("fuck_it", .notAllowed),
         ("sh1tshow", .notAllowed),
         ("b1tch_99", .notAllowed)

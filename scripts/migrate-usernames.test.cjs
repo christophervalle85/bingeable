@@ -17,11 +17,11 @@ const script = path.join(__dirname, 'migrate-usernames.cjs');
 const run = promisify(execFile);
 
 test('new usernames follow the same shape and reserved names as the rules', () => {
-  for (const name of ['abc', 'abcdefghij0123456789', 'sam_99', 'my_admin']) {
+  for (const name of ['abc', 'abcdefghij0123456789', 'sam_99', 'my_admin', 'modern', 'model', 'team_a', 'teamster']) {
     assert.equal(isValidNewUsername(name), true, name);
   }
-  const rejected = ['ab', 'a'.repeat(21), '1abc', '_abc', 'abc_', 'a__b', 'Sam', 'sâm', 'sam.99', '', 'modern',
-    'team_a', 'bingeable_fan', 123, null, undefined, ...RESERVED_USERNAMES];
+  const rejected = ['ab', 'a'.repeat(21), '1abc', '_abc', 'abc_', 'a__b', 'Sam', 'sâm', 'sam.99', '', 'mod', 'mods',
+    'team', 'bingeable_fan', 123, null, undefined, ...RESERVED_USERNAMES];
   for (const name of rejected) assert.equal(isValidNewUsername(name), false, JSON.stringify(name));
 });
 
