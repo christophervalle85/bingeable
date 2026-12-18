@@ -19,6 +19,7 @@ private final class PreviewDependencies: ObservableObject {
     let libraryStore: LibraryStore
     let recentSearchStore: RecentSearchStore
     let profileSettingsStore: ProfileSettingsStore
+    let regionSettings = RegionSettings(defaults: UserDefaults(suiteName: "preview.region") ?? .standard)
     let libraryViewModel = LibraryViewModel()
 
     init() {
@@ -46,6 +47,7 @@ private struct ContentPreviewRoot: View {
             .environmentObject(deps.libraryStore)
             .environmentObject(deps.recentSearchStore)
             .environmentObject(deps.profileSettingsStore)
+            .environmentObject(deps.regionSettings)
             .environmentObject(deps.libraryViewModel)
             .modelContainer(deps.modelContainer)
     }

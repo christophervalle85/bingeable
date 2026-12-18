@@ -7,6 +7,8 @@ final class AppContainer: ObservableObject {
     let sessionManager: SessionManager
     let showRepository: any ShowRepository
     let librarySyncService: any LibrarySyncServicing
+    /// Syncs a signed-in account's profile with `users/{uid}`. A no-op in local-only runs.
+    let profileSyncService: any ProfileSyncServicing
     let discoverCatalogRepository: (any DiscoverCatalogServing)?
     let discoverBrowseRepository: (any DiscoverBrowseServing)?
     let searchCatalogRepository: (any SearchCatalogServing)?
@@ -49,6 +51,7 @@ final class AppContainer: ObservableObject {
         // One provider for detail and providers, reading the Region choice at request time.
         let regionProvider = StoredRegionProvider()
         self.librarySyncService = useLocalOnlySync ? NoopLibrarySyncService() : FirestoreLibrarySyncService()
+        self.profileSyncService = useLocalOnlySync ? NoopProfileSyncService() : FirestoreProfileSyncService()
 
         if useFixtureRepositoryForUITests
             || (AppConfiguration.isRunningInPreviewHost && AppConfiguration.discoverPreviewUseFixtureRepository) {

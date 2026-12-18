@@ -33,6 +33,9 @@ struct bingeableApp: App {
     private let modelContainer: ModelContainer
     private let libraryScopeSubscription: AnyCancellable
     private let libraryRefreshCoordinator: LibraryRefreshCoordinator
+    /// Held for the app's lifetime; the subscription below feeds it every auth state.
+    private let profileSyncController: ProfileSyncController
+    private let profileScopeSubscription: AnyCancellable
 
     init() {
         FirebaseBootstrap.configureIfAvailable()
@@ -93,6 +96,23 @@ struct bingeableApp: App {
             regionSettings.reset()
         }
 
+        // After the UI-test reset, so a reset run starts from empty settings. The first value
+        // arrives during init: the current account's profile loads before the first frame, so
+        // Show Detail lists the person's services first without the You tab being opened.
+        let profileSyncController = ProfileSyncController(
+            service: appContainer.profileSyncService,
+            store: profileSettingsStore
+        )
+        self.profileSyncController = profileSyncController
+        profileScopeSubscription = appContainer.sessionManager.$authState
+            .removeDuplicates()
+            .sink { state in
+                profileSyncController.authStateDidChange(state)
+                if let scope = Self.profileScope(for: state) {
+                    _ = profileSettingsStore.load(scope: scope)
+                }
+            }
+
         if let rawSeedCount = environment["UI_TEST_LIBRARY_SEED_COUNT"],
            let seedCount = Int(rawSeedCount),
            seedCount > 0 {
@@ -124,6 +144,16 @@ struct bingeableApp: App {
                 }
         }
         .modelContainer(modelContainer)
+    }
+
+    /// The profile scope for an auth state, matching `SessionManager.profileScopeIdentifier`.
+    /// Nil when signed out: nothing reads a profile then.
+    private static func profileScope(for state: SessionManager.AuthState) -> ProfileScopeKey? {
+        switch state {
+        case let .signedIn(uid, email): ProfileScopeKey(accountUID: uid, email: email)
+        case .guestLocal: .guest
+        case .signedOut: nil
+        }
     }
 
     private static func makeModelContainer() -> ModelContainer {
