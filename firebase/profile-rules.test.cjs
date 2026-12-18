@@ -1,6 +1,9 @@
 // Run with firebase emulators:exec --only auth,firestore --project demo-bingeable 'node --test firebase/profile-rules.test.cjs'
 const assert = require('node:assert/strict');
 const { randomUUID } = require('node:crypto');
+const { readFileSync } = require('node:fs');
+const path = require('node:path');
+const { RESERVED_USERNAMES, RESERVED_PREFIX } = require('../scripts/migrate-usernames.cjs');
 const { before, test } = require('node:test');
 
 function emulatorOrigin(variable) {
@@ -558,3 +561,16 @@ test('a display name saved before the current checks does not block other edits'
   await expectStatus(fresh, [createProfile(fresh, { displayName: string('sam@home') })], 403, 'create with @');
 });
 
+test('the rules and the migration script reserve the same names and prefixes', () => {
+  const rules = readFileSync(path.join(__dirname, 'firestore.rules'), 'utf8');
+  const list = rules.match(/function reservedUsernames\(\) \{\s*return \[([^\]]*)\]/);
+  assert.ok(list, 'reservedUsernames() in firestore.rules');
+  const ruleNames = [...list[1].matchAll(/"([^"]+)"/g)].map(match => match[1]).sort();
+  assert.deepEqual(ruleNames, [...RESERVED_USERNAMES].sort());
+
+  const prefixes = rules.match(/!n\.matches\('\^\(([^)]*)\)\.\*'\)/);
+  assert.ok(prefixes, 'reserved prefixes in isValidNewUsername()');
+  const scriptPrefixes = RESERVED_PREFIX.source.match(/^\^\(([^)]*)\)$/);
+  assert.ok(scriptPrefixes, 'RESERVED_PREFIX in the migration script');
+  assert.deepEqual(prefixes[1].split('|').sort(), scriptPrefixes[1].split('|').sort());
+});

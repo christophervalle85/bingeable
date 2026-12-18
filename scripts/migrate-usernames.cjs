@@ -176,4 +176,6 @@ if (require.main === module) {
   });
 }
 
-module.exports = { isValidNewUsername, parseArgs, compareByCreatedAt, migrateUsernames, formatSummary, RESERVED_USERNAMES };
+module.exports = {
+  isValidNewUsername, parseArgs, compareByCreatedAt, migrateUsernames, formatSummary, RESERVED_USERNAMES, RESERVED_PREFIX,
+};
