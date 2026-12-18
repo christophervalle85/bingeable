@@ -100,6 +100,33 @@ async function asUser(user, method, path, body) {
   return fetch(documents + path, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
 }
 
+// Names are claimed once per emulator run, so most tests use a fresh one.
+const freshName = () => `u${randomUUID().replace(/-/g, '').slice(0, 12)}`;
+const claimPath = username => `/usernames/${username}`;
+
+function claimDoc(user, username, { fields = { uid: string(user.localId) }, stamped = true } = {}) {
+  return {
+    update: { name: name(claimPath(username)), fields },
+    updateTransforms: stamped ? [serverTime('createdAt')] : [],
+    currentDocument: { exists: false },
+  };
+}
+
+// The claim batch for an account whose profile exists.
+const claim = (user, username, extra = {}) => [
+  updateProfile(user, { username: string(username), ...extra }),
+  claimDoc(user, username),
+];
+
+// Writes a profile as an account created before usernames were unique.
+async function seedLegacyProfile(user, fields) {
+  const response = await fetch(`${documents}/users?documentId=${user.localId}`, {
+    method: 'POST', headers: admin,
+    body: JSON.stringify({ fields: { schemaVersion: version, createdAt: fixedTime, updatedAt: fixedTime, ...fields } }),
+  });
+  assert.equal(response.status, 200);
+}
+
 async function newProfile(fields = {}) {
   const user = await account();
   await expectStatus(user, [createProfile(user, fields)], 200, 'create profile');
@@ -108,11 +135,12 @@ async function newProfile(fields = {}) {
 
 test('an owner creates the full profile with server timestamps and edits it', async () => {
   const user = await account();
+  const username = freshName();
   await expectStatus(user, [createProfile(user, {
-    displayName: string('Sam'), username: string('sam_99'), providerIDs: ints([8, 337]),
-  })], 200, 'create');
+    displayName: string('Sam'), username: string(username), providerIDs: ints([8, 337]),
+  }), claimDoc(user, username)], 200, 'create');
   const created = await readAsAdmin(home(user));
-  assert.equal(created.username.stringValue, 'sam_99');
+  assert.equal(created.username.stringValue, username);
   assert.equal(created.createdAt.timestampValue, created.updatedAt.timestampValue);
 
   await expectStatus(user, [updateProfile(user, {
@@ -120,7 +148,7 @@ test('an owner creates the full profile with server timestamps and edits it', as
   })], 200, 'edit');
   const edited = await readAsAdmin(home(user));
   assert.equal(edited.displayName.stringValue, 'Samantha');
-  assert.equal(edited.username.stringValue, 'sam_99');
+  assert.equal(edited.username.stringValue, username);
   assert.deepEqual(edited.createdAt, created.createdAt);
   assert.equal((await asUser(user, 'GET', home(user))).status, 200);
 });
@@ -157,45 +185,41 @@ test('unknown fields are rejected on create and update', async () => {
   }
 });
 
-test('display names and usernames follow the documented limits', async () => {
+test('display names follow the documented length limits', async () => {
   const user = await newProfile();
-  const accepted = ['abc', 'sam_99', 'a'.repeat(20), '___', '123'];
-  const rejected = ['ab', 'a'.repeat(21), 'Sam', 'sam.99', 'sam 99', 'sam-99', '', 'sâm', 'sam\n'];
-  // A username is set once, so each accepted value gets its own account.
-  for (const username of accepted) {
-    const owner = await newProfile();
-    await expectStatus(owner, [updateProfile(owner, { username: string(username) })], 200, `username ${username}`);
-  }
-  for (const username of rejected) {
-    await expectStatus(user, [updateProfile(user, { username: string(username) })], 403, `username ${JSON.stringify(username)}`);
-  }
-  await expectStatus(user, [updateProfile(user, { username: { integerValue: '123' } })], 403, 'numeric username');
   await expectStatus(user, [updateProfile(user, { displayName: string('n'.repeat(64)) })], 200, '64 character name');
   await expectStatus(user, [updateProfile(user, { displayName: string('n'.repeat(65)) })], 403, '65 character name');
   await expectStatus(user, [updateProfile(user, { displayName: string('') })], 403, 'empty name');
+  await expectStatus(user, [updateProfile(user, { displayName: { integerValue: '1' } })], 403, 'numeric name');
 });
 
 test('a username can be added once and is never changed or removed', async () => {
   const user = await newProfile({ displayName: string('Sam') });
-  await expectStatus(user, [updateProfile(user, { username: string('sam_99') })], 200, 'add when absent');
-  assert.equal((await readAsAdmin(home(user))).username.stringValue, 'sam_99');
+  const username = freshName();
+  await expectStatus(user, claim(user, username), 200, 'add when absent');
+  assert.equal((await readAsAdmin(home(user))).username.stringValue, username);
 
-  await expectStatus(user, [updateProfile(user, { username: string('sam_100') })], 403, 'change');
+  const second = freshName();
+  await expectStatus(user, [updateProfile(user, { username: string(second) })], 403, 'change');
+  await expectStatus(user, claim(user, second), 403, 'change with a claim');
   await expectStatus(user, [updateProfile(user, {}, { removed: ['username'] })], 403, 'remove');
   await expectStatus(user, [updateProfile(user, { displayName: string('Samantha') }, { removed: ['username'] })], 403,
     'remove alongside another edit');
-  await expectStatus(user, [updateProfile(user, { username: string('sam_99') })], 200, 'rewrite the same value');
+  await expectStatus(user, [updateProfile(user, { username: string(username) })], 200, 'rewrite the same value');
 
   await expectStatus(user, [updateProfile(user, {
     displayName: string('Samantha'), providerIDs: ints([8, 15]),
   })], 200, 'other fields still update');
   const after = await readAsAdmin(home(user));
-  assert.equal(after.username.stringValue, 'sam_99');
+  assert.equal(after.username.stringValue, username);
   assert.equal(after.displayName.stringValue, 'Samantha');
+  assert.equal(await readAsAdmin(claimPath(second)), 404);
 
-  const created = await newProfile({ username: string('first_pick') });
-  await expectStatus(created, [updateProfile(created, { username: string('second_pick') })], 403,
-    'change one set at create');
+  const created = await account();
+  const first = freshName();
+  await expectStatus(created, [createProfile(created, { username: string(first) }), claimDoc(created, first)], 200,
+    'set at create');
+  await expectStatus(created, claim(created, freshName()), 403, 'change one set at create');
 });
 
 test('providerIDs hold only the curated services, once each', async () => {
@@ -307,4 +331,206 @@ test('other accounts, anonymous users and signed-out clients cannot read or chan
   await expectStatus(guest, [createProfile(guest, { displayName: string('Guest') })], 403, 'anonymous create');
   await expectStatus(guest, [setPhoto(guest, jpeg(10))], 403, 'anonymous photo');
   assert.equal(await readAsAdmin(home(guest)), 404);
+});
+
+test('a username is claimed with a usernames document in the same batch', async () => {
+  const user = await newProfile({ displayName: string('Sam') });
+  const username = freshName();
+  await expectStatus(user, [updateProfile(user, { username: string(username) })], 403, 'profile half alone');
+  await expectStatus(user, [claimDoc(user, username)], 403, 'claim half alone');
+  assert.equal(await readAsAdmin(claimPath(username)), 404);
+
+  await expectStatus(user, claim(user, username), 200, 'claim batch');
+  const profile = await readAsAdmin(home(user));
+  const held = await readAsAdmin(claimPath(username));
+  assert.equal(profile.username.stringValue, username);
+  assert.deepEqual(Object.keys(held).sort(), ['createdAt', 'uid']);
+  assert.equal(held.uid.stringValue, user.localId);
+  assert.equal(held.createdAt.timestampValue, profile.updatedAt.timestampValue);
+
+  // A new account can claim in the batch that creates its profile.
+  const fresh = await account();
+  await expectStatus(fresh, [claimDoc(fresh, freshName())], 403, 'claim before the profile exists');
+  const first = freshName();
+  await expectStatus(fresh, [createProfile(fresh, { username: string(first) }), claimDoc(fresh, first)], 200,
+    'claim at create');
+});
+
+test('a username held by one account cannot be taken by another', async () => {
+  const holder = await newProfile();
+  const username = freshName();
+  await expectStatus(holder, claim(holder, username), 200, 'first claim');
+
+  const rival = await newProfile({ displayName: string('Rival') });
+  const before = await readAsAdmin(home(rival));
+  // A create precondition reports a held name as already existing. Without one
+  // the write is an update of the held document, which the rules deny.
+  await expectStatus(rival, claim(rival, username), 409, 'second claim');
+  const overwrite = user => {
+    const write = claimDoc(user, username);
+    delete write.currentDocument;
+    return write;
+  };
+  await expectStatus(rival, [updateProfile(rival, { username: string(username) }), overwrite(rival)], 403,
+    'second claim without a precondition');
+  await expectStatus(rival, [updateProfile(rival, { username: string(username) })], 403, 'profile half alone');
+  assert.deepEqual(await readAsAdmin(home(rival)), before);
+  assert.equal((await readAsAdmin(claimPath(username))).uid.stringValue, holder.localId);
+
+  const newcomer = await account();
+  await expectStatus(newcomer, [createProfile(newcomer, { username: string(username) }), overwrite(newcomer)], 403,
+    'second claim at create');
+  assert.equal(await readAsAdmin(home(newcomer)), 404);
+});
+
+test('an account claims one username only', async () => {
+  const user = await newProfile();
+  const [first, second] = [freshName(), freshName()];
+  await expectStatus(user, [...claim(user, first), claimDoc(user, second)], 403, 'two claims in one batch');
+  assert.equal(await readAsAdmin(claimPath(first)), 404);
+  assert.equal(await readAsAdmin(claimPath(second)), 404);
+
+  await expectStatus(user, claim(user, first), 200, 'first claim');
+  await expectStatus(user, claim(user, second), 403, 'second claim later');
+  await expectStatus(user, [claimDoc(user, second)], 403, 'second claim document alone');
+  assert.equal(await readAsAdmin(claimPath(second)), 404);
+});
+
+test('a usernames document cannot be changed or deleted by a client', async () => {
+  const user = await newProfile();
+  const username = freshName();
+  await expectStatus(user, claim(user, username), 200, 'claim');
+  const held = await readAsAdmin(claimPath(username));
+
+  await expectStatus(user, [{
+    update: { name: name(claimPath(username)), fields: { uid: string(user.localId) } },
+    updateTransforms: [serverTime('createdAt')],
+  }], 403, 'rewrite');
+  await expectStatus(user, [{
+    update: { name: name(claimPath(username)), fields: { uid: string(other.localId) } },
+    updateMask: { fieldPaths: ['uid'] },
+  }], 403, 'hand over');
+  for (const [who, client] of [['owner', user], ['other account', other], ['signed out', null]]) {
+    assert.equal((await asUser(client, 'DELETE', claimPath(username))).status, 403, `${who} delete`);
+  }
+  assert.deepEqual(await readAsAdmin(claimPath(username)), held);
+});
+
+test('claims must carry the caller uid and the server time only', async () => {
+  const user = await newProfile();
+  const cases = [
+    ['another uid', claimDoc(user, freshName(), { fields: { uid: string(other.localId) } })],
+    ['an extra key', claimDoc(user, freshName(), { fields: { uid: string(user.localId), migrated: { booleanValue: true } } })],
+    ['a client createdAt', claimDoc(user, freshName(), { fields: { uid: string(user.localId), createdAt: fixedTime },
+      stamped: false })],
+    ['no createdAt', claimDoc(user, freshName(), { stamped: false })],
+    ['a numeric uid', claimDoc(user, freshName(), { fields: { uid: { integerValue: '1' } } })],
+  ];
+  for (const [label, write] of cases) {
+    const username = write.update.name.split('/').pop();
+    await expectStatus(user, [updateProfile(user, { username: string(username) }), write], 403, label);
+  }
+  assert.equal((await readAsAdmin(home(user))).username, undefined);
+
+  const username = freshName();
+  await expectStatus(guest, [createProfile(guest, { username: string(username) }), claimDoc(guest, username)], 403,
+    'anonymous claim at create');
+  await expectStatus(guest, [claimDoc(guest, username)], 403, 'anonymous claim document');
+  await expectStatus(null, [claimDoc(user, username)], 403, 'signed-out claim document');
+  assert.equal(await readAsAdmin(claimPath(username)), 404);
+});
+
+test('new usernames follow the documented shape and avoid reserved names', async () => {
+  for (const username of ['abc', 'abcdefghij0123456789', 'my_admin', 'x_team', 'sam_99']) {
+    const user = await newProfile();
+    await expectStatus(user, claim(user, username), 200, `accept ${username}`);
+  }
+
+  const user = await newProfile();
+  const shapes = ['ab', 'a'.repeat(21), '1abc', '_abc', 'abc_', 'a__b', 'Sam', 'SAM', 'sâm', 'sam.99', 'sam-99',
+    'sam 99', 'ｓａｍ', 'саm'];
+  const reserved = ['admin', 'bingeable', 'support', 'help', 'root', 'null', 'undefined', 'me', 'you', 'settings',
+    'moderator', 'staff', 'official', 'netflix', 'hulu', 'max', 'primevideo', 'prime', 'appletv', 'disney',
+    'disneyplus', 'peacock', 'paramount', 'paramountplus'];
+  const prefixed = ['bingeable_fan', 'official_sam', 'admin2', 'supportdesk', 'staffpick', 'modern', 'team_a'];
+  for (const username of [...shapes, ...reserved, ...prefixed]) {
+    await expectStatus(user, claim(user, username), 403, `reject ${JSON.stringify(username)}`);
+  }
+  await expectStatus(user, [updateProfile(user, { username: { integerValue: '123' } })], 403, 'numeric username');
+  assert.equal((await readAsAdmin(home(user))).username, undefined);
+});
+
+test('a username availability check reveals only free names and the caller own name', async () => {
+  const holder = await newProfile();
+  const username = freshName();
+  await expectStatus(holder, claim(holder, username), 200, 'claim');
+
+  const free = await asUser(other, 'GET', claimPath(freshName()));
+  assert.equal(free.status, 404, 'free name');
+  assert.equal((await asUser(other, 'GET', claimPath(username))).status, 403, 'name held by someone else');
+  const own = await asUser(holder, 'GET', claimPath(username));
+  assert.equal(own.status, 200, 'own name');
+  assert.equal((await own.json()).fields.uid.stringValue, holder.localId);
+
+  for (const [who, client] of [['anonymous', guest], ['signed out', null]]) {
+    assert.equal((await asUser(client, 'GET', claimPath(freshName()))).status, 403, `${who} free name`);
+    assert.equal((await asUser(client, 'GET', claimPath(username))).status, 403, `${who} held name`);
+  }
+  for (const [who, client] of [['holder', holder], ['other account', other]]) {
+    const list = await asUser(client, 'POST', ':runQuery', { structuredQuery: { from: [{ collectionId: 'usernames' }] } });
+    assert.equal(list.status, 403, `${who} list`);
+  }
+});
+
+test('an account with a username from before claims keeps editing its profile', async () => {
+  const legacy = await account();
+  await seedLegacyProfile(legacy, { username: string('1sam'), displayName: string('Sam') });
+
+  await expectStatus(legacy, [updateProfile(legacy, {
+    displayName: string('Samantha'), providerIDs: ints([8, 15]),
+  })], 200, 'edit other fields');
+  assert.equal((await readAsAdmin(home(legacy))).username.stringValue, '1sam');
+
+  await expectStatus(legacy, claim(legacy, '1sam'), 403, 'claim the legacy name');
+  await expectStatus(legacy, [claimDoc(legacy, 'sam_legacy')], 403, 'claim a new name alone');
+  await expectStatus(legacy, claim(legacy, 'sam_legacy'), 403, 'switch to a new name');
+  await expectStatus(legacy, [updateProfile(legacy, {}, { removed: ['username'] })], 403, 'remove');
+  assert.equal(await readAsAdmin(claimPath('sam_legacy')), 404);
+  assert.equal((await readAsAdmin(home(legacy))).username.stringValue, '1sam');
+});
+
+test('a profile update that adds a username without a claim is denied', async () => {
+  const user = await newProfile();
+  await expectStatus(user, [updateProfile(user, {
+    displayName: string('Sam'), username: string(freshName()), providerIDs: ints([8]),
+  })], 403, 'with username');
+  await expectStatus(user, [updateProfile(user, {
+    displayName: string('Sam'), providerIDs: ints([8]),
+  })], 200, 'without username');
+});
+
+test('display names refuse @ signs, invisible characters and outer whitespace', async () => {
+  const user = await newProfile();
+  const rejected = {
+    'at sign': 'S@m', 'fullwidth at': 'S＠m', 'small at': 'S﹫m', 'right-to-left override': 'Sam‮',
+    'zero-width space': 'S​am', 'byte order mark': '﻿Sam', newline: 'Sam\nLee', tab: 'Sam\tLee',
+    'two newlines': 'Sam\nLee\nJr', 'two newlines and an at sign': 'Sam\nLee\n@x', 'line separator': 'Sam Lee',
+    'leading space': ' Sam', 'trailing space': 'Sam ', 'trailing newline': 'Sam\n', empty: '',
+  };
+  for (const [label, value] of Object.entries(rejected)) {
+    await expectStatus(user, [updateProfile(user, { displayName: string(value) })], 403, label);
+  }
+
+  // Length is counted in UTF-16 code units: most emoji count as 2.
+  const accepted = {
+    'emoji at 64 units': '😀'.repeat(32), 'flags': '🇺🇸🇲🇽', 'skin tone': '👍🏽 Sam', 'CJK at 64': '日'.repeat(64),
+    'Arabic at 64': 'م'.repeat(64), 'Cyrillic and spaces': 'Саша Петрова', 'accents': 'José Muñoz',
+  };
+  for (const [label, value] of Object.entries(accepted)) {
+    await expectStatus(user, [updateProfile(user, { displayName: string(value) })], 200, label);
+  }
+  await expectStatus(user, [updateProfile(user, { displayName: string('😀'.repeat(32) + 'a') })], 403, 'emoji over 64 units');
+  await expectStatus(user, [updateProfile(user, { displayName: string('日'.repeat(65)) })], 403, 'CJK at 65');
+  // Joined emoji use U+200D, a format character, so they are refused.
+  await expectStatus(user, [updateProfile(user, { displayName: string('👨‍👩‍👧') })], 403, 'joined emoji');
 });
