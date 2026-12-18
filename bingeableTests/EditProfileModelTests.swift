@@ -50,6 +50,109 @@ struct EditProfileModelTests {
         #expect(store.photoStore.fileNames().isEmpty)
     }
 
+    @Test("A username that is already set is shown but never changed")
+    func setUsernameIsLocked() async throws {
+        let store = ProfileTestSupport.makeStore()
+        store.save(settings: ProfileSettings(displayName: "Sam", avatarStyle: .classic, bio: "", subscribedProviderIDs: [],
+                                             username: "sam_99"), scope: scope)
+        let model = EditProfileModel(store: store, scope: scope)
+        #expect(model.isUsernameLocked)
+        #expect(model.lockedUsername == "sam_99")
+
+        model.username = "someone_else"
+        #expect(!model.hasChanges)
+        #expect(!model.choosesUsername)
+        #expect(model.usernameError == nil)
+
+        model.displayName = "Samantha"
+        #expect(await model.save(currentScope: { self.scope }) == .saved)
+        let saved = try #require(store.storedSettings(for: scope))
+        #expect(saved.username == "sam_99")
+        #expect(saved.displayName == "Samantha")
+    }
+
+    @Test("An account without a username can choose one once, which needs confirming")
+    func usernameCanBeSetOnce() async throws {
+        let store = ProfileTestSupport.makeStore()
+        let model = EditProfileModel(store: store, scope: scope)
+        #expect(!model.isUsernameLocked)
+        #expect(!model.choosesUsername)
+        model.username = "  Sam_99 "
+        #expect(model.choosesUsername)
+        #expect(model.hasChanges)
+        #expect(await model.save(currentScope: { self.scope }) == .saved)
+        #expect(store.storedSettings(for: scope)?.username == "sam_99")
+
+        let reopened = EditProfileModel(store: store, scope: scope)
+        #expect(reopened.isUsernameLocked)
+        #expect(!reopened.choosesUsername)
+    }
+
+    @Test("A username synced while the panel is open is kept over the one typed")
+    func usernameSyncedDuringEditWins() async {
+        let store = ProfileTestSupport.makeStore()
+        let model = EditProfileModel(store: store, scope: scope)
+        model.username = "typed_here"
+        var synced = store.storedSettings(for: scope) ?? .defaults(for: scope)
+        synced.username = "from_account"
+        store.applySynced(synced, scope: scope)
+
+        #expect(await model.save(currentScope: { self.scope }) == .saved)
+        #expect(store.storedSettings(for: scope)?.username == "from_account")
+    }
+
+    @Test("Saving to the store never replaces or clears a set username")
+    func storeKeepsSetUsername() {
+        let store = ProfileTestSupport.makeStore()
+        store.save(settings: ProfileSettings(displayName: "Sam", avatarStyle: .classic, bio: "", subscribedProviderIDs: [],
+                                             username: "sam_99"), scope: scope)
+        for attempt in ["", "other_name"] {
+            var edited = store.storedSettings(for: scope) ?? .defaults(for: scope)
+            edited.username = attempt
+            store.save(settings: edited, scope: scope)
+            #expect(store.storedSettings(for: scope)?.username == "sam_99")
+        }
+    }
+
+    @Test("A username chosen at sign-up is saved to the new account and sent for sync")
+    func signUpUsernameIsClaimed() throws {
+        let store = ProfileTestSupport.makeStore()
+        var changes: [ProfileSettingsChange] = []
+        let subscription = store.localChanges.sink { changes.append($0) }
+        defer { subscription.cancel() }
+
+        let user = AuthSessionUser(uid: "uid-sam", email: "sam@example.com")
+        #expect(store.claimUsername("Sam_99", forNewAccount: user))
+        #expect(store.storedSettings(for: scope)?.username == "sam_99")
+        #expect(store.storedSettings(for: scope)?.hasUnsyncedChanges == true)
+        #expect(changes.count == 1)
+
+        // Set once: a second claim changes nothing.
+        #expect(!store.claimUsername("another", forNewAccount: user))
+        #expect(store.storedSettings(for: scope)?.username == "sam_99")
+        #expect(changes.count == 1)
+    }
+
+    @Test("Sign-up usernames that can't be claimed", arguments: [
+        ("", AuthSessionUser(uid: "uid-sam", email: "sam@example.com")),
+        ("no way", AuthSessionUser(uid: "uid-sam", email: "sam@example.com")),
+        ("ab", AuthSessionUser(uid: "uid-sam", email: "sam@example.com")),
+        ("sam_99", AuthSessionUser(uid: "anon", email: nil, isAnonymous: true))
+    ] as [(String, AuthSessionUser)])
+    func unclaimableSignUpUsernames(raw: String, user: AuthSessionUser) {
+        let store = ProfileTestSupport.makeStore()
+        #expect(!store.claimUsername(raw, forNewAccount: user))
+        #expect(!store.claimUsername(raw, forNewAccount: nil))
+        #expect(store.storedSettings(for: ProfileScopeKey(accountUID: user.uid, email: user.email)) == nil)
+    }
+
+    @Test("Guests can't claim a username")
+    func guestsCantClaim() {
+        let store = ProfileTestSupport.makeStore()
+        #expect(!store.claimUsername("sam_99", for: .guest))
+        #expect(store.storedSettings(for: .guest) == nil)
+    }
+
     @Test("An invalid username shows a reason and disables Save")
     func invalidUsernameBlocksSave() async {
         let store = ProfileTestSupport.makeStore()

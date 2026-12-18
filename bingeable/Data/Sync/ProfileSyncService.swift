@@ -32,7 +32,7 @@ nonisolated enum ProfilePhotoUpload: Equatable, Sendable {
 
 nonisolated struct ProfileUpload: Equatable, Sendable {
     var displayName: String
-    /// Nil removes the username.
+    /// Nil leaves the account's username as it is. A username is never removed.
     var username: String?
     var providerIDs: [Int]
     var photo: ProfilePhotoUpload
@@ -203,8 +203,6 @@ final class FirestoreProfileSyncService: ProfileSyncServicing {
         }
         if let username = upload.username {
             fields["username"] = username
-        } else if !isNewDocument {
-            fields["username"] = FieldValue.delete()
         }
         switch upload.photo {
         case .unchanged:
@@ -479,7 +477,7 @@ final class ProfileSyncController {
         let local = store.storedSettings(for: account.scope) ?? .defaults(for: account.scope)
         var merged = local
         merged.displayName = remote.displayName ?? account.scope.defaultDisplayName
-        merged.username = ProfileUsername.sanitized(remote.username ?? "")
+        merged.username = Self.syncedUsername(local: local.username, remote: remote.username)
         let curated = Set(ProfileProviderOption.curatedOptions.map(\.id))
         merged.subscribedProviderIDs = Set(remote.providerIDs ?? []).intersection(curated)
         merged.accountUID = account.uid
@@ -674,6 +672,15 @@ final class ProfileSyncController {
         remote.displayName == upload.displayName
             && remote.username == upload.username
             && Set(remote.providerIDs ?? []) == Set(upload.providerIDs)
+    }
+
+    /// The username to keep when the account's copy arrives. A set username is never
+    /// cleared: an account copy without a valid one keeps the device's. The account's own
+    /// username wins over a different one on the device, since the account's is the one
+    /// that was set first and can't change there.
+    nonisolated static func syncedUsername(local: String, remote: String?) -> String {
+        let accountUsername = ProfileUsername.sanitized(remote ?? "")
+        return accountUsername.isEmpty ? local : accountUsername
     }
 
     static func upload(from settings: ProfileSettings, photo: ProfilePhotoUpload) -> ProfileUpload {

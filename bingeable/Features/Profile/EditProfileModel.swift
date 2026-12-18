@@ -1,10 +1,11 @@
 import Foundation
 import Observation
 
-/// Drives the Edit profile sheet. It works on a draft and touches the store only on Save.
+/// Drives the Edit profile panel. It works on a draft and touches the store only on Save.
 ///
-/// The scope is captured when the sheet opens. If the signed-in account changes
-/// while it is open, the sheet closes without saving.
+/// The scope is captured when the panel opens. If the signed-in account changes
+/// while it is open, the panel closes without saving. A username is chosen once:
+/// after that the model never changes it.
 @Observable
 @MainActor
 final class EditProfileModel {
@@ -41,8 +42,23 @@ final class EditProfileModel {
         self.username = settings.username
     }
 
+    /// Whether the account already has a username. It is shown but can't be edited.
+    var isUsernameLocked: Bool {
+        !original.username.isEmpty
+    }
+
+    /// The username the account keeps, or "" when it has none yet.
+    var lockedUsername: String {
+        original.username
+    }
+
+    /// Whether Save would set the username for the first time, which needs confirming.
+    var choosesUsername: Bool {
+        !isUsernameLocked && !ProfileUsername.normalized(username).isEmpty
+    }
+
     var usernameError: ProfileUsername.Problem? {
-        ProfileUsername.problem(with: username)
+        isUsernameLocked ? nil : ProfileUsername.problem(with: username)
     }
 
     var displayNameError: String? {
@@ -73,7 +89,7 @@ final class EditProfileModel {
     var hasChanges: Bool {
         pendingPhoto != .unchanged
             || trimmedDisplayName != original.displayName
-            || ProfileUsername.normalized(username) != original.username
+            || choosesUsername
     }
 
     var canSave: Bool {
@@ -126,7 +142,10 @@ final class EditProfileModel {
         // Read after the photo step so a service toggled meanwhile is kept.
         var settings = store.storedSettings(for: scope) ?? original
         settings.displayName = trimmedDisplayName
-        settings.username = ProfileUsername.normalized(username)
+        // A username already on the account, including one synced while the panel was open, stays.
+        if settings.username.isEmpty, !isUsernameLocked {
+            settings.username = ProfileUsername.normalized(username)
+        }
         switch pendingPhoto {
         case .unchanged: break
         case .remove: settings.photoFileName = nil

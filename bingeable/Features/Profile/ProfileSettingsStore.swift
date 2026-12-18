@@ -95,7 +95,7 @@ enum ProfileAvatarStyle: String, Codable, CaseIterable, Identifiable {
     }
 }
 
-/// The handle shown with "@". Optional, not unique, and only stored for accounts.
+/// The handle shown with "@". Optional, not unique, only stored for accounts, and set once.
 nonisolated enum ProfileUsername {
     static let minLength = 3
     static let maxLength = 20
@@ -315,9 +315,13 @@ final class ProfileSettingsStore: ObservableObject {
     }
 
     /// Saves a user edit. For an account it stays marked unsynced until the account confirms it.
+    /// A username that is already set is kept whatever the edit holds.
     func save(settings: ProfileSettings, scope: ProfileScopeKey) {
         let previous = storedSettings(for: scope) ?? .defaults(for: scope)
         var edited = settings
+        if !previous.username.isEmpty {
+            edited.username = previous.username
+        }
         edited.hasUnsyncedChanges = true
         edited.editedAt = now()
         edited.serverUpdatedAt = previous.serverUpdatedAt
@@ -331,6 +335,29 @@ final class ProfileSettingsStore: ObservableObject {
         }
         let saved = write(edited, scope: scope, replacing: previous)
         localChanges.send(ProfileSettingsChange(scope: scope, previous: previous, current: saved))
+    }
+
+    /// Sets the username of an account that has none, such as one chosen at sign-up.
+    /// Returns false, changing nothing, when the scope isn't an account, the value isn't
+    /// valid, or a username is already set.
+    @discardableResult
+    func claimUsername(_ raw: String, for scope: ProfileScopeKey) -> Bool {
+        guard case .signedIn = scope else { return false }
+        let username = ProfileUsername.normalized(raw)
+        guard !username.isEmpty, ProfileUsername.problem(with: username) == nil else { return false }
+        var settings = storedSettings(for: scope) ?? .defaults(for: scope)
+        guard settings.username.isEmpty else { return false }
+        settings.username = username
+        save(settings: settings, scope: scope)
+        return true
+    }
+
+    /// Sets the username chosen on Create account for the account that was just created.
+    /// Anonymous and missing users are ignored.
+    @discardableResult
+    func claimUsername(_ raw: String, forNewAccount user: AuthSessionUser?) -> Bool {
+        guard let user, !user.isAnonymous else { return false }
+        return claimUsername(raw, for: ProfileScopeKey(accountUID: user.uid, email: user.email))
     }
 
     /// Stores a copy received from the account. It is not reported as a local change.
