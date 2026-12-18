@@ -516,6 +516,12 @@ test('display names refuse @ signs, invisible characters and outer whitespace', 
     'zero-width space': 'S​am', 'byte order mark': '﻿Sam', newline: 'Sam\nLee', tab: 'Sam\tLee',
     'two newlines': 'Sam\nLee\nJr', 'two newlines and an at sign': 'Sam\nLee\n@x', 'line separator': 'Sam Lee',
     'leading space': ' Sam', 'trailing space': 'Sam ', 'trailing newline': 'Sam\n', empty: '',
+    'leading no-break space': '\u00a0Sam', 'trailing no-break space': 'Sam\u00a0',
+    'leading ideographic space': '\u3000Sam', 'trailing ideographic space': 'Sam\u3000',
+    'soft hyphen': 'Sa\u00adm', 'left-to-right mark': 'Sam\u200e', 'right-to-left mark': '\u200fSam',
+    'left-to-right embedding': '\u202aSam', 'word joiner': 'Sa\u2060m', 'invisible plus': 'Sa\u2064m',
+    'left-to-right isolate': '\u2066Sam', 'pop directional isolate': 'Sam\u2069',
+    'Arabic number sign': '\u0600Sam', 'tag character': 'Sam\u{E0041}',
   };
   for (const [label, value] of Object.entries(rejected)) {
     await expectStatus(user, [updateProfile(user, { displayName: string(value) })], 403, label);
@@ -525,12 +531,28 @@ test('display names refuse @ signs, invisible characters and outer whitespace', 
   const accepted = {
     'emoji at 64 units': '😀'.repeat(32), 'flags': '🇺🇸🇲🇽', 'skin tone': '👍🏽 Sam', 'CJK at 64': '日'.repeat(64),
     'Arabic at 64': 'م'.repeat(64), 'Cyrillic and spaces': 'Саша Петрова', 'accents': 'José Muñoz',
+    'joined emoji': '👨‍👩‍👧', 'joined emoji with text': 'Sam 👩‍💻', 'zero-width non-joiner': 'می\u200cخواهم',
+    'inner no-break space': 'Sam\u00a0Lee',
   };
   for (const [label, value] of Object.entries(accepted)) {
     await expectStatus(user, [updateProfile(user, { displayName: string(value) })], 200, label);
   }
   await expectStatus(user, [updateProfile(user, { displayName: string('😀'.repeat(32) + 'a') })], 403, 'emoji over 64 units');
   await expectStatus(user, [updateProfile(user, { displayName: string('日'.repeat(65)) })], 403, 'CJK at 65');
-  // Joined emoji use U+200D, a format character, so they are refused.
-  await expectStatus(user, [updateProfile(user, { displayName: string('👨‍👩‍👧') })], 403, 'joined emoji');
+});
+
+test('a display name saved before the current checks does not block other edits', async () => {
+  const legacy = await account();
+  await seedLegacyProfile(legacy, { displayName: string('sam@home ') });
+
+  await expectStatus(legacy, [updateProfile(legacy, { providerIDs: ints([8]) })], 200, 'update providers');
+  await expectStatus(legacy, [updateProfile(legacy, {
+    displayName: string('sam@home '), providerIDs: ints([8, 15]),
+  })], 200, 'resend the unchanged name');
+  await expectStatus(legacy, [updateProfile(legacy, { displayName: string('sam@work') })], 403, 'change to a name with @');
+  assert.equal((await readAsAdmin(home(legacy))).displayName.stringValue, 'sam@home ');
+  await expectStatus(legacy, [updateProfile(legacy, { displayName: string('Sam') })], 200, 'change to a valid name');
+
+  const fresh = await account();
+  await expectStatus(fresh, [createProfile(fresh, { displayName: string('sam@home') })], 403, 'create with @');
 });

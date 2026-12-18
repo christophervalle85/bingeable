@@ -50,19 +50,39 @@ service cloud.firestore {
         && request.auth.token.firebase.sign_in_provider != 'anonymous';
     }
 
-    // 1 to 64 UTF-16 code units, no leading or trailing whitespace, and no @
-    // signs, control or format characters, or line and paragraph separators.
-    // (?s) lets . match line breaks, so the whole string is checked.
+    // A new or changed display name: 1 to 64 UTF-16 code units, no leading or
+    // trailing whitespace, and no @ signs, control characters, line or paragraph
+    // separators, or invisible format characters. Joiners (U+200C, U+200D) are
+    // allowed for emoji sequences and scripts that use them. (?s) lets . match
+    // line breaks, so the whole string is checked.
+    function isValidNewDisplayName(d) {
+      return d is string
+        && d.size() >= 1
+        && d.size() <= 64
+        && !d.matches('(?s)^[\\s\\p{Z}].*|.*[\\s\\p{Z}]$')
+        && !d.matches('(?s).*[@\\x{FF20}\\x{FE6B}\\p{Cc}\\x{2028}\\x{2029}' + formatCharacters() + '].*');
+    }
+
+    // Unicode format characters except U+200C and U+200D.
+    function formatCharacters() {
+      return '\\x{00AD}\\x{0600}-\\x{0605}\\x{061C}\\x{06DD}\\x{070F}\\x{0890}\\x{0891}\\x{08E2}\\x{180E}'
+        + '\\x{200B}\\x{200E}\\x{200F}\\x{202A}-\\x{202E}\\x{2060}-\\x{2064}\\x{2066}-\\x{206F}\\x{FEFF}'
+        + '\\x{FFF9}-\\x{FFFB}\\x{110BD}\\x{110CD}\\x{13430}-\\x{1343F}\\x{1BCA0}-\\x{1BCA3}'
+        + '\\x{1D173}-\\x{1D17A}\\x{E0001}\\x{E0020}-\\x{E007F}';
+    }
+
+    // A display name saved before these checks keeps its original 1 to 64 check
+    // while it is unchanged, so other profile fields can still be saved.
     function displayNameOK() {
       let d = request.resource.data.displayName;
       return !("displayName" in request.resource.data)
-        || (
-          d is string
+        || (resource != null
+          && "displayName" in resource.data
+          && d == resource.data.displayName
+          && d is string
           && d.size() >= 1
-          && d.size() <= 64
-          && !d.matches('(?s)^\\s.*|.*\\s$')
-          && !d.matches('(?s).*[@\\x{FF20}\\x{FE6B}\\p{Cc}\\p{Cf}\\x{2028}\\x{2029}].*')
-        );
+          && d.size() <= 64)
+        || isValidNewDisplayName(d);
     }
 
     // Matched exactly. Prefixes are checked in isValidNewUsername.
