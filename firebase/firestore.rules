@@ -90,7 +90,7 @@ service cloud.firestore {
       return [
         "admin", "bingeable", "support", "help", "root", "null", "undefined",
         "me", "you", "settings", "moderator", "staff", "official",
-        "netflix", "hulu", "max", "primevideo", "prime", "appletv", "disney",
+        "netflix", "hulu", "hbo", "hbomax", "primevideo", "prime", "amazon", "appletv", "disney",
         "disneyplus", "peacock", "paramount", "paramountplus"
       ];
     }

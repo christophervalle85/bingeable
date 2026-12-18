@@ -17,7 +17,7 @@ const PRODUCTION_PROJECT = 'bingeable-prod';
 const RESERVED_USERNAMES = new Set([
   'admin', 'bingeable', 'support', 'help', 'root', 'null', 'undefined',
   'me', 'you', 'settings', 'moderator', 'staff', 'official',
-  'netflix', 'hulu', 'max', 'primevideo', 'prime', 'appletv', 'disney',
+  'netflix', 'hulu', 'hbo', 'hbomax', 'primevideo', 'prime', 'amazon', 'appletv', 'disney',
   'disneyplus', 'peacock', 'paramount', 'paramountplus',
 ]);
 const RESERVED_PREFIX = /^(bingeable|official|admin|support|staff|mod|team)/;

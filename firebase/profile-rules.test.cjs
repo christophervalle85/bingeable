@@ -450,7 +450,7 @@ test('new usernames follow the documented shape and avoid reserved names', async
   const shapes = ['ab', 'a'.repeat(21), '1abc', '_abc', 'abc_', 'a__b', 'Sam', 'SAM', 'sâm', 'sam.99', 'sam-99',
     'sam 99', 'ｓａｍ', 'саm'];
   const reserved = ['admin', 'bingeable', 'support', 'help', 'root', 'null', 'undefined', 'me', 'you', 'settings',
-    'moderator', 'staff', 'official', 'netflix', 'hulu', 'max', 'primevideo', 'prime', 'appletv', 'disney',
+    'moderator', 'staff', 'official', 'netflix', 'hulu', 'hbo', 'hbomax', 'primevideo', 'prime', 'amazon', 'appletv', 'disney',
     'disneyplus', 'peacock', 'paramount', 'paramountplus'];
   const prefixed = ['bingeable_fan', 'official_sam', 'admin2', 'supportdesk', 'staffpick', 'modern', 'team_a'];
   for (const username of [...shapes, ...reserved, ...prefixed]) {

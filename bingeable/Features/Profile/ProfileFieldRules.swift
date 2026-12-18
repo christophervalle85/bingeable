@@ -14,7 +14,7 @@ nonisolated enum ProfileUsername {
         "admin", "bingeable", "support", "help", "root", "null", "undefined", "me", "you",
         "settings", "moderator", "staff", "official",
         // Streaming services
-        "netflix", "hulu", "hbo", "hbomax", "primevideo", "amazon", "appletv", "disney",
+        "netflix", "hulu", "hbo", "hbomax", "primevideo", "prime", "amazon", "appletv", "disney",
         "disneyplus", "peacock", "paramount", "paramountplus"
     ]
 
