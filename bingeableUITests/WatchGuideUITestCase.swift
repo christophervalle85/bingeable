@@ -17,7 +17,7 @@ class WatchGuideUITestCase: XCTestCase {
         }
         if seededShows > 0 { app.launchEnvironment["UI_TEST_LIBRARY_SEED_COUNT"] = String(seededShows) }
         app.launch()
-        let guest = app.buttons["Continue as Guest"]
+        let guest = app.buttons["auth-guest"]
         if !app.tabBars.buttons["Discover"].exists, guest.waitForExistence(timeout: 5) { guest.tap() }
         XCTAssertTrue(app.tabBars.buttons["Discover"].waitForExistence(timeout: 8))
         return app

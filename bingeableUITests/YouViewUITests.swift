@@ -257,8 +257,8 @@ final class YouViewUITests: WatchGuideUITestCase {
         let signIn = app.buttons["you-sign-in"]
         XCTAssertTrue(signIn.waitForExistence(timeout: 5))
         signIn.tap()
-        XCTAssertTrue(app.buttons["Continue as Guest"].waitForExistence(timeout: 6))
-        XCTAssertTrue(app.buttons["Sign In"].exists)
+        XCTAssertTrue(app.buttons["auth-guest"].waitForExistence(timeout: 6))
+        XCTAssertTrue(app.buttons["auth-sign-in"].exists)
     }
 
     // MARK: Helpers

@@ -143,7 +143,7 @@ final class LibraryDeviceSyncUITests: WatchGuideUITestCase {
     }
 
     private func enterGuest(in app: XCUIApplication) {
-        let guest = app.buttons["Continue as Guest"]
+        let guest = app.buttons["auth-guest"]
         XCTAssertTrue(guest.waitForExistence(timeout: 8), "Start this check with fresh app and keychain data.")
         guest.tap()
         XCTAssertTrue(app.tabBars.buttons["Discover"].waitForExistence(timeout: 8))
@@ -155,20 +155,19 @@ final class LibraryDeviceSyncUITests: WatchGuideUITestCase {
         XCTAssertTrue(signIn.waitForExistence(timeout: 8))
         XCTAssertEqual(signIn.label, "Sign in")
         signIn.tap()
-        XCTAssertTrue(app.buttons["Continue as Guest"].waitForExistence(timeout: 8))
+        XCTAssertTrue(app.buttons["auth-guest"].waitForExistence(timeout: 8))
     }
 
     private func authenticate(email: String, registering: Bool, in app: XCUIApplication) {
-        let action = registering ? "Create Account" : "Sign In"
-        app.buttons[action].tap()
-        let address = app.textFields["Email"]
+        app.buttons[registering ? "auth-create-account" : "auth-sign-in"].tap()
+        let address = app.textFields["auth-email"]
         XCTAssertTrue(address.waitForExistence(timeout: 6))
         address.tap()
         address.typeText(email)
-        let password = app.secureTextFields["Password"]
+        let password = app.secureTextFields["auth-password"]
         password.tap()
         password.typeText("LocalTest123!")
-        app.buttons[action].tap()
+        app.buttons["auth-submit"].tap()
         XCTAssertTrue(app.tabBars.buttons["Discover"].waitForExistence(timeout: 12))
         app.terminate()
         app.launch()

@@ -103,7 +103,7 @@ final class DiscoverCatalogUITests: WatchGuideUITestCase {
         ]
         XCUIDevice.shared.orientation = .portrait
         app.launch()
-        let guest = app.buttons["Continue as Guest"]
+        let guest = app.buttons["auth-guest"]
         if !app.tabBars.buttons["Discover"].exists, guest.waitForExistence(timeout: 5) { guest.tap() }
         XCTAssertTrue(app.tabBars.buttons["Discover"].waitForExistence(timeout: 8))
         app.tabBars.buttons["Discover"].tap()
