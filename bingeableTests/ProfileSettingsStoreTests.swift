@@ -152,7 +152,8 @@ struct ProfileSettingsStoreTests {
         ProfileSettingsStore(defaults: defaults, photoStore: photos).applySynced(settings, scope: scope)
 
         let loaded = ProfileSettingsStore(defaults: defaults, photoStore: photos).load(scope: scope)
-        #expect(loaded.displayName == "Sam")
+        // A name from the account is kept exactly as it came.
+        #expect(loaded.displayName == "  Sam  ")
         #expect(loaded.username == "sam_99")
         #expect(loaded.photoFileName == photoName)
         #expect(loaded.accountUID == "uid-1")
@@ -205,6 +206,47 @@ struct ProfileSettingsStoreTests {
             // Kept to what the account allows, not cut to the app's own limit.
             #expect(loaded.displayName.count == ProfileDisplayName.storedMaxLength)
         }
+    }
+
+    @Test("A name from the account is kept as it came; the person's own edits are tidied")
+    @MainActor
+    func syncedNamesAreNotTidied() {
+        let store = ProfileTestSupport.makeStore()
+        let scope = ProfileScopeKey.signedIn("sam@example.com")
+        store.applySynced(ProfileSettings(displayName: "Sam  @home", avatarStyle: .classic, bio: "",
+                                          subscribedProviderIDs: []), scope: scope)
+        #expect(store.load(scope: scope).displayName == "Sam  @home")
+        var edited = store.load(scope: scope)
+        edited.displayName = "  Sam   Home "
+        store.save(settings: edited, scope: scope)
+        #expect(store.load(scope: scope).displayName == "Sam Home")
+    }
+
+    @Test("A name equal to the email's first part, left by older versions, counts as no name")
+    @MainActor
+    func oldEmailDefaultIsCleared() {
+        let store = ProfileTestSupport.makeStore()
+        let scope = ProfileScopeKey.signedIn("sam@example.com")
+        store.applySynced(ProfileSettings(displayName: "sam", avatarStyle: .classic, bio: "", subscribedProviderIDs: [8]),
+                          scope: scope)
+        let loaded = store.load(scope: scope)
+        #expect(loaded.displayName == "")
+        #expect(loaded.subscribedProviderIDs == [8])
+
+        // Once someone saves it as their name, it stays.
+        var named = loaded
+        named.displayName = "sam"
+        store.save(settings: named, scope: scope)
+        #expect(store.load(scope: scope).displayName == "sam")
+
+        // Guests and other names are untouched.
+        store.save(settings: ProfileSettings(displayName: "sam", avatarStyle: .classic, bio: "", subscribedProviderIDs: []),
+                   scope: .guest)
+        #expect(store.load(scope: .guest).displayName == "sam")
+        let other = ProfileScopeKey.signedIn("max@example.com")
+        store.applySynced(ProfileSettings(displayName: "sam", avatarStyle: .classic, bio: "", subscribedProviderIDs: []),
+                          scope: other)
+        #expect(store.load(scope: other).displayName == "sam")
     }
 
     @Test("Guests keep a name and services but no username or photo")

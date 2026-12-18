@@ -11,8 +11,10 @@ nonisolated struct RemoteProfile: Equatable, Sendable {
     /// Server time of the last write to the document. Not a profile field.
     var updatedAt: Date?
 
+    /// Whether the document holds anything a device uploads. The username isn't counted: a
+    /// claim adds it on its own, before the rest of a new account's profile arrives.
     var hasProfileFields: Bool {
-        displayName != nil || username != nil || providerIDs != nil || photoUpdatedAt != nil
+        displayName != nil || providerIDs != nil || photoUpdatedAt != nil
     }
 }
 
@@ -33,9 +35,9 @@ nonisolated enum ProfilePhotoUpload: Equatable, Sendable {
 /// What a profile write sends. It never carries a username: that is set only by claiming
 /// one (see `UsernameServicing`), and a merged write leaves it as it is.
 nonisolated struct ProfileUpload: Equatable, Sendable {
-    /// "" means no name: the field is left out of a new document and removed from an
-    /// existing one, never stored as an empty string.
-    var displayName: String
+    /// Nil leaves the account's name as it is. "" means no name: the field is left out of a
+    /// new document and removed from an existing one, never stored as an empty string.
+    var displayName: String?
     var providerIDs: [Int]
     var photo: ProfilePhotoUpload
 }
@@ -202,10 +204,15 @@ final class FirestoreProfileSyncService: ProfileSyncServicing {
             fields["schemaVersion"] = 1
             fields["createdAt"] = FieldValue.serverTimestamp()
         }
-        if !upload.displayName.isEmpty {
-            fields["displayName"] = upload.displayName
-        } else if !isNewDocument {
+        switch upload.displayName {
+        case nil:
+            break
+        case let name? where !name.isEmpty:
+            fields["displayName"] = name
+        case _? where !isNewDocument:
             fields["displayName"] = FieldValue.delete()
+        default:
+            break
         }
         switch upload.photo {
         case .unchanged:
@@ -311,6 +318,10 @@ final class ProfileSyncController {
     private var lastWritten: ProfileUpload?
     /// Set when an unsynced photo could not be prepared; it is tried again on the next start.
     private var photoRetryWaitsForNextStart = false
+    /// The account's display name in the last copy seen or written ("" for none), nil until
+    /// known. A write leaves the name out when it matches, so a name saved before the
+    /// current rules is never sent back.
+    private var accountDisplayName: String?
 
     init(
         service: any ProfileSyncServicing,
@@ -371,6 +382,7 @@ final class ProfileSyncController {
         photoFetchStamp = nil
         lastWritten = nil
         photoRetryWaitsForNextStart = false
+        accountDisplayName = nil
         let generation = generation
         // Only a username already confirmed for this account lets the app in before the
         // account's copy arrives.
@@ -435,6 +447,11 @@ final class ProfileSyncController {
             remoteDocumentExists = false
         }
         guard let account else { return }
+        if let profile = snapshot.profile {
+            accountDisplayName = profile.displayName ?? ""
+        } else if !snapshot.isFromCache {
+            accountDisplayName = ""
+        }
         reconcileUsername(with: snapshot, account: account)
         let local = store.storedSettings(for: account.scope)
         // A copy stamped with another uid is not this account's to send.
@@ -454,7 +471,7 @@ final class ProfileSyncController {
         didConsiderInitialUpload = true
 
         guard hasUnsynced, var local else {
-            apply(remote, discardingUnsynced: true, generation: generation)
+            apply(remote, fromCache: snapshot.isFromCache, discardingUnsynced: true, generation: generation)
             return
         }
         if let lastWritten, Self.profile(remote, shows: lastWritten) {
@@ -477,7 +494,7 @@ final class ProfileSyncController {
         if accountUnchanged {
             if !snapshot.isFromCache, needsPush(local) { enqueuePush(generation: generation) }
         } else {
-            apply(remote, discardingUnsynced: true, generation: generation)
+            apply(remote, fromCache: snapshot.isFromCache, discardingUnsynced: true, generation: generation)
         }
     }
 
@@ -496,12 +513,15 @@ final class ProfileSyncController {
         enqueuePush(generation: generation)
     }
 
-    private func apply(_ remote: RemoteProfile, discardingUnsynced: Bool, generation: Int) {
+    private func apply(_ remote: RemoteProfile, fromCache: Bool, discardingUnsynced: Bool, generation: Int) {
         guard let account else { return }
         let local = store.storedSettings(for: account.scope) ?? .defaults(for: account.scope)
         var merged = local
         merged.displayName = remote.displayName ?? account.scope.defaultDisplayName
-        // The username was already matched to the account's by `reconcileUsername`.
+        // Set here too, for a scope with no device copy yet. A cached copy without one
+        // doesn't clear it (see `reconcileUsername`).
+        let username = accountUsername(remote.username, account: account)
+        if !username.isEmpty || !fromCache { merged.username = username }
         let curated = Set(ProfileProviderOption.curatedOptions.map(\.id))
         merged.subscribedProviderIDs = Set(remote.providerIDs ?? []).intersection(curated)
         merged.accountUID = account.uid
@@ -585,7 +605,7 @@ final class ProfileSyncController {
 
         writesInFlight += 1
         Task { [weak self, service, store] in
-            var upload = Self.upload(from: local, photo: .unchanged)
+            var upload = Self.upload(from: local, photo: .unchanged, accountDisplayName: self?.accountDisplayName)
             if let name = local.photoFileName,
                let jpeg = try? await store.photoStore.uploadData(forFileName: name, scope: account.scope) {
                 upload.photo = .replace(jpeg)
@@ -665,7 +685,7 @@ final class ProfileSyncController {
             if case .replace = photo { awaitingOwnPhotoStamp = true }
         }
 
-        let upload = Self.upload(from: local, photo: photo)
+        let upload = Self.upload(from: local, photo: photo, accountDisplayName: accountDisplayName)
         do {
             try await service.write(upload, for: account.uid, documentExists: remoteDocumentExists == true)
         } catch {
@@ -676,6 +696,7 @@ final class ProfileSyncController {
         }
         guard self.generation == generation else { return upload }
         lastWritten = upload
+        if let name = upload.displayName { accountDisplayName = name }
         remoteDocumentExists = true
         markConfirmed(local, photo: photo, account: account)
         return upload
@@ -710,13 +731,17 @@ final class ProfileSyncController {
     }
 
     private static func profile(_ remote: RemoteProfile, shows upload: ProfileUpload) -> Bool {
-        (remote.displayName ?? "") == upload.displayName
+        (upload.displayName.map { (remote.displayName ?? "") == $0 } ?? true)
             && Set(remote.providerIDs ?? []) == Set(upload.providerIDs)
     }
 
-    static func upload(from settings: ProfileSettings, photo: ProfilePhotoUpload) -> ProfileUpload {
+    /// The name is left out when it matches the account's, so an unchanged name is never
+    /// rewritten.
+    static func upload(
+        from settings: ProfileSettings, photo: ProfilePhotoUpload, accountDisplayName: String? = nil
+    ) -> ProfileUpload {
         ProfileUpload(
-            displayName: settings.displayName,
+            displayName: settings.displayName == accountDisplayName ? nil : settings.displayName,
             providerIDs: settings.subscribedProviderIDs.sorted(),
             photo: photo
         )

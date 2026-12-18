@@ -221,7 +221,74 @@ struct ProfileSyncControllerTests {
         let write = try #require(service.writes.first)
         #expect(write.userID == uid)
         #expect(write.documentExists)
-        #expect(write.upload == ProfileUpload(displayName: "Sam", providerIDs: [9], photo: .unchanged))
+        // The name matches the account's, so it is left out.
+        #expect(write.upload == ProfileUpload(displayName: nil, providerIDs: [9], photo: .unchanged))
+    }
+
+    @Test("A name saved before the current rules stays as it is, and later edits still save")
+    func legacyNameIsKept() async throws {
+        let legacy = "Sam  @home"
+        let store = ProfileTestSupport.makeStore()
+        let service = FakeProfileSyncService()
+        let controller = ProfileSyncController(service: service, store: store)
+        controller.authStateDidChange(.signedIn(uid: uid, email: email))
+        service.send(serverSnapshot(RemoteProfile(displayName: legacy, username: "sam_99", providerIDs: [])))
+        #expect(store.storedSettings(for: scope)?.displayName == legacy)
+
+        store.toggleProvider(9, for: scope)
+        #expect(await ProfileTestSupport.waitUntil { service.writes.count == 1 })
+        let write = try #require(service.writes.first)
+        #expect(write.upload.displayName == nil, "The unchanged name isn't sent back")
+        #expect(write.upload.providerIDs == [9])
+        #expect(store.storedSettings(for: scope)?.displayName == legacy)
+
+        // The account's copy of that write settles it; nothing is sent again.
+        service.send(serverSnapshot(RemoteProfile(displayName: legacy, username: "sam_99", providerIDs: [9],
+                                                  updatedAt: Date())))
+        try? await Task.sleep(for: .milliseconds(50))
+        #expect(service.writes.count == 1)
+        #expect(store.storedSettings(for: scope)?.hasUnsyncedChanges == false)
+        #expect(store.storedSettings(for: scope)?.displayName == legacy)
+    }
+
+    @Test("A changed name is sent, tidied")
+    func editedNameIsSent() async throws {
+        let store = ProfileTestSupport.makeStore()
+        let service = FakeProfileSyncService()
+        let controller = ProfileSyncController(service: service, store: store)
+        controller.authStateDidChange(.signedIn(uid: uid, email: email))
+        service.send(serverSnapshot(RemoteProfile(displayName: "Sam  @home", providerIDs: [])))
+        var settings = try #require(store.storedSettings(for: scope))
+        settings.displayName = "  Sam   Home "
+        store.save(settings: settings, scope: scope)
+        #expect(await ProfileTestSupport.waitUntil { service.writes.count == 1 })
+        #expect(service.writes.first?.upload.displayName == "Sam Home")
+    }
+
+    @Test("The account's username is set even when this account has no device copy yet")
+    func applySetsUsernameWithoutLocalCopy() {
+        let store = ProfileTestSupport.makeStore()
+        let service = FakeProfileSyncService()
+        let controller = ProfileSyncController(service: service, store: store)
+        controller.authStateDidChange(.signedIn(uid: uid, email: email))
+        #expect(store.storedSettings(for: scope) == nil)
+        service.send(serverSnapshot(RemoteProfile(displayName: "Sam", username: "sam_99", providerIDs: [])))
+        #expect(store.storedSettings(for: scope)?.username == "sam_99")
+    }
+
+    @Test("A username alone on the account doesn't stop the first upload")
+    func usernameOnlyDocumentStillGetsFirstUpload() async {
+        let store = ProfileTestSupport.makeStore()
+        store.save(settings: ProfileSettings(displayName: "Sam", avatarStyle: .classic, bio: "", subscribedProviderIDs: [8]),
+                   scope: scope)
+        let service = FakeProfileSyncService()
+        let controller = ProfileSyncController(service: service, store: store)
+        controller.authStateDidChange(.signedIn(uid: uid, email: email))
+        service.send(serverSnapshot(RemoteProfile(username: "sam_99")))
+        #expect(await ProfileTestSupport.waitUntil { !service.uploads.isEmpty || !service.writes.isEmpty })
+        let sent = service.uploads.first?.upload ?? service.writes.first?.upload
+        #expect(sent?.providerIDs == [8])
+        #expect(store.storedSettings(for: scope)?.username == "sam_99")
     }
 
     @Test("Before the document is known to exist, a write uses the create path")
@@ -623,6 +690,13 @@ struct ProfileSyncControllerTests {
         #expect(update.keys.contains("displayName"))
         #expect(!(update["displayName"] is String))
         #expect(!update.keys.contains("username"))
+    }
+
+    @Test("A name left out of the upload is left out of the write")
+    func unchangedNameIsLeftOut() {
+        let upload = ProfileUpload(displayName: nil, providerIDs: [8], photo: .unchanged)
+        #expect(!FirestoreProfileSyncService.userFields(upload, isNewDocument: false).keys.contains("displayName"))
+        #expect(!FirestoreProfileSyncService.userFields(upload, isNewDocument: true).keys.contains("displayName"))
     }
 
     @Test("A claim writes the username with the fields a new user document needs")

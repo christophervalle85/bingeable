@@ -122,6 +122,9 @@ struct ProfileSettings: Codable, Equatable {
     /// `serverUpdatedAt` when the unsynced edits began. The edits are sent only
     /// while the account is still at or before this time.
     var syncBaseline: Date?
+    /// Set once someone saves a profile edit on this device. Until then a name equal to the
+    /// email's first part is the old automatic default, not a name they chose.
+    var hasEditedProfile: Bool
 
     init(
         displayName: String,
@@ -136,7 +139,8 @@ struct ProfileSettings: Codable, Equatable {
         hasUnsyncedPhoto: Bool = false,
         editedAt: Date? = nil,
         serverUpdatedAt: Date? = nil,
-        syncBaseline: Date? = nil
+        syncBaseline: Date? = nil,
+        hasEditedProfile: Bool = false
     ) {
         self.displayName = displayName
         self.avatarStyle = avatarStyle
@@ -151,6 +155,7 @@ struct ProfileSettings: Codable, Equatable {
         self.editedAt = editedAt
         self.serverUpdatedAt = serverUpdatedAt
         self.syncBaseline = syncBaseline
+        self.hasEditedProfile = hasEditedProfile
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -167,6 +172,7 @@ struct ProfileSettings: Codable, Equatable {
         case editedAt
         case serverUpdatedAt
         case syncBaseline
+        case hasEditedProfile
     }
 
     // A failed decode discards every saved scope, so each key is optional and
@@ -186,6 +192,7 @@ struct ProfileSettings: Codable, Equatable {
         editedAt = try? container.decodeIfPresent(Date.self, forKey: .editedAt)
         serverUpdatedAt = try? container.decodeIfPresent(Date.self, forKey: .serverUpdatedAt)
         syncBaseline = try? container.decodeIfPresent(Date.self, forKey: .syncBaseline)
+        hasEditedProfile = (try? container.decodeIfPresent(Bool.self, forKey: .hasEditedProfile)) ?? false
     }
 
     /// Whether anything this device could send differs from the defaults for the scope.
@@ -275,6 +282,11 @@ final class ProfileSettingsStore: ObservableObject {
         let previous = storedSettings(for: scope) ?? .defaults(for: scope)
         var edited = settings
         edited.username = previous.username
+        // Only a name the person changed is tidied; one from the account is kept as it came.
+        if settings.displayName != previous.displayName {
+            edited.displayName = ProfileDisplayName.normalized(settings.displayName)
+        }
+        edited.hasEditedProfile = true
         edited.hasUnsyncedChanges = true
         edited.editedAt = now()
         edited.serverUpdatedAt = previous.serverUpdatedAt
@@ -349,11 +361,17 @@ final class ProfileSettingsStore: ObservableObject {
     private func normalizedSettings(_ settings: ProfileSettings, for scope: ProfileScopeKey) -> ProfileSettings {
         let allowedIDs = Set(ProfileProviderOption.curatedOptions.map(\.id))
         let selectedIDs = settings.subscribedProviderIDs.intersection(allowedIDs)
-        var storedName = ProfileDisplayName.normalized(settings.displayName)
+        // Stored as given: names from the account can predate the current rules, and
+        // changing them here would make them look edited.
+        var displayName = settings.displayName.isEmpty ? scope.defaultDisplayName : settings.displayName
         // The account allows 64 UTF-16 units.
-        while storedName.utf16.count > ProfileDisplayName.storedMaxLength { storedName.removeLast() }
-        let trimmedDisplayName = storedName.trimmingCharacters(in: .whitespacesAndNewlines)
-        let displayName = trimmedDisplayName.isEmpty ? scope.defaultDisplayName : trimmedDisplayName
+        while displayName.utf16.count > ProfileDisplayName.storedMaxLength { displayName.removeLast() }
+        if case let .signedIn(key) = scope, !settings.hasEditedProfile,
+           let emailName = key.split(separator: "@", maxSplits: 1).first, key.contains("@"),
+           displayName == String(emailName) {
+            // Older versions filled in the email's first part when there was no name.
+            displayName = ""
+        }
         let bio = settings.bio.trimmingCharacters(in: .whitespacesAndNewlines)
 
         // Photos and usernames belong to accounts. Guests keep a name and services only.
@@ -376,7 +394,8 @@ final class ProfileSettingsStore: ObservableObject {
             hasUnsyncedPhoto: isAccount && settings.hasUnsyncedPhoto,
             editedAt: isAccount ? settings.editedAt : nil,
             serverUpdatedAt: isAccount ? settings.serverUpdatedAt : nil,
-            syncBaseline: isAccount ? settings.syncBaseline : nil
+            syncBaseline: isAccount ? settings.syncBaseline : nil,
+            hasEditedProfile: isAccount && settings.hasEditedProfile
         )
     }
 
