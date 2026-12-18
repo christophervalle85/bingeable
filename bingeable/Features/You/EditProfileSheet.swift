@@ -78,7 +78,9 @@ struct EditProfileSheet: View {
     // MARK: Sections
 
     private var photoSection: some View {
-        Section {
+        // Read on the main actor; the picker's label closure isn't isolated to it.
+        let photoButtonTitle = model.hasPhoto ? "Change photo" : "Add photo"
+        return Section {
             VStack(spacing: 14) {
                 ProfileAvatar(source: avatarSource)
                     .overlay {
@@ -91,7 +93,7 @@ struct EditProfileSheet: View {
 
                 HStack(spacing: 10) {
                     PhotosPicker(selection: $pickedPhoto, matching: .images, photoLibrary: .shared()) {
-                        Text(verbatim: model.hasPhoto ? "Change photo" : "Add photo")
+                        Text(verbatim: photoButtonTitle)
                             .font(.subheadline.weight(.semibold))
                             .frame(minHeight: 44)
                             .padding(.horizontal, 8)
