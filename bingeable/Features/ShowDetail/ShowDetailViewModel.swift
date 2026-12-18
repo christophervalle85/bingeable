@@ -52,6 +52,9 @@ final class ShowDetailViewModel: ObservableObject {
     private var loadWaiters: [UUID: AsyncStream<Void>.Continuation] = [:]
     private var seasonsInFlight: Set<Int> = []
     private var providerTask: Task<Void, Never>?
+    /// The region Where to watch is shown for, as `RegionSettings.effectiveRegion` gives it. Nil
+    /// when the caller doesn't track a region (tests); then saved availability is used as is.
+    private var region: String?
     /// When the last detail refresh succeeded. Evidence can stay old after one (see
     /// `WatchGuideRelease.automaticRefreshDue`), so it gates the next automatic refresh.
     private var lastRefreshAt: Date?
@@ -65,14 +68,18 @@ final class ShowDetailViewModel: ObservableObject {
     /// - Parameters:
     ///   - snapshots: recently opened shows. A fresh snapshot of this show opens the screen fully
     ///     drawn, and a load that finishes with nothing missing is stored back.
+    ///   - region: the region Where to watch is shown for. A snapshot listing another country's
+    ///     services is opened without them, and they are looked up again.
     ///   - sleep: waits out the opening hold (nanoseconds); injectable for tests.
     init(
         seedShow: Show,
         snapshots: ShowDetailSnapshotStore? = nil,
+        region: String? = nil,
         now: @escaping () -> Date = { .now },
         sleep: @escaping @Sendable (UInt64) async throws -> Void = { try await Task.sleep(nanoseconds: $0) }
     ) {
         show = seedShow
+        self.region = region
         (heroArtworkPath, heroArtworkIsBackdrop) = Self.artwork(for: seedShow)
         self.now = now
         self.sleep = sleep
@@ -95,13 +102,33 @@ final class ShowDetailViewModel: ObservableObject {
         show = snapshot.show
         seasonEpisodesByNumber = snapshot.episodesBySeason
         lastRefreshAt = snapshot.lastRefreshAt
-        watchAvailability = snapshot.watchAvailability
+        let availability = snapshot.watchAvailability.flatMap { matchesRegion($0) ? $0 : nil }
+        watchAvailability = availability
         selectedSeasonNumber = ShowDetailPresentation.defaultSeason(for: snapshot.show, now: now())
         hasLoaded = true
         isCheckingDetails = false
         contentReady = true
-        providersSettled = snapshot.watchAvailability != nil
+        providersSettled = availability != nil
         reveal()
+    }
+
+    /// False for services listed for a country other than the current region. Unconfirmed
+    /// availability carries no country and always matches.
+    private func matchesRegion(_ availability: WatchAvailability) -> Bool {
+        guard let region, case let .regional(country, _, _) = availability else { return true }
+        return ShowDetailRefusal.validRegion(region) == country
+    }
+
+    /// The region changed while the screen is open: drop the old country's services and look
+    /// them up again for the new one.
+    func regionDidChange(to newRegion: String, using repository: any ShowRepository) async {
+        guard newRegion != region else { return }
+        region = newRegion
+        // A lookup for the old region may still be running; it is ignored when it finishes.
+        providerTask = nil
+        watchAvailability = nil
+        providerLookupFailed = false
+        await loadWatchAvailability(using: repository, force: true)
     }
 
     private func reveal() {
@@ -308,12 +335,27 @@ final class ShowDetailViewModel: ObservableObject {
 
         isLoadingProviders = true
         let id = show.id
+        let lookupRegion = region
         let lookup = Task {
+            let result: Result<WatchAvailability, any Error>
             do {
-                watchAvailability = try await repository.watchAvailability(showID: id)
+                result = .success(try await repository.watchAvailability(showID: id))
+            } catch {
+                result = .failure(error)
+            }
+            // The region changed while this lookup ran; the lookup for the new region owns the state.
+            guard lookupRegion == region else { return }
+            switch result {
+            case let .success(availability) where matchesRegion(availability):
+                watchAvailability = availability
                 providerLookupFailed = false
                 storeSnapshot()
-            } catch {
+            case .success:
+                // Answered for a country that is no longer chosen. Not stored; the region change
+                // that caused it starts a lookup for the new country.
+                watchAvailability = .unconfirmed
+                providerLookupFailed = false
+            case .failure:
                 watchAvailability = nil
                 providerLookupFailed = true
             }

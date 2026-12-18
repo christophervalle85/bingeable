@@ -4,6 +4,7 @@ import SwiftUI
 /// container so the screen's view model can start from a recently loaded copy of the show.
 struct ShowDetailView: View {
     @EnvironmentObject private var appContainer: AppContainer
+    @EnvironmentObject private var regionSettings: RegionSettings
     let seedShow: Show
 
     init(seedShow: Show) {
@@ -11,7 +12,11 @@ struct ShowDetailView: View {
     }
 
     var body: some View {
-        ShowDetailScreen(seedShow: seedShow, snapshots: appContainer.showDetailSnapshots)
+        ShowDetailScreen(
+            seedShow: seedShow,
+            snapshots: appContainer.showDetailSnapshots,
+            region: regionSettings.effectiveRegion
+        )
     }
 }
 
@@ -19,6 +24,7 @@ private struct ShowDetailScreen: View {
     @EnvironmentObject private var appContainer: AppContainer
     @EnvironmentObject private var sessionManager: SessionManager
     @EnvironmentObject private var profileSettings: ProfileSettingsStore
+    @EnvironmentObject private var regionSettings: RegionSettings
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @StateObject private var viewModel: ShowDetailViewModel
     @State private var undo: ShowDetailShelfChange?
@@ -69,8 +75,9 @@ private struct ShowDetailScreen: View {
     }
 
     /// The view model is made once per screen; a fresh snapshot, if any, is read at that moment.
-    init(seedShow: Show, snapshots: ShowDetailSnapshotStore) {
-        _viewModel = StateObject(wrappedValue: ShowDetailViewModel(seedShow: seedShow, snapshots: snapshots))
+    /// `region` seeds it once; later changes reach it through `regionDidChange`.
+    init(seedShow: Show, snapshots: ShowDetailSnapshotStore, region: String) {
+        _viewModel = StateObject(wrappedValue: ShowDetailViewModel(seedShow: seedShow, snapshots: snapshots, region: region))
     }
 
     /// Loads with the app-wide Retry-After hold, shared with the Library's refreshes.
@@ -204,6 +211,12 @@ private struct ShowDetailScreen: View {
         }
         .task {
             await viewModel.loadWatchAvailability(using: appContainer.showRepository)
+        }
+        // Picking another region in the You tab while this screen is open (it stays in the
+        // navigation stack) updates Where to watch without reopening the show. The first run
+        // matches the region the screen opened with and does nothing.
+        .task(id: regionSettings.effectiveRegion) {
+            await viewModel.regionDidChange(to: regionSettings.effectiveRegion, using: appContainer.showRepository)
         }
         .refreshable {
             isRefreshing = true
