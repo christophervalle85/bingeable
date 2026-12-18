@@ -579,6 +579,116 @@ struct DiscoverBrowseCatalogTests {
         #expect(throws: (any Error).self) { try DiscoverBrowsePage.decode(page, row: row, index: 0, publishedAt: source.now) }
     }
 
+    @Test func routineCheckDoesNotStrandAnOverdueRowRetry() async throws {
+        let source = Source(now: originalPublication)
+        defer { source.cleanup() }
+        try source.manifest(rows: [row(drama, count: 1, indexes: [1])])
+        try source.page(drama, index: 0, hash: 1, IDs: [99])
+        let repository = source.repository()
+        let model = DiscoverBrowseViewModel(jitter: { 0 }, now: { source.now })
+        await model.loadManifest(using: repository)
+        source.now.addTimeInterval(6 * 3600 - 15)
+        source.failures["browse-v2-genre-18-0"] = DiscoverCatalogError.unreachable
+        await model.loadNextPage(in: drama, using: repository)
+        source.now.addTimeInterval(15)
+        source.failures["discover-v2"] = DiscoverCatalogError.unreachable
+        await model.deadlineReached(using: repository)
+        #expect(model.deadlines.contains(source.now.addingTimeInterval(15)))
+        source.failures.removeAll()
+        source.now.addTimeInterval(15)
+        await model.deadlineReached(using: repository)
+        #expect(model.rowProgress(drama).nextPageIndex == 1)
+        #expect(source.reads.count == 5)
+    }
+
+    @Test(arguments: [false, true])
+    func resumeLoadsQueuedDemandAlongsideNetworkFailures(deadlineInterrupts: Bool) async throws {
+        let source = Source(now: originalPublication)
+        defer { source.cleanup() }
+        let comedy = "genre-35"
+        try source.manifest(rows: [row(drama, count: 1, indexes: [1]), row(comedy, count: 1, indexes: [2])])
+        try source.page(drama, index: 0, hash: 1, IDs: [99])
+        try source.page(comedy, index: 0, hash: 2, cards: [card(35, genreID: 35)])
+        let repository = source.repository()
+        let model = DiscoverBrowseViewModel(now: { source.now })
+        await model.loadManifest(using: repository)
+        source.failures["browse-v2-genre-18-0"] = DiscoverCatalogError.unreachable
+        await model.loadNextPage(in: drama, using: repository)
+        model.suspend()
+        await model.loadNextPage(in: comedy, using: repository)
+        #expect(source.reads.count == 2)
+        source.failures.removeAll()
+        if deadlineInterrupts {
+            let gate = RequestGate()
+            source.hold = ("browse-v2-genre-18-0", gate)
+            let activation = Task { await model.setActive(true, using: repository) }
+            await gate.waitForRequest()
+            activation.cancel()
+            await model.visibleDeadlineReached(using: repository)
+            source.hold = nil
+            gate.release()
+            await activation.value
+        } else {
+            await model.setActive(true, using: repository)
+        }
+        #expect(model.rowProgress(drama).nextPageIndex == 1)
+        #expect(model.rowProgress(comedy).nextPageIndex == 1)
+        #expect(source.reads.count == 4)
+    }
+
+    @Test func pendingDeadlineCanBeTheFirstCallbackAfterNavigation() async throws {
+        let source = Source(now: originalPublication)
+        defer { source.cleanup() }
+        try source.manifest(rows: [row(drama, count: 1, indexes: [1])])
+        let repository = source.repository()
+        let model = DiscoverBrowseViewModel(now: { source.now })
+        await model.loadManifest(using: repository)
+        model.suspend()
+        source.now.addTimeInterval(6 * 3600)
+        await model.deadlineReached(using: repository)
+        #expect(source.reads.count == 1)
+        await model.visibleDeadlineReached(using: repository)
+        try source.page(drama, index: 0, hash: 1, IDs: [99], publishedAt: originalPublication)
+        await model.loadNextPage(in: drama, using: repository)
+        #expect(source.reads == ["discover-v2", "discover-v2", "browse-v2-genre-18-0"])
+        #expect(model.rowProgress(drama).nextPageIndex == 1)
+    }
+
+    @Test func pausedFirstReadCanStillReconcileANewerPublication() async throws {
+        let source = Source(now: originalPublication)
+        defer { source.cleanup() }
+        try source.manifest(rows: [row(drama, count: 1, indexes: [1])])
+        let repository = source.repository()
+        let model = DiscoverBrowseViewModel(now: { source.now })
+        await model.loadManifest(using: repository)
+        model.suspend()
+        await model.loadNextPage(in: drama, using: repository)
+        source.now.addTimeInterval(1)
+        try source.manifest(rows: [row(drama, count: 1, indexes: [2])])
+        try source.page(drama, index: 0, hash: 2, IDs: [99])
+        await model.setActive(true, using: repository)
+        #expect(model.rowProgress(drama).nextPageIndex == 1)
+        #expect(source.reads.count == 4)
+    }
+
+    @Test func cancelledActivationCannotResumeAHiddenScreen() async throws {
+        let source = Source(now: originalPublication)
+        defer { source.cleanup() }
+        try source.manifest(rows: [row(drama, count: 1, indexes: [1])])
+        let repository = source.repository()
+        let model = DiscoverBrowseViewModel(now: { source.now })
+        await model.loadManifest(using: repository)
+        model.suspend()
+        source.now.addTimeInterval(6 * 3600)
+        let stale = Task { @MainActor in
+            withUnsafeCurrentTask { $0?.cancel() }
+            await model.setActive(true, using: repository)
+        }
+        await stale.value
+        await model.deadlineReached(using: repository)
+        #expect(source.reads == ["discover-v2"])
+    }
+
     private func row(_ id: String, count: Int, indexes: [Int]) -> [String: Any] {
         ["id": id, "title": id == "ready" ? "Ready to binge" : "Genre", "count": count, "pages": indexes.map(digest)]
     }

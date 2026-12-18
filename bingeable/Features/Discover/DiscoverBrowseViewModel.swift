@@ -50,6 +50,8 @@ final class DiscoverBrowseViewModel: ObservableObject {
     private var active = true
     private var visibleRows = Set<String>()
     private var pending = Set<String>()
+    // Demand arriving before activation is a first read, not a replacement.
+    private var pausedDemand: [String: Int] = [:]
     private var unreachableRows = Set<String>()
     private var indexUnreachable = false
     private var attempts = 0
@@ -108,7 +110,12 @@ final class DiscoverBrowseViewModel: ObservableObject {
     enum ManifestOutcome { case current, legacy, failed, cancelled }
 
     func setVisible(_ visible: Bool, in id: String) {
-        if visible { visibleRows.insert(id) } else { visibleRows.remove(id) }
+        if visible {
+            visibleRows.insert(id)
+        } else {
+            visibleRows.remove(id)
+            pausedDemand[id] = nil
+        }
         scheduleRetry()
     }
 
@@ -119,18 +126,43 @@ final class DiscoverBrowseViewModel: ObservableObject {
 
     func setActive(_ active: Bool, using repository: any DiscoverBrowseServing) async {
         guard active else { suspend(); return }
-        guard !self.active else { return }
+        guard !Task.isCancelled, !self.active else { return }
         self.active = true
+        // SwiftUI replaces the activation task when a deadline fires. Keep the
+        // queue alive across that handoff, but stop when the view suspends.
+        await Task { await resumeDemand(using: repository) }.value
+    }
+
+    private func resumeDemand(using repository: any DiscoverBrowseServing) async {
+        guard active else { return }
         scheduleRetry()
-        if retryAt != nil {
+        if let nextManifestCheck, now() >= nextManifestCheck {
+            await loadManifest(using: repository, trigger: "foreground")
+        } else if retryAt != nil {
             await retryFailures(using: repository, trigger: "foreground")
-        } else if errorMessage == nil {
+        }
+        guard active else { return }
+        if errorMessage == nil {
             if pending.intersection(visibleRows).contains(where: { rowProgress($0).shouldRefreshManifest }) {
                 await loadManifest(using: repository, force: true, trigger: "foreground")
             } else {
                 await reload(pending, using: repository, trigger: "foreground")
             }
         }
+        for (id, index) in pausedDemand {
+            guard active else { return }
+            guard pausedDemand.removeValue(forKey: id) != nil, visibleRows.contains(id),
+                  rowProgress(id).nextPageIndex == index else { continue }
+            await loadNextPage(in: id, using: repository)
+        }
+    }
+
+    // The visible view can receive a pending deadline instead of its activation callback.
+    func visibleDeadlineReached(using repository: any DiscoverBrowseServing) async {
+        guard !Task.isCancelled else { return }
+        await setActive(true, using: repository)
+        guard !Task.isCancelled else { return }
+        await deadlineReached(using: repository)
     }
 
     func reconnected(using repository: any DiscoverBrowseServing) async {
@@ -187,6 +219,8 @@ final class DiscoverBrowseViewModel: ObservableObject {
         let task = Task {
             defer {
                 manifestTask = nil
+                // The timer ignores past dates, including a retry that elapsed during this check.
+                if let retryAt, retryAt <= now() { self.retryAt = nil }
                 scheduleRetry()
             }
             return await refresh(using: repository, trigger: trigger)
@@ -222,6 +256,7 @@ final class DiscoverBrowseViewModel: ObservableObject {
                 pending.removeAll()
                 unreachableRows.removeAll()
                 visibleRows.removeAll()
+                pausedDemand.removeAll()
                 fallsBackToLegacy = true
                 errorMessage = nil
                 return .legacy
@@ -259,9 +294,10 @@ final class DiscoverBrowseViewModel: ObservableObject {
         let state = rowProgress(id)
         guard !state.isLoading else { return }
         guard active else {
-            if state.errorMessage == nil { pending.insert(id) }
+            if state.errorMessage == nil { pausedDemand[id] = state.nextPageIndex }
             return
         }
+        pausedDemand[id] = nil
         let deferredMismatch = pending.contains(id) && state.shouldRefreshManifest && errorMessage == nil
         if deferredMismatch || (retry && (state.shouldRefreshManifest || errorMessage != nil)) {
             pending.insert(id)

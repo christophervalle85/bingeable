@@ -115,8 +115,10 @@ struct DiscoverView: View {
             await observeCatalogNetwork()
         }
         .refreshReadiness(at: deadlines, onActivation: {
+            guard !Task.isCancelled else { return }
             if let repository = appContainer.discoverBrowseRepository {
                 await browseModel.setActive(true, using: repository)
+                guard !Task.isCancelled else { return }
             }
             await loadDiscover()
         }, onDeadline: checkCatalogDeadline)
@@ -172,8 +174,8 @@ struct DiscoverView: View {
 
     private func checkCatalogDeadline() async {
         if let browse = appContainer.discoverBrowseRepository {
-            await browseModel.deadlineReached(using: browse)
-            guard browseModel.fallsBackToLegacy else { return }
+            await browseModel.visibleDeadlineReached(using: browse)
+            guard !Task.isCancelled, browseModel.fallsBackToLegacy else { return }
             if let repository = appContainer.discoverCatalogRepository {
                 await viewModel.loadCatalog(using: repository)
             }
