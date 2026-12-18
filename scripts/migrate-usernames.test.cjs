@@ -10,7 +10,7 @@ const { promisify } = require('node:util');
 const { test } = require('node:test');
 
 const {
-  isValidNewUsername, parseArgs, compareByCreatedAt, RESERVED_USERNAMES,
+  isValidNewUsername, parseArgs, compareByCreatedAt, formatFailure, RESERVED_USERNAMES,
 } = require('./migrate-usernames.cjs');
 
 const script = path.join(__dirname, 'migrate-usernames.cjs');
@@ -23,6 +23,16 @@ test('new usernames follow the same shape and reserved names as the rules', () =
   const rejected = ['ab', 'a'.repeat(21), '1abc', '_abc', 'abc_', 'a__b', 'Sam', 'sâm', 'sam.99', '', 'mod', 'mods',
     'team', 'bingeable_fan', 123, null, undefined, ...RESERVED_USERNAMES];
   for (const name of rejected) assert.equal(isValidNewUsername(name), false, JSON.stringify(name));
+});
+
+test('a failure prints only its code unless --verbose is given', () => {
+  const error = Object.assign(new Error('No document to update: projects/p/databases/(default)/documents/users/uid-1'),
+    { code: 5 });
+  const quiet = formatFailure(error, { verbose: false });
+  assert.match(quiet, /code 5/);
+  assert.doesNotMatch(quiet, /users\/uid-1/);
+  assert.match(formatFailure(new Error('plain'), { verbose: false }), /code unknown/);
+  assert.match(formatFailure(error, { verbose: true }), /users\/uid-1/);
 });
 
 test('arguments default to a dry run and keep production behind --allow-prod', () => {

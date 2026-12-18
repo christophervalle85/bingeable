@@ -167,15 +167,24 @@ async function main(argv) {
   return 0;
 }
 
+// Errors can name a document path, so only the code is printed unless --verbose is given.
+function formatFailure(error, { verbose }) {
+  if (verbose) return `Username migration stopped: ${error && error.message}`;
+  const code = error && error.code !== undefined ? error.code : 'unknown';
+  return `Username migration stopped (code ${code}). Run with --verbose for details.`;
+}
+
 if (require.main === module) {
-  main(process.argv.slice(2)).then(code => {
+  const argv = process.argv.slice(2);
+  main(argv).then(code => {
     process.exitCode = code;
   }, error => {
-    console.error(`Username migration stopped: ${error.message}`);
+    console.error(formatFailure(error, { verbose: argv.includes('--verbose') }));
     process.exitCode = 1;
   });
 }
 
 module.exports = {
-  isValidNewUsername, parseArgs, compareByCreatedAt, migrateUsernames, formatSummary, RESERVED_USERNAMES, RESERVED_PREFIX,
+  isValidNewUsername, parseArgs, compareByCreatedAt, migrateUsernames, formatSummary, formatFailure,
+  RESERVED_USERNAMES, RESERVED_PREFIX,
 };
