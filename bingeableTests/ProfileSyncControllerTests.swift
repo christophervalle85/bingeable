@@ -154,17 +154,66 @@ struct ProfileSyncControllerTests {
     }
 
     @Test("Synced usernames", arguments: [
-        ("sam_99", nil, "sam_99"),
-        ("sam_99", "", "sam_99"),
-        ("sam_99", "Bad Name", "sam_99"),
-        ("sam_99", "sam_99", "sam_99"),
-        ("", "sam_99", "sam_99"),
-        ("", nil, ""),
+        ("sam_99", "uid-sam", false, nil, "sam_99"),
+        ("sam_99", "uid-sam", false, "", "sam_99"),
+        ("sam_99", "uid-sam", false, "Bad Name", "sam_99"),
+        ("sam_99", "uid-sam", false, "sam_99", "sam_99"),
+        ("", "uid-sam", false, "sam_99", "sam_99"),
+        ("", nil, false, nil, ""),
+        // Not stamped yet but an unsent edit on this device: kept.
+        ("sam_99", nil, true, nil, "sam_99"),
+        // Not stamped and not an edit: cleared to the account's (none).
+        ("sam_99", nil, false, nil, ""),
+        // Another account's copy is cleared, even with unsent edits.
+        ("sam_99", "uid-other", false, nil, ""),
+        ("sam_99", "uid-other", true, nil, ""),
         // The account holds the username that was set first; it can't change there.
-        ("sam_local", "sam_99", "sam_99")
-    ] as [(String, String?, String)])
-    func syncedUsernameRule(local: String, remote: String?, expected: String) {
-        #expect(ProfileSyncController.syncedUsername(local: local, remote: remote) == expected)
+        ("sam_local", "uid-sam", true, "sam_99", "sam_99")
+    ] as [(String, String?, Bool, String?, String)])
+    func syncedUsernameRule(local: String, localUID: String?, unsynced: Bool, remote: String?, expected: String) {
+        let settings = ProfileSettings(displayName: "Sam", avatarStyle: .classic, bio: "", subscribedProviderIDs: [],
+                                       username: local, accountUID: localUID, hasUnsyncedChanges: unsynced)
+        #expect(ProfileSyncController.syncedUsername(local: settings, remote: remote, accountUID: uid) == expected)
+    }
+
+    @Test("A copy stamped with another account's uid doesn't keep its username")
+    func otherAccountsUsernameIsCleared() async {
+        let store = ProfileTestSupport.makeStore()
+        store.applySynced(ProfileSettings(displayName: "Other", avatarStyle: .classic, bio: "", subscribedProviderIDs: [],
+                                          username: "other_name", accountUID: "uid-other"), scope: scope)
+        let service = FakeProfileSyncService()
+        let controller = ProfileSyncController(service: service, store: store)
+        controller.authStateDidChange(.signedIn(uid: uid, email: email))
+        service.send(serverSnapshot(RemoteProfile(displayName: "Sam", providerIDs: [])))
+
+        #expect(store.storedSettings(for: scope)?.username == "")
+        try? await Task.sleep(for: .milliseconds(50))
+        #expect(service.writes.allSatisfy { $0.upload.username == nil })
+    }
+
+    @Test("An unsent username for this account is pushed even when a newer account copy arrives")
+    func unsyncedUsernameIsPushed() async throws {
+        let store = ProfileTestSupport.makeStore()
+        let base = Date(timeIntervalSince1970: 1_000)
+        store.applySynced(ProfileSettings(displayName: "Sam", avatarStyle: .classic, bio: "", subscribedProviderIDs: [],
+                                          accountUID: uid, serverUpdatedAt: base), scope: scope)
+        var edit = try #require(store.storedSettings(for: scope))
+        edit.username = "sam_99"
+        store.save(settings: edit, scope: scope)
+
+        let service = FakeProfileSyncService()
+        let controller = ProfileSyncController(service: service, store: store)
+        controller.authStateDidChange(.signedIn(uid: uid, email: email))
+        // Another device changed the name since; the account still has no username.
+        service.send(serverSnapshot(RemoteProfile(displayName: "Samantha", providerIDs: [8],
+                                                  updatedAt: base.addingTimeInterval(60))))
+
+        #expect(await ProfileTestSupport.waitUntil { service.writes.contains { $0.upload.username == "sam_99" } })
+        let write = try #require(service.writes.last)
+        #expect(write.upload.displayName == "Samantha", "The newer account copy is kept for the other fields.")
+        #expect(write.upload.providerIDs == [8])
+        #expect(await ProfileTestSupport.waitUntil { store.storedSettings(for: scope)?.hasUnsyncedChanges == false })
+        #expect(store.storedSettings(for: scope)?.username == "sam_99")
     }
 
     @Test("Snapshots with this device's pending writes are ignored")

@@ -477,7 +477,7 @@ final class ProfileSyncController {
         let local = store.storedSettings(for: account.scope) ?? .defaults(for: account.scope)
         var merged = local
         merged.displayName = remote.displayName ?? account.scope.defaultDisplayName
-        merged.username = Self.syncedUsername(local: local.username, remote: remote.username)
+        merged.username = Self.syncedUsername(local: local, remote: remote.username, accountUID: account.uid)
         let curated = Set(ProfileProviderOption.curatedOptions.map(\.id))
         merged.subscribedProviderIDs = Set(remote.providerIDs ?? []).intersection(curated)
         merged.accountUID = account.uid
@@ -485,6 +485,15 @@ final class ProfileSyncController {
         if discardingUnsynced {
             merged.hasUnsyncedChanges = false
             merged.hasUnsyncedPhoto = false
+        }
+        // A username this account set on this device that the account doesn't have yet is
+        // sent, not just kept: it stays unsynced, based on this copy of the account.
+        let sendsUsername = !merged.username.isEmpty
+            && ProfileUsername.sanitized(remote.username ?? "").isEmpty
+        if sendsUsername, !merged.hasUnsyncedChanges {
+            merged.hasUnsyncedChanges = true
+            merged.syncBaseline = remote.updatedAt
+            merged.editedAt = merged.editedAt ?? Date()
         }
 
         if remote.photoUpdatedAt != local.photoUpdatedAt || (discardingUnsynced && local.hasUnsyncedPhoto) {
@@ -503,6 +512,7 @@ final class ProfileSyncController {
         if merged != local {
             store.applySynced(merged, scope: account.scope)
         }
+        if sendsUsername { enqueuePush(generation: generation) }
     }
 
     private func fetchPhoto(stamp: Date, generation: Int) {
@@ -674,13 +684,18 @@ final class ProfileSyncController {
             && Set(remote.providerIDs ?? []) == Set(upload.providerIDs)
     }
 
-    /// The username to keep when the account's copy arrives. A set username is never
-    /// cleared: an account copy without a valid one keeps the device's. The account's own
-    /// username wins over a different one on the device, since the account's is the one
-    /// that was set first and can't change there.
-    nonisolated static func syncedUsername(local: String, remote: String?) -> String {
+    /// The username to keep when the account's copy arrives.
+    ///
+    /// The account's own username wins, since it was set first and can't change there.
+    /// When the account has none, the device's is kept only if it belongs to this account
+    /// (stamped with its uid) or is an unsent edit not yet stamped with any uid; any other
+    /// copy's is cleared.
+    nonisolated static func syncedUsername(local: ProfileSettings, remote: String?, accountUID: String) -> String {
         let accountUsername = ProfileUsername.sanitized(remote ?? "")
-        return accountUsername.isEmpty ? local : accountUsername
+        if !accountUsername.isEmpty { return accountUsername }
+        let belongsHere = local.accountUID == accountUID
+            || (local.accountUID == nil && local.hasUnsyncedChanges)
+        return belongsHere ? local.username : ""
     }
 
     static func upload(from settings: ProfileSettings, photo: ProfilePhotoUpload) -> ProfileUpload {
