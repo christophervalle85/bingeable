@@ -243,6 +243,10 @@ final class YouViewUITests: WatchGuideUITestCase {
         XCTAssertLessThan(heading.frame.maxY, logo.frame.minY)
         XCTAssertLessThan(logo.frame.maxY, credit.frame.minY)
         XCTAssertEqual(credit.label, "This product uses the TMDB API but is not endorsed or certified by TMDB.")
+        XCTAssertTrue(app.staticTexts["about-version"].exists)
+        let justWatch = app.descendants(matching: .any).matching(identifier: "about-justwatch-credit").firstMatch
+        XCTAssertTrue(justWatch.exists)
+        XCTAssertLessThan(credit.frame.maxY, justWatch.frame.minY)
         capture("About Bingeable credits", app)
         back(app)
         XCTAssertTrue(identity(in: app).waitForExistence(timeout: 5))
