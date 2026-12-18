@@ -153,6 +153,12 @@ struct ProfileSettings: Codable, Equatable {
     var accountUID: String?
     /// The server time of the account photo this device last stored or sent.
     var photoUpdatedAt: Date?
+    /// An edit on this device the account hasn't confirmed yet.
+    var hasUnsyncedChanges: Bool
+    /// A photo change on this device the account hasn't confirmed yet.
+    var hasUnsyncedPhoto: Bool
+    /// When this device last edited the profile, by the device clock.
+    var editedAt: Date?
 
     init(
         displayName: String,
@@ -162,7 +168,10 @@ struct ProfileSettings: Codable, Equatable {
         username: String = "",
         photoFileName: String? = nil,
         accountUID: String? = nil,
-        photoUpdatedAt: Date? = nil
+        photoUpdatedAt: Date? = nil,
+        hasUnsyncedChanges: Bool = false,
+        hasUnsyncedPhoto: Bool = false,
+        editedAt: Date? = nil
     ) {
         self.displayName = displayName
         self.avatarStyle = avatarStyle
@@ -172,6 +181,9 @@ struct ProfileSettings: Codable, Equatable {
         self.photoFileName = photoFileName
         self.accountUID = accountUID
         self.photoUpdatedAt = photoUpdatedAt
+        self.hasUnsyncedChanges = hasUnsyncedChanges
+        self.hasUnsyncedPhoto = hasUnsyncedPhoto
+        self.editedAt = editedAt
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -183,6 +195,9 @@ struct ProfileSettings: Codable, Equatable {
         case photoFileName
         case accountUID
         case photoUpdatedAt
+        case hasUnsyncedChanges
+        case hasUnsyncedPhoto
+        case editedAt
     }
 
     // A failed decode discards every saved scope, so each key is optional and
@@ -197,6 +212,17 @@ struct ProfileSettings: Codable, Equatable {
         photoFileName = try? container.decodeIfPresent(String.self, forKey: .photoFileName)
         accountUID = try? container.decodeIfPresent(String.self, forKey: .accountUID)
         photoUpdatedAt = try? container.decodeIfPresent(Date.self, forKey: .photoUpdatedAt)
+        hasUnsyncedChanges = (try? container.decodeIfPresent(Bool.self, forKey: .hasUnsyncedChanges)) ?? false
+        hasUnsyncedPhoto = (try? container.decodeIfPresent(Bool.self, forKey: .hasUnsyncedPhoto)) ?? false
+        editedAt = try? container.decodeIfPresent(Date.self, forKey: .editedAt)
+    }
+
+    /// Whether anything differs from the defaults for the scope.
+    func hasContent(for scope: ProfileScopeKey) -> Bool {
+        displayName != scope.defaultDisplayName
+            || !username.isEmpty
+            || !subscribedProviderIDs.isEmpty
+            || photoFileName != nil
     }
 
     static func defaults(for scope: ProfileScopeKey) -> ProfileSettings {
@@ -231,9 +257,16 @@ final class ProfileSettingsStore: ObservableObject {
         static let settingsByScope = "profile.settings.byScope.v1"
     }
 
-    init(defaults: UserDefaults = .standard, photoStore: ProfilePhotoStore = ProfilePhotoStore()) {
+    private let now: () -> Date
+
+    init(
+        defaults: UserDefaults = .standard,
+        photoStore: ProfilePhotoStore = ProfilePhotoStore(),
+        now: @escaping () -> Date = Date.init
+    ) {
         self.defaults = defaults
         self.photoStore = photoStore
+        self.now = now
     }
 
     func load(scope: ProfileScopeKey) -> ProfileSettings {
@@ -264,9 +297,17 @@ final class ProfileSettingsStore: ObservableObject {
         return FileManager.default.fileExists(atPath: url.path) ? url : nil
     }
 
+    /// Saves a user edit. For an account it stays marked unsynced until the account confirms it.
     func save(settings: ProfileSettings, scope: ProfileScopeKey) {
         let previous = storedSettings(for: scope) ?? .defaults(for: scope)
-        let saved = write(settings, scope: scope, replacing: previous)
+        var edited = settings
+        edited.hasUnsyncedChanges = true
+        edited.editedAt = now()
+        if previous.photoFileName != settings.photoFileName {
+            edited.hasUnsyncedPhoto = true
+            edited.photoUpdatedAt = nil
+        }
+        let saved = write(edited, scope: scope, replacing: previous)
         localChanges.send(ProfileSettingsChange(scope: scope, previous: previous, current: saved))
     }
 
@@ -351,7 +392,10 @@ final class ProfileSettingsStore: ObservableObject {
             username: isAccount ? ProfileUsername.sanitized(settings.username) : "",
             photoFileName: photoFileName,
             accountUID: isAccount ? settings.accountUID : nil,
-            photoUpdatedAt: isAccount ? settings.photoUpdatedAt : nil
+            photoUpdatedAt: isAccount ? settings.photoUpdatedAt : nil,
+            hasUnsyncedChanges: isAccount && settings.hasUnsyncedChanges,
+            hasUnsyncedPhoto: isAccount && settings.hasUnsyncedPhoto,
+            editedAt: isAccount ? settings.editedAt : nil
         )
     }
 

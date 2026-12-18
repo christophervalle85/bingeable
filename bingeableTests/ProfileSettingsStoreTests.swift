@@ -149,7 +149,7 @@ struct ProfileSettingsStoreTests {
         let settings = ProfileSettings(displayName: "  Sam  ", avatarStyle: .classic, bio: "", subscribedProviderIDs: [8],
                                        username: " Sam_99 ", photoFileName: photoName, accountUID: "uid-1",
                                        photoUpdatedAt: stamp)
-        ProfileSettingsStore(defaults: defaults, photoStore: photos).save(settings: settings, scope: scope)
+        ProfileSettingsStore(defaults: defaults, photoStore: photos).applySynced(settings, scope: scope)
 
         let loaded = ProfileSettingsStore(defaults: defaults, photoStore: photos).load(scope: scope)
         #expect(loaded.displayName == "Sam")
@@ -157,6 +157,35 @@ struct ProfileSettingsStoreTests {
         #expect(loaded.photoFileName == photoName)
         #expect(loaded.accountUID == "uid-1")
         #expect(loaded.photoUpdatedAt == stamp)
+    }
+
+    @Test("An account edit stays marked unsynced; a guest edit is never marked")
+    @MainActor
+    func editsAreMarkedUnsynced() throws {
+        let edited = Date(timeIntervalSince1970: 1_900_000_000)
+        let store = ProfileSettingsStore(defaults: isolatedDefaults(), photoStore: ProfileTestSupport.temporaryPhotoStore(),
+                                         now: { edited })
+        let scope = ProfileScopeKey.signedIn("sam@example.com")
+        store.applySynced(ProfileSettings(displayName: "Sam", avatarStyle: .classic, bio: "", subscribedProviderIDs: [],
+                                          photoUpdatedAt: .distantPast), scope: scope)
+        #expect(store.storedSettings(for: scope)?.hasUnsyncedChanges == false)
+
+        store.toggleProvider(8, for: scope)
+        let toggled = try #require(store.storedSettings(for: scope))
+        #expect(toggled.hasUnsyncedChanges)
+        #expect(!toggled.hasUnsyncedPhoto)
+        #expect(toggled.editedAt == edited)
+        #expect(toggled.photoUpdatedAt == .distantPast)
+
+        var withPhoto = toggled
+        withPhoto.photoFileName = "\(ProfilePhotoStore.fileNamePrefix(for: scope))-\(UUID().uuidString).jpg"
+        store.save(settings: withPhoto, scope: scope)
+        let saved = try #require(store.storedSettings(for: scope))
+        #expect(saved.hasUnsyncedPhoto)
+        #expect(saved.photoUpdatedAt == nil)
+
+        store.toggleProvider(8, for: .guest)
+        #expect(store.storedSettings(for: .guest)?.hasUnsyncedChanges == false)
     }
 
     @Test("Invalid usernames, foreign photo names and long display names are cleaned up")

@@ -270,6 +270,162 @@ struct ProfileSyncControllerTests {
         #expect(service.observedUserIDs == [uid, "uid-kim"])
     }
 
+    // MARK: Account changes and unsynced edits
+
+    @Test("Signing in as another account while a first upload runs still delivers that account's profile")
+    func accountSwitchDuringUpload() async throws {
+        let store = ProfileTestSupport.makeStore()
+        store.applySynced(ProfileSettings(displayName: "Sam", avatarStyle: .classic, bio: "", subscribedProviderIDs: [8]),
+                          scope: scope)
+        let service = FakeProfileSyncService()
+        service.holdsUploads = true
+        let controller = ProfileSyncController(service: service, store: store)
+        controller.authStateDidChange(.signedIn(uid: uid, email: email))
+        service.send(serverSnapshot(nil))
+        #expect(await ProfileTestSupport.waitUntil { service.hasHeldUpload })
+
+        controller.authStateDidChange(.signedOut)
+        let kim = ProfileScopeKey.signedIn("kim@example.com")
+        controller.authStateDidChange(.signedIn(uid: "uid-kim", email: "kim@example.com"))
+        service.send(serverSnapshot(RemoteProfile(displayName: "Kim", providerIDs: [15])))
+        #expect(store.storedSettings(for: kim)?.displayName == "Kim")
+
+        // The first account's upload finishing late changes nothing for the second.
+        service.releaseUploads()
+        try? await Task.sleep(for: .milliseconds(50))
+        service.send(serverSnapshot(RemoteProfile(displayName: "Kim Two", providerIDs: [15])))
+        #expect(store.storedSettings(for: kim)?.displayName == "Kim Two")
+        #expect(store.storedSettings(for: scope)?.accountUID == nil)
+    }
+
+    @Test("Sign-out keeps a profile the account never received")
+    func signOutKeepsUnsyncedProfile() async {
+        // The first upload fails.
+        let store = ProfileTestSupport.makeStore()
+        store.applySynced(ProfileSettings(displayName: "Sam", avatarStyle: .classic, bio: "", subscribedProviderIDs: [8]),
+                          scope: scope)
+        let service = FakeProfileSyncService()
+        service.uploadError = OfflineError()
+        let controller = ProfileSyncController(service: service, store: store)
+        controller.authStateDidChange(.signedIn(uid: uid, email: email))
+        service.send(serverSnapshot(nil))
+        #expect(await ProfileTestSupport.waitUntil { service.uploads.count == 1 })
+        try? await Task.sleep(for: .milliseconds(50))
+        controller.authStateDidChange(.signedOut)
+        #expect(store.storedSettings(for: scope)?.displayName == "Sam")
+
+        // An edit fails to write.
+        service.writeError = OfflineError()
+        controller.authStateDidChange(.signedIn(uid: uid, email: email))
+        service.send(serverSnapshot(RemoteProfile(displayName: "Sam")))
+        store.toggleProvider(15, for: scope)
+        #expect(await ProfileTestSupport.waitUntil { service.writes.count == 1 })
+        try? await Task.sleep(for: .milliseconds(50))
+        controller.authStateDidChange(.signedOut)
+        #expect(store.storedSettings(for: scope)?.hasUnsyncedChanges == true)
+        // The account's copy (no services) replaced the older device copy before the edit.
+        #expect(store.storedSettings(for: scope)?.subscribedProviderIDs == [15])
+
+        // An edit made before any server answer.
+        let fresh = ProfileTestSupport.makeStore()
+        let quiet = FakeProfileSyncService()
+        quiet.writeError = OfflineError()
+        let other = ProfileSyncController(service: quiet, store: fresh)
+        other.authStateDidChange(.signedIn(uid: uid, email: email))
+        fresh.toggleProvider(9, for: scope)
+        other.authStateDidChange(.signedOut)
+        #expect(fresh.storedSettings(for: scope)?.subscribedProviderIDs == [9])
+    }
+
+    @Test("A kept edit is sent on the next sign-in when the account lacks it or has an older copy")
+    func keptEditIsSentNextTime() async throws {
+        for remote in [nil, RemoteProfile(displayName: "Old", providerIDs: [8], updatedAt: .distantPast)] {
+            let store = ProfileTestSupport.makeStore()
+            store.save(settings: ProfileSettings(displayName: "Offline edit", avatarStyle: .classic, bio: "",
+                                                 subscribedProviderIDs: [337]), scope: scope)
+            let service = FakeProfileSyncService()
+            let controller = ProfileSyncController(service: service, store: store)
+            controller.authStateDidChange(.signedIn(uid: uid, email: email))
+            // A write from the change above is not expected: the store saved before sign-in.
+            service.send(serverSnapshot(remote))
+
+            #expect(await ProfileTestSupport.waitUntil { store.storedSettings(for: scope)?.hasUnsyncedChanges == false })
+            let write = try #require(service.writes.last)
+            #expect(write.upload.displayName == "Offline edit")
+            #expect(write.upload.providerIDs == [337])
+            #expect(write.documentExists == (remote != nil))
+            #expect(service.uploads.isEmpty)
+            #expect(store.storedSettings(for: scope)?.accountUID == uid)
+
+            controller.authStateDidChange(.signedOut)
+            #expect(store.storedSettings(for: scope) == nil)
+        }
+    }
+
+    @Test("A newer copy on the account replaces a kept edit")
+    func newerAccountCopyWins() async {
+        let store = ProfileTestSupport.makeStore()
+        store.save(settings: ProfileSettings(displayName: "Offline edit", avatarStyle: .classic, bio: "",
+                                             subscribedProviderIDs: [337]), scope: scope)
+        let service = FakeProfileSyncService()
+        let controller = ProfileSyncController(service: service, store: store)
+        controller.authStateDidChange(.signedIn(uid: uid, email: email))
+        service.send(serverSnapshot(RemoteProfile(displayName: "Other phone", providerIDs: [8], updatedAt: .distantFuture)))
+
+        let settings = store.storedSettings(for: scope)
+        #expect(settings?.displayName == "Other phone")
+        #expect(settings?.subscribedProviderIDs == [8])
+        #expect(settings?.hasUnsyncedChanges == false)
+        try? await Task.sleep(for: .milliseconds(50))
+        #expect(service.writes.isEmpty)
+    }
+
+    @Test("Offline, a cached document lets edits queue as plain writes, and an older server copy doesn't overwrite them")
+    func offlineEditsSurvive() async throws {
+        let store = ProfileTestSupport.makeStore()
+        let service = FakeProfileSyncService()
+        service.writeError = OfflineError()
+        let controller = ProfileSyncController(service: service, store: store)
+        controller.authStateDidChange(.signedIn(uid: uid, email: email))
+        service.send(ProfileDocumentSnapshot(profile: RemoteProfile(displayName: "Sam", providerIDs: [8],
+                                                                    updatedAt: .distantPast),
+                                             isFromCache: true, hasPendingWrites: false))
+        store.toggleProvider(15, for: scope)
+        #expect(await ProfileTestSupport.waitUntil { service.writes.count == 1 })
+        #expect(service.writes[0].documentExists)
+        try? await Task.sleep(for: .milliseconds(50))
+        #expect(store.storedSettings(for: scope)?.hasUnsyncedChanges == true)
+
+        // Back online, the server still has the older copy.
+        service.writeError = nil
+        service.send(serverSnapshot(RemoteProfile(displayName: "Sam", providerIDs: [8], updatedAt: .distantPast)))
+        #expect(store.storedSettings(for: scope)?.subscribedProviderIDs == [8, 15])
+        #expect(await ProfileTestSupport.waitUntil { service.writes.count == 2 })
+        #expect(service.writes[1].upload.providerIDs == [8, 15])
+        #expect(await ProfileTestSupport.waitUntil { store.storedSettings(for: scope)?.hasUnsyncedChanges == false })
+    }
+
+    @Test("If the photo can't be prepared, the other changes are still written")
+    func photoFailureStillWritesFields() async throws {
+        let store = ProfileTestSupport.makeStore()
+        let service = FakeProfileSyncService()
+        let controller = ProfileSyncController(service: service, store: store)
+        controller.authStateDidChange(.signedIn(uid: uid, email: email))
+        service.send(serverSnapshot(RemoteProfile(displayName: "Sam")))
+
+        // A valid name whose file is missing.
+        var settings = store.load(scope: scope)
+        settings.displayName = "Sam New"
+        settings.photoFileName = "\(ProfilePhotoStore.fileNamePrefix(for: scope))-\(UUID().uuidString).jpg"
+        store.save(settings: settings, scope: scope)
+
+        #expect(await ProfileTestSupport.waitUntil { service.writes.count == 1 })
+        #expect(service.writes[0].upload.displayName == "Sam New")
+        #expect(service.writes[0].upload.photo == .unchanged)
+        #expect(await ProfileTestSupport.waitUntil { store.storedSettings(for: scope)?.hasUnsyncedChanges == false })
+        #expect(store.storedSettings(for: scope)?.hasUnsyncedPhoto == true)
+    }
+
 #if canImport(FirebaseFirestore)
     @Test("The first write is a full create; later writes keep createdAt")
     func firestorePayloads() {
@@ -294,6 +450,8 @@ struct ProfileSyncControllerTests {
 #endif
 }
 
+private struct OfflineError: Error {}
+
 @MainActor
 private final class FakeProfileSyncService: ProfileSyncServicing {
     struct Write { let upload: ProfileUpload; let userID: String; let documentExists: Bool }
@@ -305,6 +463,11 @@ private final class FakeProfileSyncService: ProfileSyncServicing {
     var uploads: [Upload] = []
     var photo: Data?
     var photoFetches = 0
+    var writeError: Error?
+    var uploadError: Error?
+    /// When set, first-sign-in uploads wait until `releaseUploads()`.
+    var holdsUploads = false
+    private var heldUploads: [CheckedContinuation<Void, Never>] = []
     private var onChange: (@MainActor (Result<ProfileDocumentSnapshot, Error>) -> Void)?
 
     func send(_ snapshot: ProfileDocumentSnapshot) {
@@ -324,11 +487,24 @@ private final class FakeProfileSyncService: ProfileSyncServicing {
 
     func write(_ upload: ProfileUpload, for userID: String, documentExists: Bool) async throws {
         writes.append(Write(upload: upload, userID: userID, documentExists: documentExists))
+        if let writeError { throw writeError }
     }
 
     func uploadIfAbsent(_ upload: ProfileUpload, for userID: String) async throws -> Bool {
         uploads.append(Upload(upload: upload, userID: userID))
+        if holdsUploads {
+            await withCheckedContinuation { heldUploads.append($0) }
+        }
+        if let uploadError { throw uploadError }
         return true
+    }
+
+    var hasHeldUpload: Bool { !heldUploads.isEmpty }
+
+    func releaseUploads() {
+        let held = heldUploads
+        heldUploads = []
+        held.forEach { $0.resume() }
     }
 
     func fetchPhoto(for _: String) async throws -> Data? {

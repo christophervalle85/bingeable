@@ -8,6 +8,8 @@ nonisolated struct RemoteProfile: Equatable, Sendable {
     var username: String?
     var providerIDs: [Int]?
     var photoUpdatedAt: Date?
+    /// Server time of the last write to the document. Not a profile field.
+    var updatedAt: Date?
 
     var hasProfileFields: Bool {
         displayName != nil || username != nil || providerIDs != nil || photoUpdatedAt != nil
@@ -237,7 +239,8 @@ final class FirestoreProfileSyncService: ProfileSyncServicing {
             displayName: data["displayName"] as? String,
             username: data["username"] as? String,
             providerIDs: (data["providerIDs"] as? [Any])?.compactMap { ($0 as? NSNumber)?.intValue },
-            photoUpdatedAt: (data["photoUpdatedAt"] as? Timestamp)?.dateValue()
+            photoUpdatedAt: (data["photoUpdatedAt"] as? Timestamp)?.dateValue(),
+            updatedAt: (data["updatedAt"] as? Timestamp)?.dateValue()
         )
     }
 }
@@ -265,9 +268,11 @@ final class FirestoreProfileSyncService: ProfileSyncServicing {
 
 /// Keeps a signed-in account's profile in step with `users/{uid}`.
 ///
-/// The device copy in `ProfileSettingsStore` is the offline cache. Guests and
-/// signed-out sessions never sync. On sign-out the device copy of the account's
-/// profile and photo is deleted; it returns from the account on the next sign-in.
+/// The device copy in `ProfileSettingsStore` is the offline cache. Edits stay
+/// marked unsynced until the account confirms them. Guests and signed-out
+/// sessions never sync. On sign-out the device copy is deleted only when the
+/// account holds everything in it; otherwise it is kept and sent on the
+/// account's next sign-in, unless the account has a newer copy by then.
 @MainActor
 final class ProfileSyncController {
     /// The rules allow one photo change every 5 seconds.
@@ -288,10 +293,11 @@ final class ProfileSyncController {
     private var generation = 0
     private var observation: ProfileObservation?
     private var localChangesSubscription: AnyCancellable?
-    /// Whether the user document is known to exist on the server; nil until the first server snapshot.
+    /// Whether the user document exists; nil until a snapshot shows it or the server denies it.
     private var remoteDocumentExists: Bool?
     private var didConsiderInitialUpload = false
-    private var transactionsInFlight = 0
+    /// Writes queued or running for the current account. Snapshots wait until they settle.
+    private var writesInFlight = 0
     private var deferredSnapshot: ProfileDocumentSnapshot?
     private var writeTail: Task<Void, Never>?
     private var lastPhotoWrite: ContinuousClock.Instant?
@@ -327,11 +333,20 @@ final class ProfileSyncController {
         }
     }
 
-    /// Stops syncing and deletes this device's copy of the account's profile and photo.
+    /// Stops syncing. Deletes this device's copy of the account's profile and
+    /// photo when the account already holds all of it.
     func signOut() {
         guard let account else { return }
         stop()
-        store.removeDeviceCopy(for: account.scope)
+        guard let settings = store.storedSettings(for: account.scope) else { return }
+        let confirmed = settings.accountUID == account.uid
+            && !settings.hasUnsyncedChanges
+            && !settings.hasUnsyncedPhoto
+        if confirmed || !settings.hasContent(for: account.scope) {
+            store.removeDeviceCopy(for: account.scope)
+        } else {
+            logger.notice("Kept an unsynced profile on this device after sign-out")
+        }
     }
 
     private func start(_ next: Account) {
@@ -339,14 +354,16 @@ final class ProfileSyncController {
         generation += 1
         remoteDocumentExists = nil
         didConsiderInitialUpload = false
+        writesInFlight = 0
         deferredSnapshot = nil
+        lastPhotoWrite = nil
         awaitingOwnPhotoStamp = false
         photoFetchStamp = nil
         let generation = generation
 
         localChangesSubscription = store.localChanges
             .filter { $0.scope == next.scope }
-            .sink { [weak self] change in self?.enqueueWrite(change, generation: generation) }
+            .sink { [weak self] _ in self?.enqueuePush(generation: generation) }
 
         do {
             observation = try service.observeProfile(for: next.uid) { [weak self] result in
@@ -369,6 +386,8 @@ final class ProfileSyncController {
         localChangesSubscription = nil
         writeTail?.cancel()
         writeTail = nil
+        writesInFlight = 0
+        deferredSnapshot = nil
     }
 
     // MARK: Receiving
@@ -376,23 +395,48 @@ final class ProfileSyncController {
     private func receive(_ snapshot: ProfileDocumentSnapshot, generation: Int) {
         // Pending writes are this device's own edits, already in the store.
         guard !snapshot.hasPendingWrites else { return }
-        // A transaction is not applied locally first, so an older server copy can
-        // arrive while it runs. Hold it until the transaction settles.
-        guard transactionsInFlight == 0 else {
+        // A server copy that arrives while a write is queued or running can
+        // predate it. Hold it until the writes settle.
+        guard writesInFlight == 0 else {
             deferredSnapshot = snapshot
             return
         }
-        if !snapshot.isFromCache { remoteDocumentExists = snapshot.profile != nil }
+        // The rules never allow deleting a user document, so a cached copy proves it exists.
+        if snapshot.profile != nil {
+            remoteDocumentExists = true
+        } else if !snapshot.isFromCache {
+            remoteDocumentExists = false
+        }
+        guard let account else { return }
+        let local = store.storedSettings(for: account.scope)
+        let hasUnsynced = local.map { $0.hasUnsyncedChanges || $0.hasUnsyncedPhoto } ?? false
 
         guard let remote = snapshot.profile, remote.hasProfileFields else {
-            if !snapshot.isFromCache { considerInitialUpload(generation: generation) }
+            guard !snapshot.isFromCache else { return }
+            if hasUnsynced {
+                didConsiderInitialUpload = true
+                enqueuePush(generation: generation)
+            } else {
+                considerInitialUpload(generation: generation)
+            }
             return
         }
         didConsiderInitialUpload = true
-        apply(remote, generation: generation)
+
+        if hasUnsynced, let local {
+            // Last edit wins: keep this device's unsynced edit unless the account
+            // was written after it.
+            if let remoteTime = remote.updatedAt, let editedAt = local.editedAt, remoteTime > editedAt {
+                apply(remote, discardingUnsynced: true, generation: generation)
+            } else if !snapshot.isFromCache {
+                enqueuePush(generation: generation)
+            }
+            return
+        }
+        apply(remote, discardingUnsynced: false, generation: generation)
     }
 
-    private func apply(_ remote: RemoteProfile, generation: Int) {
+    private func apply(_ remote: RemoteProfile, discardingUnsynced: Bool, generation: Int) {
         guard let account else { return }
         let local = store.storedSettings(for: account.scope) ?? .defaults(for: account.scope)
         var merged = local
@@ -401,9 +445,13 @@ final class ProfileSyncController {
         let curated = Set(ProfileProviderOption.curatedOptions.map(\.id))
         merged.subscribedProviderIDs = Set(remote.providerIDs ?? []).intersection(curated)
         merged.accountUID = account.uid
+        if discardingUnsynced {
+            merged.hasUnsyncedChanges = false
+            merged.hasUnsyncedPhoto = false
+        }
 
-        if remote.photoUpdatedAt != local.photoUpdatedAt {
-            if awaitingOwnPhotoStamp, remote.photoUpdatedAt != nil {
+        if remote.photoUpdatedAt != local.photoUpdatedAt || (discardingUnsynced && local.hasUnsyncedPhoto) {
+            if awaitingOwnPhotoStamp, !discardingUnsynced, remote.photoUpdatedAt != nil {
                 // The server's stamp for the photo this device just sent.
                 awaitingOwnPhotoStamp = false
                 merged.photoUpdatedAt = remote.photoUpdatedAt
@@ -430,7 +478,8 @@ final class ProfileSyncController {
                 if let data {
                     fileName = try await store.photoStore.storeDownloadedPhoto(data, for: account.scope)
                 }
-                guard let self, self.generation == generation, self.account == account else {
+                guard let self, self.generation == generation, self.account == account,
+                      store.storedSettings(for: account.scope)?.hasUnsyncedPhoto != true else {
                     if let fileName { store.photoStore.delete(fileName: fileName) }
                     return
                 }
@@ -454,14 +503,9 @@ final class ProfileSyncController {
         // Only settings that belong to this account. Settings saved before sync
         // existed carry no uid and are claimed by the account using their scope.
         guard local.accountUID == nil || local.accountUID == account.uid else { return }
-        let defaults = ProfileSettings.defaults(for: account.scope)
-        let hasContent = local.displayName != defaults.displayName
-            || !local.username.isEmpty
-            || !local.subscribedProviderIDs.isEmpty
-            || local.photoFileName != nil
-        guard hasContent else { return }
+        guard local.hasContent(for: account.scope) else { return }
 
-        transactionsInFlight += 1
+        writesInFlight += 1
         Task { [weak self, service, store] in
             var upload = Self.upload(from: local, photo: .unchanged)
             if let name = local.photoFileName,
@@ -474,38 +518,51 @@ final class ProfileSyncController {
             } catch {
                 self?.logger.error("First profile upload failed: \(error.localizedDescription, privacy: .public)")
             }
-            guard let self else { return }
-            if wrote, self.generation == generation, self.account == account {
+            guard let self, self.generation == generation, self.account == account else { return }
+            if wrote {
                 if case .replace = upload.photo { self.awaitingOwnPhotoStamp = true }
+                self.remoteDocumentExists = true
                 var settings = store.storedSettings(for: account.scope) ?? local
                 settings.accountUID = account.uid
                 store.applySynced(settings, scope: account.scope)
             }
-            self.transactionDidFinish(generation: generation, wrote: wrote ? upload : nil)
+            self.writeDidFinish(generation: generation, wrote: wrote ? upload : nil)
         }
     }
 
     // MARK: Writing
 
-    private func enqueueWrite(_ change: ProfileSettingsChange, generation: Int) {
-        guard let account else { return }
+    /// Sends whatever the device copy holds that the account hasn't confirmed.
+    /// Each run reads the latest copy, so queued runs coalesce.
+    private func enqueuePush(generation: Int) {
+        guard let account, self.generation == generation else { return }
+        writesInFlight += 1
         let previous = writeTail
         writeTail = Task { [weak self] in
             await previous?.value
-            guard let self, !Task.isCancelled, self.generation == generation else { return }
-            await self.write(change, account: account, generation: generation)
+            guard let self else { return }
+            var wrote: ProfileUpload?
+            if !Task.isCancelled, self.generation == generation {
+                wrote = await self.push(account: account, generation: generation)
+            }
+            self.writeDidFinish(generation: generation, wrote: wrote)
         }
     }
 
-    private func write(_ change: ProfileSettingsChange, account: Account, generation: Int) async {
+    /// Returns what was written, or nil when nothing was written.
+    private func push(account: Account, generation: Int) async -> ProfileUpload? {
+        guard let local = store.storedSettings(for: account.scope),
+              local.hasUnsyncedChanges || local.hasUnsyncedPhoto else { return nil }
+
         var photo = ProfilePhotoUpload.unchanged
-        if change.previous.photoFileName != change.current.photoFileName {
-            if let name = change.current.photoFileName {
-                guard let jpeg = try? await store.photoStore.uploadData(forFileName: name, scope: account.scope) else {
+        if local.hasUnsyncedPhoto {
+            if let name = local.photoFileName {
+                if let jpeg = try? await store.photoStore.uploadData(forFileName: name, scope: account.scope) {
+                    photo = .replace(jpeg)
+                } else {
+                    // The other fields still go; the photo stays unsynced.
                     logger.error("Profile photo could not be prepared for upload")
-                    return
                 }
-                photo = .replace(jpeg)
             } else {
                 photo = .remove
             }
@@ -515,41 +572,45 @@ final class ProfileSyncController {
                 let wait = Self.photoWriteInterval - lastPhotoWrite.duration(to: now())
                 if wait > .zero { try? await sleep(wait) }
             }
-            guard self.generation == generation else { return }
+            guard self.generation == generation else { return nil }
             lastPhotoWrite = now()
             if case .replace = photo { awaitingOwnPhotoStamp = true }
         }
 
-        let upload = Self.upload(from: change.current, photo: photo)
-        let documentExists = remoteDocumentExists == true
-        if !documentExists { transactionsInFlight += 1 }
-        var wrote: ProfileUpload?
+        let upload = Self.upload(from: local, photo: photo)
         do {
-            try await service.write(upload, for: account.uid, documentExists: documentExists)
-            wrote = upload
-            if self.generation == generation {
-                if !documentExists { remoteDocumentExists = true }
-                markSynced(account: account)
-            }
+            try await service.write(upload, for: account.uid, documentExists: remoteDocumentExists == true)
         } catch {
             if case .replace = photo { awaitingOwnPhotoStamp = false }
+            // The edit stays marked unsynced and is sent again later.
             logger.error("Profile write failed: \(error.localizedDescription, privacy: .public)")
+            return nil
         }
-        if !documentExists { transactionDidFinish(generation: generation, wrote: wrote) }
+        guard self.generation == generation else { return upload }
+        remoteDocumentExists = true
+        markConfirmed(local, photo: photo, account: account)
+        return upload
     }
 
-    private func markSynced(account: Account) {
-        guard var settings = store.storedSettings(for: account.scope), settings.accountUID != account.uid else { return }
+    /// Clears the unsynced marks the write covered, unless the copy changed meanwhile.
+    private func markConfirmed(_ sent: ProfileSettings, photo: ProfilePhotoUpload, account: Account) {
+        guard var settings = store.storedSettings(for: account.scope) else { return }
         settings.accountUID = account.uid
+        if settings.editedAt == sent.editedAt {
+            settings.hasUnsyncedChanges = false
+        }
+        if photo != .unchanged, settings.photoFileName == sent.photoFileName {
+            settings.hasUnsyncedPhoto = false
+        }
         store.applySynced(settings, scope: account.scope)
     }
 
-    /// Replays a snapshot held during a transaction. After a successful write, a
+    /// Replays a snapshot held while writes ran. After a successful write, a
     /// held copy that doesn't show the written fields predates it and is dropped.
-    private func transactionDidFinish(generation: Int, wrote: ProfileUpload?) {
+    private func writeDidFinish(generation: Int, wrote: ProfileUpload?) {
         guard self.generation == generation else { return }
-        transactionsInFlight = max(0, transactionsInFlight - 1)
-        guard transactionsInFlight == 0, let snapshot = deferredSnapshot else { return }
+        writesInFlight = max(0, writesInFlight - 1)
+        guard writesInFlight == 0, let snapshot = deferredSnapshot else { return }
         deferredSnapshot = nil
         if let wrote, !Self.snapshot(snapshot, shows: wrote) { return }
         receive(snapshot, generation: generation)
