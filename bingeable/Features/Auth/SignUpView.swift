@@ -1,20 +1,29 @@
 import SwiftUI
 
+/// Email and password. The username is chosen on the next screen, once the account exists.
 struct SignUpView: View {
     /// Replaces this screen with Sign in.
     let showSignIn: () -> Void
 
     @EnvironmentObject private var sessionManager: SessionManager
-    @EnvironmentObject private var profileSettingsStore: ProfileSettingsStore
 
-    private enum Field: Hashable { case email, password, username }
+    private enum Field: Hashable { case email, password }
 
     @State private var email = ""
     @State private var password = ""
-    @State private var username = ""
+    /// Field errors show after the first Create account tap, then follow the typing.
+    @State private var showsFieldErrors = false
     @State private var errorMessage: String?
     @State private var isLoading = false
     @FocusState private var focus: Field?
+
+    private var emailProblem: SignUpRules.EmailProblem? {
+        SignUpRules.emailProblem(email)
+    }
+
+    private var passwordProblem: SignUpRules.PasswordProblem? {
+        SignUpRules.passwordProblem(password, email: email)
+    }
 
     var body: some View {
         ScrollView {
@@ -22,26 +31,32 @@ struct SignUpView: View {
                 AuthHeader(title: "Create account", subtitle: "Your saved shows sync to every device you sign in on.")
                     .padding(.bottom, 28)
 
-                AuthField(label: "Email") {
-                    AuthEmailInput(email: $email)
-                        .focused($focus, equals: .email)
-                        .submitLabel(.next)
-                        .onSubmit { focus = .password }
+                VStack(alignment: .leading, spacing: 6) {
+                    AuthField(label: "Email") {
+                        AuthEmailInput(email: $email)
+                            .focused($focus, equals: .email)
+                            .submitLabel(.next)
+                            .onSubmit { focus = .password }
+                    }
+                    if showsFieldErrors, let emailProblem {
+                        AuthMessage(text: emailProblem.message)
+                            .accessibilityIdentifier("auth-email-error")
+                    }
                 }
                 .padding(.bottom, 16)
 
-                AuthPasswordField(
-                    password: $password,
-                    contentType: .newPassword,
-                    prompt: "At least \(SessionManager.minimumNewPasswordLength) characters",
-                    focus: $focus,
-                    field: .password
-                )
-                .submitLabel(.next)
-                .onSubmit { focus = .username }
-                .padding(.bottom, 16)
-
-                usernameField
+                VStack(alignment: .leading, spacing: 6) {
+                    AuthPasswordField(
+                        password: $password,
+                        contentType: .newPassword,
+                        prompt: "At least \(SignUpRules.minPasswordLength) characters",
+                        focus: $focus,
+                        field: .password
+                    )
+                    .submitLabel(.join)
+                    .onSubmit(submit)
+                    passwordNote
+                }
 
                 if let errorMessage {
                     AuthMessage(text: errorMessage)
@@ -58,7 +73,7 @@ struct SignUpView: View {
                     }
                 }
                 .buttonStyle(AuthPillButtonStyle(kind: .primary, isBusy: isLoading))
-                .disabled(isLoading || usernameProblem != nil)
+                .disabled(isLoading)
                 .accessibilityIdentifier("auth-submit")
                 .padding(.top, 24)
 
@@ -77,44 +92,14 @@ struct SignUpView: View {
         .announces(errorMessage)
     }
 
-    private var usernameProblem: ProfileUsername.Problem? {
-        ProfileUsername.problem(with: username)
-    }
-
-    /// Optional, and set once: it can't be changed after the account is created.
-    private var usernameField: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            AuthField(label: "Username (optional)") {
-                HStack(spacing: 2) {
-                    Text(verbatim: "@")
-                        .foregroundStyle(WatchGuide.muted)
-                        .accessibilityHidden(true)
-                    TextField(
-                        "Username (optional)",
-                        text: $username,
-                        prompt: Text(verbatim: "username").foregroundStyle(WatchGuide.muted)
-                    )
-                    // Not `.username`: the account signs in with its email, and password
-                    // managers would save this instead.
-                    .textContentType(.nickname)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                    .focused($focus, equals: .username)
-                    .submitLabel(.join)
-                    .onSubmit(submit)
-                    .accessibilityIdentifier("auth-username")
-                }
-            }
-            if let usernameProblem {
-                AuthMessage(text: usernameProblem.message)
-                    .accessibilityIdentifier("auth-username-error")
-            } else {
-                Text(verbatim: "You can't change this later.")
-                    .font(.footnote)
-                    .foregroundStyle(WatchGuide.muted)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .accessibilityIdentifier("auth-username-note")
-            }
+    /// The problem once errors show, otherwise the strength of what's typed so far.
+    @ViewBuilder
+    private var passwordNote: some View {
+        if showsFieldErrors, let passwordProblem {
+            AuthMessage(text: passwordProblem.message)
+                .accessibilityIdentifier("auth-password-error")
+        } else if !password.isEmpty {
+            PasswordStrengthLine(strength: SignUpRules.strength(password))
         }
     }
 
@@ -137,26 +122,72 @@ struct SignUpView: View {
     }
 
     private func submit() {
-        guard !isLoading, usernameProblem == nil else { return }
+        guard !isLoading else { return }
+        showsFieldErrors = true
+        errorMessage = nil
+        if let problem = emailProblem {
+            focus = .email
+            AccessibilityNotification.Announcement(problem.message).post()
+            return
+        }
+        if let problem = passwordProblem {
+            focus = .password
+            AccessibilityNotification.Announcement(problem.message).post()
+            return
+        }
         focus = nil
         isLoading = true
-        errorMessage = nil
-        // Held here: this screen goes away as soon as the account signs in.
         let session = sessionManager
-        let profiles = profileSettingsStore
-        let chosenUsername = ProfileUsername.normalized(username)
+        let email = SignUpRules.normalizedEmail(email)
+        let password = password
         Task {
             defer { isLoading = false }
             do {
+                // Signing in replaces this screen with "Choose your username".
                 try await session.signUp(email: email, password: password)
-                // Saved to the new account's profile, which sends it to the account. If it
-                // can't be, the You tab says where to set it; the account itself is fine.
-                if !chosenUsername.isEmpty {
-                    profiles.saveSignUpUsername(chosenUsername, forNewAccount: session.catalogIdentityUser())
-                }
             } catch {
                 errorMessage = error.localizedDescription
             }
         }
+    }
+}
+
+/// Three short bars and a word: "Too short", "Fine" or "Strong".
+private struct PasswordStrengthLine: View {
+    let strength: SignUpRules.PasswordStrength
+
+    private var filled: Int {
+        switch strength {
+        case .tooShort: 1
+        case .fine: 2
+        case .strong: 3
+        }
+    }
+
+    private var color: Color {
+        switch strength {
+        case .tooShort: AuthStyle.error
+        case .fine: WatchGuide.ink
+        case .strong: WatchGuide.green
+        }
+    }
+
+    var body: some View {
+        HStack(spacing: 10) {
+            HStack(spacing: 4) {
+                ForEach(0..<3, id: \.self) { index in
+                    Capsule()
+                        .fill(index < filled ? color : WatchGuide.ink.opacity(0.12))
+                        .frame(width: 22, height: 4)
+                }
+            }
+            Text(verbatim: strength.label)
+                .font(.footnote.weight(.semibold))
+                .foregroundStyle(color)
+        }
+        .animation(.easeOut(duration: 0.15), value: strength)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(Text(verbatim: "Password strength: \(strength.label)"))
+        .accessibilityIdentifier("auth-password-strength")
     }
 }
