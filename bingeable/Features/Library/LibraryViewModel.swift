@@ -137,7 +137,8 @@ final class LibraryViewModel: ObservableObject {
     }
 
     enum GuideGroup: String, CaseIterable {
-        case readyNow, watching, unknown, notYet
+        /// Display order. Finished stays last: the view shows it as a collapsed section at the end.
+        case readyNow, watching, unknown, notYet, finished
 
         var title: String {
             switch self {
@@ -145,6 +146,7 @@ final class LibraryViewModel: ObservableObject {
             case .watching: "In progress"
             case .unknown: "Awaiting updates"
             case .notYet: "Coming up"
+            case .finished: "Finished"
             }
         }
     }
@@ -152,7 +154,8 @@ final class LibraryViewModel: ObservableObject {
     struct GuideItem: Identifiable, Equatable {
         let show: Show
         let shelf: LibraryShelf
-        let release: String
+        /// Nil for finished shows, which carry no release caption.
+        let release: String?
         let isReady: Bool
         let nextDate: Date?
 
@@ -194,6 +197,10 @@ final class LibraryViewModel: ObservableObject {
     }
     @Published private(set) var sections: [LibrarySection] = []
     @Published private(set) var guideSections: [GuideSection] = []
+    /// True when any group other than Finished has shows; the Library shows its empty state otherwise.
+    var hasQueueSections: Bool {
+        guideSections.contains { $0.group != .finished }
+    }
     @Published private(set) var summary = LibrarySummary()
     @Published private(set) var isHydrating = false
     @Published private(set) var hydrationErrorMessage: String?
@@ -795,8 +802,15 @@ final class LibraryViewModel: ObservableObject {
         var groups: [GuideGroup: [GuideItem]] = [:]
         let now = Date.now
 
-        for tracked in trackedShows where tracked.shelf != .finished {
+        for tracked in trackedShows {
             let show = hydratedShowsByID[tracked.id] ?? tracked.asSeedShow
+            // Finished shows skip the readiness lookup: their group doesn't depend on it.
+            if tracked.shelf == .finished {
+                groups[.finished, default: []].append(GuideItem(
+                    show: show, shelf: .finished, release: nil, isReady: false, nextDate: nil
+                ))
+                continue
+            }
             let upcoming = show.nextEpisodeAirDate.flatMap { $0 > now ? $0 : nil }
             let display = guideDisplay(for: tracked.id, show: show, now: now)
 
