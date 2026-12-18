@@ -5,11 +5,13 @@ struct SignUpView: View {
     let showSignIn: () -> Void
 
     @EnvironmentObject private var sessionManager: SessionManager
+    @EnvironmentObject private var profileSettingsStore: ProfileSettingsStore
 
-    private enum Field: Hashable { case email, password }
+    private enum Field: Hashable { case email, password, username }
 
     @State private var email = ""
     @State private var password = ""
+    @State private var username = ""
     @State private var errorMessage: String?
     @State private var isLoading = false
     @FocusState private var focus: Field?
@@ -35,8 +37,11 @@ struct SignUpView: View {
                     focus: $focus,
                     field: .password
                 )
-                .submitLabel(.join)
-                .onSubmit(submit)
+                .submitLabel(.next)
+                .onSubmit { focus = .username }
+                .padding(.bottom, 16)
+
+                usernameField
 
                 if let errorMessage {
                     AuthMessage(text: errorMessage)
@@ -53,7 +58,7 @@ struct SignUpView: View {
                     }
                 }
                 .buttonStyle(AuthPillButtonStyle(kind: .primary, isBusy: isLoading))
-                .disabled(isLoading)
+                .disabled(isLoading || usernameProblem != nil)
                 .accessibilityIdentifier("auth-submit")
                 .padding(.top, 24)
 
@@ -70,6 +75,47 @@ struct SignUpView: View {
         .authScreenBackground()
         .navigationBarTitleDisplayMode(.inline)
         .announces(errorMessage)
+    }
+
+    private var usernameProblem: ProfileUsername.Problem? {
+        ProfileUsername.problem(with: username)
+    }
+
+    /// Optional, and set once: it can't be changed after the account is created.
+    private var usernameField: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            AuthField(label: "Username (optional)") {
+                HStack(spacing: 2) {
+                    Text(verbatim: "@")
+                        .foregroundStyle(WatchGuide.muted)
+                        .accessibilityHidden(true)
+                    TextField(
+                        "Username (optional)",
+                        text: $username,
+                        prompt: Text(verbatim: "username").foregroundStyle(WatchGuide.muted)
+                    )
+                    // Not `.username`: the account signs in with its email, and password
+                    // managers would save this instead.
+                    .textContentType(.nickname)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .focused($focus, equals: .username)
+                    .submitLabel(.join)
+                    .onSubmit(submit)
+                    .accessibilityIdentifier("auth-username")
+                }
+            }
+            if let usernameProblem {
+                AuthMessage(text: usernameProblem.message)
+                    .accessibilityIdentifier("auth-username-error")
+            } else {
+                Text(verbatim: "You can't change this later.")
+                    .font(.footnote)
+                    .foregroundStyle(WatchGuide.muted)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("auth-username-note")
+            }
+        }
     }
 
     private var switchLink: some View {
@@ -91,14 +137,22 @@ struct SignUpView: View {
     }
 
     private func submit() {
-        guard !isLoading else { return }
+        guard !isLoading, usernameProblem == nil else { return }
         focus = nil
         isLoading = true
         errorMessage = nil
+        // Held here: this screen goes away as soon as the account signs in.
+        let session = sessionManager
+        let profiles = profileSettingsStore
+        let chosenUsername = ProfileUsername.normalized(username)
         Task {
             defer { isLoading = false }
             do {
-                try await sessionManager.signUp(email: email, password: password)
+                try await session.signUp(email: email, password: password)
+                // Saved to the new account's profile, which sends it to the account.
+                if !chosenUsername.isEmpty {
+                    profiles.claimUsername(chosenUsername, forNewAccount: session.catalogIdentityUser())
+                }
             } catch {
                 errorMessage = error.localizedDescription
             }

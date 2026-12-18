@@ -26,6 +26,29 @@ final class AuthFlowUITests: WatchGuideUITestCase {
         XCTAssertFalse(app.staticTexts["auth-title"].exists)
     }
 
+    func testCreateAccountOffersAUsernameThatCantChangeLater() {
+        let app = openWelcome()
+        app.buttons["auth-create-account"].tap()
+        XCTAssertTrue(title(in: app, is: "Create account"))
+        let username = app.textFields["auth-username"]
+        XCTAssertTrue(username.waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["You can't change this later."].exists)
+        XCTAssertTrue(app.buttons["auth-submit"].isEnabled, "The username is optional.")
+        capture("Create account with username", app)
+
+        username.tap()
+        username.typeText("no way")
+        let error = app.descendants(matching: .any).matching(identifier: "auth-username-error").firstMatch
+        XCTAssertTrue(error.waitForExistence(timeout: 5))
+        XCTAssertEqual(error.label, "Use only letters, numbers and underscores.")
+        XCTAssertFalse(app.buttons["auth-submit"].isEnabled)
+
+        for _ in 0..<4 { username.typeText(XCUIKeyboardKey.delete.rawValue) }
+        username.typeText("_ok")
+        XCTAssertTrue(error.waitForNonExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["auth-submit"].isEnabled)
+    }
+
     func testPasswordCanBeShownAndHidden() {
         let app = openWelcome()
         app.buttons["auth-sign-in"].tap()
