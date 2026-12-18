@@ -29,7 +29,10 @@ service cloud.firestore {
         "schemaVersion",
         "createdAt",
         "updatedAt",
-        "displayName"
+        "displayName",
+        "username",
+        "providerIDs",
+        "photoUpdatedAt"
       ]);
     }
 
@@ -50,24 +53,77 @@ service cloud.firestore {
         );
     }
 
+    // A local handle shown with @. Not unique and not visible to other users.
+    function hasValidUsername() {
+      return !("username" in request.resource.data)
+        || (
+          request.resource.data.username is string
+          && request.resource.data.username.matches('^[a-z0-9_]{3,20}$')
+        );
+    }
+
+    // The curated streaming services in ProfileProviderOption.curatedOptions.
+    function curatedProviderIDs() {
+      return [8, 15, 384, 9, 350, 337, 386, 531];
+    }
+
+    function hasValidProviderIDs() {
+      return !("providerIDs" in request.resource.data)
+        || (
+          request.resource.data.providerIDs is list
+          && request.resource.data.providerIDs.size() <= 8
+          && request.resource.data.providerIDs.hasOnly(curatedProviderIDs())
+          && request.resource.data.providerIDs.toSet().size() == request.resource.data.providerIDs.size()
+        );
+    }
+
+    // Set by the server clock when the photo changes, otherwise carried over.
+    function hasValidPhotoUpdatedAt() {
+      return !("photoUpdatedAt" in request.resource.data)
+        || (
+          request.resource.data.photoUpdatedAt is timestamp
+          && (
+            request.resource.data.photoUpdatedAt == request.time
+            || (resource != null
+              && "photoUpdatedAt" in resource.data
+              && request.resource.data.photoUpdatedAt == resource.data.photoUpdatedAt)
+          )
+        );
+    }
+
     function isValidUserDoc() {
       return hasAllowedUserFields()
         && hasRequiredUserFields()
         && isSchemaV1()
         && request.resource.data.createdAt is timestamp
         && request.resource.data.updatedAt is timestamp
-        && request.resource.data.updatedAt >= request.resource.data.createdAt
-        && hasValidDisplayName();
+        && request.resource.data.updatedAt == request.time
+        && hasValidDisplayName()
+        && hasValidUsername()
+        && hasValidProviderIDs()
+        && hasValidPhotoUpdatedAt();
     }
 
     function isValidUserDocCreate() {
-      return isValidUserDoc();
+      return isValidUserDoc()
+        && request.resource.data.createdAt == request.time;
     }
 
     function isValidUserDocUpdate() {
       return isValidUserDoc()
         && request.resource.data.createdAt == resource.data.createdAt
         && request.resource.data.schemaVersion == resource.data.schemaVersion;
+    }
+
+    // The profile photo: one small JPEG stored with the account.
+    function isValidProfilePhoto() {
+      return request.resource.data.keys().hasOnly(["schemaVersion", "jpeg", "updatedAt"])
+        && request.resource.data.keys().hasAll(["schemaVersion", "jpeg", "updatedAt"])
+        && isSchemaV1()
+        && request.resource.data.jpeg is bytes
+        && request.resource.data.jpeg.size() >= 1
+        && request.resource.data.jpeg.size() <= 204800
+        && request.resource.data.updatedAt == request.time;
     }
 
     function hasAllowedFields() {
@@ -145,6 +201,15 @@ service cloud.firestore {
       allow create: if isOwner(userId) && isValidUserDocCreate();
       allow update: if isOwner(userId) && isValidUserDocUpdate();
       allow delete: if false;
+
+      match /profile/photo {
+        allow get, delete: if isOwner(userId);
+        allow create: if isOwner(userId) && isValidProfilePhoto();
+        // At most one photo change every 5 seconds.
+        allow update: if isOwner(userId)
+          && isValidProfilePhoto()
+          && request.time >= resource.data.updatedAt + duration.value(5, 's');
+      }
 
       match /library/{showId} {
         allow get: if isOwner(userId) && isValidShowDocumentID(showId);
