@@ -16,7 +16,7 @@ struct MainTabView: View {
                 .tabItem { Label("Search", systemImage: "magnifyingglass") }
             root { LibraryView() }
                 .tabItem { Label("Library", systemImage: "bookmark") }
-            root { YouView() }
+            root { YouView() } trailing: { YouSignOutButton() }
                 .tabItem { Label("You", systemImage: "person.crop.circle") }
         }
         .tint(WatchGuide.green)
@@ -24,6 +24,14 @@ struct MainTabView: View {
     }
 
     private func root<Content: View>(@ViewBuilder content: () -> Content) -> some View {
+        root(content: content) { EmptyView() }
+    }
+
+    /// A tab's stack under the wordmark bar; `trailing` sits at the bar's right end.
+    private func root<Content: View, Trailing: View>(
+        @ViewBuilder content: () -> Content,
+        @ViewBuilder trailing: () -> Trailing
+    ) -> some View {
         NavigationStack {
             content()
                 .safeAreaInset(edge: .top, spacing: 0) {
@@ -36,6 +44,7 @@ struct MainTabView: View {
                                 .accessibilityAddTraits(.isHeader)
                                 .accessibilityIdentifier("app-wordmark")
                             Spacer()
+                            trailing()
                         }
                         // Keeps the bar the height it had with the 44 pt Settings button.
                         .frame(minHeight: 44)

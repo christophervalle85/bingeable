@@ -241,10 +241,10 @@ final class YouViewUITests: WatchGuideUITestCase {
         let region = app.buttons["you-region-row"]
         let about = app.buttons["you-about"]
         show(about, in: app)
+        XCTAssertLessThan(paramount.frame.maxY, about.frame.minY)
         show(region, in: app)
-        XCTAssertLessThan(paramount.frame.maxY, region.frame.minY)
+        XCTAssertLessThan(region.frame.maxY, netflix.frame.minY, "Region sits above the services.")
         show(about, in: app)
-        XCTAssertLessThan(region.frame.maxY, about.frame.minY)
         XCTAssertLessThanOrEqual(about.frame.maxY, app.tabBars.firstMatch.frame.minY)
         capture("You region and About at accessibility text size", app)
     }
@@ -286,34 +286,17 @@ final class YouViewUITests: WatchGuideUITestCase {
         XCTAssertTrue(app.buttons["auth-guest"].waitForExistence(timeout: 6))
     }
 
-    func testGuestAccountBlockOffersCreateAccountAndSignIn() {
+    func testGuestHasRegionAboveServicesAndNoAccountBlockOrSignOut() {
         let app = openYou(launchGuest())
-        let status = app.staticTexts["you-account-status"]
-        show(status, in: app)
-        XCTAssertEqual(status.label, "Not signed in")
-        let create = app.buttons["you-create-account"]
-        let signIn = app.buttons["you-account-sign-in"]
-        show(signIn, in: app)
-        XCTAssertTrue(create.isHittable)
-        XCTAssertFalse(app.buttons["you-sign-out"].exists)
-        let about = app.buttons["you-about"]
-        show(about, in: app)
-        XCTAssertLessThan(signIn.frame.maxY, about.frame.minY, "The block sits above About.")
-        capture("You tab Account block as a guest", app)
-
-        show(create, in: app)
-        create.tap()
-        let title = app.staticTexts["auth-title"]
-        XCTAssertTrue(title.waitForExistence(timeout: 6))
-        XCTAssertEqual(title.label, "Create account")
-
-        back(app)
-        app.buttons["auth-guest"].tap()
-        openYou(app)
-        show(signIn, in: app)
-        signIn.tap()
-        XCTAssertTrue(title.waitForExistence(timeout: 6))
-        XCTAssertEqual(title.label, "Sign in")
+        let region = app.buttons["you-region-row"]
+        let services = app.staticTexts["Your services"]
+        XCTAssertTrue(region.waitForExistence(timeout: 5))
+        XCTAssertLessThan(identity(in: app).frame.maxY, region.frame.minY, "Region sits under the name.")
+        XCTAssertLessThan(region.frame.maxY, services.frame.minY, "Region sits above Your services.")
+        XCTAssertFalse(app.buttons["you-sign-out"].exists, "Guests have nothing to sign out of.")
+        XCTAssertFalse(app.staticTexts["you-account-status"].exists)
+        XCTAssertFalse(app.buttons["you-create-account"].exists)
+        capture("You tab as a guest, Region first", app)
     }
 
     // MARK: Signed in
@@ -357,17 +340,17 @@ final class YouViewUITests: WatchGuideUITestCase {
         capture("Edit profile username", app)
     }
 
-    func testSignedInAccountBlockShowsEmailAndSignOut() throws {
+    func testSignedInHeaderSignOutAsksFirst() throws {
         let app = try openYouSignedIn()
-        let status = app.staticTexts["you-account-status"]
-        show(status, in: app)
-        XCTAssertTrue(status.label.hasPrefix("Signed in as "))
         let signOut = app.buttons["you-sign-out"]
-        show(signOut, in: app)
-        XCTAssertFalse(app.buttons["you-create-account"].exists)
+        XCTAssertTrue(signOut.waitForExistence(timeout: 5))
+        XCTAssertEqual(signOut.label, "Sign out")
+        XCTAssertLessThan(signOut.frame.maxY, identity(in: app).frame.minY, "It sits in the header bar.")
+        XCTAssertGreaterThan(signOut.frame.midX, app.frame.midX, "At the right end.")
+        XCTAssertFalse(app.staticTexts["you-account-status"].exists)
         signOut.tap()
         XCTAssertTrue(app.buttons["you-confirm-sign-out"].waitForExistence(timeout: 5), "Asks first")
-        capture("You tab Account block signed in", app)
+        capture("You tab header sign out", app)
     }
 
     func testSwipingBackClosesThePageAndAsksFirstWithAnEdit() throws {

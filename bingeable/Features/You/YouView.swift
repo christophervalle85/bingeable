@@ -13,9 +13,6 @@ struct YouView: View {
     @State private var editing: EditProfileModel?
     @State private var isLeavingGuest = false
     @State private var signInMessage: String?
-    @State private var confirmingSignOut = false
-    @State private var isSigningOut = false
-    @State private var accountMessage: String?
 
     private var scope: ProfileScopeKey {
         ProfileScopeKey(identifier: sessionManager.profileScopeIdentifier)
@@ -40,19 +37,13 @@ struct YouView: View {
                 identity
                     .padding(.vertical, 28)
 
-                Divider().overlay(WatchGuide.ink.opacity(0.16))
+                regionRow
 
                 services
-                    .padding(.top, 24)
-
-                regionRow
-                    .padding(.top, 22)
-
-                accountBlock
-                    .padding(.top, 30)
+                    .padding(.top, 26)
 
                 aboutLink
-                    .padding(.top, 18)
+                    .padding(.top, 26)
                     .frame(maxWidth: .infinity)
             }
             .frame(maxWidth: 500, alignment: .leading)
@@ -65,7 +56,6 @@ struct YouView: View {
         .accessibilityIdentifier("you-tab")
         .onChange(of: scope, initial: true) {
             signInMessage = nil
-            accountMessage = nil
             if scope != .signedOut { _ = profileSettingsStore.load(scope: scope) }
         }
         // Presented without the system animation: the panel slides itself in from the
@@ -113,7 +103,7 @@ struct YouView: View {
                 picture
                     .overlay(alignment: .bottomTrailing) {
                         ProfileEditBadge()
-                            .offset(x: 4, y: 4)
+                            .offset(x: 1, y: 1)
                     }
                     // The whole picture and the badge, which sits past the circle's edge.
                     .contentShape(Rectangle().inset(by: -4))
@@ -245,9 +235,8 @@ struct YouView: View {
             }
             .padding(.vertical, 17)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .overlay(alignment: .top) {
-                Rectangle().fill(WatchGuide.ink.opacity(0.16)).frame(height: 1)
-            }
+            .overlay(alignment: .top) { hairline }
+            .overlay(alignment: .bottom) { hairline }
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -289,99 +278,8 @@ struct YouView: View {
         return code.isEmpty ? "Not set" : RegionSettings.name(for: code)
     }
 
-    // MARK: Account
-
-    /// Who is signed in and how to leave; for a guest, the ways to get an account.
-    private var accountBlock: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            Text(verbatim: "Account")
-                .font(.system(.title3, design: .serif))
-                .tracking(-0.4)
-                .accessibilityAddTraits(.isHeader)
-            Text(verbatim: isSignedIn ? "Signed in as \(email ?? "your account")" : "Not signed in")
-                .font(.subheadline)
-                .foregroundStyle(WatchGuide.muted)
-                .fixedSize(horizontal: false, vertical: true)
-                .padding(.top, 4)
-                .padding(.bottom, 10)
-                .accessibilityIdentifier("you-account-status")
-
-            if isSignedIn {
-                accountRow("Sign out", identifier: "you-sign-out", isDestructive: true, isBusy: isSigningOut) {
-                    confirmingSignOut = true
-                }
-                .disabled(isSigningOut)
-                .confirmationDialog(
-                    Text(verbatim: "Sign out of Bingeable?"),
-                    isPresented: $confirmingSignOut,
-                    titleVisibility: .visible
-                ) {
-                    Button(role: .destructive) {
-                        signOut()
-                    } label: {
-                        Text(verbatim: "Sign out")
-                    }
-                    .accessibilityIdentifier("you-confirm-sign-out")
-                } message: {
-                    Text(verbatim: "Your profile and saved shows stay with your account and come back when you sign in.")
-                }
-            } else {
-                accountRow("Create account", identifier: "you-create-account", isBusy: false) {
-                    leaveGuest(to: .signUp)
-                }
-                .disabled(isLeavingGuest)
-                accountRow("Sign in", identifier: "you-account-sign-in", isBusy: false) {
-                    leaveGuest(to: .signIn)
-                }
-                .disabled(isLeavingGuest)
-            }
-
-            hairline
-
-            if let accountMessage {
-                Text(verbatim: accountMessage)
-                    .font(.footnote)
-                    .foregroundStyle(WatchGuide.ink)
-                    .padding(.top, 8)
-                    .accessibilityIdentifier("you-account-message")
-            }
-        }
-    }
-
     private var hairline: some View {
         Rectangle().fill(WatchGuide.ink.opacity(0.16)).frame(height: 1 / displayScale)
-    }
-
-    /// A full-width row with a hairline above, like Region. Destructive rows are rust and
-    /// have no chevron, since they don't open a screen.
-    private func accountRow(
-        _ title: String,
-        identifier: String,
-        isDestructive: Bool = false,
-        isBusy: Bool,
-        action: @escaping () -> Void
-    ) -> some View {
-        Button(action: action) {
-            HStack(spacing: 12) {
-                Text(verbatim: title)
-                    .font(.body.weight(.semibold))
-                    .foregroundStyle(isDestructive ? StampMark.color : WatchGuide.ink)
-                Spacer(minLength: 8)
-                if isBusy {
-                    ProgressView().controlSize(.small)
-                } else if !isDestructive {
-                    Image(systemName: "chevron.forward")
-                        .font(.footnote.weight(.semibold))
-                        .foregroundStyle(WatchGuide.muted)
-                }
-            }
-            .padding(.vertical, 15)
-            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
-            .overlay(alignment: .top) { hairline }
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityIdentifier(identifier)
     }
 
     private var aboutLink: some View {
@@ -432,17 +330,77 @@ struct YouView: View {
             }
         }
     }
+}
 
-    /// Signing out returns to the welcome screen.
+// MARK: - Sign out
+
+/// The sign-out icon at the right end of the You tab's header bar, shown only when signed in.
+/// It asks first; signing out returns to the welcome screen.
+struct YouSignOutButton: View {
+    @EnvironmentObject private var sessionManager: SessionManager
+
+    @State private var confirming = false
+    @State private var isSigningOut = false
+    @State private var failure: String?
+
+    private var isSignedIn: Bool {
+        if case .signedIn = sessionManager.authState { true } else { false }
+    }
+
+    var body: some View {
+        if isSignedIn {
+            Button {
+                confirming = true
+            } label: {
+                ZStack {
+                    if isSigningOut {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Image(systemName: "rectangle.portrait.and.arrow.right")
+                            .font(.system(size: 19, weight: .regular))
+                    }
+                }
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(WatchGuide.ink)
+            // Lines the glyph up with the content's 20 pt edge rather than the bar's 16.
+            .padding(.trailing, -8)
+            .disabled(isSigningOut)
+            .accessibilityLabel(Text(verbatim: "Sign out"))
+            .accessibilityIdentifier("you-sign-out")
+            .confirmationDialog(
+                Text(verbatim: "Sign out of Bingeable?"),
+                isPresented: $confirming,
+                titleVisibility: .visible
+            ) {
+                Button(role: .destructive, action: signOut) {
+                    Text(verbatim: "Sign out")
+                }
+                .accessibilityIdentifier("you-confirm-sign-out")
+            } message: {
+                Text(verbatim: "Your profile and saved shows stay with your account and come back when you sign in.")
+            }
+            .alert(
+                Text(verbatim: "Couldn't sign out"),
+                isPresented: Binding(get: { failure != nil }, set: { if !$0 { failure = nil } })
+            ) {
+                Button(role: .cancel) {} label: { Text(verbatim: "OK") }
+            } message: {
+                Text(verbatim: failure ?? "")
+            }
+        }
+    }
+
     private func signOut() {
         isSigningOut = true
-        accountMessage = nil
         Task {
             defer { isSigningOut = false }
             do {
                 try await sessionManager.signOut()
             } catch {
-                accountMessage = error.localizedDescription
+                failure = error.localizedDescription
             }
         }
     }
