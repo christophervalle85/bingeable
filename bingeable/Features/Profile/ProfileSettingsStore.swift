@@ -5,16 +5,19 @@ struct ProfileProviderOption: Identifiable, Hashable {
     let id: Int
     let name: String
     let symbolName: String
+    /// The service's TMDB logo, the same image Where to watch shows. Max uses the logo of its
+    /// current listing (1899); `WatchServiceGrouping` matches the saved 384 to it.
+    let logoPath: String?
 
     static let curatedOptions: [ProfileProviderOption] = [
-        ProfileProviderOption(id: 8, name: "Netflix", symbolName: "n.circle.fill"),
-        ProfileProviderOption(id: 15, name: "Hulu", symbolName: "h.circle.fill"),
-        ProfileProviderOption(id: 384, name: "Max", symbolName: "m.circle.fill"),
-        ProfileProviderOption(id: 9, name: "Prime Video", symbolName: "p.circle.fill"),
-        ProfileProviderOption(id: 350, name: "Apple TV+", symbolName: "apple.logo"),
-        ProfileProviderOption(id: 337, name: "Disney+", symbolName: "d.circle.fill"),
-        ProfileProviderOption(id: 386, name: "Peacock", symbolName: "bird.fill"),
-        ProfileProviderOption(id: 531, name: "Paramount+", symbolName: "mountain.2.fill")
+        ProfileProviderOption(id: 8, name: "Netflix", symbolName: "n.circle.fill", logoPath: "/pbpMk2JmcoNnQwx5JGpXngfoWtp.jpg"),
+        ProfileProviderOption(id: 15, name: "Hulu", symbolName: "h.circle.fill", logoPath: "/bxBlRPEPpMVDc4jMhSrTf2339DW.jpg"),
+        ProfileProviderOption(id: 384, name: "Max", symbolName: "m.circle.fill", logoPath: "/fksCUZ9QDWZMUwL2LgMtLckROUN.jpg"),
+        ProfileProviderOption(id: 9, name: "Prime Video", symbolName: "p.circle.fill", logoPath: "/pvske1MyAoymrs5bguRfVqYiM9a.jpg"),
+        ProfileProviderOption(id: 350, name: "Apple TV+", symbolName: "apple.logo", logoPath: "/6uhKBfmtzFqOcLousHwZuzcrScK.jpg"),
+        ProfileProviderOption(id: 337, name: "Disney+", symbolName: "d.circle.fill", logoPath: "/97yvRBw1GzX7fXprcF80er19ot.jpg"),
+        ProfileProviderOption(id: 386, name: "Peacock", symbolName: "bird.fill", logoPath: "/2aGrp1xw3qhwCYvNGAJZPdjfeeX.jpg"),
+        ProfileProviderOption(id: 531, name: "Paramount+", symbolName: "mountain.2.fill", logoPath: "/h5DcR0J2EESLitnhR8xLG1QymTE.jpg")
     ]
 }
 

@@ -366,14 +366,7 @@ private struct ServiceTile: View {
         let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
         Button(action: toggle) {
             HStack(spacing: 9) {
-                Image(systemName: provider.symbolName)
-                    .font(.system(size: markSize * 0.5, weight: .semibold))
-                    .foregroundStyle(isSelected ? WatchGuide.paper : WatchGuide.ink)
-                    .frame(width: markSize, height: markSize)
-                    .background(
-                        isSelected ? WatchGuide.green : WatchGuide.ink.opacity(0.08),
-                        in: RoundedRectangle(cornerRadius: markSize * 0.27, style: .continuous)
-                    )
+                logo
                 Text(verbatim: provider.name)
                     .font(.body.weight(isSelected ? .semibold : .medium))
                     .lineLimit(2)
@@ -407,6 +400,26 @@ private struct ServiceTile: View {
         .accessibilityLabel(Text(verbatim: provider.name))
         .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : .isButton)
         .accessibilityIdentifier("you-provider-\(provider.id)")
+    }
+
+    /// The service's own logo, drawn like Where to watch's; its symbol until one is available.
+    private var logo: some View {
+        let mark = RoundedRectangle(cornerRadius: markSize * 0.22, style: .continuous)
+        return ZStack {
+            Image(systemName: provider.symbolName)
+                .font(.system(size: markSize * 0.5, weight: .semibold))
+                .foregroundStyle(WatchGuide.ink)
+                .frame(width: markSize, height: markSize)
+                .background(WatchGuide.ink.opacity(0.08))
+            if provider.logoPath != nil {
+                // Up to 40 pt at 3x stays within TMDB's w185 logo size.
+                WatchGuideArtwork(path: provider.logoPath, pixelWidth: 185)
+                    .frame(width: markSize, height: markSize)
+            }
+        }
+        .clipShape(mark)
+        .overlay { mark.strokeBorder(WatchGuide.ink.opacity(0.12), lineWidth: 0.5) }
+        .accessibilityHidden(true)
     }
 }
 
