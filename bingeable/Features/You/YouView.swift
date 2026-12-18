@@ -1,4 +1,3 @@
-import PhotosUI
 import SwiftUI
 
 /// The You tab: who is using the app, the services they pay for, and the region Where to watch
@@ -10,9 +9,6 @@ struct YouView: View {
     @Environment(\.dynamicTypeSize) private var typeSize
 
     @State private var editing: EditProfileModel?
-    @State private var pickedPhoto: PhotosPickerItem?
-    @State private var isSavingPhoto = false
-    @State private var photoMessage: String?
     @State private var isLeavingGuest = false
     @State private var signInMessage: String?
 
@@ -60,17 +56,14 @@ struct YouView: View {
         .background(WatchGuide.paper.ignoresSafeArea())
         .accessibilityIdentifier("you-tab")
         .onChange(of: scope, initial: true) {
-            photoMessage = nil
             signInMessage = nil
             if scope != .signedOut { _ = profileSettingsStore.load(scope: scope) }
         }
-        .onChange(of: pickedPhoto) {
-            guard let item = pickedPhoto else { return }
-            pickedPhoto = nil
-            Task { await savePickedPhoto(item) }
-        }
-        .sheet(item: $editing) { model in
-            EditProfileSheet(model: model)
+        // Presented without the system animation: the panel slides itself in from the
+        // leading edge (or fades, with Reduce Motion) over a clear cover.
+        .fullScreenCover(item: $editing) { model in
+            EditProfilePanel(model: model, close: closeEditor)
+                .presentationBackground(.clear)
         }
     }
 
@@ -90,7 +83,7 @@ struct YouView: View {
                         .padding(.top, 11)
                 }
             }
-            if let message = photoMessage ?? signInMessage {
+            if let message = signInMessage {
                 Text(verbatim: message)
                     .font(.footnote)
                     .foregroundStyle(WatchGuide.ink)
@@ -99,41 +92,25 @@ struct YouView: View {
         }
     }
 
-    private var avatar: some View {
-        ProfileAvatar(source: photoURL.map(ProfileAvatar.Source.file) ?? .none)
-            .overlay {
-                if isSavingPhoto {
-                    ProgressView()
-                        .tint(WatchGuide.paper)
-                        .frame(width: 92, height: 92)
-                        .background(WatchGuide.ink.opacity(0.35), in: Circle())
-                        .accessibilityLabel(Text(verbatim: "Saving photo"))
-                }
-            }
-            .overlay(alignment: .bottomTrailing) {
-                if photoURL == nil {
-                    addPhotoBadge
-                        .offset(x: 2, y: 2)
-                }
-            }
-    }
-
+    /// Signed in, the picture and its pencil badge open Edit profile. A guest's picture is
+    /// plain: photos need an account.
     @ViewBuilder
-    private var addPhotoBadge: some View {
+    private var avatar: some View {
+        let picture = ProfileAvatar(source: photoURL.map(ProfileAvatar.Source.file) ?? .none)
         if isSignedIn {
-            PhotosPicker(selection: $pickedPhoto, matching: .images, photoLibrary: .shared()) {
-                ProfileAddBadge()
-                    .frame(width: 44, height: 44)
+            Button(action: openEditor) {
+                picture
+                    .overlay(alignment: .bottomTrailing) {
+                        ProfileEditBadge()
+                            .offset(x: 4, y: 4)
+                    }
                     .contentShape(Circle())
             }
-            .disabled(isSavingPhoto)
-            .offset(x: 7, y: 7)
-            .accessibilityLabel(Text(verbatim: "Add photo"))
-            .accessibilityIdentifier("you-add-photo")
+            .buttonStyle(.plain)
+            .accessibilityLabel(Text(verbatim: "Edit profile photo"))
+            .accessibilityIdentifier("you-edit-avatar")
         } else {
-            // Photos belong to accounts; for a guest the badge only marks the empty picture.
-            ProfileAddBadge()
-                .accessibilityHidden(true)
+            picture
         }
     }
 
@@ -167,9 +144,7 @@ struct YouView: View {
     @ViewBuilder
     private var primaryAction: some View {
         if isSignedIn {
-            Button {
-                editing = EditProfileModel(store: profileSettingsStore, scope: scope)
-            } label: {
+            Button(action: openEditor) {
                 Label {
                     Text(verbatim: "Edit profile")
                 } icon: {
@@ -314,6 +289,22 @@ struct YouView: View {
 
     // MARK: Actions
 
+    private func openEditor() {
+        guard editing == nil else { return }
+        var transaction = Transaction()
+        transaction.disablesAnimations = true
+        withTransaction(transaction) {
+            editing = EditProfileModel(store: profileSettingsStore, scope: scope)
+        }
+    }
+
+    /// Called by the panel once its own closing animation has finished.
+    private func closeEditor() {
+        var transaction = Transaction()
+        transaction.disablesAnimations = true
+        withTransaction(transaction) { editing = nil }
+    }
+
     /// Guests sign in from the auth screen; leaving the guest session returns there.
     private func leaveGuest() {
         isLeavingGuest = true
@@ -325,26 +316,6 @@ struct YouView: View {
             } catch {
                 signInMessage = error.localizedDescription
             }
-        }
-    }
-
-    /// A photo picked from the badge is saved straight away, through the same model the
-    /// Edit profile sheet uses, so it syncs and resizes the same way.
-    private func savePickedPhoto(_ item: PhotosPickerItem) async {
-        photoMessage = nil
-        let openedScope = scope
-        guard case .signedIn = openedScope else { return }
-        isSavingPhoto = true
-        defer { isSavingPhoto = false }
-        guard let data = try? await item.loadTransferable(type: Data.self) else {
-            photoMessage = "This photo can't be used. Try another one."
-            return
-        }
-        let model = EditProfileModel(store: profileSettingsStore, scope: openedScope)
-        model.choosePhoto(data)
-        let result = await model.save(currentScope: { ProfileScopeKey(identifier: sessionManager.profileScopeIdentifier) })
-        if result == .failed {
-            photoMessage = model.photoErrorMessage ?? "The photo couldn't be saved. Try again."
         }
     }
 }

@@ -2,8 +2,8 @@ import ImageIO
 import SwiftUI
 import UIKit
 
-/// The round profile picture: a photo, or the default silhouette. Drawn with a paper gap and a
-/// thin rust ring so it reads as the app's stamp colour without competing with the name.
+/// The round profile picture: a photo, or the default silhouette, with a hairline edge so a
+/// pale photo still reads as a circle on paper.
 struct ProfileAvatar: View {
     nonisolated enum Source: Equatable, Sendable {
         case none
@@ -17,6 +17,7 @@ struct ProfileAvatar: View {
     var size: CGFloat = 92
 
     @State private var image: UIImage?
+    @Environment(\.displayScale) private var displayScale
 
     var body: some View {
         ZStack {
@@ -30,8 +31,7 @@ struct ProfileAvatar: View {
         }
         .frame(width: size, height: size)
         .clipShape(Circle())
-        .padding(3)
-        .overlay { Circle().strokeBorder(StampMark.color.opacity(0.55), lineWidth: 1) }
+        .overlay { Circle().strokeBorder(WatchGuide.ink.opacity(0.14), lineWidth: 1 / displayScale) }
         .task(id: source) {
             image = await Self.loadImage(source, pixelSide: Int(size * 3))
         }
@@ -82,16 +82,18 @@ struct ProfileSilhouette: View {
     }
 }
 
-/// The small "+" disc on the avatar's corner.
-struct ProfileAddBadge: View {
+/// The small pencil disc on the avatar's corner. It marks the picture as editable; the
+/// button around the avatar carries the action and the label.
+struct ProfileEditBadge: View {
     var body: some View {
-        Image(systemName: "plus")
-            .font(.system(size: 14, weight: .bold))
+        Image(systemName: "pencil")
+            .font(.system(size: 13, weight: .semibold))
             .foregroundStyle(WatchGuide.paper)
-            .frame(width: 30, height: 30)
+            .frame(width: 28, height: 28)
             .background(WatchGuide.ink, in: Circle())
-            .padding(3)
+            .padding(2.5)
             .background(WatchGuide.paper, in: Circle())
+            .accessibilityHidden(true)
     }
 }
 
