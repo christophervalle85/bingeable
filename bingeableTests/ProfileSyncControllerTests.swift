@@ -339,10 +339,10 @@ struct ProfileSyncControllerTests {
 
     @Test("A kept edit is sent on the next sign-in when the account lacks it or has an older copy")
     func keptEditIsSentNextTime() async throws {
-        for remote in [nil, RemoteProfile(displayName: "Old", providerIDs: [8], updatedAt: .distantPast)] {
+        let seen = Date(timeIntervalSince1970: 1_800_000_000)
+        for remote in [nil, RemoteProfile(displayName: "Old", providerIDs: [8], updatedAt: seen)] {
             let store = ProfileTestSupport.makeStore()
-            store.save(settings: ProfileSettings(displayName: "Offline edit", avatarStyle: .classic, bio: "",
-                                                 subscribedProviderIDs: [337]), scope: scope)
+            seedEdit(store, baseline: seen)
             let service = FakeProfileSyncService()
             let controller = ProfileSyncController(service: service, store: store)
             controller.authStateDidChange(.signedIn(uid: uid, email: email))
@@ -365,12 +365,13 @@ struct ProfileSyncControllerTests {
     @Test("A newer copy on the account replaces a kept edit")
     func newerAccountCopyWins() async {
         let store = ProfileTestSupport.makeStore()
-        store.save(settings: ProfileSettings(displayName: "Offline edit", avatarStyle: .classic, bio: "",
-                                             subscribedProviderIDs: [337]), scope: scope)
+        let seen = Date(timeIntervalSince1970: 1_800_000_000)
+        seedEdit(store, baseline: seen)
         let service = FakeProfileSyncService()
         let controller = ProfileSyncController(service: service, store: store)
         controller.authStateDidChange(.signedIn(uid: uid, email: email))
-        service.send(serverSnapshot(RemoteProfile(displayName: "Other phone", providerIDs: [8], updatedAt: .distantFuture)))
+        service.send(serverSnapshot(RemoteProfile(displayName: "Other phone", providerIDs: [8],
+                                                  updatedAt: seen.addingTimeInterval(60))))
 
         let settings = store.storedSettings(for: scope)
         #expect(settings?.displayName == "Other phone")
@@ -405,8 +406,8 @@ struct ProfileSyncControllerTests {
         #expect(await ProfileTestSupport.waitUntil { store.storedSettings(for: scope)?.hasUnsyncedChanges == false })
     }
 
-    @Test("If the photo can't be prepared, the other changes are still written")
-    func photoFailureStillWritesFields() async throws {
+    @Test("A photo whose file is gone stops being unsynced; the other changes are still written")
+    func missingPhotoFileStillWritesFields() async throws {
         let store = ProfileTestSupport.makeStore()
         let service = FakeProfileSyncService()
         let controller = ProfileSyncController(service: service, store: store)
@@ -423,7 +424,109 @@ struct ProfileSyncControllerTests {
         #expect(service.writes[0].upload.displayName == "Sam New")
         #expect(service.writes[0].upload.photo == .unchanged)
         #expect(await ProfileTestSupport.waitUntil { store.storedSettings(for: scope)?.hasUnsyncedChanges == false })
-        #expect(store.storedSettings(for: scope)?.hasUnsyncedPhoto == true)
+        #expect(store.storedSettings(for: scope)?.hasUnsyncedPhoto == false)
+        #expect(store.storedSettings(for: scope)?.photoFileName == nil)
+    }
+
+    @Test("A photo that can't be prepared survives the acknowledgement of the other changes, without repeat writes")
+    func unreadablePhotoSurvivesOwnAcknowledgement() async throws {
+        let store = ProfileTestSupport.makeStore()
+        let service = FakeProfileSyncService()
+        let controller = ProfileSyncController(service: service, store: store)
+        let seen = Date(timeIntervalSince1970: 1_800_000_000)
+        controller.authStateDidChange(.signedIn(uid: uid, email: email))
+        service.send(serverSnapshot(RemoteProfile(displayName: "Sam", updatedAt: seen)))
+
+        // The file exists but isn't an image the codec can read.
+        let name = "\(ProfilePhotoStore.fileNamePrefix(for: scope))-\(UUID().uuidString).jpg"
+        try FileManager.default.createDirectory(at: store.photoStore.directory, withIntermediateDirectories: true)
+        try Data("not a photo".utf8).write(to: store.photoStore.url(forFileName: name))
+        var settings = store.load(scope: scope)
+        settings.displayName = "Sam New"
+        settings.photoFileName = name
+        store.save(settings: settings, scope: scope)
+        #expect(await ProfileTestSupport.waitUntil { service.writes.count == 1 })
+        #expect(await ProfileTestSupport.waitUntil { store.storedSettings(for: scope)?.hasUnsyncedChanges == false })
+
+        // The server's copy of that write, stamped later than anything seen before.
+        let acknowledged = RemoteProfile(displayName: "Sam New", providerIDs: [], updatedAt: seen.addingTimeInterval(5))
+        service.send(serverSnapshot(acknowledged))
+        service.send(serverSnapshot(acknowledged))
+        try? await Task.sleep(for: .milliseconds(100))
+
+        let kept = try #require(store.storedSettings(for: scope))
+        #expect(kept.photoFileName == name)
+        #expect(kept.hasUnsyncedPhoto)
+        #expect(kept.syncBaseline == acknowledged.updatedAt)
+        #expect(service.writes.count == 1)
+    }
+
+    @Test("The device clock doesn't decide who wins", arguments: [-86_400.0 * 365, 0, 86_400.0 * 365])
+    func deviceClockDoesNotDecide(_ skew: TimeInterval) async throws {
+        let seen = Date(timeIntervalSince1970: 1_800_000_000)
+        for (serverTime, editWins) in [(seen, true), (seen.addingTimeInterval(1), false)] {
+            let store = ProfileSettingsStore(defaults: ProfileTestSupport.isolatedDefaults(),
+                                             photoStore: ProfileTestSupport.temporaryPhotoStore(),
+                                             now: { Date().addingTimeInterval(skew) })
+            seedEdit(store, baseline: seen)
+            let service = FakeProfileSyncService()
+            let controller = ProfileSyncController(service: service, store: store)
+            controller.authStateDidChange(.signedIn(uid: uid, email: email))
+            service.send(serverSnapshot(RemoteProfile(displayName: "Other phone", providerIDs: [8], updatedAt: serverTime)))
+
+            if editWins {
+                // Nobody changed the account since the edit began, so the edit is sent.
+                #expect(await ProfileTestSupport.waitUntil { service.writes.count == 1 })
+                #expect(service.writes.first?.upload.displayName == "Offline edit")
+            } else {
+                // The account changed after the edit began, so its copy wins.
+                try? await Task.sleep(for: .milliseconds(50))
+                #expect(service.writes.isEmpty)
+                #expect(store.storedSettings(for: scope)?.displayName == "Other phone")
+                #expect(store.storedSettings(for: scope)?.hasUnsyncedChanges == false)
+            }
+        }
+    }
+
+    @Test("An edit with no known account copy behind it gives way to the account's copy")
+    func editWithoutBaselineGivesWay() async {
+        let store = ProfileTestSupport.makeStore()
+        store.save(settings: ProfileSettings(displayName: "Offline edit", avatarStyle: .classic, bio: "",
+                                             subscribedProviderIDs: [337]), scope: scope)
+        let service = FakeProfileSyncService()
+        let controller = ProfileSyncController(service: service, store: store)
+        controller.authStateDidChange(.signedIn(uid: uid, email: email))
+        service.send(serverSnapshot(RemoteProfile(displayName: "Account", updatedAt: Date(timeIntervalSince1970: 1))))
+        try? await Task.sleep(for: .milliseconds(50))
+        #expect(service.writes.isEmpty)
+        #expect(store.storedSettings(for: scope)?.displayName == "Account")
+    }
+
+    @Test("A copy stamped with another account's uid is never sent")
+    func otherAccountsUnsyncedCopyIsNotPushed() async {
+        let seen = Date(timeIntervalSince1970: 1_800_000_000)
+        for remote in [nil, RemoteProfile(displayName: "Sam", updatedAt: seen)] {
+            let store = ProfileTestSupport.makeStore()
+            store.applySynced(ProfileSettings(displayName: "Previous owner", avatarStyle: .classic, bio: "",
+                                              subscribedProviderIDs: [8], accountUID: "uid-old", hasUnsyncedChanges: true,
+                                              editedAt: seen, serverUpdatedAt: seen, syncBaseline: seen), scope: scope)
+            let service = FakeProfileSyncService()
+            let controller = ProfileSyncController(service: service, store: store)
+            controller.authStateDidChange(.signedIn(uid: uid, email: email))
+            service.send(serverSnapshot(remote))
+            try? await Task.sleep(for: .milliseconds(50))
+            #expect(service.writes.isEmpty)
+            #expect(service.uploads.isEmpty)
+        }
+    }
+
+    /// An unsynced edit made after the device saw the account at `baseline`.
+    private func seedEdit(_ store: ProfileSettingsStore, baseline: Date) {
+        store.applySynced(ProfileSettings(displayName: "Sam", avatarStyle: .classic, bio: "", subscribedProviderIDs: [8],
+                                          accountUID: uid, serverUpdatedAt: baseline), scope: scope)
+        store.save(settings: ProfileSettings(displayName: "Offline edit", avatarStyle: .classic, bio: "",
+                                             subscribedProviderIDs: [337], accountUID: uid,
+                                             serverUpdatedAt: baseline), scope: scope)
     }
 
 #if canImport(FirebaseFirestore)

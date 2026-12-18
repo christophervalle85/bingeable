@@ -157,8 +157,14 @@ struct ProfileSettings: Codable, Equatable {
     var hasUnsyncedChanges: Bool
     /// A photo change on this device the account hasn't confirmed yet.
     var hasUnsyncedPhoto: Bool
-    /// When this device last edited the profile, by the device clock.
+    /// When this device last edited the profile. Only identifies an edit; it is
+    /// never compared with server time.
     var editedAt: Date?
+    /// The account's `updatedAt` (server time) in the last copy this device saw.
+    var serverUpdatedAt: Date?
+    /// `serverUpdatedAt` when the unsynced edits began. The edits are sent only
+    /// while the account is still at or before this time.
+    var syncBaseline: Date?
 
     init(
         displayName: String,
@@ -171,7 +177,9 @@ struct ProfileSettings: Codable, Equatable {
         photoUpdatedAt: Date? = nil,
         hasUnsyncedChanges: Bool = false,
         hasUnsyncedPhoto: Bool = false,
-        editedAt: Date? = nil
+        editedAt: Date? = nil,
+        serverUpdatedAt: Date? = nil,
+        syncBaseline: Date? = nil
     ) {
         self.displayName = displayName
         self.avatarStyle = avatarStyle
@@ -184,6 +192,8 @@ struct ProfileSettings: Codable, Equatable {
         self.hasUnsyncedChanges = hasUnsyncedChanges
         self.hasUnsyncedPhoto = hasUnsyncedPhoto
         self.editedAt = editedAt
+        self.serverUpdatedAt = serverUpdatedAt
+        self.syncBaseline = syncBaseline
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -198,6 +208,8 @@ struct ProfileSettings: Codable, Equatable {
         case hasUnsyncedChanges
         case hasUnsyncedPhoto
         case editedAt
+        case serverUpdatedAt
+        case syncBaseline
     }
 
     // A failed decode discards every saved scope, so each key is optional and
@@ -215,6 +227,8 @@ struct ProfileSettings: Codable, Equatable {
         hasUnsyncedChanges = (try? container.decodeIfPresent(Bool.self, forKey: .hasUnsyncedChanges)) ?? false
         hasUnsyncedPhoto = (try? container.decodeIfPresent(Bool.self, forKey: .hasUnsyncedPhoto)) ?? false
         editedAt = try? container.decodeIfPresent(Date.self, forKey: .editedAt)
+        serverUpdatedAt = try? container.decodeIfPresent(Date.self, forKey: .serverUpdatedAt)
+        syncBaseline = try? container.decodeIfPresent(Date.self, forKey: .syncBaseline)
     }
 
     /// Whether anything differs from the defaults for the scope.
@@ -303,6 +317,11 @@ final class ProfileSettingsStore: ObservableObject {
         var edited = settings
         edited.hasUnsyncedChanges = true
         edited.editedAt = now()
+        edited.serverUpdatedAt = previous.serverUpdatedAt
+        // The first unsynced edit records which account copy it was based on.
+        edited.syncBaseline = previous.hasUnsyncedChanges || previous.hasUnsyncedPhoto
+            ? previous.syncBaseline
+            : previous.serverUpdatedAt
         if previous.photoFileName != settings.photoFileName {
             edited.hasUnsyncedPhoto = true
             edited.photoUpdatedAt = nil
@@ -395,7 +414,9 @@ final class ProfileSettingsStore: ObservableObject {
             photoUpdatedAt: isAccount ? settings.photoUpdatedAt : nil,
             hasUnsyncedChanges: isAccount && settings.hasUnsyncedChanges,
             hasUnsyncedPhoto: isAccount && settings.hasUnsyncedPhoto,
-            editedAt: isAccount ? settings.editedAt : nil
+            editedAt: isAccount ? settings.editedAt : nil,
+            serverUpdatedAt: isAccount ? settings.serverUpdatedAt : nil,
+            syncBaseline: isAccount ? settings.syncBaseline : nil
         )
     }
 

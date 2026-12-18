@@ -304,6 +304,10 @@ final class ProfileSyncController {
     /// Set while this device's own photo upload has not been seen back from the server.
     private var awaitingOwnPhotoStamp = false
     private var photoFetchStamp: Date?
+    /// The last profile this device wrote, to recognize its acknowledgement.
+    private var lastWritten: ProfileUpload?
+    /// Set when an unsynced photo could not be prepared; it is tried again on the next start.
+    private var photoRetryWaitsForNextStart = false
 
     init(
         service: any ProfileSyncServicing,
@@ -359,11 +363,13 @@ final class ProfileSyncController {
         lastPhotoWrite = nil
         awaitingOwnPhotoStamp = false
         photoFetchStamp = nil
+        lastWritten = nil
+        photoRetryWaitsForNextStart = false
         let generation = generation
 
         localChangesSubscription = store.localChanges
             .filter { $0.scope == next.scope }
-            .sink { [weak self] _ in self?.enqueuePush(generation: generation) }
+            .sink { [weak self] _ in self?.localEditDidHappen(generation: generation) }
 
         do {
             observation = try service.observeProfile(for: next.uid) { [weak self] result in
@@ -409,13 +415,15 @@ final class ProfileSyncController {
         }
         guard let account else { return }
         let local = store.storedSettings(for: account.scope)
-        let hasUnsynced = local.map { $0.hasUnsyncedChanges || $0.hasUnsyncedPhoto } ?? false
+        // A copy stamped with another uid is not this account's to send.
+        let ownsLocal = local.map { $0.accountUID == nil || $0.accountUID == account.uid } ?? false
+        let hasUnsynced = ownsLocal && (local.map { $0.hasUnsyncedChanges || $0.hasUnsyncedPhoto } ?? false)
 
         guard let remote = snapshot.profile, remote.hasProfileFields else {
             guard !snapshot.isFromCache else { return }
             if hasUnsynced {
                 didConsiderInitialUpload = true
-                enqueuePush(generation: generation)
+                if let local, needsPush(local) { enqueuePush(generation: generation) }
             } else {
                 considerInitialUpload(generation: generation)
             }
@@ -423,17 +431,47 @@ final class ProfileSyncController {
         }
         didConsiderInitialUpload = true
 
-        if hasUnsynced, let local {
-            // Last edit wins: keep this device's unsynced edit unless the account
-            // was written after it.
-            if let remoteTime = remote.updatedAt, let editedAt = local.editedAt, remoteTime > editedAt {
-                apply(remote, discardingUnsynced: true, generation: generation)
-            } else if !snapshot.isFromCache {
-                enqueuePush(generation: generation)
-            }
+        guard hasUnsynced, var local else {
+            apply(remote, discardingUnsynced: true, generation: generation)
             return
         }
-        apply(remote, discardingUnsynced: false, generation: generation)
+        if let lastWritten, Self.profile(remote, shows: lastWritten) {
+            // The account's copy of this device's own write. What is still
+            // unsynced (an edit made since, or a photo waiting for a retry) stays.
+            local.serverUpdatedAt = remote.updatedAt
+            local.syncBaseline = remote.updatedAt
+            local.accountUID = account.uid
+            store.applySynced(local, scope: account.scope)
+            if !snapshot.isFromCache, needsPush(local) { enqueuePush(generation: generation) }
+            return
+        }
+        // Send the edits only if nobody changed the account since they began.
+        let accountUnchanged: Bool
+        if let remoteTime = remote.updatedAt {
+            accountUnchanged = local.syncBaseline.map { remoteTime <= $0 } ?? false
+        } else {
+            accountUnchanged = true
+        }
+        if accountUnchanged {
+            if !snapshot.isFromCache, needsPush(local) { enqueuePush(generation: generation) }
+        } else {
+            apply(remote, discardingUnsynced: true, generation: generation)
+        }
+    }
+
+    /// Whether the copy holds something a push could send now.
+    private func needsPush(_ settings: ProfileSettings) -> Bool {
+        settings.hasUnsyncedChanges || (settings.hasUnsyncedPhoto && !photoRetryWaitsForNextStart)
+    }
+
+    /// An edit made while signed in belongs to this account.
+    private func localEditDidHappen(generation: Int) {
+        guard let account, self.generation == generation else { return }
+        if var settings = store.storedSettings(for: account.scope), settings.accountUID != account.uid {
+            settings.accountUID = account.uid
+            store.applySynced(settings, scope: account.scope)
+        }
+        enqueuePush(generation: generation)
     }
 
     private func apply(_ remote: RemoteProfile, discardingUnsynced: Bool, generation: Int) {
@@ -445,6 +483,7 @@ final class ProfileSyncController {
         let curated = Set(ProfileProviderOption.curatedOptions.map(\.id))
         merged.subscribedProviderIDs = Set(remote.providerIDs ?? []).intersection(curated)
         merged.accountUID = account.uid
+        merged.serverUpdatedAt = remote.updatedAt
         if discardingUnsynced {
             merged.hasUnsyncedChanges = false
             merged.hasUnsyncedPhoto = false
@@ -551,22 +590,32 @@ final class ProfileSyncController {
 
     /// Returns what was written, or nil when nothing was written.
     private func push(account: Account, generation: Int) async -> ProfileUpload? {
-        guard let local = store.storedSettings(for: account.scope),
-              local.hasUnsyncedChanges || local.hasUnsyncedPhoto else { return nil }
+        guard var local = store.storedSettings(for: account.scope),
+              local.accountUID == nil || local.accountUID == account.uid,
+              needsPush(local) else { return nil }
 
         var photo = ProfilePhotoUpload.unchanged
-        if local.hasUnsyncedPhoto {
+        if local.hasUnsyncedPhoto, !photoRetryWaitsForNextStart {
             if let name = local.photoFileName {
-                if let jpeg = try? await store.photoStore.uploadData(forFileName: name, scope: account.scope) {
+                let file = store.photoStore.url(forFileName: name)
+                if !FileManager.default.fileExists(atPath: file.path) {
+                    // Nothing left to send. The account's photo returns on the next snapshot.
+                    local.photoFileName = nil
+                    local.photoUpdatedAt = nil
+                    local.hasUnsyncedPhoto = false
+                    store.applySynced(local, scope: account.scope)
+                } else if let jpeg = try? await store.photoStore.uploadData(forFileName: name, scope: account.scope) {
                     photo = .replace(jpeg)
                 } else {
-                    // The other fields still go; the photo stays unsynced.
+                    // The other fields still go; the photo stays unsynced until the next start.
+                    photoRetryWaitsForNextStart = true
                     logger.error("Profile photo could not be prepared for upload")
                 }
             } else {
                 photo = .remove
             }
         }
+        guard local.hasUnsyncedChanges || photo != .unchanged else { return nil }
         if photo != .unchanged {
             if let lastPhotoWrite {
                 let wait = Self.photoWriteInterval - lastPhotoWrite.duration(to: now())
@@ -587,6 +636,7 @@ final class ProfileSyncController {
             return nil
         }
         guard self.generation == generation else { return upload }
+        lastWritten = upload
         remoteDocumentExists = true
         markConfirmed(local, photo: photo, account: account)
         return upload
@@ -617,8 +667,11 @@ final class ProfileSyncController {
     }
 
     private static func snapshot(_ snapshot: ProfileDocumentSnapshot, shows upload: ProfileUpload) -> Bool {
-        guard let remote = snapshot.profile else { return false }
-        return remote.displayName == upload.displayName
+        snapshot.profile.map { profile($0, shows: upload) } ?? false
+    }
+
+    private static func profile(_ remote: RemoteProfile, shows upload: ProfileUpload) -> Bool {
+        remote.displayName == upload.displayName
             && remote.username == upload.username
             && Set(remote.providerIDs ?? []) == Set(upload.providerIDs)
     }
