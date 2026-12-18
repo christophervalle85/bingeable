@@ -38,16 +38,51 @@ firebase emulators:start --only auth,firestore
 Run the functions and Firestore rules tests against the local emulators from the repository root:
 
 ```bash
-firebase emulators:exec --project demo-bingeable --only auth,firestore "npm --prefix functions test && node --test firebase/library-rules.test.cjs && node --test firebase/profile-rules.test.cjs"
+firebase emulators:exec --project demo-bingeable --only auth,firestore "npm --prefix functions test && node --test firebase/library-rules.test.cjs && node --test firebase/profile-rules.test.cjs && node --test scripts/migrate-usernames.test.cjs"
 ```
 
-`profile-rules.test.cjs` covers the profile fields on `users/{uid}` and the photo at `users/{uid}/profile/photo`.
+`profile-rules.test.cjs` covers the profile fields on `users/{uid}`, the photo at `users/{uid}/profile/photo` and username claims in `usernames/{name}`. `migrate-usernames.test.cjs` covers the username migration script. It needs the functions dependencies installed (`npm --prefix functions ci`).
 
 ## Deploy rules/indexes
 
 ```bash
 firebase deploy --only firestore:rules,firestore:indexes
 ```
+
+## Unique usernames
+
+Each username has a `usernames/{name}` document holding `{uid, createdAt}`. The app adds `username` to `users/{uid}` and creates that document in the same batch, and the rules accept the pair only together. A client can't change or delete either one afterwards. A signed-in, non-anonymous user can `get` a name to check it: a free name returns not found, the caller's own name is readable, and a name held by someone else is denied.
+
+A new username is 3 to 20 characters of `a-z`, `0-9` and `_`. It starts with a letter, doesn't end with `_`, has no `__`, and isn't on the reserved list in `firestore.rules`. Usernames set before claims existed keep their original `^[a-z0-9_]{3,20}$` check until the migration below has run.
+
+### Migrating existing usernames
+
+`scripts/migrate-usernames.cjs` reads every `users` document, earliest `createdAt` first. For each username that passes the new-name check and is free, it creates `usernames/{name}` with `{uid, createdAt, migrated: true}`. It removes `username` from the profile when the name fails the check or an earlier account already holds it, so the app asks that account for a new one. The script uses the Admin SDK from the functions dependencies, and a second run makes no further changes.
+
+| Flag | Effect |
+| --- | --- |
+| `--project <id>` | Required. The Firebase project to read. |
+| `--apply` | Writes the changes. Without it the script is a dry run and writes nothing. |
+| `--verbose` | Lists each account's uid, username and outcome. Without it the output is counts only. |
+| `--allow-prod` | Required as well as `--project bingeable-prod`. |
+
+The script talks to the Firestore emulator when `FIRESTORE_EMULATOR_HOST` is set. Otherwise it uses Application Default Credentials for the named project.
+
+```bash
+# Dry run, counts only
+node scripts/migrate-usernames.cjs --project bingeable-b8e5e
+# Write the changes
+node scripts/migrate-usernames.cjs --project bingeable-b8e5e --apply
+```
+
+### Rollout order
+
+Do these in order for each project, development first. Each step against `bingeable-b8e5e` or `bingeable-prod` needs approval, and production needs its own.
+
+1. Deploy the rules: `firebase deploy --only firestore:rules --project <id>`.
+2. Run the migration as a dry run and check the counts.
+3. Run it again with `--apply`.
+4. Release the app version that claims usernames.
 
 ## Catalog job
 
