@@ -149,9 +149,10 @@ struct SignUpView: View {
             defer { isLoading = false }
             do {
                 try await session.signUp(email: email, password: password)
-                // Saved to the new account's profile, which sends it to the account.
+                // Saved to the new account's profile, which sends it to the account. If it
+                // can't be, the You tab says where to set it; the account itself is fine.
                 if !chosenUsername.isEmpty {
-                    profiles.claimUsername(chosenUsername, forNewAccount: session.catalogIdentityUser())
+                    profiles.saveSignUpUsername(chosenUsername, forNewAccount: session.catalogIdentityUser())
                 }
             } catch {
                 errorMessage = error.localizedDescription

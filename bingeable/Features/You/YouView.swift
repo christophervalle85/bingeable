@@ -83,7 +83,7 @@ struct YouView: View {
                         .padding(.top, 11)
                 }
             }
-            if let message = signInMessage {
+            if let message = signInMessage ?? accountNotice {
                 Text(verbatim: message)
                     .font(.footnote)
                     .foregroundStyle(WatchGuide.ink)
@@ -133,6 +133,12 @@ struct YouView: View {
         .accessibilityLabel(Text(verbatim: identityLabel))
         .accessibilityAddTraits(.isHeader)
         .accessibilityIdentifier("you-identity")
+    }
+
+    /// A message left for this account, such as a sign-up username that wasn't saved.
+    private var accountNotice: String? {
+        guard isSignedIn, let notice = profileSettingsStore.notice, notice.scope == scope else { return nil }
+        return notice.text
     }
 
     private var identityLabel: String {
@@ -291,6 +297,7 @@ struct YouView: View {
 
     private func openEditor() {
         guard editing == nil else { return }
+        profileSettingsStore.clearNotice()
         var transaction = Transaction()
         transaction.disablesAnimations = true
         withTransaction(transaction) {

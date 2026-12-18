@@ -161,6 +161,26 @@ struct EditProfileModelTests {
         #expect(model.pendingPhoto != .unchanged, "Cancel is ignored while saving.")
     }
 
+    @Test("A sign-up username that can't be saved leaves a notice for that account")
+    func failedSignUpUsernameLeavesNotice() throws {
+        let store = ProfileTestSupport.makeStore()
+        let user = AuthSessionUser(uid: "uid-sam", email: "sam@example.com")
+        store.save(settings: ProfileSettings(displayName: "Sam", avatarStyle: .classic, bio: "", subscribedProviderIDs: [],
+                                             username: "already"), scope: scope)
+        #expect(!store.saveSignUpUsername("sam_99", forNewAccount: user))
+        let notice = try #require(store.notice)
+        #expect(notice.scope == scope)
+        #expect(notice.text == "Your username wasn't saved. You can set it in Edit profile.")
+        store.clearNotice()
+        #expect(store.notice == nil)
+
+        let other = ProfileTestSupport.makeStore()
+        #expect(other.saveSignUpUsername("sam_99", forNewAccount: user))
+        #expect(other.notice == nil)
+        #expect(!other.saveSignUpUsername("sam_99", forNewAccount: nil))
+        #expect(other.notice == nil, "Without an account there is no You tab to tell.")
+    }
+
     @Test("Saving to the store never replaces or clears a set username")
     func storeKeepsSetUsername() {
         let store = ProfileTestSupport.makeStore()

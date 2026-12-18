@@ -1,5 +1,6 @@
-import Foundation
 import Combine
+import Foundation
+import os
 
 struct ProfileProviderOption: Identifiable, Hashable {
     let id: Int
@@ -263,12 +264,16 @@ struct ProfileSettingsChange {
 final class ProfileSettingsStore: ObservableObject {
     @Published private(set) var currentSettings: ProfileSettings = .defaults(for: .guest)
     private(set) var currentScope: ProfileScopeKey = .guest
+    /// A one-off message for an account's You tab, such as a username from sign-up that
+    /// couldn't be saved. Kept in memory only.
+    @Published private(set) var notice: (scope: ProfileScopeKey, text: String)?
 
     /// Emits after each user edit (save or service toggle), for account sync.
     let localChanges = PassthroughSubject<ProfileSettingsChange, Never>()
     let photoStore: ProfilePhotoStore
 
     private let defaults: UserDefaults
+    private let logger = Logger(subsystem: "bingeable", category: "Profile")
 
     private enum Keys {
         static let settingsByScope = "profile.settings.byScope.v1"
@@ -358,6 +363,25 @@ final class ProfileSettingsStore: ObservableObject {
     func claimUsername(_ raw: String, forNewAccount user: AuthSessionUser?) -> Bool {
         guard let user, !user.isAnonymous else { return false }
         return claimUsername(raw, for: ProfileScopeKey(accountUID: user.uid, email: user.email))
+    }
+
+    /// Saves the username chosen at sign-up, or leaves a notice on the You tab when it
+    /// can't be, saying where to set it instead. Returns whether it was saved.
+    @discardableResult
+    func saveSignUpUsername(_ raw: String, forNewAccount user: AuthSessionUser?) -> Bool {
+        if claimUsername(raw, forNewAccount: user) { return true }
+        logger.error("A username chosen at sign-up was not saved")
+        if let user, !user.isAnonymous {
+            notice = (
+                ProfileScopeKey(accountUID: user.uid, email: user.email),
+                "Your username wasn't saved. You can set it in Edit profile."
+            )
+        }
+        return false
+    }
+
+    func clearNotice() {
+        notice = nil
     }
 
     /// Stores a copy received from the account. It is not reported as a local change.
