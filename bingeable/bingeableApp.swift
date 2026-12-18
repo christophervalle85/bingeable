@@ -26,6 +26,7 @@ struct bingeableApp: App {
     @StateObject private var libraryStore: LibraryStore
     @StateObject private var recentSearchStore: RecentSearchStore
     @StateObject private var profileSettingsStore: ProfileSettingsStore
+    @StateObject private var regionSettings: RegionSettings
     @StateObject private var libraryViewModel: LibraryViewModel
     @Environment(\.scenePhase) private var scenePhase
 
@@ -44,6 +45,7 @@ struct bingeableApp: App {
         let libraryStore = LibraryStore(context: container.mainContext)
         let recentSearchStore = RecentSearchStore(context: container.mainContext)
         let profileSettingsStore = ProfileSettingsStore()
+        let regionSettings = RegionSettings()
         let environment = ProcessInfo.processInfo.environment
 
         libraryStore.configure(syncService: appContainer.librarySyncService)
@@ -88,6 +90,7 @@ struct bingeableApp: App {
 
         if environment["UI_TEST_RESET_PROFILE"] == "1" {
             profileSettingsStore.clearAll()
+            regionSettings.reset()
         }
 
         if let rawSeedCount = environment["UI_TEST_LIBRARY_SEED_COUNT"],
@@ -99,6 +102,7 @@ struct bingeableApp: App {
         _libraryStore = StateObject(wrappedValue: libraryStore)
         _recentSearchStore = StateObject(wrappedValue: recentSearchStore)
         _profileSettingsStore = StateObject(wrappedValue: profileSettingsStore)
+        _regionSettings = StateObject(wrappedValue: regionSettings)
         _libraryViewModel = StateObject(wrappedValue: libraryViewModel)
     }
 
@@ -110,6 +114,7 @@ struct bingeableApp: App {
                 .environmentObject(libraryStore)
                 .environmentObject(recentSearchStore)
                 .environmentObject(profileSettingsStore)
+                .environmentObject(regionSettings)
                 .environmentObject(libraryViewModel)
                 .onChange(of: scenePhase, initial: true) { _, phase in
                     if phase == .active {

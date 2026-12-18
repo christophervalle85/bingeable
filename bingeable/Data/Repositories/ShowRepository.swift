@@ -85,6 +85,13 @@ actor TMDBShowRepository: ShowRepository {
         let seasonNumber: Int
     }
 
+    /// Provider lookups are shared per show and country, so a region change never joins the
+    /// old country's lookup.
+    private struct ProviderKey: Hashable {
+        let showID: Int
+        let country: String
+    }
+
     private struct SeasonCacheEntry {
         let episodes: [ShowEpisode]
         let fetchedAt: Date
@@ -104,12 +111,13 @@ actor TMDBShowRepository: ShowRepository {
     /// Detail, providers and seasons: `client` itself, or the `showDetail` function.
     private let detailSource: any ShowDetailSource
     private let detailCache: ShowDetailCache
-    private let regionCode: String
+    /// Read once per provider lookup, so a region change applies to the next one.
+    private let regionProvider: any RegionProviding
     private let listCacheTTL: TimeInterval
 
     private var listCache: [ListKind: ListCacheEntry] = [:]
     private var detailTasks: [Int: Request<ShowDetailRefresh>] = [:]
-    private var providerTasks: [Int: Task<WatchAvailability, Error>] = [:]
+    private var providerTasks: [ProviderKey: Task<WatchAvailability, Error>] = [:]
     private var seasonEpisodeTasks: [SeasonKey: Request<[ShowEpisode]>] = [:]
     private var genreLookup: [Int: Genre] = [:]
     private var genreLookupTask: Task<[Int: Genre], Error>?
@@ -124,13 +132,13 @@ actor TMDBShowRepository: ShowRepository {
         client: TMDBClient,
         detailSource: (any ShowDetailSource)? = nil,
         detailCache: ShowDetailCache,
-        regionProvider: RegionProviding,
+        regionProvider: any RegionProviding,
         listCacheTTL: TimeInterval = 300
     ) {
         self.client = client
         self.detailSource = detailSource ?? client
         self.detailCache = detailCache
-        self.regionCode = regionProvider.regionCode
+        self.regionProvider = regionProvider
         self.listCacheTTL = listCacheTTL
     }
 
@@ -238,8 +246,9 @@ actor TMDBShowRepository: ShowRepository {
 
     func watchAvailability(showID: Int) async throws -> WatchAvailability {
         // A region that isn't ISO alpha-2 (such as 419) has no TMDB entry, so don't ask.
-        guard let country = ShowDetailRefusal.validRegion(regionCode) else { return .unconfirmed }
-        if let task = providerTasks[showID] {
+        guard let country = ShowDetailRefusal.validRegion(regionProvider.regionCode) else { return .unconfirmed }
+        let key = ProviderKey(showID: showID, country: country)
+        if let task = providerTasks[key] {
             return try await task.value
         }
 
@@ -264,8 +273,11 @@ actor TMDBShowRepository: ShowRepository {
             }
         }
 
-        providerTasks[showID] = task
-        defer { providerTasks[showID] = nil }
+        providerTasks[key] = task
+        defer {
+            // `clearCache` may have dropped this task and a newer lookup taken the key.
+            if providerTasks[key] == task { providerTasks[key] = nil }
+        }
         return try await task.value
     }
 
