@@ -19,13 +19,15 @@ final class YouViewUITests: WatchGuideUITestCase {
             if tab == "Library" {
                 let list = app.scrollViews["library-list"]
                 list.swipeUp()
+                // A swipe keeps scrolling for a moment; measure once the list has stopped.
+                settle(list)
                 let visible = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "library-row-")).allElementsBoundByIndex
                 guard let anchor = visible.first(where: { $0.isHittable && app.frame.insetBy(dx: 0, dy: 140).contains(CGPoint(x: $0.frame.midX, y: $0.frame.midY)) }) else {
                     XCTFail("A scrolled Library should have a visible poster.")
                     return
                 }
                 libraryAnchor = app.buttons[anchor.identifier]
-                libraryOffset = anchor.frame.midY
+                libraryOffset = settledMidY(of: app.buttons[anchor.identifier])
             }
             if tab == "Search" {
                 let field = app.textFields["search-query"]
@@ -41,13 +43,31 @@ final class YouViewUITests: WatchGuideUITestCase {
             root.tap()
             XCTAssertTrue(root.isSelected)
             if let libraryAnchor, let libraryOffset {
-                XCTAssertEqual(libraryAnchor.frame.midY, libraryOffset, accuracy: 3)
+                XCTAssertEqual(settledMidY(of: libraryAnchor), libraryOffset, accuracy: 3)
             }
             if tab == "Search" {
                 XCTAssertEqual(app.textFields["search-query"].value as? String, "arc")
                 XCTAssertTrue(app.buttons["search-result-94605"].exists)
             }
         }
+    }
+
+    /// Waits until the element stops moving, then returns where its middle is.
+    private func settledMidY(of element: XCUIElement, timeout: TimeInterval = 4) -> CGFloat {
+        var last = element.frame.midY
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            Thread.sleep(forTimeInterval: 0.25)
+            let now = element.frame.midY
+            if abs(now - last) < 0.5 { return now }
+            last = now
+        }
+        return last
+    }
+
+    private func settle(_ scrollView: XCUIElement) {
+        let first = scrollView.descendants(matching: .button).firstMatch
+        _ = settledMidY(of: first.exists ? first : scrollView)
     }
 
     func testGuestSeesSilhouetteNameAndSignInOnly() {
