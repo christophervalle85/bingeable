@@ -79,8 +79,10 @@ struct YouView: View {
                 avatar
                 VStack(alignment: .leading, spacing: 0) {
                     nameAndHandle
-                    primaryAction
-                        .padding(.top, 11)
+                    if !isSignedIn {
+                        signInButton
+                            .padding(.top, 11)
+                    }
                 }
             }
             if let message = signInMessage ?? accountNotice {
@@ -104,10 +106,12 @@ struct YouView: View {
                         ProfileEditBadge()
                             .offset(x: 4, y: 4)
                     }
-                    .contentShape(Circle())
+                    // The whole picture and the badge, which sits past the circle's edge.
+                    .contentShape(Rectangle().inset(by: -4))
             }
             .buttonStyle(.plain)
-            .accessibilityLabel(Text(verbatim: "Edit profile photo"))
+            // The only way into Edit profile, so it carries that name.
+            .accessibilityLabel(Text(verbatim: "Edit profile"))
             .accessibilityIdentifier("you-edit-avatar")
         } else {
             picture
@@ -147,38 +151,25 @@ struct YouView: View {
         return parts.joined(separator: ", ")
     }
 
-    @ViewBuilder
-    private var primaryAction: some View {
-        if isSignedIn {
-            Button(action: openEditor) {
-                Label {
-                    Text(verbatim: "Edit profile")
-                } icon: {
-                    Image(systemName: "pencil")
+    /// Guests only: signed in, the picture's pencil badge is the way into Edit profile.
+    private var signInButton: some View {
+        Button {
+            leaveGuest()
+        } label: {
+            Label {
+                Text(verbatim: "Sign in")
+            } icon: {
+                if isLeavingGuest {
+                    ProgressView().controlSize(.small).tint(WatchGuide.paper)
+                } else {
+                    Image(systemName: "arrow.right")
                 }
-                .labelStyle(PillLabelStyle(iconFirst: true))
             }
-            .buttonStyle(PillButtonStyle(filled: false))
-            .accessibilityIdentifier("you-edit-profile")
-        } else {
-            Button {
-                leaveGuest()
-            } label: {
-                Label {
-                    Text(verbatim: "Sign in")
-                } icon: {
-                    if isLeavingGuest {
-                        ProgressView().controlSize(.small).tint(WatchGuide.paper)
-                    } else {
-                        Image(systemName: "arrow.right")
-                    }
-                }
-                .labelStyle(PillLabelStyle(iconFirst: false))
-            }
-            .buttonStyle(PillButtonStyle(filled: true))
-            .disabled(isLeavingGuest)
-            .accessibilityIdentifier("you-sign-in")
+            .labelStyle(PillLabelStyle(iconFirst: false))
         }
+        .buttonStyle(PillButtonStyle(filled: true))
+        .disabled(isLeavingGuest)
+        .accessibilityIdentifier("you-sign-in")
     }
 
     // MARK: Services

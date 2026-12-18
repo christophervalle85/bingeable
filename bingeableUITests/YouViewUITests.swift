@@ -271,34 +271,31 @@ final class YouViewUITests: WatchGuideUITestCase {
         let app = try openYouSignedIn()
         let avatar = app.buttons["you-edit-avatar"]
         XCTAssertTrue(avatar.waitForExistence(timeout: 5))
-        XCTAssertEqual(avatar.label, "Edit profile photo")
+        XCTAssertEqual(avatar.label, "Edit profile")
+        // The badge is the only way in: no pill under the name, no add-photo badge.
+        XCTAssertFalse(app.buttons["you-edit-profile"].exists)
         XCTAssertFalse(app.buttons["you-add-photo"].exists)
         capture("You tab signed in", app)
 
         avatar.tap()
-        let panel = app.descendants(matching: .any).matching(identifier: "edit-profile-panel").firstMatch
+        let panel = editPanel(in: app)
         XCTAssertTrue(panel.waitForExistence(timeout: 5))
         XCTAssertTrue(app.staticTexts["edit-profile-title"].exists)
-        XCTAssertLessThanOrEqual(panel.frame.minX, app.frame.minX + 1, "The panel sits against the leading edge.")
-        XCTAssertLessThan(panel.frame.maxX, app.frame.maxX, "A strip of the dimmed tab stays visible.")
-        XCTAssertTrue(app.buttons["edit-profile-save"].exists)
-        XCTAssertFalse(app.buttons["edit-profile-save"].isEnabled)
-        capture("Edit profile panel", app)
+        XCTAssertEqual(panel.frame.width, app.frame.width, accuracy: 1, "The page covers the whole width.")
+        let save = app.buttons["edit-profile-save"]
+        XCTAssertTrue(save.exists)
+        XCTAssertFalse(save.isEnabled, "Nothing to save yet.")
+        capture("Edit profile page", app)
 
         app.buttons["edit-profile-cancel"].tap()
         XCTAssertTrue(panel.waitForNonExistence(timeout: 5))
         XCTAssertTrue(identity(in: app).exists)
-
-        app.buttons["you-edit-profile"].tap()
-        XCTAssertTrue(panel.waitForExistence(timeout: 5))
-        app.buttons["edit-profile-cancel"].tap()
-        XCTAssertTrue(panel.waitForNonExistence(timeout: 5))
     }
 
     func testPanelShowsAUsernameAsLocked() throws {
         let app = try openYouSignedIn()
         let hasUsername = identity(in: app).label.contains("@")
-        app.buttons["you-edit-profile"].tap()
+        app.buttons["you-edit-avatar"].tap()
         XCTAssertTrue(app.staticTexts["edit-profile-title"].waitForExistence(timeout: 5))
         let locked = app.descendants(matching: .any).matching(identifier: "edit-profile-username-locked").firstMatch
         let field = app.textFields["edit-profile-username"]
@@ -314,21 +311,42 @@ final class YouViewUITests: WatchGuideUITestCase {
         capture("Edit profile username", app)
     }
 
-    func testTappingTheDimmedTabWithAnEditAsksBeforeClosing() throws {
+    func testSwipingBackClosesThePageAndAsksFirstWithAnEdit() throws {
         let app = try openYouSignedIn()
-        app.buttons["you-edit-profile"].tap()
+        let avatar = app.buttons["you-edit-avatar"]
+        avatar.tap()
+        let panel = editPanel(in: app)
+        XCTAssertTrue(panel.waitForExistence(timeout: 5))
+        swipeBack(app)
+        XCTAssertTrue(panel.waitForNonExistence(timeout: 5), "With no edits, a swipe closes the page.")
+
+        avatar.tap()
         let name = app.textFields["edit-profile-name"]
         XCTAssertTrue(name.waitForExistence(timeout: 5))
         name.tap()
         name.typeText("x")
-        app.coordinate(withNormalizedOffset: CGVector(dx: 0.97, dy: 0.5)).tap()
+        XCTAssertTrue(app.buttons["edit-profile-save"].isEnabled)
+        // Leave the field first: the swipe doesn't start while typing.
+        app.staticTexts["edit-profile-title"].tap()
+        swipeBack(app)
         let discard = app.buttons["edit-profile-discard"]
         XCTAssertTrue(discard.waitForExistence(timeout: 5))
         discard.tap()
-        XCTAssertTrue(name.waitForNonExistence(timeout: 5))
+        XCTAssertTrue(panel.waitForNonExistence(timeout: 5))
     }
 
     // MARK: Helpers
+
+    private func editPanel(in app: XCUIApplication) -> XCUIElement {
+        app.descendants(matching: .any).matching(identifier: "edit-profile-panel").firstMatch
+    }
+
+    /// Drags across the middle of the page toward the leading edge.
+    private func swipeBack(_ app: XCUIApplication) {
+        let start = app.coordinate(withNormalizedOffset: CGVector(dx: 0.85, dy: 0.62))
+        let end = app.coordinate(withNormalizedOffset: CGVector(dx: 0.1, dy: 0.62))
+        start.press(forDuration: 0.05, thenDragTo: end)
+    }
 
     /// The You tab for an account already signed in on this simulator, or a skip.
     private func openYouSignedIn() throws -> XCUIApplication {

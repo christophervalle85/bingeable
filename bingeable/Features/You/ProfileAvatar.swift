@@ -87,12 +87,16 @@ struct ProfileSilhouette: View {
 struct ProfileEditBadge: View {
     var body: some View {
         Image(systemName: "pencil")
-            .font(.system(size: 13, weight: .semibold))
+            .font(.system(size: 14, weight: .semibold))
             .foregroundStyle(WatchGuide.paper)
-            .frame(width: 28, height: 28)
+            // The pencil's tip sits low-left; nudge it to the disc's optical centre.
+            .offset(x: 0.5, y: -0.5)
+            .frame(width: 30, height: 30)
             .background(WatchGuide.ink, in: Circle())
-            .padding(2.5)
+            // A paper ring keeps the disc separate from any photo behind it.
+            .padding(3)
             .background(WatchGuide.paper, in: Circle())
+            .shadow(color: .black.opacity(0.12), radius: 2, x: 0, y: 1)
             .accessibilityHidden(true)
     }
 }
