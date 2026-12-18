@@ -33,6 +33,16 @@ firebase emulators:start --only auth,firestore
 - `FIRESTORE_EMULATOR_HOST=127.0.0.1`
 - `FIRESTORE_EMULATOR_PORT=8080`
 
+## Test rules
+
+Run the functions and Firestore rules tests against the local emulators from the repository root:
+
+```bash
+firebase emulators:exec --project demo-bingeable --only auth,firestore "npm --prefix functions test && node --test firebase/library-rules.test.cjs && node --test firebase/profile-rules.test.cjs"
+```
+
+`profile-rules.test.cjs` covers the profile fields on `users/{uid}` and the photo at `users/{uid}/profile/photo`.
+
 ## Deploy rules/indexes
 
 ```bash

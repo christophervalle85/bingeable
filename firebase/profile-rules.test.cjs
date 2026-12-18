@@ -188,6 +188,11 @@ test('providerIDs hold only the curated services, once each', async () => {
 });
 
 test('photoUpdatedAt is set by the server clock or carried over', async () => {
+  const creator = await account();
+  await expectStatus(creator, [createProfile(creator, { photoUpdatedAt: fixedTime })], 403, 'client photoUpdatedAt on create');
+  await expectStatus(creator, [createProfile(creator, {}, { stamped: ['createdAt', 'updatedAt', 'photoUpdatedAt'] })], 200,
+    'server photoUpdatedAt on create');
+
   const user = await newProfile();
   await expectStatus(user, [updateProfile(user, { photoUpdatedAt: fixedTime })], 403, 'client photoUpdatedAt');
   await expectStatus(user, [updateProfile(user, {}, { stamped: ['updatedAt', 'photoUpdatedAt'] })], 200,
