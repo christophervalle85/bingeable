@@ -132,8 +132,7 @@ private struct WelcomeView: View {
     }
 }
 
-/// Three sample posters fanned like cards on a table; the front one carries the caption the
-/// app would show for it.
+/// Three sample posters fanned like cards on a table.
 private struct WelcomePosterFan: View {
     let width: CGFloat
 
@@ -170,27 +169,8 @@ private struct WelcomePosterFan: View {
             .frame(width: posterWidth, height: posterHeight)
             .clipShape(shape)
             .overlay { shape.strokeBorder(.white.opacity(0.5), lineWidth: 1) }
-            .overlay(alignment: .bottomLeading) {
-                if isFront {
-                    caption
-                }
-            }
             .shadow(color: WatchGuide.ink.opacity(isFront ? 0.28 : 0.18), radius: isFront ? 16 : 10, y: 8)
             .rotationEffect(.degrees(card.angle))
             .offset(x: width * card.offset * 0.62, y: isFront ? -6 : 10)
-    }
-
-    private var caption: some View {
-        Label {
-            Text(verbatim: "Full series")
-        } icon: {
-            Image(systemName: "checkmark")
-        }
-        .font(.caption.weight(.semibold))
-        .foregroundStyle(WatchGuide.green)
-        .padding(.horizontal, 10)
-        .padding(.vertical, 6)
-        .background(WatchGuide.paper, in: Capsule())
-        .padding(10)
     }
 }
