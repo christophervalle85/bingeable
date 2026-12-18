@@ -7,14 +7,15 @@ import Testing
 struct ShowDetailRegionTests {
     private let past = Date(timeIntervalSince1970: 1_650_000_000)
 
-    @Test("A snapshot listing another country's services opens without them and looks them up again")
+    @Test("A snapshot stored for another region is dropped and its services are looked up again")
     func staleCountrySnapshotNotApplied() async {
         let store = ShowDetailSnapshotStore()
-        store.store(snapshot(availability: availability("US")))
+        store.store(snapshot(availability: availability("US"), region: "US"))
         let repository = RegionalRepository(show: show(), country: "IN")
 
         let model = ShowDetailViewModel(seedShow: show(), snapshots: store, region: "IN", sleep: ManualSleeper().sleep)
         #expect(model.watchAvailability == nil)
+        #expect(store.snapshot(for: show().id) == nil)
 
         await model.loadWatchAvailability(using: repository)
         #expect(model.watchAvailability == availability("IN"))
@@ -24,7 +25,7 @@ struct ShowDetailRegionTests {
     @Test("A snapshot for the current region is applied with no lookup")
     func sameCountrySnapshotApplied() async {
         let store = ShowDetailSnapshotStore()
-        store.store(snapshot(availability: availability("US")))
+        store.store(snapshot(availability: availability("US"), region: "US"))
         let repository = RegionalRepository(show: show(), country: "US")
 
         let model = ShowDetailViewModel(seedShow: show(), snapshots: store, region: "us", sleep: ManualSleeper().sleep)
@@ -37,7 +38,7 @@ struct ShowDetailRegionTests {
     @Test("Changing the region while the screen is open reloads Where to watch")
     func regionChangeReloads() async {
         let store = ShowDetailSnapshotStore()
-        store.store(snapshot(availability: availability("US")))
+        store.store(snapshot(availability: availability("US"), region: "US"))
         let repository = RegionalRepository(show: show(), country: "GB")
         let model = ShowDetailViewModel(seedShow: show(), snapshots: store, region: "US", sleep: ManualSleeper().sleep)
 
@@ -49,18 +50,59 @@ struct ShowDetailRegionTests {
         #expect(await repository.providerCalls == 1)
         // The new country's services are what a reopened screen draws.
         #expect(store.snapshot(for: show().id)?.watchAvailability == availability("GB"))
+        #expect(store.snapshot(for: show().id)?.region == "GB")
+    }
+
+    @Test("An unconfirmed snapshot is dropped when the region has changed since it was stored")
+    func unconfirmedSnapshotFromAnotherRegionDropped() async {
+        let store = ShowDetailSnapshotStore()
+        store.store(snapshot(availability: .unconfirmed, region: "US"))
+        let repository = RegionalRepository(show: show(), country: "IN")
+
+        let model = ShowDetailViewModel(seedShow: show(), snapshots: store, region: "IN", sleep: ManualSleeper().sleep)
+        #expect(!model.isRevealed)
+        #expect(model.seasonEpisodesByNumber.isEmpty)
+        #expect(model.watchAvailability == nil)
+        #expect(store.snapshot(for: show().id) == nil)
+
+        await model.loadWatchAvailability(using: repository)
+        #expect(model.watchAvailability == availability("IN"))
+        #expect(await repository.providerCalls == 1)
+    }
+
+    @Test("Region codes match in any case; an empty device region matches only another empty one",
+          arguments: [("US", "us", true), ("US", "GB", false), ("", "", true), ("419", "", true), ("", "US", false)])
+    func snapshotRegionMatching(stored: String, current: String, matches: Bool) {
+        #expect(snapshot(availability: .unconfirmed, region: stored).matches(region: current) == matches)
+    }
+
+    @Test("Where to watch names a chosen country that has no listings")
+    func noListingsCopyNamesChosenCountry() {
+        let english = Locale(identifier: "en_US")
+        #expect(WhereToWatchCopy.noListings(chosenRegion: "in", locale: english) == "No streaming data for India yet.")
+        #expect(WhereToWatchCopy.noListings(chosenRegion: nil, locale: english)
+            == "Streaming availability is unconfirmed for your region.")
+    }
+
+    @Test("A snapshot stored without a region is dropped once a region is tracked")
+    func snapshotWithoutRegionDropped() {
+        let store = ShowDetailSnapshotStore()
+        store.store(snapshot(availability: .unconfirmed, region: nil))
+        #expect(store.freshSnapshot(for: show().id, asOf: .now, region: "US") == nil)
+        #expect(store.count == 0)
     }
 
     private func availability(_ country: String) -> WatchAvailability {
         .regional(country: country, providers: [WatchProvider(id: 8, name: "Netflix", logoPath: nil)], link: nil)
     }
 
-    private func snapshot(availability: WatchAvailability) -> ShowDetailSnapshot {
+    private func snapshot(availability: WatchAvailability, region: String?) -> ShowDetailSnapshot {
         ShowDetailSnapshot(
             show: show(),
             episodesBySeason: [1: [episode(1), episode(2, finale: true)]],
             lastRefreshAt: .now,
-            watchAvailability: availability
+            watchAvailability: availability,
+            region: region
         )
     }
 

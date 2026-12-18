@@ -68,8 +68,8 @@ final class ShowDetailViewModel: ObservableObject {
     /// - Parameters:
     ///   - snapshots: recently opened shows. A fresh snapshot of this show opens the screen fully
     ///     drawn, and a load that finishes with nothing missing is stored back.
-    ///   - region: the region Where to watch is shown for. A snapshot listing another country's
-    ///     services is opened without them, and they are looked up again.
+    ///   - region: the region Where to watch is shown for. A snapshot stored for another region
+    ///     is dropped and the screen loads afresh.
     ///   - sleep: waits out the opening hold (nanoseconds); injectable for tests.
     init(
         seedShow: Show,
@@ -85,7 +85,7 @@ final class ShowDetailViewModel: ObservableObject {
         self.sleep = sleep
         self.snapshots = snapshots
         selectedSeasonNumber = ShowDetailPresentation.defaultSeason(for: seedShow, now: now())
-        if let snapshot = snapshots?.freshSnapshot(for: seedShow.id, asOf: now()) {
+        if let snapshot = snapshots?.freshSnapshot(for: seedShow.id, asOf: now(), region: region) {
             apply(snapshot)
         }
     }
@@ -317,7 +317,8 @@ final class ShowDetailViewModel: ObservableObject {
             show: show,
             episodesBySeason: seasonEpisodesByNumber,
             lastRefreshAt: lastRefreshAt,
-            watchAvailability: watchAvailability
+            watchAvailability: watchAvailability,
+            region: region
         ))
     }
 
