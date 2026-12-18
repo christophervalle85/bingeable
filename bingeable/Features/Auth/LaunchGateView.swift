@@ -13,8 +13,8 @@ struct LaunchGateView: View {
                 MainTabView()
             case .auth:
                 AuthEntryView()
-            case .accountCheck:
-                AccountCheckView()
+            case let .accountCheck(email):
+                AccountCheckView(email: email)
             case let .chooseUsername(uid, email):
                 ChooseUsernameGateScreen(uid: uid, email: email)
                     .id(uid)
@@ -26,7 +26,7 @@ struct LaunchGateView: View {
     enum Screen: Equatable {
         case app
         case auth
-        case accountCheck
+        case accountCheck(email: String?)
         case chooseUsername(uid: String, email: String?)
     }
 
@@ -40,7 +40,7 @@ struct LaunchGateView: View {
         case let .signedIn(uid, email):
             switch gate {
             case .notRequired, .satisfied: return .app
-            case .checking: return .accountCheck
+            case .checking: return .accountCheck(email: email)
             case .required: return .chooseUsername(uid: uid, email: email)
             }
         }

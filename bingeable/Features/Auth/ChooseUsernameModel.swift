@@ -57,6 +57,9 @@ final class ChooseUsernameModel {
     static let takenMessage = "That username is taken."
     static let offlineMessage = "You're offline. Choosing a username needs a connection."
     static let failedMessage = "Your username wasn't saved. Try again."
+    /// A claim was refused but the name still looks free, so it wasn't someone else's.
+    static let refusedMessage = "Couldn't save that name. Try again."
+    static let needsConnectionMessage = "Needs a connection"
 
     let uid: String
     let scope: ProfileScopeKey
@@ -67,6 +70,9 @@ final class ChooseUsernameModel {
     private(set) var isClaiming = false
     /// Why the last claim didn't go through.
     private(set) var claimMessage: String?
+    /// False until the app has heard from the server about this account. Until then it can't
+    /// tell whether the account already has a username, so Continue stays off.
+    var isAccountConfirmed = true
 
     @ObservationIgnored private let service: any UsernameServicing
     @ObservationIgnored private let store: ProfileSettingsStore
@@ -96,13 +102,13 @@ final class ChooseUsernameModel {
     }
 
     var isOffline: Bool {
-        check == .offline || claimMessage == Self.offlineMessage
+        !isAccountConfirmed || check == .offline || claimMessage == Self.offlineMessage
     }
 
     /// The server makes the final call, so a claim may go ahead while a check is pending or
     /// couldn't run.
     var canContinue: Bool {
-        guard !isClaiming, displayNameProblem == nil else { return false }
+        guard isAccountConfirmed, !isClaiming, displayNameProblem == nil else { return false }
         switch check {
         case .idle, .invalid, .taken: return false
         case .checking, .available, .yours, .offline, .failed: return true
@@ -145,7 +151,7 @@ final class ChooseUsernameModel {
         }
     }
 
-    private func runCheck(_ name: String) async {
+    private func runCheck(_ name: String, afterRefusedClaim: Bool = false) async {
         let result: UsernameCheck
         do {
             result = UsernameCheck(try await service.availability(of: name, for: uid))
@@ -155,6 +161,9 @@ final class ChooseUsernameModel {
         // Drop a result for a name that has since changed.
         guard !Task.isCancelled, ProfileUsername.normalized(username) == name else { return }
         check = result
+        if afterRefusedClaim, result.isGood, claimMessage == Self.takenMessage {
+            claimMessage = Self.refusedMessage
+        }
     }
 
     /// Claims the typed name and, if it works, saves the display name. Returns whether the
@@ -180,7 +189,7 @@ final class ChooseUsernameModel {
                 check = .taken
                 // Someone may have just taken it, or the account already has one: look again,
                 // keeping "Taken" up meanwhile.
-                pendingCheck = Task { [weak self] in await self?.runCheck(name) }
+                pendingCheck = Task { [weak self] in await self?.runCheck(name, afterRefusedClaim: true) }
             case .offline:
                 claimMessage = Self.offlineMessage
                 check = .offline

@@ -129,6 +129,84 @@ struct ChooseUsernameModelTests {
 }
 
 @MainActor
+struct ChooseUsernameRaceTests {
+    let uid = "uid-sam"
+    let scope = ProfileScopeKey.signedIn("sam@example.com")
+
+    private func makeModel(_ service: any UsernameServicing) -> ChooseUsernameModel {
+        let gate = AccountUsernameGate(sleep: { _ in try await Task.sleep(for: .seconds(60)) })
+        gate.begin(uid: uid, knownUsername: "")
+        return ChooseUsernameModel(uid: uid, scope: scope, service: service, store: ProfileTestSupport.makeStore(),
+                                   gate: gate, sleep: { _ in })
+    }
+
+    @Test("A refused claim for a name that still looks free says it couldn't be saved, not Taken")
+    func refusedButFree() async {
+        let service = FakeUsernameService()
+        service.claimError = .taken
+        let model = makeModel(service)
+        model.username = "sam_99"
+        model.usernameDidChange()
+        await model.pendingCheck?.value
+        #expect(await model.claim() == false)
+        #expect(model.claimMessage == ChooseUsernameModel.takenMessage)
+        await model.pendingCheck?.value
+        #expect(model.check == .available)
+        #expect(model.claimMessage == "Couldn't save that name. Try again.")
+    }
+
+    @Test("A check for a name that has since changed is dropped")
+    func staleCheckIsDropped() async {
+        let service = GatedUsernameService()
+        let model = makeModel(service)
+        model.username = "sam_99"
+        model.usernameDidChange()
+        #expect(await ProfileTestSupport.waitUntil { service.waiting == 1 })
+        model.username = "sam_98"
+        model.usernameDidChange()
+        #expect(await ProfileTestSupport.waitUntil { service.waiting == 2 })
+        service.answer(0, .taken)
+        try? await Task.sleep(for: .milliseconds(30))
+        #expect(model.check == .checking, "The answer for sam_99 doesn't land on sam_98")
+        service.answer(1, .available)
+        await model.pendingCheck?.value
+        #expect(model.check == .available)
+    }
+
+    @Test("Claiming while a check runs cancels the check")
+    func claimCancelsCheck() async {
+        let service = GatedUsernameService()
+        let model = makeModel(service)
+        model.username = "sam_99"
+        model.usernameDidChange()
+        #expect(await ProfileTestSupport.waitUntil { service.waiting == 1 })
+        #expect(model.canContinue)
+        #expect(await model.claim())
+        #expect(model.pendingCheck == nil)
+        service.answer(0, .taken)
+        try? await Task.sleep(for: .milliseconds(30))
+        #expect(model.check != .taken)
+    }
+
+    @Test("Until the server has answered for the account, Continue stays off")
+    func unconfirmedAccountCantClaim() async {
+        let service = FakeUsernameService()
+        let model = makeModel(service)
+        model.isAccountConfirmed = false
+        model.username = "sam_99"
+        model.usernameDidChange()
+        await model.pendingCheck?.value
+        #expect(model.check == .available)
+        #expect(!model.canContinue)
+        #expect(model.isOffline)
+        #expect(await model.claim() == false)
+        #expect(service.claims.isEmpty)
+        model.isAccountConfirmed = true
+        #expect(model.canContinue)
+    }
+}
+
+@MainActor
 struct AccountUsernameGateTests {
     @Test("A signed-in account without a username sees Choose your username")
     func signedInWithoutUsernameIsAsked() {
@@ -138,7 +216,7 @@ struct AccountUsernameGateTests {
         controller.authStateDidChange(.signedIn(uid: "uid-sam", email: "sam@example.com"))
         #expect(gate.status == .checking)
         #expect(LaunchGateView.screen(for: .signedIn(uid: "uid-sam", email: "sam@example.com"), gate: gate.status)
-                == .accountCheck)
+                == .accountCheck(email: "sam@example.com"))
 
         service.send(ProfileDocumentSnapshot(profile: RemoteProfile(displayName: "Sam"), isFromCache: false,
                                              hasPendingWrites: false))
@@ -181,6 +259,65 @@ struct AccountUsernameGateTests {
         #expect(LaunchGateView.screen(for: .signedOut, gate: status) == .auth)
     }
 
+    @Test("A listener failure shows the screen in its offline state")
+    func listenerFailure() {
+        let gate = AccountUsernameGate(sleep: { _ in try await Task.sleep(for: .seconds(60)) })
+        gate.begin(uid: "uid-sam", knownUsername: "")
+        gate.listenerFailed(uid: "uid-sam")
+        #expect(gate.status == .required)
+        #expect(!gate.hasServerCopy)
+    }
+
+    @Test("Signing out from Choose your username ends the gate")
+    func signOutEndsGate() {
+        let gate = AccountUsernameGate()
+        let service = FakeProfileService()
+        let controller = ProfileSyncController(service: service, store: ProfileTestSupport.makeStore(), usernameGate: gate)
+        controller.authStateDidChange(.signedIn(uid: "uid-sam", email: "sam@example.com"))
+        service.send(ProfileDocumentSnapshot(profile: nil, isFromCache: false, hasPendingWrites: false))
+        #expect(gate.status == .required)
+        #expect(gate.hasServerCopy)
+        controller.authStateDidChange(.signedOut)
+        #expect(gate.status == .notRequired)
+        #expect(gate.uid == nil)
+        #expect(!gate.hasServerCopy)
+    }
+
+    @Test("With no server copy, the wait ends on Choose your username, offline")
+    func graceWithoutAnyCopy() async {
+        let sleeper = ManualGateSleep()
+        let gate = AccountUsernameGate(sleep: { _ in await sleeper.wait() })
+        gate.begin(uid: "uid-sam", knownUsername: "")
+        #expect(gate.status == .checking)
+        await sleeper.release()
+        #expect(await ProfileTestSupport.waitUntil { gate.status == .required })
+        #expect(!gate.hasServerCopy)
+    }
+
+    @Test("A server copy inside the wait cancels it")
+    func serverCopyCancelsGrace() async {
+        let sleeper = ManualGateSleep()
+        let gate = AccountUsernameGate(sleep: { _ in await sleeper.wait() })
+        gate.begin(uid: "uid-sam", knownUsername: "")
+        gate.accountReported(username: "", fromServer: false, uid: "uid-sam")
+        gate.accountReported(username: "sam_99", fromServer: true, uid: "uid-sam")
+        #expect(gate.status == .satisfied)
+        await sleeper.release()
+        try? await Task.sleep(for: .milliseconds(30))
+        #expect(gate.status == .satisfied)
+    }
+
+    @Test("A server copy without a username overrides one known on this device")
+    func serverOverridesKnownUsername() {
+        let gate = AccountUsernameGate()
+        gate.begin(uid: "uid-sam", knownUsername: "sam_99")
+        #expect(gate.status == .satisfied)
+        gate.accountReported(username: "", fromServer: false, uid: "uid-sam")
+        #expect(gate.status == .satisfied, "A cached copy doesn't")
+        gate.accountReported(username: "", fromServer: true, uid: "uid-sam")
+        #expect(gate.status == .required)
+    }
+
     @Test("Without profile sync, nobody is held at the gate")
     func syncUnavailable() {
         let gate = AccountUsernameGate()
@@ -208,6 +345,24 @@ final class FakeUsernameService: UsernameServicing {
     func claim(_ name: String, for _: String) async throws(UsernameServiceError) {
         if let claimError { throw claimError }
         claims.append(name)
+    }
+}
+
+/// Holds each availability check until the test answers it.
+@MainActor
+final class GatedUsernameService: UsernameServicing {
+    private var waiters: [CheckedContinuation<UsernameAvailability, Never>?] = []
+    var waiting: Int { waiters.count }
+
+    func availability(of _: String, for _: String) async throws(UsernameServiceError) -> UsernameAvailability {
+        await withCheckedContinuation { waiters.append($0) }
+    }
+
+    func claim(_: String, for _: String) async throws(UsernameServiceError) {}
+
+    func answer(_ index: Int, _ result: UsernameAvailability) {
+        waiters[index]?.resume(returning: result)
+        waiters[index] = nil
     }
 }
 

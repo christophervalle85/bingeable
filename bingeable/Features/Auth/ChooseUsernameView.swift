@@ -7,6 +7,7 @@ struct ChooseUsernameView: View {
     let email: String?
 
     @EnvironmentObject private var sessionManager: SessionManager
+    @EnvironmentObject private var usernameGate: AccountUsernameGate
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private enum Field: Hashable { case username, name }
@@ -37,6 +38,11 @@ struct ChooseUsernameView: View {
                 if let message = model.claimMessage {
                     AuthMessage(text: message)
                         .accessibilityIdentifier("choose-username-error")
+                        .padding(.top, 16)
+                }
+
+                if !model.isAccountConfirmed {
+                    connectionNotice
                         .padding(.top, 16)
                 }
 
@@ -83,7 +89,24 @@ struct ChooseUsernameView: View {
             }
         }
         .onAppear { focus = .username }
+        .onChange(of: usernameGate.hasServerCopy, initial: true) { _, confirmed in
+            model.isAccountConfirmed = confirmed
+        }
         .accessibilityIdentifier("choose-username")
+    }
+
+    /// Shown until the server has answered for this account: Continue stays off meanwhile.
+    private var connectionNotice: some View {
+        Label {
+            Text(verbatim: ChooseUsernameModel.needsConnectionMessage)
+        } icon: {
+            Image(systemName: "wifi.slash")
+        }
+        .font(.subheadline.weight(.medium))
+        .foregroundStyle(WatchGuide.muted)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("choose-username-needs-connection")
     }
 
     // MARK: Username
@@ -241,22 +264,80 @@ struct ChooseUsernameView: View {
     }
 }
 
-/// Shown for a moment while the app learns whether a signed-in account has a username.
+/// Shown while the app learns whether a signed-in account has a username. Sign out stays
+/// reachable in case the answer is slow.
 struct AccountCheckView: View {
+    let email: String?
+
+    @EnvironmentObject private var sessionManager: SessionManager
     @ScaledMetric(relativeTo: .title2) private var stampSize = 44.0
+    @State private var isSigningOut = false
+    @State private var signOutMessage: String?
 
     var body: some View {
-        VStack(spacing: 20) {
-            StampMark()
-                .frame(width: stampSize, height: stampSize)
-                .accessibilityHidden(true)
-            ProgressView()
-                .accessibilityLabel(Text(verbatim: "Loading your account"))
+        VStack(spacing: 0) {
+            Spacer(minLength: 24)
+            VStack(spacing: 18) {
+                StampMark()
+                    .frame(width: stampSize, height: stampSize)
+                    .accessibilityHidden(true)
+                HStack(spacing: 10) {
+                    ProgressView()
+                        .controlSize(.small)
+                        .accessibilityHidden(true)
+                    Text(verbatim: "Checking your account…")
+                        .font(.subheadline)
+                        .foregroundStyle(WatchGuide.muted)
+                }
+                .accessibilityElement(children: .combine)
+                .accessibilityIdentifier("account-check-status")
+            }
+            Spacer(minLength: 24)
+            VStack(spacing: 2) {
+                if let email {
+                    Text(verbatim: "Signed in as \(email)")
+                        .font(.footnote)
+                        .foregroundStyle(WatchGuide.muted)
+                        .multilineTextAlignment(.center)
+                }
+                Button {
+                    signOut()
+                } label: {
+                    Text(verbatim: "Sign out")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(WatchGuide.ink)
+                        .underline(color: WatchGuide.ink.opacity(0.35))
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .disabled(isSigningOut)
+                .accessibilityIdentifier("account-check-sign-out")
+                if let signOutMessage {
+                    AuthMessage(text: signOutMessage)
+                }
+            }
+            .padding(.horizontal, 24)
+            .padding(.bottom, 16)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .foregroundStyle(WatchGuide.ink)
         .background(WatchGuide.paper.ignoresSafeArea())
         .tint(WatchGuide.ink)
         .preferredColorScheme(.light)
         .accessibilityIdentifier("account-check")
+    }
+
+    private func signOut() {
+        isSigningOut = true
+        signOutMessage = nil
+        Task {
+            defer { isSigningOut = false }
+            do {
+                try await sessionManager.signOut()
+            } catch {
+                signOutMessage = error.localizedDescription
+            }
+        }
     }
 }

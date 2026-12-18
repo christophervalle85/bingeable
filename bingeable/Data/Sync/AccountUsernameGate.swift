@@ -4,9 +4,10 @@ import Foundation
 /// Whether the signed-in account still has to choose a username before using the app.
 ///
 /// `ProfileSyncController` reports what each copy of `users/{uid}` says. A copy from the
-/// server settles it. A cached copy with no username is trusted only after a short wait, so an
-/// account that has one doesn't flash the "Choose your username" screen while the server's
-/// copy is on its way, and an offline account still reaches the screen.
+/// server settles it. Until one arrives the app shows "Checking your account…"; after a short
+/// wait with no server copy it shows "Choose your username" in its offline state, so an
+/// account with a username doesn't flash the screen on a slow connection and an offline
+/// account isn't stuck on a spinner.
 @MainActor
 final class AccountUsernameGate: ObservableObject {
     enum Status: Equatable {
@@ -20,9 +21,12 @@ final class AccountUsernameGate: ObservableObject {
         case satisfied
     }
 
-    static let cachedCopyGrace: Duration = .milliseconds(2_500)
+    static let serverCopyGrace: Duration = .milliseconds(2_500)
 
     @Published private(set) var status: Status = .notRequired
+    /// Whether a server copy of this account has arrived. Until then a username can't be
+    /// claimed, since the account may already have one.
+    @Published private(set) var hasServerCopy = false
     private(set) var uid: String?
     /// A name this device claimed for `uid`. Usernames can't be removed, so later copies
     /// that don't show it yet are older than the claim.
@@ -40,12 +44,15 @@ final class AccountUsernameGate: ObservableObject {
         cancelGrace()
         self.uid = uid
         claimedName = nil
+        hasServerCopy = false
         status = knownUsername.isEmpty ? .checking : .satisfied
+        if status == .checking { startGrace(for: uid) }
     }
 
     /// What a copy of the account's document says its username is ("" for none).
     func accountReported(username: String, fromServer: Bool, uid: String) {
         guard uid == self.uid else { return }
+        if fromServer { hasServerCopy = true }
         if !username.isEmpty || claimedName != nil {
             cancelGrace()
             status = .satisfied
@@ -53,12 +60,18 @@ final class AccountUsernameGate: ObservableObject {
             cancelGrace()
             status = .required
         } else if status == .checking, graceTask == nil {
-            graceTask = Task { [weak self, sleep] in
-                try? await sleep(Self.cachedCopyGrace)
-                guard let self, !Task.isCancelled else { return }
-                self.graceTask = nil
-                if self.status == .checking, self.uid == uid { self.status = .required }
-            }
+            startGrace(for: uid)
+        }
+    }
+
+    /// After the wait, an account still unconfirmed sees the screen in its offline state.
+    private func startGrace(for uid: String) {
+        cancelGrace()
+        graceTask = Task { [weak self, sleep] in
+            try? await sleep(Self.serverCopyGrace)
+            guard let self, !Task.isCancelled else { return }
+            self.graceTask = nil
+            if self.status == .checking, self.uid == uid { self.status = .required }
         }
     }
 
@@ -94,6 +107,7 @@ final class AccountUsernameGate: ObservableObject {
         cancelGrace()
         uid = nil
         claimedName = nil
+        hasServerCopy = false
         status = .notRequired
     }
 
