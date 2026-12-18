@@ -53,7 +53,7 @@ service cloud.firestore {
         );
     }
 
-    // A local handle shown with @. Not unique and not visible to other users.
+    // A handle shown with @. Not unique and not visible to other users.
     function hasValidUsername() {
       return !("username" in request.resource.data)
         || (
@@ -109,10 +109,18 @@ service cloud.firestore {
         && request.resource.data.createdAt == request.time;
     }
 
+    // A username can be added once. After that it is never changed or removed.
+    function keepsUsername() {
+      return !("username" in resource.data)
+        || ("username" in request.resource.data
+          && request.resource.data.username == resource.data.username);
+    }
+
     function isValidUserDocUpdate() {
       return isValidUserDoc()
         && request.resource.data.createdAt == resource.data.createdAt
-        && request.resource.data.schemaVersion == resource.data.schemaVersion;
+        && request.resource.data.schemaVersion == resource.data.schemaVersion
+        && keepsUsername();
     }
 
     // The profile photo: one small JPEG stored with the account.

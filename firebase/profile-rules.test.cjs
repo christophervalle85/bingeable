@@ -117,10 +117,10 @@ test('an owner creates the full profile with server timestamps and edits it', as
 
   await expectStatus(user, [updateProfile(user, {
     displayName: string('Samantha'), providerIDs: ints([]),
-  }, { removed: ['username'] })], 200, 'edit and clear username');
+  })], 200, 'edit');
   const edited = await readAsAdmin(home(user));
   assert.equal(edited.displayName.stringValue, 'Samantha');
-  assert.equal(edited.username, undefined);
+  assert.equal(edited.username.stringValue, 'sam_99');
   assert.deepEqual(edited.createdAt, created.createdAt);
   assert.equal((await asUser(user, 'GET', home(user))).status, 200);
 });
@@ -161,8 +161,10 @@ test('display names and usernames follow the documented limits', async () => {
   const user = await newProfile();
   const accepted = ['abc', 'sam_99', 'a'.repeat(20), '___', '123'];
   const rejected = ['ab', 'a'.repeat(21), 'Sam', 'sam.99', 'sam 99', 'sam-99', '', 'sâm', 'sam\n'];
+  // A username is set once, so each accepted value gets its own account.
   for (const username of accepted) {
-    await expectStatus(user, [updateProfile(user, { username: string(username) })], 200, `username ${username}`);
+    const owner = await newProfile();
+    await expectStatus(owner, [updateProfile(owner, { username: string(username) })], 200, `username ${username}`);
   }
   for (const username of rejected) {
     await expectStatus(user, [updateProfile(user, { username: string(username) })], 403, `username ${JSON.stringify(username)}`);
@@ -171,6 +173,29 @@ test('display names and usernames follow the documented limits', async () => {
   await expectStatus(user, [updateProfile(user, { displayName: string('n'.repeat(64)) })], 200, '64 character name');
   await expectStatus(user, [updateProfile(user, { displayName: string('n'.repeat(65)) })], 403, '65 character name');
   await expectStatus(user, [updateProfile(user, { displayName: string('') })], 403, 'empty name');
+});
+
+test('a username can be added once and is never changed or removed', async () => {
+  const user = await newProfile({ displayName: string('Sam') });
+  await expectStatus(user, [updateProfile(user, { username: string('sam_99') })], 200, 'add when absent');
+  assert.equal((await readAsAdmin(home(user))).username.stringValue, 'sam_99');
+
+  await expectStatus(user, [updateProfile(user, { username: string('sam_100') })], 403, 'change');
+  await expectStatus(user, [updateProfile(user, {}, { removed: ['username'] })], 403, 'remove');
+  await expectStatus(user, [updateProfile(user, { displayName: string('Samantha') }, { removed: ['username'] })], 403,
+    'remove alongside another edit');
+  await expectStatus(user, [updateProfile(user, { username: string('sam_99') })], 200, 'rewrite the same value');
+
+  await expectStatus(user, [updateProfile(user, {
+    displayName: string('Samantha'), providerIDs: ints([8, 15]),
+  })], 200, 'other fields still update');
+  const after = await readAsAdmin(home(user));
+  assert.equal(after.username.stringValue, 'sam_99');
+  assert.equal(after.displayName.stringValue, 'Samantha');
+
+  const created = await newProfile({ username: string('first_pick') });
+  await expectStatus(created, [updateProfile(created, { username: string('second_pick') })], 403,
+    'change one set at create');
 });
 
 test('providerIDs hold only the curated services, once each', async () => {
