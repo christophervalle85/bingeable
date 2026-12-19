@@ -664,7 +664,166 @@ struct ProfileSyncControllerTests {
                                              serverUpdatedAt: baseline), scope: scope)
     }
 
+    // MARK: Bio and genres
+
+    @Test("A bio typed by older versions is never uploaded, even after a profile edit")
+    func legacyBioIsNeverUploaded() {
+        let settings = ProfileSettings(displayName: "Sam", avatarStyle: .classic, bio: "Old local bio",
+                                       subscribedProviderIDs: [8], hasEditedProfile: true)
+        let unknown = ProfileSyncController.upload(from: settings, photo: .unchanged)
+        #expect(unknown.bio == nil)
+        let known = ProfileSyncController.upload(
+            from: settings, photo: .unchanged, account: .init(displayName: "Sam", bio: "", genreIDs: [])
+        )
+        #expect(known.bio == nil)
+        #expect(known.genreIDs == nil)
+    }
+
+    @Test("The bio and genres are sent only when they differ from the account's", arguments: [
+        // (local bio, local genres, account bio, account genres, expected bio, expected genres)
+        ("Same", [35], "Same", [35], nil, nil),
+        ("New", [35], "Old", [35], "New", nil),
+        ("", [35], "Old", [35], "", nil),
+        ("Same", [18, 35], "Same", [35, 18], nil, [18, 35]),
+        ("Same", [], "Same", [35], nil, [])
+    ] as [(String, [Int], String, [Int], String?, [Int]?)])
+    func onlyChangedFieldsAreSent(
+        bio: String, genres: [Int], accountBio: String, accountGenres: [Int], expectedBio: String?, expectedGenres: [Int]?
+    ) {
+        let settings = ProfileSettings(displayName: "Sam", avatarStyle: .classic, bio: "", subscribedProviderIDs: [],
+                                       profileBio: bio, favoriteGenreIDs: genres)
+        let upload = ProfileSyncController.upload(
+            from: settings, photo: .unchanged, account: .init(displayName: "Sam", bio: accountBio, genreIDs: accountGenres)
+        )
+        #expect(upload.bio == expectedBio)
+        #expect(upload.genreIDs == expectedGenres)
+    }
+
+    @Test("While the account's copy is unknown, an empty bio and no genres are left out rather than cleared")
+    func unknownAccountIsNotCleared() {
+        let empty = ProfileSettings(displayName: "Sam", avatarStyle: .classic, bio: "", subscribedProviderIDs: [])
+        let upload = ProfileSyncController.upload(from: empty, photo: .unchanged)
+        #expect(upload.bio == nil)
+        #expect(upload.genreIDs == nil)
+        var filled = empty
+        filled.profileBio = "Hi"
+        filled.favoriteGenreIDs = [99]
+        let sent = ProfileSyncController.upload(from: filled, photo: .unchanged)
+        #expect(sent.bio == "Hi")
+        #expect(sent.genreIDs == [99])
+    }
+
+    @Test("A bio the app's rules refuse is never sent", arguments: [
+        String(repeating: "a", count: 151), "Zero\u{200B}width", "One\nTwo\nThree\nFour", " untidy"
+    ])
+    func invalidBioIsNotSent(bio: String) {
+        let settings = ProfileSettings(displayName: "Sam", avatarStyle: .classic, bio: "", subscribedProviderIDs: [],
+                                       profileBio: bio)
+        let upload = ProfileSyncController.upload(
+            from: settings, photo: .unchanged, account: .init(displayName: "Sam", bio: "", genreIDs: [])
+        )
+        #expect(upload.bio == nil)
+    }
+
+    @Test("A saved bio and genres are written once, and the account's copy of them settles the edit")
+    func bioAndGenresAreWritten() async throws {
+        let store = ProfileTestSupport.makeStore()
+        let service = FakeProfileSyncService()
+        let controller = ProfileSyncController(service: service, store: store)
+        controller.authStateDidChange(.signedIn(uid: uid, email: email))
+        service.send(serverSnapshot(RemoteProfile(displayName: "Sam", providerIDs: [], updatedAt: Date())))
+
+        var settings = try #require(store.storedSettings(for: scope))
+        settings.profileBio = "Crime and cooking"
+        settings.favoriteGenreIDs = [80, 18]
+        store.save(settings: settings, scope: scope)
+        #expect(await ProfileTestSupport.waitUntil { service.writes.count == 1 })
+        let upload = try #require(service.writes.first?.upload)
+        #expect(upload == ProfileUpload(displayName: nil, providerIDs: [], photo: .unchanged,
+                                        bio: "Crime and cooking", genreIDs: [80, 18]))
+
+        service.send(serverSnapshot(RemoteProfile(displayName: "Sam", providerIDs: [], updatedAt: Date(),
+                                                  bio: "Crime and cooking", genreIDs: [80, 18])))
+        try? await Task.sleep(for: .milliseconds(50))
+        #expect(service.writes.count == 1)
+        let synced = try #require(store.storedSettings(for: scope))
+        #expect(!synced.hasUnsyncedChanges)
+        #expect(synced.profileBio == "Crime and cooking")
+        #expect(synced.favoriteGenreIDs == [80, 18])
+    }
+
+    @Test("The account's bio and genres replace the device's, keeping only curated genres")
+    func remoteBioAndGenresAreApplied() {
+        let store = ProfileTestSupport.makeStore()
+        store.applySynced(ProfileSettings(displayName: "Sam", avatarStyle: .classic, bio: "", subscribedProviderIDs: [],
+                                          accountUID: uid, profileBio: "Old", favoriteGenreIDs: [35]), scope: scope)
+        let service = FakeProfileSyncService()
+        let controller = ProfileSyncController(service: service, store: store)
+        controller.authStateDidChange(.signedIn(uid: uid, email: email))
+        service.send(serverSnapshot(RemoteProfile(displayName: "Sam", providerIDs: [], bio: "From another phone",
+                                                  genreIDs: [99, 12345, 37])))
+        #expect(store.storedSettings(for: scope)?.profileBio == "From another phone")
+        #expect(store.storedSettings(for: scope)?.favoriteGenreIDs == [99, 37])
+
+        service.send(serverSnapshot(RemoteProfile(displayName: "Sam", providerIDs: [])))
+        #expect(store.storedSettings(for: scope)?.profileBio == "")
+        #expect(store.storedSettings(for: scope)?.favoriteGenreIDs == [])
+    }
+
+    @Test("Only a copy with the written bio and genres counts as this device's own write")
+    func echoComparesBioAndGenres() {
+        let upload = ProfileUpload(displayName: nil, providerIDs: [8], photo: .unchanged, bio: "Mine", genreIDs: [35, 18])
+        let same = RemoteProfile(displayName: "Sam", providerIDs: [8], bio: "Mine", genreIDs: [35, 18])
+        #expect(ProfileSyncController.profile(same, shows: upload))
+        var otherBio = same
+        otherBio.bio = "Another device"
+        #expect(!ProfileSyncController.profile(otherBio, shows: upload))
+        var otherOrder = same
+        otherOrder.genreIDs = [18, 35]
+        #expect(!ProfileSyncController.profile(otherOrder, shows: upload))
+        let cleared = ProfileUpload(displayName: nil, providerIDs: [8], photo: .unchanged, bio: "", genreIDs: [])
+        #expect(ProfileSyncController.profile(RemoteProfile(displayName: "Sam", providerIDs: [8]), shows: cleared))
+        #expect(!ProfileSyncController.profile(same, shows: cleared))
+    }
+
 #if canImport(FirebaseFirestore)
+    @Test("A bio is written as a string; an empty one is removed, never stored as \"\"")
+    func bioPayloads() {
+        let set = ProfileUpload(displayName: nil, providerIDs: [], photo: .unchanged, bio: "Hi", genreIDs: [35, 18])
+        let update = FirestoreProfileSyncService.userFields(set, isNewDocument: false)
+        #expect(update["bio"] as? String == "Hi")
+        #expect(update["genreIDs"] as? [Int] == [35, 18])
+
+        let cleared = ProfileUpload(displayName: nil, providerIDs: [], photo: .unchanged, bio: "", genreIDs: [])
+        let clearedUpdate = FirestoreProfileSyncService.userFields(cleared, isNewDocument: false)
+        #expect(clearedUpdate.keys.contains("bio"))
+        #expect(!(clearedUpdate["bio"] is String))
+        #expect(clearedUpdate["genreIDs"] as? [Int] == [])
+        let clearedCreate = FirestoreProfileSyncService.userFields(cleared, isNewDocument: true)
+        #expect(!clearedCreate.keys.contains("bio"))
+        #expect(!clearedCreate.keys.contains("genreIDs"))
+
+        let untouched = ProfileUpload(displayName: nil, providerIDs: [], photo: .unchanged)
+        let untouchedUpdate = FirestoreProfileSyncService.userFields(untouched, isNewDocument: false)
+        #expect(!untouchedUpdate.keys.contains("bio"))
+        #expect(!untouchedUpdate.keys.contains("genreIDs"))
+    }
+
+    @Test("Received genres keep whole curated numbers only, once each, at most five")
+    func remoteGenreDecoding() {
+        let profile = FirestoreProfileSyncService.remoteProfile(from: [
+            "bio": "Hi",
+            "genreIDs": [35, "18", 35, 99999, NSNumber(value: 18.0), NSNumber(value: 80.5), true, 10759, 16, 80, 99]
+        ])
+        #expect(profile.bio == "Hi")
+        #expect(profile.genreIDs == [35, 18, 10759, 16, 80])
+        #expect(profile.hasProfileFields)
+
+        let wrongTypes = FirestoreProfileSyncService.remoteProfile(from: ["bio": 12, "genreIDs": "35"])
+        #expect(wrongTypes.bio == nil)
+        #expect(wrongTypes.genreIDs == nil)
+    }
+
     @Test("The first write is a full create; later writes keep createdAt")
     func firestorePayloads() {
         let upload = ProfileUpload(displayName: "Sam", providerIDs: [8], photo: .replace(Data([1])))

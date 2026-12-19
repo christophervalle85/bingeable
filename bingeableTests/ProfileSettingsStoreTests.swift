@@ -323,6 +323,47 @@ struct ProfileSettingsStoreTests {
         #expect(photos.fileNames().isEmpty)
     }
 
+    @Test("The older bio setting round-trips but never becomes the synced bio")
+    @MainActor
+    func legacyBioStaysSeparate() throws {
+        let saved = #"{"signed_in:person@example.com":{"displayName":"Person","avatarStyle":"cinema","bio":"Drama fan","subscribedProviderIDs":[8],"hasEditedProfile":true}}"#
+        let defaults = isolatedDefaults()
+        defaults.set(Data(saved.utf8), forKey: "profile.settings.byScope.v1")
+        let store = ProfileSettingsStore(defaults: defaults, photoStore: ProfileTestSupport.temporaryPhotoStore())
+
+        let person = store.load(scope: .signedIn("person@example.com"))
+        #expect(person.bio == "Drama fan")
+        #expect(person.profileBio == "")
+        #expect(person.favoriteGenreIDs == [])
+
+        let encoded = try JSONEncoder().encode(person)
+        let object = try #require(try JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        #expect(object["bio"] as? String == "Drama fan")
+        #expect(object["profileBio"] as? String == "")
+    }
+
+    @Test("Bio and genres belong to accounts; genres are kept curated, once each, at most five")
+    @MainActor
+    func bioAndGenresAreNormalized() throws {
+        let store = ProfileTestSupport.makeStore()
+        let account = ProfileScopeKey.signedIn("person@example.com")
+        store.save(settings: ProfileSettings(displayName: "", avatarStyle: .classic, bio: "", subscribedProviderIDs: [],
+                                             profileBio: " Hello  \n\n\n\nthere ",
+                                             favoriteGenreIDs: [35, 35, 12345, 18, 80, 99, 37, 16]),
+                   scope: account)
+        let saved = try #require(store.storedSettings(for: account))
+        #expect(saved.profileBio == "Hello\n\nthere")
+        #expect(saved.favoriteGenreIDs == [35, 18, 80, 99, 37])
+        #expect(saved.hasContent(for: account))
+
+        store.save(settings: ProfileSettings(displayName: "Guest", avatarStyle: .classic, bio: "", subscribedProviderIDs: [],
+                                             profileBio: "Guest bio", favoriteGenreIDs: [35]),
+                   scope: .guest)
+        let guest = try #require(store.storedSettings(for: .guest))
+        #expect(guest.profileBio == "")
+        #expect(guest.favoriteGenreIDs == [])
+    }
+
     private func isolatedDefaults() -> UserDefaults {
         ProfileTestSupport.isolatedDefaults()
     }
