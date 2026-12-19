@@ -364,6 +364,47 @@ struct ProfileSettingsStoreTests {
         #expect(guest.favoriteGenreIDs == [])
     }
 
+    @Test("The bio, genres and their edit marks survive saving; older settings load without them")
+    func bioFieldsRoundTrip() throws {
+        let settings = ProfileSettings(displayName: "Person", avatarStyle: .classic, bio: "", subscribedProviderIDs: [8],
+                                       profileBio: "Line one\nLine two", favoriteGenreIDs: [35, 18],
+                                       hasUnsyncedBio: true, hasUnsyncedGenres: true)
+        let decoded = try JSONDecoder().decode(ProfileSettings.self, from: JSONEncoder().encode(settings))
+        #expect(decoded == settings)
+        #expect(decoded.profileBio == "Line one\nLine two")
+        #expect(decoded.favoriteGenreIDs == [35, 18])
+        #expect(decoded.hasUnsyncedBio)
+        #expect(decoded.hasUnsyncedGenres)
+
+        let older = #"{"displayName":"Person","avatarStyle":"classic","bio":"","subscribedProviderIDs":[8],"hasUnsyncedChanges":true}"#
+        let old = try JSONDecoder().decode(ProfileSettings.self, from: Data(older.utf8))
+        #expect(old.profileBio == "")
+        #expect(old.favoriteGenreIDs == [])
+        #expect(!old.hasUnsyncedBio)
+        #expect(!old.hasUnsyncedGenres)
+        #expect(old.hasUnsyncedChanges)
+    }
+
+    @Test("The edit marks are kept through the store for accounts and dropped for guests")
+    @MainActor
+    func marksPersistForAccountsOnly() throws {
+        let defaults = isolatedDefaults()
+        let photos = ProfileTestSupport.temporaryPhotoStore()
+        let store = ProfileSettingsStore(defaults: defaults, photoStore: photos)
+        let account = ProfileScopeKey.signedIn("person@example.com")
+        let marked = ProfileSettings(displayName: "", avatarStyle: .classic, bio: "", subscribedProviderIDs: [],
+                                     profileBio: "Hi", favoriteGenreIDs: [35], hasUnsyncedBio: true, hasUnsyncedGenres: true)
+        store.applySynced(marked, scope: account)
+        let reloaded = ProfileSettingsStore(defaults: defaults, photoStore: photos)
+        let saved = try #require(reloaded.storedSettings(for: account))
+        #expect(saved.hasUnsyncedBio)
+        #expect(saved.hasUnsyncedGenres)
+        store.applySynced(marked, scope: .guest)
+        let guest = try #require(store.storedSettings(for: .guest))
+        #expect(!guest.hasUnsyncedBio)
+        #expect(!guest.hasUnsyncedGenres)
+    }
+
     private func isolatedDefaults() -> UserDefaults {
         ProfileTestSupport.isolatedDefaults()
     }

@@ -922,6 +922,85 @@ struct ProfileSyncControllerTests {
         #expect(store.storedSettings(for: scope)?.profileBio == "First")
     }
 
+    @Test("A confirmed write clears the bio and genre marks")
+    func confirmedWriteClearsMarks() async throws {
+        let store = ProfileTestSupport.makeStore()
+        let service = FakeProfileSyncService()
+        let controller = ProfileSyncController(service: service, store: store)
+        controller.authStateDidChange(.signedIn(uid: uid, email: email))
+        service.send(serverSnapshot(RemoteProfile(displayName: "Sam", providerIDs: [], updatedAt: Date())))
+
+        var settings = try #require(store.storedSettings(for: scope))
+        settings.profileBio = "Mine"
+        settings.favoriteGenreIDs = [18]
+        store.save(settings: settings, scope: scope)
+        #expect(store.storedSettings(for: scope)?.hasUnsyncedBio == true)
+        #expect(store.storedSettings(for: scope)?.hasUnsyncedGenres == true)
+        #expect(await ProfileTestSupport.waitUntil { store.storedSettings(for: scope)?.hasUnsyncedChanges == false })
+        let confirmed = try #require(store.storedSettings(for: scope))
+        #expect(!confirmed.hasUnsyncedBio)
+        #expect(!confirmed.hasUnsyncedGenres)
+    }
+
+    @Test("An edit made while a write is running keeps its marks until its own write is confirmed")
+    func editDuringWriteKeepsMarks() async throws {
+        let store = ProfileTestSupport.makeStore()
+        let service = FakeProfileSyncService()
+        let controller = ProfileSyncController(service: service, store: store)
+        controller.authStateDidChange(.signedIn(uid: uid, email: email))
+        service.send(serverSnapshot(RemoteProfile(displayName: "Sam", providerIDs: [], updatedAt: Date())))
+        service.holdsWrites = true
+
+        var settings = try #require(store.storedSettings(for: scope))
+        settings.profileBio = "First"
+        store.save(settings: settings, scope: scope)
+        #expect(await ProfileTestSupport.waitUntil { service.hasHeldWrite })
+        settings = try #require(store.storedSettings(for: scope))
+        settings.profileBio = "Second"
+        settings.favoriteGenreIDs = [80]
+        store.save(settings: settings, scope: scope)
+
+        // The first write finishes; the copy was edited since, so nothing is cleared.
+        service.releaseWrites()
+        #expect(await ProfileTestSupport.waitUntil { service.writes.count == 2 && service.hasHeldWrite })
+        let pending = try #require(store.storedSettings(for: scope))
+        #expect(pending.hasUnsyncedChanges)
+        #expect(pending.hasUnsyncedBio)
+        #expect(pending.hasUnsyncedGenres)
+        #expect(service.writes[1].upload.bio == "Second")
+        #expect(service.writes[1].upload.genreIDs == [80])
+
+        service.holdsWrites = false
+        service.releaseWrites()
+        #expect(await ProfileTestSupport.waitUntil { store.storedSettings(for: scope)?.hasUnsyncedChanges == false })
+        let confirmed = try #require(store.storedSettings(for: scope))
+        #expect(!confirmed.hasUnsyncedBio)
+        #expect(!confirmed.hasUnsyncedGenres)
+    }
+
+    @Test("A newer account copy that replaces the device's edits clears the bio and genre marks")
+    func remoteReplaceClearsMarks() throws {
+        let baseline = Date(timeIntervalSince1970: 1_800_000_000)
+        let store = ProfileTestSupport.makeStore()
+        store.applySynced(ProfileSettings(displayName: "Sam", avatarStyle: .classic, bio: "", subscribedProviderIDs: [],
+                                          accountUID: uid, hasUnsyncedChanges: true, serverUpdatedAt: baseline,
+                                          syncBaseline: baseline, profileBio: "Mine", favoriteGenreIDs: [18],
+                                          hasUnsyncedBio: true, hasUnsyncedGenres: true), scope: scope)
+        let service = FakeProfileSyncService()
+        let controller = ProfileSyncController(service: service, store: store)
+        controller.authStateDidChange(.signedIn(uid: uid, email: email))
+        service.send(serverSnapshot(RemoteProfile(displayName: "Sam", providerIDs: [], updatedAt: baseline + 60,
+                                                  bio: "Theirs", genreIDs: [37])))
+
+        let local = try #require(store.storedSettings(for: scope))
+        #expect(local.profileBio == "Theirs")
+        #expect(local.favoriteGenreIDs == [37])
+        #expect(!local.hasUnsyncedChanges)
+        #expect(!local.hasUnsyncedBio)
+        #expect(!local.hasUnsyncedGenres)
+        #expect(service.writes.isEmpty)
+    }
+
     @Test("The account's bio and genres replace the device's, keeping only curated genres")
     func remoteBioAndGenresAreApplied() {
         let store = ProfileTestSupport.makeStore()
@@ -1068,6 +1147,9 @@ private final class FakeProfileSyncService: ProfileSyncServicing {
     /// When set, first-sign-in uploads wait until `releaseUploads()`.
     var holdsUploads = false
     private var heldUploads: [CheckedContinuation<Void, Never>] = []
+    /// When set, writes are recorded and then wait until `releaseWrites()`.
+    var holdsWrites = false
+    private var heldWrites: [CheckedContinuation<Void, Never>] = []
     private var onChange: (@MainActor (Result<ProfileDocumentSnapshot, Error>) -> Void)?
 
     func send(_ snapshot: ProfileDocumentSnapshot) {
@@ -1087,6 +1169,9 @@ private final class FakeProfileSyncService: ProfileSyncServicing {
 
     func write(_ upload: ProfileUpload, for userID: String, documentExists: Bool) async throws {
         writes.append(Write(upload: upload, userID: userID, documentExists: documentExists))
+        if holdsWrites {
+            await withCheckedContinuation { heldWrites.append($0) }
+        }
         if let writeError { throw writeError }
     }
 
@@ -1100,6 +1185,13 @@ private final class FakeProfileSyncService: ProfileSyncServicing {
     }
 
     var hasHeldUpload: Bool { !heldUploads.isEmpty }
+    var hasHeldWrite: Bool { !heldWrites.isEmpty }
+
+    func releaseWrites() {
+        let held = heldWrites
+        heldWrites = []
+        held.forEach { $0.resume() }
+    }
 
     func releaseUploads() {
         let held = heldUploads
