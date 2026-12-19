@@ -4,7 +4,7 @@ const {isDeepStrictEqual} = require("node:util");
 const {evaluateReadiness, evaluateSeasonProofs} = require("./catalog-readiness");
 const {mapShowDocument, mapSeasonDocument} = require("./catalog-metadata");
 const {inspectSeasonInventory} = require("./season-inventory");
-const {nextCatalogCheck, nextEvidenceCheck, evidenceDue, seasonCopyStale, HINT_SPACING} = require("./catalog-schedule");
+const {nextCatalogCheck, nextEvidenceCheck, evidenceDue, freshUntil, seasonCopyStale, HINT_SPACING} = require("./catalog-schedule");
 const {CONTROL, showPath, workPath, evidencePath} = require("./catalog-store");
 const {DEV_PROJECT} = require("./catalog-projects");
 const {SEASON_TIMEOUT_MS, SEASON_BATCH_TIMEOUT_MS, SEASON_BATCH_MAX_SEASONS} = require("./catalog-source");
@@ -12,6 +12,7 @@ const {INTAKE_GENRES, INTAKE_THRESHOLD, INTAKE_MAX_ADMISSIONS, INTAKE_TIME_RESER
   nextGenreCursor, intakeHeadroom} = require("./genre-intake");
 const {refreshErrorCode, MAX_REFRESH_FAILURES} = require("./refresh-errors");
 const {createFeedMeasure, measureReport, finishFeedMeasure, MAX_PAGES_PER_DAY, MAX_TOTAL_RESULTS} = require("./catalog-feed");
+const {publicReadiness} = require("./discover-page");
 const {MAX_VISIBLE_IDS} = require("./discover-browse");
 
 const HOUR = 3600000;
@@ -23,8 +24,12 @@ const MAX_TITLES = 60;
 const MAX_FEED_PAGES = 12;
 const MAX_CHANGE_ROWS = 499; // Up to one queued write per row plus the atomic checkpoint.
 // Seasons are fetched in batches sized from the staged headers. A show gets at
-// most two planned batches per run; the rest of it waits for the next run.
+// most two planned batches before other selected titles get their turns.
 const MAX_SEASON_BATCHES_PER_TURN = 2;
+// Inside the work deadline, leave room for the two publications and the
+// season evidence reads preceding a title write.
+const PUBLISH_RESERVE_MS = 60000;
+const FINALIZE_RESERVE_MS = 15000;
 const MAX_EPISODES_PER_BATCH = 400;
 // TMDB calls for one show's seasons per run, across batches, split halves and
 // missing-season re-requests (not counting the show request itself).
@@ -558,10 +563,14 @@ async function sweepSchedule(ctx) {
 // The shows on screen (the ranked first VISIBLE_RANKED and the last browse
 // publish's list) that are due or have no time at all, oldest first, for at
 // most half the run. A show without a time is due now.
-async function visibleDue(ctx, ranking, titleLimit) {
+function visibleIDs(ctx, ranking) {
   const stored = ctx.control.browseVisible;
   const visible = Array.isArray(stored) && stored.length <= MAX_VISIBLE_IDS && stored.every(validID) ? stored : [];
-  const ids = [...new Set([...[...new Set((ranking ?? []).filter(validID))].slice(0, VISIBLE_RANKED), ...visible])];
+  const ranked = [...new Set((ranking ?? []).filter(validID))].slice(0, VISIBLE_RANKED);
+  return new Set([...ranked, ...visible]);
+}
+
+async function visibleDue(ctx, ids, titleLimit) {
   const rows = [];
   for (let i = 0; i < ids.length; i += WORK_READ_CHUNK) {
     const chunk = ids.slice(i, i + WORK_READ_CHUNK);
@@ -680,6 +689,8 @@ async function checkChange(ctx, w, current) {
     try {
       bump(ctx.stats, "recheckRequests");
       change = await source.changes(w.id, window);
+      const history = ctx.stats.refresh?.history;
+      if (history && Object.hasOwn(history, change.historyOutcome)) history[change.historyOutcome]++;
     } catch (error) {
       // An unqueryable historical window cannot prove an edit was cosmetic.
       // Refetch the current evidence instead of retrying an expired range.
@@ -696,6 +707,7 @@ async function checkChange(ctx, w, current) {
   const dated = Number.isFinite(date) && date <= observed;
   const seen = dated && (date <= parkedAt || (trustedWatermark && date <= watermark));
   const relevant = change.relevant && !seen;
+  if (seen && ctx.stats.refresh) ctx.stats.refresh.seen++;
   // lastCheck records which listed days this check covered, and when. A
   // malformed window end is recorded as null.
   const through = typeof w.window.endDate === "string" && /^\d{4}-\d{2}-\d{2}$/.test(w.window.endDate) ?
@@ -713,6 +725,7 @@ async function checkChange(ctx, w, current) {
       fields.stage = {...w.stage, recheckThrough: now};
     } else {
       fields.stage = null;
+      if (w.stage && ctx.stats.refresh) ctx.stats.refresh.discardedStages++;
     }
     fields.forceSeasonRefresh = Boolean(w.forceSeasonRefresh) || !Array.isArray(change.affectedSeasons);
     fields.dirtySeasons = [...new Set([...(w.dirtySeasons || []), ...(change.affectedSeasons || [])])];
@@ -748,10 +761,11 @@ function regularSeasonsForFetch(detail, reference) {
     && next?.season_number !== season.season_number).map((s) => s.season_number))];
 }
 
-async function readSeason(store, id, number, {slot, count, seasonID}) {
+async function readSeason(ctx, id, number, {slot, count, seasonID}) {
   const episodes = [];
   for (let i = 0; i < count; i++) {
-    const chunk = await store.readEvidence(id, slot, number + "-" + i);
+    if (ctx.continuing && !ctx.hasTime(PUBLISH_RESERVE_MS)) return null;
+    const chunk = await ctx.store.readEvidence(id, slot, number + "-" + i);
     if (!Array.isArray(chunk?.episodes)) throw new Error("Missing staged season evidence");
     episodes.push(...chunk.episodes);
   }
@@ -786,8 +800,11 @@ const splittable = error => error?.code === "SEASON_BATCH_TOO_LARGE";
 // One request needs a call left in the run's budget and in this show's season
 // budget, and time for its full timeout. Taking it counts against the show.
 function takeCall(ctx, calls, timeoutMs) {
-  if (calls.used >= MAX_SEASON_CALLS_PER_TURN || remaining(ctx.source) < 1 || !ctx.hasTime(timeoutMs)) return false;
+  const reserve = ctx.continuing ? PUBLISH_RESERVE_MS + FINALIZE_RESERVE_MS : 0;
+  if (calls.used >= MAX_SEASON_CALLS_PER_TURN || ctx.source.throttled ||
+      remaining(ctx.source) < 1 || !ctx.hasTime(timeoutMs + reserve)) return false;
   calls.used++;
+  if (ctx.continuing) ctx.stats.refresh.extraRequests++;
   return true;
 }
 
@@ -830,6 +847,7 @@ async function stageSeasonGroup(ctx, work, stage, detail, group, calls) {
       continue;
     }
     bump(stats, "seasonsFetched");
+    if (ctx.continuing && !ctx.hasTime(PUBLISH_RESERVE_MS)) return false;
     await stageSeasonData(ctx, work, stage, detail, header, raw);
   }
   bump(stats, "missingAppendedSeasons", missing.length);
@@ -843,12 +861,9 @@ async function stageSeasonGroup(ctx, work, stage, detail, group, calls) {
 // Fetches every planned batch this run allows. An oversized batch is split in
 // half and each half retried (each retry is a call), down to the single-
 // season path. Returns false when the show must be deferred.
-async function stageSeasons(ctx, work, stage, detail, headers) {
-  const batches = planSeasonBatches(headers);
-  const calls = {used: 0};
-  for (let i = 0; i < batches.length; i++) {
-    if (i === MAX_SEASON_BATCHES_PER_TURN) return false;
-    const pending = [batches[i]];
+async function stageSeasons(ctx, {w: work, stage, detail, batches, calls}) {
+  while (batches.length) {
+    const pending = [batches.shift()];
     while (pending.length) {
       const group = pending.shift();
       if (group.length === 1) {
@@ -916,9 +931,15 @@ async function refreshTitle(ctx, w, progress = {}) {
     const reset = {stage: null, forceSeasonRefresh: true, dueAt: now, refreshDueAt: now};
     await store.apply(token, [[workPath(w.id), reset]]);
     Object.assign(w, reset);
+    if (stats.refresh) stats.refresh.discardedStages++;
   }
   await checkChange(ctx, w, current);
-  if (w.dueAt === null || w.dueAt > now || remaining(source) <= 0) return;
+  if (w.dueAt === null || w.dueAt > now) return;
+  if (stats.refresh && w.stage?.recheckThrough) stats.refresh.requiredRechecks++;
+  if (remaining(source) <= 0) {
+    if (stats.refresh) recordDeferral(stats, source.throttled ? "throttled" : "requests");
+    return;
+  }
 
   let stage = w.stage;
   let detail;
@@ -964,21 +985,63 @@ async function refreshTitle(ctx, w, progress = {}) {
     }
     toFetch.push(headers.get(number));
   }
+  const remainingBatches = planSeasonBatches(toFetch);
+  const turn = {w, progress, stage, detail, numbers, cutoff, stored, legacyRows, calls: {used: 0},
+    batches: remainingBatches.splice(0, MAX_SEASON_BATCHES_PER_TURN)};
   progress.phase = "seasons";
-  if (toFetch.length && !await stageSeasons(ctx, w, stage, detail, toFetch)) {
+  const completed = await stageSeasons(ctx, turn);
+  if (!completed || remainingBatches.length) {
     const dueAt = iso(Date.parse(now) + 1);
     await store.apply(token, [[workPath(w.id), {dueAt, refreshDueAt: dueAt}]]);
-    stats.deferred++;
+    const reason = stopReason(ctx, turn) ?? (completed ? "batchLimit" : "time");
+    if (reason === "batchLimit" && ctx.continuationIDs?.has(w.id)) {
+      // Already durable. Keep only the unstarted batches in memory and count
+      // the outcome once, when the extra pass finishes or runs out of room.
+      turn.batches = remainingBatches;
+      return turn;
+    }
+    recordDeferral(stats, reason);
     return;
   }
+  await finishRefresh(ctx, turn);
+}
+
+function stopReason(ctx, turn) {
+  if (ctx.source.throttled) return "throttled";
+  if (remaining(ctx.source) < 1) return "requests";
+  if (turn.calls.used >= MAX_SEASON_CALLS_PER_TURN) return "callLimit";
+  return null;
+}
+
+function recordDeferral(stats, reason) {
+  stats.deferred++;
+  if (stats.refresh) stats.refresh.deferrals[reason]++;
+}
+
+async function resumeRefresh(ctx, turn) {
+  const reason = stopReason(ctx, turn);
+  if (reason) return recordDeferral(ctx.stats, reason);
+  if (!ctx.hasTime(PUBLISH_RESERVE_MS + FINALIZE_RESERVE_MS)) return recordDeferral(ctx.stats, "time");
+  // Recheck ownership after yielding to other titles, before spending requests.
+  await ctx.store.apply(ctx.token, []);
+  if (!await stageSeasons(ctx, turn)) return recordDeferral(ctx.stats, stopReason(ctx, turn) ?? "time");
+  await finishRefresh(ctx, turn);
+}
+
+async function finishRefresh(ctx, {w, progress, stage, detail, numbers, cutoff, stored, legacyRows}) {
+  const {now, stats, store, token} = ctx;
+  if (ctx.continuing && !ctx.hasTime(PUBLISH_RESERVE_MS + FINALIZE_RESERVE_MS)) return recordDeferral(stats, "time");
   progress.phase = "readEvidence";
   const seasons = [];
   let oldest = stage.observedAt;
   for (const number of numbers) {
     const part = stage.parts[number];
     if (part.observedAt < oldest) oldest = part.observedAt;
-    seasons.push(await readSeason(store, w.id, number, part));
+    const season = await readSeason(ctx, w.id, number, part);
+    if (!season) return recordDeferral(stats, "time");
+    seasons.push(season);
   }
+  if (ctx.continuing && !ctx.hasTime(PUBLISH_RESERVE_MS)) return recordDeferral(stats, "time");
   progress.phase = "publish";
   // Reusing a current inventory never renews its original observation time.
   let readiness = evaluateReadiness({show: detail, seasons}, oldest, now);
@@ -1003,16 +1066,24 @@ async function refreshTitle(ctx, w, progress = {}) {
   }
   const publication = {id: w.id, observedAt: stage.observedAt};
   while (legacyWrites.length > 300) {
+    if (ctx.continuing && !ctx.hasTime(PUBLISH_RESERVE_MS)) return recordDeferral(stats, "time");
     if (!await store.apply(token, legacyWrites.splice(0, 300), publication)) break;
   }
-  legacyWrites.push([showPath(w.id), {...mapShowDocument(w.id, detail, observation), readiness, readinessV2}],
+  if (ctx.continuing && !ctx.hasTime(PUBLISH_RESERVE_MS)) return recordDeferral(stats, "time");
+  const show = {...mapShowDocument(w.id, detail, observation), readiness, readinessV2};
+  legacyWrites.push([showPath(w.id), show],
       [workPath(w.id), {stage: null, active: stage, dueAt, refreshDueAt: dueAt, failures: 0, unconfirmedChecks, finaleCheck, dirtySeasons: [], forceSeasonRefresh: Boolean(owesRepair)}]);
   if (await store.apply(token, legacyWrites, publication)) {
     stats.published++;
+    if (stats.refresh) {
+      const proof = publicReadiness(show, now, 2, {freshUntil: freshUntil(show)});
+      if (proof?.verifiedAt && proof.lifecycle !== "upcoming" &&
+          (proof.verifiedSeasonCount > 0 || show.seasonCount > 0)) stats.refresh.usableCompletions++;
+    }
   } else {
     // Another catalog writer has already fetched more recent series facts.
     await store.apply(token, [[workPath(w.id), {stage: null, dueAt: now, refreshDueAt: now}]]);
-    stats.deferred++;
+    recordDeferral(stats, "newerWriter");
   }
 }
 
@@ -1098,7 +1169,7 @@ function browseHeadroom(result, at) {
 
 async function runCatalogJob({store, source, now = new Date(), titleLimit = DEFAULT_TITLES, publishBrowse = false,
   admissionThreshold = null, genreIntake = false, detailChangeInvalidation = false, feedMeasure = false,
-  showEvidence = false}) {
+  showEvidence = false, continueVisible = false}) {
   const time = new Date(now).toISOString();
   if (!Number.isSafeInteger(titleLimit) || titleLimit < 1 || titleLimit > MAX_TITLES) {
     throw new Error(`Catalog titleLimit must be between 1 and ${MAX_TITLES}`);
@@ -1110,6 +1181,7 @@ async function runCatalogJob({store, source, now = new Date(), titleLimit = DEFA
   if (typeof detailChangeInvalidation !== "boolean") throw new Error("Catalog detailChangeInvalidation must be a boolean");
   if (typeof feedMeasure !== "boolean") throw new Error("Catalog feedMeasure must be a boolean");
   if (typeof showEvidence !== "boolean") throw new Error("Catalog showEvidence must be a boolean");
+  if (typeof continueVisible !== "boolean") throw new Error("Catalog continueVisible must be a boolean");
   const lease = await store.acquire(time);
   if (!lease) return {skipped: true};
   const stats = {attempted: 0, published: 0, deferred: 0, failed: 0, changePages: 0, changeGaps: 0, recoveryQueued: 0, errors: [],
@@ -1127,6 +1199,9 @@ async function runCatalogJob({store, source, now = new Date(), titleLimit = DEFA
   if (showEvidence) {
     // Counts only, apart from the days in hints.totals; never IDs, titles or TMDB text.
     stats.hints = {requests: 0, pages: 0, days: 0, daysSkipped: 0, failedPages: 0, droppedRows: 0, totals: []};
+    stats.refresh = {history: {cosmetic: 0, scoped: 0, unscoped: 0, empty: 0, malformed: 0, incomplete: 0},
+      seen: 0, discardedStages: 0, requiredRechecks: 0, extraRequests: 0, usableCompletions: 0, publicationMs: 0,
+      deferrals: {batchLimit: 0, callLimit: 0, requests: 0, time: 0, newerWriter: 0, throttled: 0}};
     stats.evidence = {visibleSlotsUsed: 0, rescheduled: 0, failingAttempted: 0};
   }
   // The measurement tests a list the hint reader no longer treats as complete.
@@ -1206,7 +1281,9 @@ async function runCatalogJob({store, source, now = new Date(), titleLimit = DEFA
       // Shows on screen first. No change slots: a listed show waits its turn by age.
       // Without the lane the run still takes the oldest due shows.
       try {
-        for (const row of await visibleDue(ctx, ranking, titleLimit)) select(row);
+        const ids = visibleIDs(ctx, ranking);
+        if (continueVisible) ctx.continuationIDs = ids;
+        for (const row of await visibleDue(ctx, [...ids], titleLimit)) select(row);
       } catch (error) {
         if (error?.message === "Catalog worker lease lost") throw error;
         stats.errors.push("Visible lane unavailable");
@@ -1227,17 +1304,18 @@ async function runCatalogJob({store, source, now = new Date(), titleLimit = DEFA
       select(due.shift());
     }
     for (const row of due) select(row);
-    let attempted = 0;
-    for (const row of selection.values()) {
-      if (remaining(source) <= 0 || !ctx.hasTime()) break;
-      stats.attempted++;
-      attempted++;
-      const firstPass = !row.active;
-      if (showEvidence && row.failures >= 3) stats.evidence.failingAttempted++;
+    const pending = [];
+    async function runTurn(row, turn) {
       const before = requestCount();
-      const progress = {phase: "history"};
-      try { await refreshTitle(ctx, row, progress); }
-      catch (error) {
+      const progress = turn?.progress ?? {phase: "history"};
+      try {
+        if (turn) await resumeRefresh({...ctx, continuing: true}, turn);
+        else {
+          const candidate = await refreshTitle(ctx, row, progress);
+          if (candidate) pending.push(candidate);
+        }
+      } catch (error) {
+        if (error?.message === "Catalog worker lease lost") throw error;
         stats.failed++;
         // Never the error's own message: it can hold a URL or response text.
         const code = refreshErrorCode(error);
@@ -1254,13 +1332,21 @@ async function runCatalogJob({store, source, now = new Date(), titleLimit = DEFA
         await store.apply(token, [[workPath(row.id), retry]]);
       }
       const after = requestCount();
-      if (firstPass) stats.firstPassTitles++;
-      if (firstPass && before !== null && after !== null) stats.firstPassRequests += after - before;
+      if (!row.active && before !== null && after !== null) stats.firstPassRequests += after - before;
+    }
+    for (const row of selection.values()) {
+      if (remaining(source) <= 0 || !ctx.hasTime()) break;
+      stats.attempted++;
+      if (!row.active) stats.firstPassTitles++;
+      if (showEvidence && row.failures >= 3) stats.evidence.failingAttempted++;
+      await runTurn(row);
     }
     if (genreIntake) {
       stats.intake = await runGenreIntake(ctx, {
-        backlog: dueCount >= titleLimit || attempted < selection.size || stats.deferred !== 0});
+        backlog: dueCount >= titleLimit || stats.attempted < selection.size || stats.deferred !== 0 || pending.length > 0});
     }
+    for (const turn of pending) await runTurn(turn.w, turn);
+    const publicationStart = performance.now();
     if (ctx.hasTime()) {
       try { stats.discoverPage = await store.publishDiscoverPage(token, ranking, time, rankingMetadata, {showEvidence}); }
       catch { stats.errors.push("Discover page publication failed"); }
@@ -1277,6 +1363,7 @@ async function runCatalogJob({store, source, now = new Date(), titleLimit = DEFA
       try { await store.apply(token, [[CONTROL, {browseHeadroom: browseHeadroom(stats.browseCatalog, time)}]]); }
       catch { stats.errors.push("Browse headroom not recorded"); }
     }
+    if (stats.refresh) stats.refresh.publicationMs = Math.round(performance.now() - publicationStart);
     // After both publishes, before the release; it catches all of its own errors.
     if (ctx.feedMeasure) await finishFeedMeasure(ctx, readChangePage);
     await store.apply(token, [[CONTROL, {lastRun: time, token: null, leaseUntil: null}]]);

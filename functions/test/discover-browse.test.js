@@ -235,6 +235,64 @@ test("the caption fixture's manifest and pages are byte-identical to the build b
   assert.ok(!bytes.includes("captions") && !bytes.includes("windowAt") && !bytes.includes("notAdopted"));
 });
 
+function captionSnapshot(publishedAt) {
+  const zero = {fullSeasons: [], seasonProofs: [], watchThroughSeason: 0, verifiedSeasonCount: 0,
+    fullSeasonCount: 0, exactUntil: time(72), label: null};
+  function sample(id, fields, seasonCount = 3) {
+    const {readinessV2} = verified(id);
+    return {showID: id, name: "Show " + id, seasonCount, genres: [comedy], readinessV2: {...readinessV2, ...fields}};
+  }
+  const shows = [
+    sample(1, {}), // Verified season, unknown total.
+    sample(2, zero),
+    sample(3, {...zero, fullSeasonCount: null, verifiedAt: null}),
+    sample(4, {fullSeries: true, lifecycle: "ended", fullSeasonCount: 1, label: "Full series"}, 1),
+    sample(5, {...zero, lifecycle: "upcoming"}),
+    sample(6, {invalidatedAt: time(0)}),
+    sample(7, {sourceObservedAt: time(-240)}),
+    sample(8, {...zero, exactUntil: time(24)}), // Zero cannot be guaranteed through the public lease.
+  ];
+  return buildBrowseCatalog({shows, works: new Map(shows.map(row => [row.showID, work])),
+    featuredPage: {schemaVersion: 1, cards: [show(1)]}, publishedAt, showEvidence: true});
+}
+
+test("published cards and caption counts agree with the Swift fixtures across a clock-only update", () => {
+  const {snapshots} = require("../../bingeableTests/DiscoverCaptionFixtures.json");
+  assert.equal(snapshots.length, 2);
+  for (const [i, expected] of snapshots.entries()) {
+    const {manifest, pages, captions} = captionSnapshot(time(1 + i * 6));
+    assert.deepEqual(manifest, expected.manifest);
+    assert.deepEqual(Object.fromEntries([...pages].map(([path, page]) => [path.split("/")[1], page])), expected.pages);
+    assert.equal(captions.visible, Object.keys(expected.labels).length);
+    assert.equal(captions.shown, expected.shown);
+    assert.equal(captions.displayable, expected.displayable);
+    assert.equal(captions.insufficientVerification, expected.insufficientVerification);
+    assert.equal(captions.expired, 1);
+    assert.equal(captions.other, 1);
+  }
+  const withoutExpiry = page => JSON.stringify(page.cards, (key, value) => key === "expiresAt" ? undefined : value);
+  for (const [id, page] of Object.entries(snapshots[0].pages)) {
+    const replacement = snapshots[1].pages[id];
+    assert.notEqual(page.digest, replacement.digest);
+    assert.equal(withoutExpiry(page), withoutExpiry(replacement));
+  }
+});
+
+test("a withdrawn v2 verdict suppresses legacy captions and a v2 zero needs a declared season", () => {
+  const readiness = {...verified(1).readinessV2, ruleVersion: 1, expiresAt: time(12)};
+  const shows = [
+    {...show(1), readiness},
+    {...show(2), readiness, readinessV2: null},
+    {...show(3), readinessV2: {...verified(3).readinessV2, fullSeasons: [], seasonProofs: [],
+      watchThroughSeason: 0, verifiedSeasonCount: 0, fullSeasonCount: 0, exactUntil: time(72), label: null}},
+  ];
+  const {captions} = buildBrowseCatalog({shows, works: new Map([[3, work]]), publishedAt: time(1)});
+  assert.equal(captions.visible, 3);
+  assert.equal(captions.shown, 1);
+  assert.equal(captions.displayable, 1);
+  assert.equal(captions.insufficientVerification, 1);
+});
+
 test("captions counts Featured and each row's first 8 cards once, by reason, with window ages", () => {
   const fixture = captionFixture();
   const {manifest, pages, captions} = buildBrowseCatalog(fixture);
@@ -243,7 +301,8 @@ test("captions counts Featured and each row's first 8 cards once, by reason, wit
   for (const row of manifest.rows) {
     for (const card of pages.get(prefix + row.id + "-0").cards.slice(0, ROW_FRONT_SIZE)) visible.add(card.showID);
   }
-  const expected = {visible: visible.size, shown: 0, window: 0, pendingRefresh: 0, recheck: 0, cutoff: 0, expired: 0,
+  const expected = {visible: visible.size, shown: 0, displayable: 2, insufficientVerification: 0,
+    window: 0, pendingRefresh: 0, recheck: 0, cutoff: 0, expired: 0,
     notAdopted: 0, other: 0};
   for (const id of visible) {
     const reason = id === 99 ? "notAdopted" : fixture.cases.find(([caseID]) => caseID === id)[3];

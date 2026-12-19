@@ -88,21 +88,34 @@ function varyRowFronts(rows, featuredIDs) {
 
 const hours = ms => Math.round(ms / 360000) / 10;
 
-// Counts only, for the run log: of the cards people see first (Featured and
-// the first ROW_FRONT_SIZE of each row, each title once), how many show a
-// caption, why the rest don't, and how long windowed ones have waited since
-// their window was set. A window set before windowAt existed has no age.
-function captionReport(visibleIDs, rowsByID, works, control, time, options) {
-  const report = {visible: 0, shown: 0, ...Object.fromEntries(CAPTION_REASONS.map(reason => [reason, 0])),
+// makeCard has checked proofs and expiry at publication and may have withdrawn
+// an exact count. Apply the remaining DiscoverCatalogCard.readinessFact checks
+// to the public summary, including its distinction between unknown and zero.
+function hasVerification(card, summary) {
+  if (!summary?.verifiedAt) return false;
+  if (summary.verifiedSeasonCount > 0) return true;
+  return summary.fullSeasonCount === 0 && (summary.ruleVersion === 1 || positive(card.seasonCount));
+}
+
+// Counts only, for the run log. Keep shown and its reason buckets comparable
+// to earlier runs. Displayable counts eligible captions across both versions.
+function captionReport(visibleIDs, cards, rowsByID, works, control, time, options) {
+  const report = {visible: 0, shown: 0, displayable: 0, insufficientVerification: 0,
+    ...Object.fromEntries(CAPTION_REASONS.map(reason => [reason, 0])),
     windowAgeMaxHours: null, windowAgeMedianHours: null, windowAgeUnknown: 0};
   const published = Date.parse(time);
   const ages = [];
   for (const id of visibleIDs) {
     const work = works.get(id);
     const reason = captionReason(rowsByID.get(id), work, control, time, options);
+    const card = cards.get(id);
+    const summary = card && (Object.hasOwn(card, "readinessV2") ? card.readinessV2 : card.readiness);
+    const verified = hasVerification(card, summary);
+    if (verified && ["ended", "ongoing", "canceled", "unknown"].includes(summary.lifecycle)) report.displayable++;
     report.visible++;
     if (reason === null) {
       report.shown++;
+      if (!verified) report.insufficientVerification++;
       continue;
     }
     report[reason]++;
@@ -194,7 +207,7 @@ function buildBrowseCatalog({shows, works, control, featuredPage, publishedAt, s
   const manifest = {schemaVersion: 2, publishedAt: time, featured, rows};
   documentBytes(manifest);
   // Never part of the manifest or a page.
-  const captions = captionReport(visible, rowsByID, works, control, time, options);
+  const captions = captionReport(visible, cards, rowsByID, works, control, time, options);
   if (!showEvidence) return {manifest, pages, titleCount: cards.size, captions};
   // The IDs on screen, for the job's next selection; like the reports, never published.
   return {manifest, pages, titleCount: cards.size, captions, visibleIDs: [...visible].slice(0, MAX_VISIBLE_IDS),

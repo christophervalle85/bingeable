@@ -83,7 +83,7 @@ struct DiscoverBrowseManifest: Decodable {
         return cards
     }
 
-    fileprivate static func isDigest(_ digest: String) -> Bool {
+    fileprivate nonisolated static func isDigest(_ digest: String) -> Bool {
         digest.utf8.count == 64 && digest.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
     }
 }
@@ -108,7 +108,10 @@ struct DiscoverBrowsePage: Decodable {
     static func decode(_ data: Data, row: DiscoverBrowseManifest.Row, index: Int, publishedAt: Date) throws -> Self {
         guard data.count <= DiscoverBrowseManifest.maximumBytes else { throw DiscoverCatalogError.invalidPage }
         let page = try DiscoverCatalogPage.makeDecoder().decode(Self.self, from: data)
-        guard row.pages.indices.contains(index), page.digest == row.pages[index], page.publishedAt <= publishedAt else {
+        guard row.pages.indices.contains(index), DiscoverBrowseManifest.isDigest(page.digest) else {
+            throw DiscoverCatalogError.invalidPage
+        }
+        guard page.digest == row.pages[index], page.publishedAt <= publishedAt else {
             throw DiscoverCatalogError.changedPage
         }
         guard page.matches(row: row, index: index, publishedAt: publishedAt) else { throw DiscoverCatalogError.invalidPage }
