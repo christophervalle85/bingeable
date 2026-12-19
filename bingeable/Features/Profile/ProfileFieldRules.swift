@@ -138,17 +138,8 @@ nonisolated enum ProfileDisplayName {
     }
 
     private static let atSigns: Set<Character> = ["@", "\u{FF20}", "\u{FE6B}"]
-    /// Joiners that build emoji and some scripts' letters; other format characters are refused.
-    private static let allowedFormatScalars: Set<Unicode.Scalar> = ["\u{200C}", "\u{200D}"]
-
-    /// Control and format characters (zero-width, bidi, soft hyphen) and line or paragraph
-    /// separators, except the two joiners.
     private static func isHidden(_ scalar: Unicode.Scalar) -> Bool {
-        switch scalar.properties.generalCategory {
-        case .control, .lineSeparator, .paragraphSeparator: true
-        case .format: !allowedFormatScalars.contains(scalar)
-        default: false
-        }
+        ProfileHiddenCharacters.isHidden(scalar)
     }
     private static let linkPattern = /(?i)(https?|www\.|\.(com|net|org|io|co|app|tv|gg|me|ly|xyz|info|link|site|online|shop|biz)\b)/
 
@@ -187,6 +178,147 @@ nonisolated enum ProfileDisplayName {
         let words = value.lowercased().split(whereSeparator: { $0 == " " })
         if words.contains(where: { WordFilter.containsBlockedWord(String($0)) }) { return .notAllowed }
         return nil
+    }
+}
+
+/// Characters a profile text field refuses because they don't show, or change how the text
+/// around them shows.
+nonisolated enum ProfileHiddenCharacters {
+    /// Joiners that build emoji and some scripts' letters; other format characters are refused.
+    private static let allowedFormatScalars: Set<Unicode.Scalar> = ["\u{200C}", "\u{200D}"]
+
+    /// The server's own list of format characters. Unicode's format category covers all of
+    /// them today; the list is checked as well so an older Unicode table can't let one through.
+    private static let serverFormatRanges: [ClosedRange<UInt32>] = [
+        0x00AD...0x00AD, 0x0600...0x0605, 0x061C...0x061C, 0x06DD...0x06DD, 0x070F...0x070F,
+        0x0890...0x0891, 0x08E2...0x08E2, 0x180E...0x180E, 0x200B...0x200B, 0x200E...0x200F,
+        0x202A...0x202E, 0x2060...0x2064, 0x2066...0x206F, 0xFEFF...0xFEFF, 0xFFF9...0xFFFB,
+        0x110BD...0x110BD, 0x110CD...0x110CD, 0x13430...0x1343F, 0x1BCA0...0x1BCA3,
+        0x1D173...0x1D17A, 0xE0001...0xE0001, 0xE0020...0xE007F
+    ]
+
+    /// Control and format characters (zero-width, bidi, soft hyphen, tags) and line or
+    /// paragraph separators, except the two joiners. With `allowingLineFeed`, "\n" passes.
+    static func isHidden(_ scalar: Unicode.Scalar, allowingLineFeed: Bool = false) -> Bool {
+        if allowingLineFeed, scalar == "\n" { return false }
+        if serverFormatRanges.contains(where: { $0.contains(scalar.value) }) { return true }
+        switch scalar.properties.generalCategory {
+        case .control, .lineSeparator, .paragraphSeparator: return true
+        case .format: return !allowedFormatScalars.contains(scalar)
+        default: return false
+        }
+    }
+}
+
+/// The optional few lines shown under the handle on the You tab.
+nonisolated enum ProfileBio {
+    /// Characters as people count them.
+    static let maxLength = 150
+    /// The account's limit, in UTF-16 units.
+    static let storedMaxLength = 300
+    static let maxLineBreaks = 2
+    /// The account refuses a run of more accent marks than this on one letter.
+    static let maxCombiningRun = 5
+    /// The counter under the field appears from this many characters.
+    static let counterThreshold = 120
+
+    enum Problem: Equatable, Sendable {
+        case tooLong
+        case tooManyLines
+        case hiddenCharacters
+        case stackedMarks
+        case notAllowed
+
+        var message: String {
+            switch self {
+            case .tooLong:
+                return "Use \(ProfileBio.maxLength) characters or fewer."
+            case .tooManyLines:
+                return "Keep your bio to \(ProfileBio.maxLineBreaks + 1) lines."
+            case .hiddenCharacters:
+                return "Remove the hidden or special characters."
+            case .stackedMarks:
+                return "Remove the stacked accent marks."
+            case .notAllowed:
+                return "Your bio has a word that isn't allowed."
+            }
+        }
+    }
+
+    /// What gets saved: Windows and old Mac line breaks become "\n", each line loses its
+    /// trailing spaces, three or more line breaks in a row become two, and the whole is trimmed.
+    static func normalized(_ raw: String) -> String {
+        var scalars: [Unicode.Scalar] = []
+        var previousWasCarriageReturn = false
+        for scalar in raw.unicodeScalars {
+            defer { previousWasCarriageReturn = scalar == "\r" }
+            if scalar == "\r" {
+                scalars.append("\n")
+            } else if scalar == "\n", previousWasCarriageReturn {
+                continue
+            } else {
+                scalars.append(scalar)
+            }
+        }
+        let lines = String(String.UnicodeScalarView(scalars))
+            .split(separator: "\n", omittingEmptySubsequences: false)
+            .map { line -> Substring in
+                var line = Substring(line)
+                while let last = line.unicodeScalars.last, isSpace(last) {
+                    line = Substring(line.unicodeScalars.dropLast())
+                }
+                return line
+            }
+        var result = ""
+        var breaks = 0
+        for (index, line) in lines.enumerated() {
+            if index > 0 { breaks += 1 }
+            if line.isEmpty { continue }
+            if !result.isEmpty { result += String(repeating: "\n", count: min(breaks, 2)) }
+            result += line
+            breaks = 0
+        }
+        return result.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Why a typed bio can't be saved, or nil when it can. An empty bio is fine: it means none.
+    static func problem(with raw: String) -> Problem? {
+        let value = normalized(raw)
+        guard !value.isEmpty else { return nil }
+        let scalars = value.unicodeScalars
+        if scalars.contains(where: { ProfileHiddenCharacters.isHidden($0, allowingLineFeed: true) }) {
+            return .hiddenCharacters
+        }
+        if scalars.count(where: { $0 == "\n" }) > maxLineBreaks { return .tooManyLines }
+        if longestCombiningRun(in: scalars) > maxCombiningRun { return .stackedMarks }
+        if value.count > maxLength || value.utf16.count > storedMaxLength { return .tooLong }
+        let words = value.lowercased().split(whereSeparator: { $0.isWhitespace })
+        if words.contains(where: { WordFilter.containsBlockedWord(String($0)) }) { return .notAllowed }
+        return nil
+    }
+
+    /// Characters as counted against `maxLength`, after tidying.
+    static func length(of raw: String) -> Int {
+        normalized(raw).count
+    }
+
+    private static func isSpace(_ scalar: Unicode.Scalar) -> Bool {
+        scalar == "\t" || scalar.properties.generalCategory == .spaceSeparator
+    }
+
+    private static func longestCombiningRun(in scalars: String.UnicodeScalarView) -> Int {
+        var longest = 0
+        var run = 0
+        for scalar in scalars {
+            switch scalar.properties.generalCategory {
+            case .nonspacingMark, .spacingMark, .enclosingMark:
+                run += 1
+                longest = max(longest, run)
+            default:
+                run = 0
+            }
+        }
+        return longest
     }
 }
 

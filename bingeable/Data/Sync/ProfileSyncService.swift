@@ -10,11 +10,14 @@ nonisolated struct RemoteProfile: Equatable, Sendable {
     var photoUpdatedAt: Date?
     /// Server time of the last write to the document. Not a profile field.
     var updatedAt: Date?
+    var bio: String?
+    /// Curated ids only, each once, at most five (see `ProfileGenreOption.sanitized`).
+    var genreIDs: [Int]?
 
     /// Whether the document holds anything a device uploads. The username isn't counted: a
     /// claim adds it on its own, before the rest of a new account's profile arrives.
     var hasProfileFields: Bool {
-        displayName != nil || providerIDs != nil || photoUpdatedAt != nil
+        displayName != nil || providerIDs != nil || photoUpdatedAt != nil || bio != nil || genreIDs != nil
     }
 }
 
@@ -40,6 +43,10 @@ nonisolated struct ProfileUpload: Equatable, Sendable {
     var displayName: String?
     var providerIDs: [Int]
     var photo: ProfilePhotoUpload
+    /// Nil leaves the account's bio as it is. "" removes it, the same as an empty name.
+    var bio: String?
+    /// Nil leaves the account's genres as they are.
+    var genreIDs: [Int]?
 }
 
 @MainActor
@@ -214,6 +221,19 @@ final class FirestoreProfileSyncService: ProfileSyncServicing {
         default:
             break
         }
+        switch upload.bio {
+        case nil:
+            break
+        case let bio? where !bio.isEmpty:
+            fields["bio"] = bio
+        case _? where !isNewDocument:
+            fields["bio"] = FieldValue.delete()
+        default:
+            break
+        }
+        if let genreIDs = upload.genreIDs, !(isNewDocument && genreIDs.isEmpty) {
+            fields["genreIDs"] = genreIDs
+        }
         switch upload.photo {
         case .unchanged:
             break
@@ -248,8 +268,18 @@ final class FirestoreProfileSyncService: ProfileSyncServicing {
             username: data["username"] as? String,
             providerIDs: (data["providerIDs"] as? [Any])?.compactMap { ($0 as? NSNumber)?.intValue },
             photoUpdatedAt: (data["photoUpdatedAt"] as? Timestamp)?.dateValue(),
-            updatedAt: (data["updatedAt"] as? Timestamp)?.dateValue()
+            updatedAt: (data["updatedAt"] as? Timestamp)?.dateValue(),
+            bio: data["bio"] as? String,
+            genreIDs: (data["genreIDs"] as? [Any]).map { ProfileGenreOption.sanitized($0.compactMap(Self.wholeNumber)) }
         )
+    }
+
+    /// A whole number stored as an integer or a float, never a Boolean.
+    private nonisolated static func wholeNumber(_ value: Any) -> Int? {
+        guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID() else { return nil }
+        let double = number.doubleValue
+        guard double.rounded() == double, abs(double) < 1e9 else { return nil }
+        return number.intValue
     }
 }
 #else
@@ -322,6 +352,10 @@ final class ProfileSyncController {
     /// known. A write leaves the name out when it matches, so a name saved before the
     /// current rules is never sent back.
     private var accountDisplayName: String?
+    /// The account's bio and genres in the last copy seen or written, nil until known. Like
+    /// the name, a write leaves them out when they match.
+    private var accountBio: String?
+    private var accountGenreIDs: [Int]?
 
     init(
         service: any ProfileSyncServicing,
@@ -383,6 +417,8 @@ final class ProfileSyncController {
         lastWritten = nil
         photoRetryWaitsForNextStart = false
         accountDisplayName = nil
+        accountBio = nil
+        accountGenreIDs = nil
         let generation = generation
         // Only a username already confirmed for this account lets the app in before the
         // account's copy arrives.
@@ -449,8 +485,12 @@ final class ProfileSyncController {
         guard let account else { return }
         if let profile = snapshot.profile {
             accountDisplayName = profile.displayName ?? ""
+            accountBio = profile.bio ?? ""
+            accountGenreIDs = profile.genreIDs ?? []
         } else if !snapshot.isFromCache {
             accountDisplayName = ""
+            accountBio = ""
+            accountGenreIDs = []
         }
         reconcileUsername(with: snapshot, account: account)
         let local = store.storedSettings(for: account.scope)
@@ -524,6 +564,8 @@ final class ProfileSyncController {
         if !username.isEmpty || !fromCache { merged.username = username }
         let curated = Set(ProfileProviderOption.curatedOptions.map(\.id))
         merged.subscribedProviderIDs = Set(remote.providerIDs ?? []).intersection(curated)
+        merged.profileBio = remote.bio ?? ""
+        merged.favoriteGenreIDs = ProfileGenreOption.sanitized(remote.genreIDs ?? [])
         merged.accountUID = account.uid
         merged.serverUpdatedAt = remote.updatedAt
         if discardingUnsynced {
@@ -605,7 +647,7 @@ final class ProfileSyncController {
 
         writesInFlight += 1
         Task { [weak self, service, store] in
-            var upload = Self.upload(from: local, photo: .unchanged, accountDisplayName: self?.accountDisplayName)
+            var upload = Self.upload(from: local, photo: .unchanged, account: self?.accountCopy ?? .unknown)
             if let name = local.photoFileName,
                let jpeg = try? await store.photoStore.uploadData(forFileName: name, scope: account.scope) {
                 upload.photo = .replace(jpeg)
@@ -685,7 +727,7 @@ final class ProfileSyncController {
             if case .replace = photo { awaitingOwnPhotoStamp = true }
         }
 
-        let upload = Self.upload(from: local, photo: photo, accountDisplayName: accountDisplayName)
+        let upload = Self.upload(from: local, photo: photo, account: accountCopy)
         do {
             try await service.write(upload, for: account.uid, documentExists: remoteDocumentExists == true)
         } catch {
@@ -697,6 +739,8 @@ final class ProfileSyncController {
         guard self.generation == generation else { return upload }
         lastWritten = upload
         if let name = upload.displayName { accountDisplayName = name }
+        if let bio = upload.bio { accountBio = bio }
+        if let genreIDs = upload.genreIDs { accountGenreIDs = genreIDs }
         remoteDocumentExists = true
         markConfirmed(local, photo: photo, account: account)
         return upload
@@ -730,20 +774,51 @@ final class ProfileSyncController {
         snapshot.profile.map { profile($0, shows: upload) } ?? false
     }
 
-    private static func profile(_ remote: RemoteProfile, shows upload: ProfileUpload) -> Bool {
+    static func profile(_ remote: RemoteProfile, shows upload: ProfileUpload) -> Bool {
         (upload.displayName.map { (remote.displayName ?? "") == $0 } ?? true)
             && Set(remote.providerIDs ?? []) == Set(upload.providerIDs)
+            && (upload.bio.map { (remote.bio ?? "") == $0 } ?? true)
+            && (upload.genreIDs.map { (remote.genreIDs ?? []) == $0 } ?? true)
     }
 
-    /// The name is left out when it matches the account's, so an unchanged name is never
-    /// rewritten.
+    /// What this device last knew of the account's own fields. Nil fields are not known yet.
+    struct AccountCopy: Equatable {
+        var displayName: String?
+        var bio: String?
+        var genreIDs: [Int]?
+
+        static let unknown = AccountCopy()
+    }
+
+    private var accountCopy: AccountCopy {
+        AccountCopy(displayName: accountDisplayName, bio: accountBio, genreIDs: accountGenreIDs)
+    }
+
+    /// A field is left out when it matches the account's, so an unchanged value is never
+    /// rewritten. The bio and genres are also left out while the account's are unknown and
+    /// the device has none, so a device that hasn't seen them can't clear them. A bio the
+    /// app's own rules refuse is never sent. The older `bio` setting is never read here.
     static func upload(
-        from settings: ProfileSettings, photo: ProfilePhotoUpload, accountDisplayName: String? = nil
+        from settings: ProfileSettings, photo: ProfilePhotoUpload, account: AccountCopy = .unknown
     ) -> ProfileUpload {
         ProfileUpload(
-            displayName: settings.displayName == accountDisplayName ? nil : settings.displayName,
+            displayName: settings.displayName == account.displayName ? nil : settings.displayName,
             providerIDs: settings.subscribedProviderIDs.sorted(),
-            photo: photo
+            photo: photo,
+            bio: uploadBio(settings.profileBio, account: account.bio),
+            genreIDs: uploadGenres(settings.favoriteGenreIDs, account: account.genreIDs)
         )
+    }
+
+    private static func uploadBio(_ bio: String, account: String?) -> String? {
+        guard bio != (account ?? "") else { return nil }
+        if bio.isEmpty { return account == nil ? nil : "" }
+        guard ProfileBio.normalized(bio) == bio, ProfileBio.problem(with: bio) == nil else { return nil }
+        return bio
+    }
+
+    private static func uploadGenres(_ ids: [Int], account: [Int]?) -> [Int]? {
+        let ids = ProfileGenreOption.sanitized(ids)
+        return ids == (account ?? []) ? nil : ids
     }
 }

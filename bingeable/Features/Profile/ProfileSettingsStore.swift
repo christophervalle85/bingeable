@@ -100,7 +100,8 @@ enum ProfileAvatarStyle: String, Codable, CaseIterable, Identifiable {
 struct ProfileSettings: Codable, Equatable {
     var displayName: String
     var avatarStyle: ProfileAvatarStyle
-    /// No longer shown. Kept so settings saved by older versions round-trip.
+    /// A bio typed by older versions, before bios synced. Kept only so those settings
+    /// round-trip: it is never shown or sent. The synced bio is `profileBio`.
     var bio: String
     var subscribedProviderIDs: Set<Int>
     var username: String
@@ -125,6 +126,10 @@ struct ProfileSettings: Codable, Equatable {
     /// Set once someone saves a profile edit on this device. Until then a name equal to the
     /// email's first part is the old automatic default, not a name they chose.
     var hasEditedProfile: Bool
+    /// The bio shown on the You tab and synced with the account. "" means none.
+    var profileBio: String
+    /// Curated TMDB genre ids, in the order they were picked.
+    var favoriteGenreIDs: [Int]
 
     init(
         displayName: String,
@@ -140,7 +145,9 @@ struct ProfileSettings: Codable, Equatable {
         editedAt: Date? = nil,
         serverUpdatedAt: Date? = nil,
         syncBaseline: Date? = nil,
-        hasEditedProfile: Bool = false
+        hasEditedProfile: Bool = false,
+        profileBio: String = "",
+        favoriteGenreIDs: [Int] = []
     ) {
         self.displayName = displayName
         self.avatarStyle = avatarStyle
@@ -156,6 +163,8 @@ struct ProfileSettings: Codable, Equatable {
         self.serverUpdatedAt = serverUpdatedAt
         self.syncBaseline = syncBaseline
         self.hasEditedProfile = hasEditedProfile
+        self.profileBio = profileBio
+        self.favoriteGenreIDs = favoriteGenreIDs
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -173,6 +182,8 @@ struct ProfileSettings: Codable, Equatable {
         case serverUpdatedAt
         case syncBaseline
         case hasEditedProfile
+        case profileBio
+        case favoriteGenreIDs
     }
 
     // A failed decode discards every saved scope, so each key is optional and
@@ -193,6 +204,8 @@ struct ProfileSettings: Codable, Equatable {
         serverUpdatedAt = try? container.decodeIfPresent(Date.self, forKey: .serverUpdatedAt)
         syncBaseline = try? container.decodeIfPresent(Date.self, forKey: .syncBaseline)
         hasEditedProfile = (try? container.decodeIfPresent(Bool.self, forKey: .hasEditedProfile)) ?? false
+        profileBio = (try? container.decodeIfPresent(String.self, forKey: .profileBio)) ?? ""
+        favoriteGenreIDs = (try? container.decodeIfPresent([Int].self, forKey: .favoriteGenreIDs)) ?? []
     }
 
     /// Whether anything this device could send differs from the defaults for the scope.
@@ -201,6 +214,8 @@ struct ProfileSettings: Codable, Equatable {
         displayName != scope.defaultDisplayName
             || !subscribedProviderIDs.isEmpty
             || photoFileName != nil
+            || !profileBio.isEmpty
+            || !favoriteGenreIDs.isEmpty
     }
 
     static func defaults(for scope: ProfileScopeKey) -> ProfileSettings {
@@ -285,6 +300,9 @@ final class ProfileSettingsStore: ObservableObject {
         // Only a name the person changed is tidied; one from the account is kept as it came.
         if settings.displayName != previous.displayName {
             edited.displayName = ProfileDisplayName.normalized(settings.displayName)
+        }
+        if settings.profileBio != previous.profileBio {
+            edited.profileBio = ProfileBio.normalized(settings.profileBio)
         }
         edited.hasEditedProfile = true
         edited.hasUnsyncedChanges = true
@@ -373,6 +391,9 @@ final class ProfileSettingsStore: ObservableObject {
             displayName = ""
         }
         let bio = settings.bio.trimmingCharacters(in: .whitespacesAndNewlines)
+        // Stored as given, like the name; only the account's size limit is applied.
+        var profileBio = settings.profileBio
+        while profileBio.utf16.count > ProfileBio.storedMaxLength { profileBio.removeLast() }
 
         // Photos and usernames belong to accounts. Guests keep a name and services only.
         let isAccount: Bool
@@ -395,7 +416,10 @@ final class ProfileSettingsStore: ObservableObject {
             editedAt: isAccount ? settings.editedAt : nil,
             serverUpdatedAt: isAccount ? settings.serverUpdatedAt : nil,
             syncBaseline: isAccount ? settings.syncBaseline : nil,
-            hasEditedProfile: isAccount && settings.hasEditedProfile
+            hasEditedProfile: isAccount && settings.hasEditedProfile,
+            // Bios and favorite genres belong to accounts, like photos.
+            profileBio: isAccount ? profileBio : "",
+            favoriteGenreIDs: isAccount ? ProfileGenreOption.sanitized(settings.favoriteGenreIDs) : []
         )
     }
 
