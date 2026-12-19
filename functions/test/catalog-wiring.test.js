@@ -428,7 +428,7 @@ test("the 12:00 UTC run proceeds outside development, and development proceeds a
   }
 });
 
-// ---- Per-run caps (docs/specs/catalog-dev-run-caps.md, AC2) ------------------
+// ---- Per-run caps in the run log ---------------------------------------------
 
 const runLog = logs => logs.find(log => log.message === "Catalog readiness run completed");
 

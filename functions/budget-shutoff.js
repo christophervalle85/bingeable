@@ -1,7 +1,6 @@
 "use strict";
 
-// Automatic shutoff from a Cloud Billing budget notification. See
-// docs/specs/catalog-abuse-protection.md, Layer 5.
+// Automatic shutoff from a Cloud Billing budget notification.
 //
 // The handler only ever turns the catalog kill switches on. It never clears
 // them and never touches billing. Each message is judged on its own, so

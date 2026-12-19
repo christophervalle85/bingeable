@@ -4,8 +4,7 @@ const {createHash} = require("node:crypto");
 
 // Caller identity for the catalog functions: an App Check token proves the
 // request came from the genuine app, and a Firebase ID token (anonymous or
-// signed in) gives each install its own identity. See
-// docs/specs/catalog-abuse-protection.md, Layers 1 and 2.
+// signed in) gives each install its own identity.
 //
 // Token values are never logged, returned or passed to the error hook. Only
 // one-way hashes leave this module, and only for tokens that verified.

@@ -41,7 +41,7 @@ const feedMeasure = defineBoolean("CATALOG_FEED_MEASURE", {default: false});
 // when this is true.
 const showEvidence = defineBoolean("CATALOG_SHOW_EVIDENCE", {default: false});
 
-// Catalog abuse protection (docs/specs/catalog-abuse-protection.md).
+// Catalog request protection.
 // The iOS app's Firebase app ID; App Check tokens for any other app are
 // refused. No default: an unset value fails every App Check check (closed).
 const appCheckAppId = defineString("APP_CHECK_APP_ID");
@@ -49,7 +49,7 @@ const appCheckAppId = defineString("APP_CHECK_APP_ID");
 const budgetId = defineString("BUDGET_ID");
 const billingAccountId = defineString("BILLING_ACCOUNT_ID");
 // Cost in the budget's currency for the current month at which both catalog
-// functions are switched off (owner decision Q1: 25).
+// functions are switched off.
 const budgetThreshold = defineInt("BUDGET_THRESHOLD_USD", {default: 25});
 // Caller checks: CALLER_CHECK_MODE (enforce | monitor | off) is a plain
 // environment variable read by caller-identity.js; unset means enforce.

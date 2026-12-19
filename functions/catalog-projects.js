@@ -43,7 +43,7 @@ function catalogRunCaps(projectID) {
   return {titles: caps.titles, requests: caps.requests};
 }
 
-// Catalog Search miss limits (docs/specs/search-budgets.md section 4.2). Cache
+// Catalog Search miss limits. Cache
 // hits are free. Development gets the larger profile; production, and any
 // project that can't be resolved, gets the production profile. Like the run
 // caps, they live in code so no environment file can raise them.

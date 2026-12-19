@@ -2154,7 +2154,7 @@ test("a run that resumes a restarted replay on a new coverage day doesn't extend
   assert.equal(coverage.from, null);
 });
 
-// ---- Per-run caps (docs/specs/catalog-dev-run-caps.md, AC3 and AC4) ---------
+// ---- Per-run caps: request budget and show cap -------------------------------
 // These drive the real source adapter over a fake TMDB, with the development
 // caps from catalogRunCaps.
 

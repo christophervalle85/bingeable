@@ -66,7 +66,7 @@ final class SearchCatalogUITests: WatchGuideUITestCase {
         app.launchEnvironment["FUNCTIONS_USE_EMULATOR"] = "1"
         app.launchEnvironment["FUNCTIONS_EMULATOR_PORT"] = String(localPort)
         app.launch()
-        let guest = app.buttons["Continue as Guest"]
+        let guest = app.buttons["auth-guest"]
         let search = app.tabBars.buttons["Search"]
         if !search.exists, guest.waitForExistence(timeout: 5) { guest.tap() }
         XCTAssertTrue(search.waitForExistence(timeout: 8))

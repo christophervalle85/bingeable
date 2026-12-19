@@ -2,7 +2,7 @@ import Foundation
 import Testing
 @testable import bingeable
 
-// Phase 2 follow-up of docs/specs/show-detail-backend.md ("App changes"): seasons batch
+// Show Detail follow-ups: seasons batch
 // isolation, no reload churn, Retry-After, and a pull-to-refresh that SwiftUI cancels.
 // All HTTP goes through CatalogShowDetailClient's `send` seam.
 

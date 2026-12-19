@@ -29,7 +29,12 @@ service cloud.firestore {
         "schemaVersion",
         "createdAt",
         "updatedAt",
-        "displayName"
+        "displayName",
+        "username",
+        "providerIDs",
+        "photoUpdatedAt",
+        "bio",
+        "genreIDs"
       ]);
     }
 
@@ -41,12 +46,164 @@ service cloud.firestore {
       ]);
     }
 
-    function hasValidDisplayName() {
+    // Signed in with a provider other than anonymous.
+    function isRealUser() {
+      return request.auth != null
+        && request.auth.token.firebase.sign_in_provider != 'anonymous';
+    }
+
+    // A new or changed display name: 1 to 64 UTF-16 code units, no leading or
+    // trailing whitespace, and no @ signs, control characters, line or paragraph
+    // separators, or invisible format characters. Joiners (U+200C, U+200D) are
+    // allowed for emoji sequences and scripts that use them. (?s) lets . match
+    // line breaks, so the whole string is checked.
+    function isValidNewDisplayName(d) {
+      return d is string
+        && d.size() >= 1
+        && d.size() <= 64
+        && !d.matches('(?s)^[\\s\\p{Z}].*|.*[\\s\\p{Z}]$')
+        && !d.matches('(?s).*[@\\x{FF20}\\x{FE6B}\\p{Cc}\\x{2028}\\x{2029}' + formatCharacters() + '].*');
+    }
+
+    // Unicode format characters except U+200C and U+200D.
+    function formatCharacters() {
+      return '\\x{00AD}\\x{0600}-\\x{0605}\\x{061C}\\x{06DD}\\x{070F}\\x{0890}\\x{0891}\\x{08E2}\\x{180E}'
+        + '\\x{200B}\\x{200E}\\x{200F}\\x{202A}-\\x{202E}\\x{2060}-\\x{2064}\\x{2066}-\\x{206F}\\x{FEFF}'
+        + '\\x{FFF9}-\\x{FFFB}\\x{110BD}\\x{110CD}\\x{13430}-\\x{1343F}\\x{1BCA0}-\\x{1BCA3}'
+        + '\\x{1D173}-\\x{1D17A}\\x{E0001}\\x{E0020}-\\x{E007F}';
+    }
+
+    // A display name saved before these checks keeps its original 1 to 64 check
+    // while it is unchanged, so other profile fields can still be saved.
+    function displayNameOK() {
+      let d = request.resource.data.displayName;
       return !("displayName" in request.resource.data)
+        || (resource != null
+          && "displayName" in resource.data
+          && d == resource.data.displayName
+          && d is string
+          && d.size() >= 1
+          && d.size() <= 64)
+        || isValidNewDisplayName(d);
+    }
+
+    // Matched exactly. Prefixes are checked in isValidNewUsername.
+    function reservedUsernames() {
+      return [
+        "admin", "bingeable", "support", "help", "root", "null", "undefined",
+        "me", "you", "settings", "moderator", "mod", "mods", "team", "staff", "official",
+        "netflix", "hulu", "hbo", "hbomax", "primevideo", "prime", "amazon", "appletv", "disney",
+        "disneyplus", "peacock", "paramount", "paramountplus"
+      ];
+    }
+
+    // A new username: 3 to 20 characters of a-z, 0-9 and _, starting with a
+    // letter, not ending with _, without __, and not reserved.
+    function isValidNewUsername(n) {
+      return n is string
+        && n.matches('^[a-z][a-z0-9_]{1,18}[a-z0-9]$')
+        && !n.matches('.*__.*')
+        && !(n in reservedUsernames())
+        && !n.matches('^(bingeable|official|admin|support|staff).*');
+    }
+
+    function usernameClaimPath(n) {
+      return /databases/$(database)/documents/usernames/$(n);
+    }
+
+    function addsUsername() {
+      return "username" in request.resource.data
+        && (resource == null || !("username" in resource.data));
+    }
+
+    // A username is unique: it is added in one transaction with its usernames/{name}
+    // claim. A username set earlier keeps its original shape check.
+    function usernameOK() {
+      return !("username" in request.resource.data)
+        || (addsUsername()
+          ? isValidNewUsername(request.resource.data.username)
+            && existsAfter(usernameClaimPath(request.resource.data.username))
+            && getAfter(usernameClaimPath(request.resource.data.username)).data.uid == request.auth.uid
+          : request.resource.data.username == resource.data.username
+            && request.resource.data.username.matches('^[a-z0-9_]{3,20}$'));
+    }
+
+    // The curated streaming services in ProfileProviderOption.curatedOptions.
+    function curatedProviderIDs() {
+      return [8, 15, 384, 9, 350, 337, 386, 531];
+    }
+
+    // Profile writes merge into the stored document, so every field is checked
+    // on every write. A field the write leaves as stored passes as it is, so a
+    // value saved under older checks never blocks edits to other fields.
+    function isUnchanged(field) {
+      return resource != null
+        && field in resource.data
+        && request.resource.data[field] == resource.data[field];
+    }
+
+    function hasValidProviderIDs() {
+      return !("providerIDs" in request.resource.data)
+        || isUnchanged("providerIDs")
         || (
-          request.resource.data.displayName is string
-          && request.resource.data.displayName.size() > 0
-          && request.resource.data.displayName.size() <= 64
+          request.resource.data.providerIDs is list
+          && request.resource.data.providerIDs.size() <= 8
+          && request.resource.data.providerIDs.hasOnly(curatedProviderIDs())
+          && request.resource.data.providerIDs.toSet().size() == request.resource.data.providerIDs.size()
+        );
+    }
+
+    // A new or changed bio: 1 to 300 UTF-16 code units and at most 3 lines.
+    // No leading or trailing whitespace; no control characters other than \n,
+    // no line or paragraph separators and no invisible format characters
+    // (joiners are allowed, as in display names); no run of 6 or more
+    // combining marks. The app removes the field instead of saving "".
+    function isValidNewBio(b) {
+      return b is string
+        && b.size() >= 1
+        && b.size() <= 300
+        && !b.matches('(?s)^[\\s\\p{Z}].*|.*[\\s\\p{Z}]$')
+        && !b.matches('(?s).*[\\x{00}-\\x{09}\\x{0B}-\\x{1F}\\x{7F}-\\x{9F}\\x{2028}\\x{2029}' + formatCharacters() + '].*')
+        && !b.matches('(?s)(.*\\n){3}.*')
+        && !b.matches('(?s).*\\p{M}{6,}.*');
+    }
+
+    function hasValidBio() {
+      return !("bio" in request.resource.data)
+        || isUnchanged("bio")
+        || isValidNewBio(request.resource.data.bio);
+    }
+
+    // The TMDB TV genres in ProfileGenreOption.curatedIDs.
+    function curatedGenreIDs() {
+      return [10759, 16, 35, 80, 99, 18, 10751, 9648, 10764, 10765, 10768, 37];
+    }
+
+    // Up to 5 curated genres in pick order, once each.
+    function isValidNewGenreIDs(g) {
+      return g is list
+        && g.size() <= 5
+        && g.hasOnly(curatedGenreIDs())
+        && g.toSet().size() == g.size();
+    }
+
+    function hasValidGenreIDs() {
+      return !("genreIDs" in request.resource.data)
+        || isUnchanged("genreIDs")
+        || isValidNewGenreIDs(request.resource.data.genreIDs);
+    }
+
+    // Set by the server clock when the photo changes, otherwise carried over.
+    function hasValidPhotoUpdatedAt() {
+      return !("photoUpdatedAt" in request.resource.data)
+        || (
+          request.resource.data.photoUpdatedAt is timestamp
+          && (
+            request.resource.data.photoUpdatedAt == request.time
+            || (resource != null
+              && "photoUpdatedAt" in resource.data
+              && request.resource.data.photoUpdatedAt == resource.data.photoUpdatedAt)
+          )
         );
     }
 
@@ -56,18 +213,43 @@ service cloud.firestore {
         && isSchemaV1()
         && request.resource.data.createdAt is timestamp
         && request.resource.data.updatedAt is timestamp
-        && request.resource.data.updatedAt >= request.resource.data.createdAt
-        && hasValidDisplayName();
+        && request.resource.data.updatedAt == request.time
+        && displayNameOK()
+        && usernameOK()
+        && hasValidProviderIDs()
+        && hasValidPhotoUpdatedAt()
+        && hasValidBio()
+        && hasValidGenreIDs();
     }
 
     function isValidUserDocCreate() {
-      return isValidUserDoc();
+      return isValidUserDoc()
+        && request.resource.data.createdAt == request.time;
+    }
+
+    // A username can be added once. After that it is never changed or removed.
+    function keepsUsername() {
+      return !("username" in resource.data)
+        || ("username" in request.resource.data
+          && request.resource.data.username == resource.data.username);
     }
 
     function isValidUserDocUpdate() {
       return isValidUserDoc()
         && request.resource.data.createdAt == resource.data.createdAt
-        && request.resource.data.schemaVersion == resource.data.schemaVersion;
+        && request.resource.data.schemaVersion == resource.data.schemaVersion
+        && keepsUsername();
+    }
+
+    // The profile photo: one small JPEG stored with the account.
+    function isValidProfilePhoto() {
+      return request.resource.data.keys().hasOnly(["schemaVersion", "jpeg", "updatedAt"])
+        && request.resource.data.keys().hasAll(["schemaVersion", "jpeg", "updatedAt"])
+        && isSchemaV1()
+        && request.resource.data.jpeg is bytes
+        && request.resource.data.jpeg.size() >= 1
+        && request.resource.data.jpeg.size() <= 204800
+        && request.resource.data.updatedAt == request.time;
     }
 
     function hasAllowedFields() {
@@ -139,12 +321,40 @@ service cloud.firestore {
       allow get: if pageId.matches('^browse-v2-(ready|other|genre-[1-9][0-9]{0,5})-(0|[1-9]|[1-3][0-9]|4[01])$');
     }
 
+    // One document per username, created with the account's first username
+    // and never changed or removed by a client. A get succeeds for a free name
+    // or the caller's own name.
+    match /usernames/{name} {
+      allow get: if isRealUser()
+        && (resource == null || resource.data.uid == request.auth.uid);
+      allow list: if false;
+      allow create: if isRealUser()
+        && isValidNewUsername(name)
+        && request.resource.data.keys().hasOnly(["uid", "createdAt"])
+        && request.resource.data.keys().hasAll(["uid", "createdAt"])
+        && request.resource.data.uid == request.auth.uid
+        && request.resource.data.createdAt == request.time
+        && getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data.username == name
+        && !(exists(/databases/$(database)/documents/users/$(request.auth.uid))
+          && "username" in get(/databases/$(database)/documents/users/$(request.auth.uid)).data);
+      allow update, delete: if false;
+    }
+
     match /users/{userId} {
       allow get: if isOwner(userId);
       allow list: if false;
       allow create: if isOwner(userId) && isValidUserDocCreate();
       allow update: if isOwner(userId) && isValidUserDocUpdate();
       allow delete: if false;
+
+      match /profile/photo {
+        allow get, delete: if isOwner(userId);
+        allow create: if isOwner(userId) && isValidProfilePhoto();
+        // At most one photo change every 5 seconds.
+        allow update: if isOwner(userId)
+          && isValidProfilePhoto()
+          && request.time >= resource.data.updatedAt + duration.value(5, 's');
+      }
 
       match /library/{showId} {
         allow get: if isOwner(userId) && isValidShowDocumentID(showId);

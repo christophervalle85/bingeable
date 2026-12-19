@@ -247,6 +247,14 @@ test('Show Detail cache, budget and change index documents are server-only for g
 const admin = { Authorization: 'Bearer owner', 'Content-Type': 'application/json' };
 const profile = { schemaVersion: version, createdAt: savedAt, updatedAt: savedAt, displayName: { stringValue: 'Guest' } };
 
+// Profile documents are created with the server clock, as the app does.
+const createProfile = user => ({ writes: [{
+  update: { name: `projects/${project}/databases/(default)/documents/users/${user.localId}`,
+    fields: { schemaVersion: version, displayName: { stringValue: 'Guest' } } },
+  updateTransforms: ['createdAt', 'updatedAt'].map(fieldPath => ({ fieldPath, setToServerValue: 'REQUEST_TIME' })),
+  currentDocument: { exists: false },
+}] });
+
 async function asUser(user, method, path, body) {
   const headers = { 'Content-Type': 'application/json' };
   if (user) headers.Authorization = `Bearer ${user.idToken}`;
@@ -284,6 +292,7 @@ test('anonymous users are denied every operation on their own profile and Librar
   await expectDenied(guest, 'POST', ':runQuery', { structuredQuery: { from: [{ collectionId: 'users' }] } }, 'list users');
   await expectDenied(fresh, 'POST', `/users?documentId=${fresh.localId}`, { fields: profile }, 'create');
   await expectDenied(fresh, 'PATCH', `/users/${fresh.localId}`, { fields: profile }, 'upsert');
+  await expectDenied(fresh, 'POST', ':commit', createProfile(fresh), 'create with server timestamps');
   await expectDenied(guest, 'PATCH', `${home}?currentDocument.exists=true`,
     { fields: { ...profile, displayName: { stringValue: 'Changed' } } }, 'update');
   await expectDenied(guest, 'DELETE', home);
@@ -313,7 +322,7 @@ test('anonymous users are denied every operation on their own profile and Librar
   // the denials above come from the provider check, not the payloads.
   const member = await account();
   const memberHome = `/users/${member.localId}`;
-  assert.equal((await asUser(member, 'POST', `/users?documentId=${member.localId}`, { fields: profile })).status, 200);
+  assert.equal((await asUser(member, 'POST', ':commit', createProfile(member))).status, 200);
   assert.equal((await asUser(member, 'GET', memberHome)).status, 200);
   assert.equal((await asUser(member, 'PATCH', `${memberHome}/library/503`,
     { fields: { ...entry('503'), schemaVersion: version } })).status, 200);

@@ -1,0 +1,217 @@
+import SwiftUI
+
+/// Shared pieces of the welcome, sign-in, create-account and reset screens, drawn in the
+/// app's paper-and-ink look (see the You tab).
+enum AuthStyle {
+    /// Field and button hairlines.
+    static let hairline = WatchGuide.ink.opacity(0.16)
+    /// Error text: the stamp's rust, 5:1 on paper.
+    static let error = StampMark.color
+}
+
+/// Full-width pill. Primary is filled ink; secondary is outlined.
+struct AuthPillButtonStyle: ButtonStyle {
+    enum Kind { case primary, secondary }
+
+    let kind: Kind
+    /// Keeps the filled look while the action runs, so a spinner doesn't read as disabled.
+    var isBusy = false
+
+    @Environment(\.isEnabled) private var isEnabled
+
+    func makeBody(configuration: Configuration) -> some View {
+        let looksDisabled = !isEnabled && !isBusy
+        configuration.label
+            .font(.body.weight(.semibold))
+            .multilineTextAlignment(.center)
+            .foregroundStyle(foreground(looksDisabled: looksDisabled))
+            .padding(.horizontal, 20)
+            .padding(.vertical, 12)
+            .frame(maxWidth: .infinity, minHeight: 50)
+            .background {
+                Capsule().fill(background(looksDisabled: looksDisabled))
+            }
+            .overlay {
+                if kind == .secondary || looksDisabled {
+                    Capsule().strokeBorder(WatchGuide.ink.opacity(0.28))
+                }
+            }
+            .opacity(configuration.isPressed ? 0.75 : 1)
+            .contentShape(Capsule())
+    }
+
+    private func foreground(looksDisabled: Bool) -> Color {
+        if looksDisabled { return WatchGuide.muted }
+        return kind == .primary ? WatchGuide.paper : WatchGuide.ink
+    }
+
+    private func background(looksDisabled: Bool) -> Color {
+        if looksDisabled { return WatchGuide.ink.opacity(0.06) }
+        return kind == .primary ? WatchGuide.ink : Color.white.opacity(0.5)
+    }
+}
+
+/// A quiet text action, such as "Forgot password?", with a 44 pt target.
+struct AuthTextButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.subheadline.weight(.semibold))
+            .foregroundStyle(WatchGuide.green)
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
+            .opacity(configuration.isPressed ? 0.6 : 1)
+    }
+}
+
+/// Serif title with an optional line under it, as on the You tab.
+struct AuthHeader: View {
+    let title: String
+    var subtitle: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(verbatim: title)
+                .font(.system(.largeTitle, design: .serif))
+                .tracking(-1.1)
+                .accessibilityAddTraits(.isHeader)
+                .accessibilityIdentifier("auth-title")
+            if let subtitle {
+                Text(verbatim: subtitle)
+                    .font(.subheadline)
+                    .foregroundStyle(WatchGuide.muted)
+            }
+        }
+        .fixedSize(horizontal: false, vertical: true)
+    }
+}
+
+/// A labelled field on paper: label above, hairline-bordered rounded input.
+struct AuthField<Input: View, Accessory: View>: View {
+    let label: String
+    @ViewBuilder let input: Input
+    @ViewBuilder let accessory: Accessory
+
+    init(label: String, @ViewBuilder input: () -> Input, @ViewBuilder accessory: () -> Accessory = { EmptyView() }) {
+        self.label = label
+        self.input = input()
+        self.accessory = accessory()
+    }
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+        VStack(alignment: .leading, spacing: 6) {
+            Text(verbatim: label)
+                .font(.subheadline.weight(.semibold))
+                .accessibilityHidden(true)
+            HStack(spacing: 4) {
+                input
+                    .font(.body)
+                    .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
+                accessory
+            }
+            .padding(.leading, 14)
+            .padding(.trailing, 4)
+            .background(Color.white.opacity(0.5), in: shape)
+            .overlay { shape.strokeBorder(WatchGuide.ink.opacity(0.22)) }
+        }
+    }
+}
+
+/// An inline message under a form. Errors are rust with a warning symbol; notices are ink.
+struct AuthMessage: View {
+    let text: String
+    var isError = true
+
+    var body: some View {
+        Label {
+            Text(verbatim: text)
+                .fixedSize(horizontal: false, vertical: true)
+        } icon: {
+            Image(systemName: isError ? "exclamationmark.circle.fill" : "envelope")
+        }
+        .font(.subheadline.weight(isError ? .medium : .regular))
+        .foregroundStyle(isError ? AuthStyle.error : WatchGuide.ink)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityElement(children: .combine)
+    }
+}
+
+/// Email field shared by the forms: email keyboard, no capitals or autocorrect.
+struct AuthEmailInput: View {
+    @Binding var email: String
+    var identifier = "auth-email"
+
+    var body: some View {
+        TextField("Email", text: $email, prompt: Text(verbatim: "name@example.com").foregroundStyle(WatchGuide.muted))
+            .textContentType(.emailAddress)
+            .keyboardType(.emailAddress)
+            .textInputAutocapitalization(.never)
+            .autocorrectionDisabled()
+            .accessibilityIdentifier(identifier)
+    }
+}
+
+/// Password field with a show/hide button. Nothing is trimmed.
+struct AuthPasswordField<Focus: Hashable>: View {
+    @Binding var password: String
+    let contentType: UITextContentType
+    var prompt: String = ""
+    let focus: FocusState<Focus?>.Binding
+    let field: Focus
+
+    @State private var isRevealed = false
+
+    var body: some View {
+        AuthField(label: "Password") {
+            Group {
+                if isRevealed {
+                    TextField("Password", text: $password, prompt: promptText)
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
+                } else {
+                    SecureField("Password", text: $password, prompt: promptText)
+                }
+            }
+            .textContentType(contentType)
+            .focused(focus, equals: field)
+            .accessibilityIdentifier("auth-password")
+        } accessory: {
+            Button {
+                let wasFocused = focus.wrappedValue == field
+                isRevealed.toggle()
+                // Swapping the field drops focus; give it back.
+                if wasFocused { focus.wrappedValue = field }
+            } label: {
+                Image(systemName: isRevealed ? "eye.slash" : "eye")
+                    .font(.body)
+                    .foregroundStyle(WatchGuide.muted)
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(Text(verbatim: isRevealed ? "Hide password" : "Show password"))
+            .accessibilityIdentifier("auth-password-visibility")
+        }
+    }
+
+    private var promptText: Text {
+        Text(verbatim: prompt).foregroundStyle(WatchGuide.muted)
+    }
+}
+
+extension View {
+    /// Reads a new inline message aloud with VoiceOver; the text stays on screen.
+    func announces(_ message: String?) -> some View {
+        onChange(of: message) { _, newValue in
+            guard let newValue else { return }
+            AccessibilityNotification.Announcement(newValue).post()
+        }
+    }
+
+    /// Paper screen with a paper navigation bar.
+    func authScreenBackground() -> some View {
+        foregroundStyle(WatchGuide.ink)
+            .background(WatchGuide.paper.ignoresSafeArea())
+            .toolbarBackground(WatchGuide.paper, for: .navigationBar)
+    }
+}

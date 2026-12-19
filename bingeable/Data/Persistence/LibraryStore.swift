@@ -222,12 +222,6 @@ final class LibraryStore: ObservableObject {
         items.map(mapTrackedShow(from:))
     }
 
-    func trackedShows(in shelf: LibraryShelf) -> [TrackedShow] {
-        items
-            .filter { $0.shelf == shelf }
-            .map(mapTrackedShow(from:))
-    }
-
     func upsert(show: Show, shelf: LibraryShelf, addedAt: Date = .now) {
         let scopeID = activeScopeID
 

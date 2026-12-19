@@ -9,6 +9,8 @@ struct LibraryView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ScaledMetric(relativeTo: .largeTitle) private var headingSize: CGFloat = 49
     @State private var pendingUndo: ShelfChange?
+    /// Not persisted: Finished starts collapsed on each launch.
+    @State private var isFinishedExpanded = false
     @State private var isVisible = false
     @State private var visibilityID = UUID()
 
@@ -34,13 +36,18 @@ struct LibraryView: View {
                         .accessibilityIdentifier("library-hydration-banner")
                 }
 
-                if viewModel.guideSections.isEmpty {
+                if !viewModel.hasQueueSections {
                     emptyState
-                } else {
-                    ForEach(viewModel.guideSections) { section in
-                        shelf(section)
-                            .transition(cardTransition)
-                    }
+                }
+
+                ForEach(queueSections) { section in
+                    shelf(section)
+                        .transition(cardTransition)
+                }
+
+                if let finished = finishedSection {
+                    finishedShelf(finished)
+                        .transition(cardTransition)
                 }
             }
             // Only refresh results animate; seeding, scope changes and filters don't bump the revision.
@@ -80,45 +87,38 @@ struct LibraryView: View {
         }
     }
 
+    private var queueSections: [LibraryViewModel.GuideSection] {
+        viewModel.guideSections.filter { $0.group != .finished }
+    }
+
+    private var finishedSection: LibraryViewModel.GuideSection? {
+        viewModel.guideSections.first { $0.group == .finished }
+    }
+
     private var header: some View {
-        HStack(alignment: .center, spacing: 12) {
-            Text("Library")
-                .font(.system(size: headingSize, design: .serif))
-                .tracking(-1.8)
-                .accessibilityAddTraits(.isHeader)
-
-            Spacer(minLength: 0)
-
-            NavigationLink {
-                ProfileView()
-            } label: {
-                Image(systemName: "person.fill")
-                    .font(.system(size: 17, weight: .semibold))
-                    .foregroundStyle(WatchGuide.green)
-                    .frame(width: 37, height: 37)
-                    .background(WatchGuide.green.opacity(0.09), in: Circle())
-                    .overlay { Circle().strokeBorder(WatchGuide.muted.opacity(0.34)) }
-                    .frame(width: 44, height: 44)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Profile")
-            .accessibilityIdentifier("library-profile-button")
-        }
+        Text("Library")
+            .font(.system(size: headingSize, design: .serif))
+            .tracking(-1.8)
+            .accessibilityAddTraits(.isHeader)
     }
 
     private var emptyState: some View {
         VStack(alignment: .leading, spacing: 6) {
             Text(trackedShows.isEmpty ? "Your library is empty" : "No shows in your queue")
                 .font(.system(.title3, design: .serif))
-            Text(trackedShows.isEmpty
-                 ? "Save shows from Discover or Search to start building your queue."
-                 : "Find the shows you’ve finished in Profile.")
+            Text(emptyStateMessage)
                 .font(.subheadline)
                 .foregroundStyle(WatchGuide.muted)
         }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("library-empty-all")
+    }
+
+    private var emptyStateMessage: String {
+        if trackedShows.isEmpty || finishedSection == nil {
+            return "Save shows from Discover or Search to start building your queue."
+        }
+        return "Everything you’ve saved is finished. Save something new from Discover or Search."
     }
 
     private func shelf(_ section: LibraryViewModel.GuideSection) -> some View {
@@ -128,34 +128,80 @@ struct LibraryView: View {
                 .font(.system(.title2, design: .serif))
                 .accessibilityAddTraits(.isHeader)
 
-            LazyVGrid(
-                columns: Array(
-                    repeating: GridItem(.flexible(), spacing: 12, alignment: .top),
-                    count: dynamicTypeSize.isAccessibilitySize ? 1 : 2
-                ),
-                alignment: .leading,
-                spacing: 18
-            ) {
-                ForEach(section.items) { item in
-                    VStack(alignment: .leading, spacing: 4) {
-                        LibraryPosterCard(
-                            show: item.show,
-                            destinationID: "library-row-\(item.id)",
-                            release: item.release,
-                            isReady: item.isReady,
-                            shelf: item.shelf
-                        ) { destination in
-                            changeShelf(for: item.id, to: destination)
-                        }
+            posterGrid(section.items)
+        }
+    }
 
-                        if let capture = item.show.sampleSnapshotDate {
-                            Text("Sample catalog · \(capture.formatted(date: .abbreviated, time: .omitted))")
-                                .font(.caption)
-                                .foregroundStyle(WatchGuide.muted)
-                        }
-                    }
-                    .transition(cardTransition)
+    /// Finished sits last and starts collapsed; expanded, it works like any other shelf.
+    private func finishedShelf(_ section: LibraryViewModel.GuideSection) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Button {
+                withAnimation(reduceMotion ? .easeInOut(duration: 0.2) : .smooth) {
+                    isFinishedExpanded.toggle()
                 }
+            } label: {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Text(section.group.title)
+                        .font(.system(.title2, design: .serif))
+                    Text(section.items.count, format: .number)
+                        .font(.subheadline)
+                        .foregroundStyle(WatchGuide.muted)
+                    Spacer(minLength: 0)
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(WatchGuide.muted)
+                        .rotationEffect(.degrees(isFinishedExpanded ? 90 : 0))
+                        // The chevron turns only when motion is allowed; with Reduce Motion it snaps.
+                        .animation(reduceMotion ? nil : .smooth, value: isFinishedExpanded)
+                }
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(section.group.title)
+            .accessibilityValue("\(section.items.count) \(section.items.count == 1 ? "show" : "shows"), \(isFinishedExpanded ? "expanded" : "collapsed")")
+            .accessibilityHint(isFinishedExpanded ? "Hides finished shows" : "Shows finished shows")
+            .accessibilityAddTraits(.isHeader)
+            .accessibilityIdentifier("library-finished-toggle")
+
+            if isFinishedExpanded {
+                posterGrid(section.items)
+                    .transition(.opacity)
+            }
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("library-section-\(section.id)")
+    }
+
+    private func posterGrid(_ items: [LibraryViewModel.GuideItem]) -> some View {
+        LazyVGrid(
+            columns: Array(
+                repeating: GridItem(.flexible(), spacing: 12, alignment: .top),
+                count: dynamicTypeSize.isAccessibilitySize ? 1 : 2
+            ),
+            alignment: .leading,
+            spacing: 18
+        ) {
+            ForEach(items) { item in
+                VStack(alignment: .leading, spacing: 4) {
+                    LibraryPosterCard(
+                        show: item.show,
+                        destinationID: "library-row-\(item.id)",
+                        release: item.release,
+                        isReady: item.isReady,
+                        shelf: item.shelf
+                    ) { destination in
+                        changeShelf(for: item.id, to: destination)
+                    }
+
+                    if let capture = item.show.sampleSnapshotDate {
+                        Text("Sample catalog · \(capture.formatted(date: .abbreviated, time: .omitted))")
+                            .font(.caption)
+                            .foregroundStyle(WatchGuide.muted)
+                    }
+                }
+                .transition(cardTransition)
             }
         }
     }

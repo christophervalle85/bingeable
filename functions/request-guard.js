@@ -3,8 +3,7 @@
 const {createHash} = require("node:crypto");
 const {clientPeer: defaultClientPeer, wideNetwork} = require("./client-peer");
 
-// Steps 1-6 of the catalog request pipeline (docs/specs/catalog-abuse-protection.md),
-// in memory and before Firestore is touched. guard(req) runs steps 1-5 before
+// Steps 1-6 of the catalog request pipeline, in memory and before Firestore is touched. guard(req) runs steps 1-5 before
 // the body is parsed:
 //   1 kill switch -> 2 per-network limit (and the IPv6 /48 tier) -> 3/4 caller
 //   verification -> 5 per-install and per-App-Check-token limits.

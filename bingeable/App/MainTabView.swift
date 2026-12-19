@@ -16,12 +16,22 @@ struct MainTabView: View {
                 .tabItem { Label("Search", systemImage: "magnifyingglass") }
             root { LibraryView() }
                 .tabItem { Label("Library", systemImage: "bookmark") }
+            root { YouView() } trailing: { YouSignOutButton() }
+                .tabItem { Label("You", systemImage: "person.crop.circle") }
         }
         .tint(WatchGuide.green)
         .preferredColorScheme(.light)
     }
 
     private func root<Content: View>(@ViewBuilder content: () -> Content) -> some View {
+        root(content: content) { EmptyView() }
+    }
+
+    /// A tab's stack under the wordmark bar; `trailing` sits at the bar's right end.
+    private func root<Content: View, Trailing: View>(
+        @ViewBuilder content: () -> Content,
+        @ViewBuilder trailing: () -> Trailing
+    ) -> some View {
         NavigationStack {
             content()
                 .safeAreaInset(edge: .top, spacing: 0) {
@@ -31,17 +41,13 @@ struct MainTabView: View {
                                 .frame(width: 34, height: 34)
                                 .accessibilityHidden(true)
                             Text("Bingeable").font(.title2.bold()).tracking(-1)
+                                .accessibilityAddTraits(.isHeader)
+                                .accessibilityIdentifier("app-wordmark")
                             Spacer()
-                            NavigationLink {
-                                SettingsView()
-                                    .toolbar(.visible, for: .navigationBar)
-                            } label: {
-                                Image(systemName: "gearshape")
-                                    .frame(width: 44, height: 44)
-                            }
-                            .accessibilityLabel("Settings")
-                            .accessibilityIdentifier("app-settings")
+                            trailing()
                         }
+                        // Keeps the bar the height it had with the 44 pt Settings button.
+                        .frame(minHeight: 44)
                         .padding(.horizontal, 16)
                         .padding(.vertical, 3)
                         Divider()

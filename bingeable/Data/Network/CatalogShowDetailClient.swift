@@ -127,10 +127,9 @@ nonisolated struct CatalogShowDetailClient: ShowDetailSource {
     }
 
     let endpoint: URL?
-    /// The region sent with detail requests. The function requires a valid alpha-2 code
-    /// even when the caller only wants detail, so an invalid device region sends `US`;
-    /// the repository never asks for providers in that case.
-    let detailRegion: String
+    /// Where the region sent with detail requests comes from. Read at request time, so a region
+    /// change applies to the next request without a relaunch.
+    private let regionProvider: any RegionProviding
     private let send: CatalogFunctionEndpoint.SendRequest
     private let credentials: CatalogRequestCredentials
     private let now: @Sendable () -> Date
@@ -138,33 +137,54 @@ nonisolated struct CatalogShowDetailClient: ShowDetailSource {
 
     init(
         endpoint: URL?,
-        region: String,
+        regionProvider: any RegionProviding,
         send: @escaping CatalogFunctionEndpoint.SendRequest = CatalogFunctionEndpoint.send,
         credentials: CatalogRequestCredentials = CatalogRequestCredentials(),
         now: @escaping @Sendable () -> Date = { .now }
     ) {
         self.endpoint = endpoint
-        detailRegion = ShowDetailRefusal.validRegion(region) ?? "US"
+        self.regionProvider = regionProvider
         self.send = send
         self.credentials = credentials
         self.now = now
         exchange = DetailExchange()
     }
 
-    init(region: String, credentials: CatalogRequestCredentials) {
+    /// A client for one region that never changes.
+    init(
+        endpoint: URL?,
+        region: String,
+        send: @escaping CatalogFunctionEndpoint.SendRequest = CatalogFunctionEndpoint.send,
+        credentials: CatalogRequestCredentials = CatalogRequestCredentials(),
+        now: @escaping @Sendable () -> Date = { .now }
+    ) {
+        self.init(endpoint: endpoint, regionProvider: FixedRegionProvider(regionCode: region),
+                  send: send, credentials: credentials, now: now)
+    }
+
+    init(regionProvider: any RegionProviding, credentials: CatalogRequestCredentials) {
         self.init(
             endpoint: CatalogFunctionEndpoint.configuredURL(function: Self.functionName),
-            region: region,
+            regionProvider: regionProvider,
             credentials: credentials
         )
+    }
+
+    /// The region a detail request would send now. The function requires a valid alpha-2 code
+    /// even when the caller only wants detail, so an invalid region sends `US`; the repository
+    /// never asks for providers in that case.
+    var detailRegion: String {
+        ShowDetailRefusal.validRegion(regionProvider.regionCode) ?? "US"
     }
 
     var prefersSeasonBatches: Bool { true }
     var singleSeasonReadIsBatch: Bool { true }
 
     func showDetail(id: Int) async throws -> (TMDBShowDetailDTO, Date) {
-        let response = try await exchange.detail(id: id, region: detailRegion, retainForProviders: true) {
-            try await fetchDetail(id: id, region: detailRegion)
+        // Read once, so the exchange key and the request body always name the same region.
+        let region = detailRegion
+        let response = try await exchange.detail(id: id, region: region, retainForProviders: true) {
+            try await fetchDetail(id: id, region: region)
         }
         return (response.detail, response.checkedAt)
     }

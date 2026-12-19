@@ -7,10 +7,15 @@ final class AppContainer: ObservableObject {
     let sessionManager: SessionManager
     let showRepository: any ShowRepository
     let librarySyncService: any LibrarySyncServicing
+    /// Syncs a signed-in account's profile with `users/{uid}`. A no-op in local-only runs.
+    let profileSyncService: any ProfileSyncServicing
+    /// Checks and claims usernames. Unavailable in local-only runs.
+    let usernameService: any UsernameServicing
+    /// Whether the signed-in account still has to choose a username.
+    let usernameGate = AccountUsernameGate()
     let discoverCatalogRepository: (any DiscoverCatalogServing)?
     let discoverBrowseRepository: (any DiscoverBrowseServing)?
     let searchCatalogRepository: (any SearchCatalogServing)?
-    let regionCode: String
     let hasTMDBAPIKey: Bool
     /// Tokens for the catalog functions, shared by Search and Show Detail so a 401 refresh
     /// is shared too.
@@ -47,9 +52,11 @@ final class AppContainer: ObservableObject {
         self.searchCatalogRepository = AppConfiguration.searchUsesCatalog
             ? SearchCatalogRepository(credentials: catalogCredentials)
             : nil
-        let regionProvider = DeviceRegionProvider()
-        self.regionCode = regionProvider.regionCode
+        // One provider for detail and providers, reading the Region choice at request time.
+        let regionProvider = StoredRegionProvider()
         self.librarySyncService = useLocalOnlySync ? NoopLibrarySyncService() : FirestoreLibrarySyncService()
+        self.profileSyncService = useLocalOnlySync ? NoopProfileSyncService() : FirestoreProfileSyncService()
+        self.usernameService = useLocalOnlySync ? UnavailableUsernameService() : FirestoreUsernameService()
 
         if useFixtureRepositoryForUITests
             || (AppConfiguration.isRunningInPreviewHost && AppConfiguration.discoverPreviewUseFixtureRepository) {
@@ -64,7 +71,7 @@ final class AppContainer: ObservableObject {
                 client: client,
                 detailSource: Self.makeDetailSource(
                     usesCatalog: AppConfiguration.showDetailUsesCatalog,
-                    regionCode: regionProvider.regionCode,
+                    regionProvider: regionProvider,
                     credentials: catalogCredentials
                 ),
                 detailCache: detailCache,
@@ -77,10 +84,20 @@ final class AppContainer: ObservableObject {
     /// The `showDetail` function when the flag is on; nil keeps the repository on its TMDB client.
     nonisolated static func makeDetailSource(
         usesCatalog: Bool,
+        regionProvider: any RegionProviding,
+        credentials: CatalogRequestCredentials = CatalogRequestCredentials()
+    ) -> (any ShowDetailSource)? {
+        usesCatalog ? CatalogShowDetailClient(regionProvider: regionProvider, credentials: credentials) : nil
+    }
+
+    /// A detail source for one fixed region.
+    nonisolated static func makeDetailSource(
+        usesCatalog: Bool,
         regionCode: String,
         credentials: CatalogRequestCredentials = CatalogRequestCredentials()
     ) -> (any ShowDetailSource)? {
-        usesCatalog ? CatalogShowDetailClient(region: regionCode, credentials: credentials) : nil
+        makeDetailSource(usesCatalog: usesCatalog, regionProvider: FixedRegionProvider(regionCode: regionCode),
+                         credentials: credentials)
     }
 
     /// Firebase tokens (and with them an anonymous identity) only when Search or Show Detail

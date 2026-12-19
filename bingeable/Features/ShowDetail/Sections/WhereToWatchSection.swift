@@ -3,6 +3,7 @@ import SwiftUI
 /// Streaming services for the viewer's region, opened when listings exist.
 struct ShowDetailWhereToWatchSection: View {
     @EnvironmentObject private var appContainer: AppContainer
+    @EnvironmentObject private var regionSettings: RegionSettings
     @ObservedObject var viewModel: ShowDetailViewModel
     let selectedServices: Set<Int>
     @State private var watchExpansionOverride: Bool?
@@ -24,7 +25,7 @@ struct ShowDetailWhereToWatchSection: View {
                 } else if case let .regional(country, providers, _)? = viewModel.watchAvailability {
                     regionalProviders(country: country, providers: providers)
                 } else if viewModel.watchAvailability == .unconfirmed {
-                    Text("Streaming availability is unconfirmed for your region.")
+                    Text(verbatim: WhereToWatchCopy.noListings(chosenRegion: regionSettings.override))
                 } else {
                     ProgressView().accessibilityLabel("Checking streaming availability")
                 }
@@ -63,6 +64,18 @@ struct ShowDetailWhereToWatchSection: View {
             }
             Text("Streaming data by JustWatch").font(.caption)
         }
+    }
+}
+
+/// Copy for Where to watch when nothing is listed.
+nonisolated enum WhereToWatchCopy {
+    /// For a country picked in the You tab, names it; for the iPhone's own region, keeps the
+    /// general wording, since that region may not be a country at all.
+    static func noListings(chosenRegion: String?, locale: Locale = .current) -> String {
+        guard let code = chosenRegion.flatMap(ShowDetailRefusal.validRegion) else {
+            return "Streaming availability is unconfirmed for your region."
+        }
+        return "No streaming data for \(RegionSettings.name(for: code, locale: locale)) yet."
     }
 }
 

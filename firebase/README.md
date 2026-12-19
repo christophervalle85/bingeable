@@ -33,11 +33,58 @@ firebase emulators:start --only auth,firestore
 - `FIRESTORE_EMULATOR_HOST=127.0.0.1`
 - `FIRESTORE_EMULATOR_PORT=8080`
 
+## Test rules
+
+Run the functions and Firestore rules tests against the local emulators from the repository root:
+
+```bash
+firebase emulators:exec --project demo-bingeable --only auth,firestore "npm --prefix functions test && node --test firebase/library-rules.test.cjs && node --test firebase/profile-rules.test.cjs && node --test scripts/migrate-usernames.test.cjs"
+```
+
+`profile-rules.test.cjs` covers the profile fields on `users/{uid}`, the photo at `users/{uid}/profile/photo` and username claims in `usernames/{name}`. `migrate-usernames.test.cjs` covers the username migration script. It needs the functions dependencies installed (`npm --prefix functions ci`).
+
 ## Deploy rules/indexes
 
 ```bash
 firebase deploy --only firestore:rules,firestore:indexes
 ```
+
+## Unique usernames
+
+Each username has a `usernames/{name}` document holding `{uid, createdAt}`. The app adds `username` to `users/{uid}` and creates that document in one transaction, and the rules accept the pair only together. A client can't change or delete either one afterwards. A signed-in, non-anonymous user can `get` a name to check it: a free name returns not found, the caller's own name is readable, and a name held by someone else is denied.
+
+A new username is 3 to 20 characters of `a-z`, `0-9` and `_`. It starts with a letter, doesn't end with `_`, has no `__`, and isn't on the reserved list in `firestore.rules`. Usernames set before claims existed keep their original `^[a-z0-9_]{3,20}$` check until the migration below has run.
+
+### Migrating existing usernames
+
+`scripts/migrate-usernames.cjs` reads every `users` document, earliest `createdAt` first. For each username that passes the new-name check and is free, it creates `usernames/{name}` with `{uid, createdAt, migrated: true}`. It removes `username` from the profile when the name fails the check or an earlier account already holds it, so the app asks that account for a new one. The script uses the Admin SDK from the functions dependencies, and a second run makes no further changes.
+
+| Flag | Effect |
+| --- | --- |
+| `--project <id>` | Required. The Firebase project to read. |
+| `--apply` | Writes the changes. Without it the script is a dry run and writes nothing. |
+| `--verbose` | Lists each account's uid, username and outcome. Without it the output is counts only. |
+| `--allow-prod` | Required as well as `--project bingeable-prod`. |
+
+The script talks to the Firestore emulator when `FIRESTORE_EMULATOR_HOST` is set. Otherwise it uses Application Default Credentials for the named project.
+
+```bash
+# Dry run, counts only
+node scripts/migrate-usernames.cjs --project bingeable-b8e5e
+# Write the changes
+node scripts/migrate-usernames.cjs --project bingeable-b8e5e --apply
+```
+
+### Rollout order
+
+Do these in order for each project, development first. Each step against `bingeable-b8e5e` or `bingeable-prod` needs approval, and production needs its own.
+
+1. Deploy the rules: `firebase deploy --only firestore:rules --project <id>`.
+2. Run the migration as a dry run and check the counts.
+3. Run it again with `--apply`.
+4. Release the app version that claims usernames.
+
+Once the rules are deployed, older app builds can't save profile changes until they update.
 
 ## Catalog job
 
@@ -204,7 +251,7 @@ While watching dev for three or more days (rollout step 9), look at:
 - `Search store retried` and `Search store failed`. Occasional retries are normal. A steady stream of `failed` lines is a Firestore problem, not a limit, though not every one means a failed request.
 - `Search TMDB breaker`. Each line is a TMDB 429 on a search miss. It should be rare. If it appears repeatedly, TMDB is throttling the project's outbound traffic, and Show Detail is blocked while the breaker is open.
 - Shard totals. In the `catalogSearchBudgets` collection, add up `hourCount` across the `upstream-shard-*` documents for the current hour. It should never exceed 600, and `dayCount` should never exceed 5,000. Ignore a shard whose `hourWindow` or `dayWindow` is older than the current hour or UTC day, because it counts as 0.
-- Threat-model item L1: the network limits are only as good as the trusted caller address. `forwarded` should account for nearly all `Search caller network source` counts, with the same `entries` value for real devices. If `socket` or `unknown` is common, or `forwarded` callers hit `network` refusals with only a few testers, the header layout isn't what the code assumes and callers may be sharing one network bucket. Don't trust the per-network limits until that is sorted out.
+- `Search caller network source`: `forwarded` should account for nearly all counts, with the same `entries` value for real devices. If `socket` or `unknown` is common, or a few testers hit `network` refusals, check the `X-Forwarded-For` layout against `functions/client-peer.js`.
 
 ### Rollback and emergency stop
 
@@ -262,4 +309,4 @@ Before every functions deploy, `scripts/check-functions-env.sh` checks the doten
 - neither `functions/.env` nor `functions/.env.<project-id>` sets `CALLER_CHECK_MODE` to `monitor` or `enforce`;
 - any `functions/.env*` file other than `.env.local` sets `CALLER_CHECK_MODE` to another value, or sets `FUNCTIONS_EMULATOR` or `FIREBASE_AUTH_EMULATOR_HOST`.
 
-Real iPhones send App Check tokens only after App Attest is registered for the app, which needs an Apple Developer Program team. Until then, only Debug builds with a registered App Check debug token send them, so keep `CALLER_CHECK_MODE=monitor` wherever real devices call the endpoints.
+Set `CALLER_CHECK_MODE` per project in its dotenv file. Use `monitor` while a release's devices can't yet send App Check tokens, and switch to `enforce` once they can.

@@ -2,7 +2,7 @@ import Foundation
 import Testing
 @testable import bingeable
 
-/// R3 (pipeline limits) and R4 (clearing artwork caches on account change) in docs/specs/artwork-loading-nuke.md.
+/// Artwork pipeline limits, and clearing artwork caches when the account changes.
 @MainActor
 struct ArtworkPipelineTests {
     private static let mebibyte = 1024 * 1024

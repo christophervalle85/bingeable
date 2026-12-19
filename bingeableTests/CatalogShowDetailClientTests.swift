@@ -2,7 +2,7 @@ import Foundation
 import Testing
 @testable import bingeable
 
-// Phase 3 of docs/specs/show-detail-backend.md: the app's `showDetail` transport, its wiring into
+// The app's `showDetail` transport, its wiring into
 // TMDBShowRepository, and the callers that must stop on 429/503. All HTTP goes through the
 // `send` seam; nothing here touches the network or the shared on-disk detail cache.
 

@@ -7,6 +7,9 @@ struct ShowDetailSnapshot {
     /// When the detail last refreshed successfully; drives `WatchGuideRelease.automaticRefreshDue`.
     let lastRefreshAt: Date?
     let watchAvailability: WatchAvailability?
+    /// The region Where to watch was looked up for when the snapshot was stored. Recorded even
+    /// when availability is unconfirmed, which carries no country of its own.
+    var region: String? = nil
 
     var episodeCount: Int {
         episodesBySeason.values.reduce(0) { $0 + $1.count }
@@ -16,6 +19,16 @@ struct ShowDetailSnapshot {
     /// stored after a load with no failed season, so that half of the rule holds by construction.
     func isFresh(asOf now: Date) -> Bool {
         !WatchGuideRelease.automaticRefreshDue(show, lastRefresh: lastRefreshAt, asOf: now)
+    }
+
+    /// Whether the snapshot was stored for `region`. Codes are compared in their validated form,
+    /// so `us` matches `US`, and an empty or non-country device region matches only another one.
+    func matches(region other: String) -> Bool {
+        Self.regionKey(region) == Self.regionKey(other)
+    }
+
+    private static func regionKey(_ code: String?) -> String {
+        code.flatMap(ShowDetailRefusal.validRegion) ?? ""
     }
 }
 
@@ -40,10 +53,11 @@ final class ShowDetailSnapshotStore {
         snapshots[showID]
     }
 
-    /// The stored snapshot when it is still fresh. A stale one is dropped.
-    func freshSnapshot(for showID: Int, asOf now: Date) -> ShowDetailSnapshot? {
+    /// The stored snapshot when it is still fresh and, when `region` is given, was stored for that
+    /// region. A stale snapshot, or one from another region, is dropped.
+    func freshSnapshot(for showID: Int, asOf now: Date, region: String? = nil) -> ShowDetailSnapshot? {
         guard let snapshot = snapshots[showID] else { return nil }
-        guard snapshot.isFresh(asOf: now) else {
+        guard snapshot.isFresh(asOf: now), region.map(snapshot.matches(region:)) ?? true else {
             remove(showID: showID)
             return nil
         }

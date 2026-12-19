@@ -26,12 +26,16 @@ struct bingeableApp: App {
     @StateObject private var libraryStore: LibraryStore
     @StateObject private var recentSearchStore: RecentSearchStore
     @StateObject private var profileSettingsStore: ProfileSettingsStore
+    @StateObject private var regionSettings: RegionSettings
     @StateObject private var libraryViewModel: LibraryViewModel
     @Environment(\.scenePhase) private var scenePhase
 
     private let modelContainer: ModelContainer
     private let libraryScopeSubscription: AnyCancellable
     private let libraryRefreshCoordinator: LibraryRefreshCoordinator
+    /// Held for the app's lifetime; the subscription below feeds it every auth state.
+    private let profileSyncController: ProfileSyncController
+    private let profileScopeSubscription: AnyCancellable
 
     init() {
         FirebaseBootstrap.configureIfAvailable()
@@ -44,6 +48,7 @@ struct bingeableApp: App {
         let libraryStore = LibraryStore(context: container.mainContext)
         let recentSearchStore = RecentSearchStore(context: container.mainContext)
         let profileSettingsStore = ProfileSettingsStore()
+        let regionSettings = RegionSettings()
         let environment = ProcessInfo.processInfo.environment
 
         libraryStore.configure(syncService: appContainer.librarySyncService)
@@ -88,7 +93,26 @@ struct bingeableApp: App {
 
         if environment["UI_TEST_RESET_PROFILE"] == "1" {
             profileSettingsStore.clearAll()
+            regionSettings.reset()
         }
+
+        // After the UI-test reset, so a reset run starts from empty settings. The first value
+        // arrives during init: the current account's profile loads before the first frame, so
+        // Show Detail lists the person's services first without the You tab being opened.
+        let profileSyncController = ProfileSyncController(
+            service: appContainer.profileSyncService,
+            store: profileSettingsStore,
+            usernameGate: appContainer.usernameGate
+        )
+        self.profileSyncController = profileSyncController
+        profileScopeSubscription = appContainer.sessionManager.$authState
+            .removeDuplicates()
+            .sink { state in
+                profileSyncController.authStateDidChange(state)
+                if let scope = Self.profileScope(for: state) {
+                    _ = profileSettingsStore.load(scope: scope)
+                }
+            }
 
         if let rawSeedCount = environment["UI_TEST_LIBRARY_SEED_COUNT"],
            let seedCount = Int(rawSeedCount),
@@ -99,6 +123,7 @@ struct bingeableApp: App {
         _libraryStore = StateObject(wrappedValue: libraryStore)
         _recentSearchStore = StateObject(wrappedValue: recentSearchStore)
         _profileSettingsStore = StateObject(wrappedValue: profileSettingsStore)
+        _regionSettings = StateObject(wrappedValue: regionSettings)
         _libraryViewModel = StateObject(wrappedValue: libraryViewModel)
     }
 
@@ -107,9 +132,11 @@ struct bingeableApp: App {
             ContentView()
                 .environmentObject(appContainer)
                 .environmentObject(appContainer.sessionManager)
+                .environmentObject(appContainer.usernameGate)
                 .environmentObject(libraryStore)
                 .environmentObject(recentSearchStore)
                 .environmentObject(profileSettingsStore)
+                .environmentObject(regionSettings)
                 .environmentObject(libraryViewModel)
                 .onChange(of: scenePhase, initial: true) { _, phase in
                     if phase == .active {
@@ -119,6 +146,16 @@ struct bingeableApp: App {
                 }
         }
         .modelContainer(modelContainer)
+    }
+
+    /// The profile scope for an auth state, matching `SessionManager.profileScopeIdentifier`.
+    /// Nil when signed out: nothing reads a profile then.
+    private static func profileScope(for state: SessionManager.AuthState) -> ProfileScopeKey? {
+        switch state {
+        case let .signedIn(uid, email): ProfileScopeKey(accountUID: uid, email: email)
+        case .guestLocal: .guest
+        case .signedOut: nil
+        }
     }
 
     private static func makeModelContainer() -> ModelContainer {
