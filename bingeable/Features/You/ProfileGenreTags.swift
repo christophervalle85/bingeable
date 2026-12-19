@@ -43,36 +43,6 @@ struct FlowLayout: Layout {
     }
 }
 
-/// Favorite genres as small outlined tags, read by VoiceOver as one line.
-struct ProfileGenreTags: View {
-    let ids: [Int]
-
-    private var names: [String] {
-        ids.compactMap(ProfileGenreOption.name(for:))
-    }
-
-    var body: some View {
-        FlowLayout(spacing: 6, lineSpacing: 6) {
-            ForEach(ids, id: \.self) { id in
-                if let name = ProfileGenreOption.name(for: id) {
-                    Text(verbatim: name)
-                        .font(.footnote.weight(.medium))
-                        .foregroundStyle(WatchGuide.ink)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 4)
-                        .overlay { Capsule().strokeBorder(WatchGuide.ink.opacity(0.24)) }
-                }
-            }
-        }
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(Text(verbatim: Self.accessibilityLabel(for: names)))
-    }
-
-    static func accessibilityLabel(for names: [String]) -> String {
-        "Favorite genres: " + names.joined(separator: ", ")
-    }
-}
-
 /// A bio as the profile shows it: plain text (never Markdown), at most three lines, and
 /// clipped so stacked accent marks can't draw over what is around it.
 struct ProfileBioText: View {

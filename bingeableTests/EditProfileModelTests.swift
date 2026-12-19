@@ -194,45 +194,20 @@ struct EditProfileModelTests {
 
     // MARK: Bio and genres
 
-    @Test("Genres keep pick order, and a sixth pick is refused with a notice")
-    func genrePicksAreLimited() {
+    @Test("Save stores the tidied bio and leaves the genres as they are")
+    func saveStoresBioAndKeepsGenres() async throws {
         let store = ProfileTestSupport.makeStore()
         seedAccountCopy(store)
         let model = EditProfileModel(store: store, scope: scope)
-        for id in [18, 35, 80, 9648, 37] { model.toggleGenre(id) }
-        #expect(model.genreIDs == [18, 35, 80, 9648, 37])
-        #expect(!model.isGenreLimitNoticeShown)
-
-        model.toggleGenre(16)
-        #expect(model.genreIDs == [18, 35, 80, 9648, 37], "A sixth pick does nothing")
-        #expect(model.isGenreLimitNoticeShown)
-        model.toggleGenre(10751)
-        #expect(model.refusedGenrePicks == 2, "Each refusal counts, so each can be announced")
-
-        model.toggleGenre(35)
-        #expect(model.genreIDs == [18, 80, 9648, 37])
-        #expect(!model.isGenreLimitNoticeShown)
-        model.toggleGenre(16)
-        #expect(model.genreIDs == [18, 80, 9648, 37, 16])
-        model.toggleGenre(10762)
-        #expect(model.genreIDs.count == 5, "Ids outside the list are ignored")
-    }
-
-    @Test("Save stores the tidied bio and the genres in pick order")
-    func saveStoresBioAndGenres() async throws {
-        let store = ProfileTestSupport.makeStore()
-        seedAccountCopy(store)
-        let model = EditProfileModel(store: store, scope: scope)
+        let genresBefore = try #require(store.storedSettings(for: scope)).favoriteGenreIDs
         model.bio = "  Crime dramas   \n\n\n\nand baking shows "
-        model.toggleGenre(80)
-        model.toggleGenre(18)
-        #expect(model.previewBio == "Crime dramas\n\nand baking shows")
         #expect(model.canSave)
 
         #expect(await model.save(currentScope: { self.scope }) == .saved)
         let saved = try #require(store.storedSettings(for: scope))
         #expect(saved.profileBio == "Crime dramas\n\nand baking shows")
-        #expect(saved.favoriteGenreIDs == [80, 18])
+        #expect(saved.favoriteGenreIDs == genresBefore, "Genres are picked on the You tab.")
+        #expect(!saved.hasUnsyncedGenres)
         #expect(saved.bio == "", "The older bio setting is left alone")
     }
 
@@ -264,24 +239,21 @@ struct EditProfileModelTests {
                                           profileBio: "Line   \nTwo", favoriteGenreIDs: [35]), scope: scope)
         let model = EditProfileModel(store: store, scope: scope)
         #expect(model.bio == "Line   \nTwo")
-        #expect(model.genreIDs == [35])
         #expect(!model.hasChanges)
         #expect(model.bioError == nil)
     }
 
-    @Test("Cancel puts the bio and genres back")
-    func cancelResetsBioAndGenres() {
+    @Test("Cancel puts the bio back")
+    func cancelResetsBio() {
         let store = ProfileTestSupport.makeStore()
         store.applySynced(ProfileSettings(displayName: "Sam", avatarStyle: .classic, bio: "", subscribedProviderIDs: [],
                                           username: "sam_99", accountUID: "uid-sam",
                                           profileBio: "Mine", favoriteGenreIDs: [35]), scope: scope)
         let model = EditProfileModel(store: store, scope: scope)
         model.bio = "Changed"
-        model.toggleGenre(18)
         #expect(model.hasChanges)
         model.cancel()
         #expect(model.bio == "Mine")
-        #expect(model.genreIDs == [35])
         #expect(!model.hasChanges)
     }
 
@@ -293,7 +265,6 @@ struct EditProfileModelTests {
                                           hasEditedProfile: true), scope: scope)
         let model = EditProfileModel(store: store, scope: scope)
         #expect(model.bio == "")
-        #expect(model.previewBio == "")
     }
 
     @Test("A name-only save keeps a bio and genres the account changed while the page was open")

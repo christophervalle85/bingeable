@@ -26,12 +26,6 @@ final class EditProfileModel {
     let scope: ProfileScopeKey
     var displayName: String
     var bio: String
-    /// Picked genres, in pick order.
-    private(set) var genreIDs: [Int]
-    /// Set when a pick past the limit was refused; cleared by the next change to the picks.
-    private(set) var isGenreLimitNoticeShown = false
-    /// Counts refused picks, so each one can be announced even while the notice already shows.
-    private(set) var refusedGenrePicks = 0
     private(set) var pendingPhoto: PendingPhoto = .unchanged
     private(set) var isSaving = false
     private(set) var photoErrorMessage: String?
@@ -47,7 +41,6 @@ final class EditProfileModel {
         self.original = settings
         self.displayName = settings.displayName
         self.bio = settings.profileBio
-        self.genreIDs = settings.favoriteGenreIDs
     }
 
     /// The account's username, shown locked. "" only until the account's copy arrives.
@@ -80,36 +73,6 @@ final class EditProfileModel {
         bioLength > ProfileBio.maxLength
     }
 
-    /// The draft as the profile will show it.
-    var previewBio: String {
-        normalizedBio
-    }
-
-    var previewDisplayName: String {
-        trimmedDisplayName
-    }
-
-    func isGenreSelected(_ id: Int) -> Bool {
-        genreIDs.contains(id)
-    }
-
-    /// Adds or removes a pick. A pick past the limit is refused and shows a notice instead.
-    func toggleGenre(_ id: Int) {
-        if let index = genreIDs.firstIndex(of: id) {
-            genreIDs.remove(at: index)
-            isGenreLimitNoticeShown = false
-            return
-        }
-        guard ProfileGenreOption.name(for: id) != nil else { return }
-        guard genreIDs.count < ProfileGenreOption.maxPicks else {
-            isGenreLimitNoticeShown = true
-            refusedGenrePicks += 1
-            return
-        }
-        genreIDs.append(id)
-        isGenreLimitNoticeShown = false
-    }
-
     /// The saved photo, unless the draft replaces or removes it.
     var savedPhotoURL: URL? {
         pendingPhoto == .unchanged ? store.photoURL(for: original, scope: scope) : nil
@@ -132,7 +95,6 @@ final class EditProfileModel {
         pendingPhoto != .unchanged
             || trimmedDisplayName != original.displayName
             || isBioChanged
-            || genreIDs != original.favoriteGenreIDs
     }
 
     var canSave: Bool {
@@ -161,8 +123,6 @@ final class EditProfileModel {
         pendingPhoto = .unchanged
         displayName = original.displayName
         bio = original.profileBio
-        genreIDs = original.favoriteGenreIDs
-        isGenreLimitNoticeShown = false
         photoErrorMessage = nil
     }
 
@@ -175,7 +135,6 @@ final class EditProfileModel {
         // Nil for a field the draft didn't change, so a newer copy from the account, stored
         // while the page was open, isn't overwritten with the one the page opened with.
         let draftBio = isBioChanged ? normalizedBio : nil
-        let draftGenres = genreIDs != original.favoriteGenreIDs ? genreIDs : nil
         let draftPhoto = pendingPhoto
         isSaving = true
         defer { isSaving = false }
@@ -198,7 +157,6 @@ final class EditProfileModel {
         var settings = store.storedSettings(for: scope) ?? original
         settings.displayName = draftName
         if let draftBio { settings.profileBio = draftBio }
-        if let draftGenres { settings.favoriteGenreIDs = draftGenres }
         switch draftPhoto {
         case .unchanged: break
         case .remove: settings.photoFileName = nil
