@@ -84,6 +84,7 @@ struct YouView: View {
                     }
                 }
             }
+            aboutYou
             if let message = signInMessage {
                 Text(verbatim: message)
                     .font(.footnote)
@@ -155,6 +156,25 @@ struct YouView: View {
         .accessibilityLabel(Text(verbatim: identityLabel))
         .accessibilityAddTraits(.isHeader)
         .accessibilityIdentifier("you-identity")
+    }
+
+    /// The account's bio and favorite genres, under the name. Guests have neither.
+    @ViewBuilder
+    private var aboutYou: some View {
+        if isSignedIn, !settings.profileBio.isEmpty || !settings.favoriteGenreIDs.isEmpty {
+            VStack(alignment: .leading, spacing: 12) {
+                if !settings.profileBio.isEmpty {
+                    ProfileBioText(bio: settings.profileBio)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .accessibilityIdentifier("you-bio")
+                }
+                if !settings.favoriteGenreIDs.isEmpty {
+                    ProfileGenreTags(ids: settings.favoriteGenreIDs)
+                        .accessibilityIdentifier("you-genres")
+                }
+            }
+            .padding(.top, 10)
+        }
     }
 
     private var identityLabel: String {
