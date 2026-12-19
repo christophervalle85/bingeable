@@ -691,7 +691,8 @@ struct ProfileSyncControllerTests {
         bio: String, genres: [Int], accountBio: String, accountGenres: [Int], expectedBio: String?, expectedGenres: [Int]?
     ) {
         let settings = ProfileSettings(displayName: "Sam", avatarStyle: .classic, bio: "", subscribedProviderIDs: [],
-                                       profileBio: bio, favoriteGenreIDs: genres)
+                                       profileBio: bio, favoriteGenreIDs: genres,
+                                       hasUnsyncedBio: true, hasUnsyncedGenres: true)
         let upload = ProfileSyncController.upload(
             from: settings, photo: .unchanged, account: .init(displayName: "Sam", bio: accountBio, genreIDs: accountGenres)
         )
@@ -699,18 +700,23 @@ struct ProfileSyncControllerTests {
         #expect(upload.genreIDs == expectedGenres)
     }
 
-    @Test("While the account's copy is unknown, an empty bio and no genres are left out rather than cleared")
-    func unknownAccountIsNotCleared() {
-        let empty = ProfileSettings(displayName: "Sam", avatarStyle: .classic, bio: "", subscribedProviderIDs: [])
-        let upload = ProfileSyncController.upload(from: empty, photo: .unchanged)
-        #expect(upload.bio == nil)
-        #expect(upload.genreIDs == nil)
-        var filled = empty
-        filled.profileBio = "Hi"
-        filled.favoriteGenreIDs = [99]
-        let sent = ProfileSyncController.upload(from: filled, photo: .unchanged)
-        #expect(sent.bio == "Hi")
-        #expect(sent.genreIDs == [99])
+    @Test("Only a bio and genres edited on this device are sent; a cleared bio is sent as a removal")
+    func onlyEditedFieldsAreSent() {
+        let unedited = ProfileSettings(displayName: "Sam", avatarStyle: .classic, bio: "", subscribedProviderIDs: [],
+                                       profileBio: "Seen before", favoriteGenreIDs: [35])
+        for account in [ProfileSyncController.AccountCopy.unknown, .init(displayName: "Sam", bio: "Other", genreIDs: [18])] {
+            let upload = ProfileSyncController.upload(from: unedited, photo: .unchanged, account: account)
+            #expect(upload.bio == nil)
+            #expect(upload.genreIDs == nil)
+        }
+        var cleared = unedited
+        cleared.profileBio = ""
+        cleared.favoriteGenreIDs = []
+        cleared.hasUnsyncedBio = true
+        cleared.hasUnsyncedGenres = true
+        let sent = ProfileSyncController.upload(from: cleared, photo: .unchanged)
+        #expect(sent.bio == "", "A deliberate clear is sent even before the account's copy is known")
+        #expect(sent.genreIDs == [])
     }
 
     @Test("A bio the app's rules refuse is never sent", arguments: [
@@ -718,7 +724,7 @@ struct ProfileSyncControllerTests {
     ])
     func invalidBioIsNotSent(bio: String) {
         let settings = ProfileSettings(displayName: "Sam", avatarStyle: .classic, bio: "", subscribedProviderIDs: [],
-                                       profileBio: bio)
+                                       profileBio: bio, hasUnsyncedBio: true)
         let upload = ProfileSyncController.upload(
             from: settings, photo: .unchanged, account: .init(displayName: "Sam", bio: "", genreIDs: [])
         )
@@ -750,6 +756,103 @@ struct ProfileSyncControllerTests {
         #expect(!synced.hasUnsyncedChanges)
         #expect(synced.profileBio == "Crime and cooking")
         #expect(synced.favoriteGenreIDs == [80, 18])
+    }
+
+    @Test("A device that never saw the account's bio keeps it when the copy of its own write arrives while still unsynced")
+    func echoWhileUnsyncedKeepsAccountBio() async throws {
+        let store = ProfileTestSupport.makeStore()
+        let service = FakeProfileSyncService()
+        let controller = ProfileSyncController(service: service, store: store)
+        controller.authStateDidChange(.signedIn(uid: uid, email: email))
+        service.send(ProfileDocumentSnapshot(profile: nil, isFromCache: true, hasPendingWrites: false))
+
+        // A name edit before any copy of the account arrives: its bio isn't known yet.
+        store.save(settings: ProfileSettings(displayName: "First", avatarStyle: .classic, bio: "", subscribedProviderIDs: []),
+                   scope: scope)
+        #expect(await ProfileTestSupport.waitUntil { service.writes.count == 1 })
+        #expect(service.writes[0].upload.bio == nil)
+        // A second edit fails to send, so the device copy stays unsynced.
+        service.writeError = OfflineError()
+        var second = try #require(store.storedSettings(for: scope))
+        second.displayName = "Second"
+        store.save(settings: second, scope: scope)
+        #expect(await ProfileTestSupport.waitUntil { service.writes.count == 2 })
+        try? await Task.sleep(for: .milliseconds(30))
+        #expect(store.storedSettings(for: scope)?.hasUnsyncedChanges == true)
+        service.writeError = nil
+
+        // The account's copy of the first write, with a bio set on another device.
+        service.send(serverSnapshot(RemoteProfile(displayName: "First", providerIDs: [], updatedAt: Date(),
+                                                  bio: "X", genreIDs: [35])))
+        #expect(await ProfileTestSupport.waitUntil { service.writes.count == 3 })
+        let retry = try #require(service.writes.last?.upload)
+        #expect(retry.displayName == "Second")
+        #expect(retry.bio == nil, "Never a removal of a bio this device didn't edit")
+        #expect(retry.genreIDs == nil)
+        let local = try #require(store.storedSettings(for: scope))
+        #expect(local.profileBio == "X")
+        #expect(local.favoriteGenreIDs == [35])
+    }
+
+    @Test("A pending edit from before bios synced takes the account's bio and genres instead of clearing them")
+    func pendingEditFromOlderVersionKeepsAccountBio() async throws {
+        let baseline = Date(timeIntervalSince1970: 1_800_000_000)
+        let store = ProfileTestSupport.makeStore()
+        // Saved by a version without bio sync: an offline edit, no bio fields at all.
+        store.applySynced(ProfileSettings(displayName: "Offline", avatarStyle: .classic, bio: "Old local bio",
+                                          subscribedProviderIDs: [8], accountUID: uid, hasUnsyncedChanges: true,
+                                          serverUpdatedAt: baseline, syncBaseline: baseline, hasEditedProfile: true),
+                          scope: scope)
+        let service = FakeProfileSyncService()
+        let controller = ProfileSyncController(service: service, store: store)
+        controller.authStateDidChange(.signedIn(uid: uid, email: email))
+        service.send(serverSnapshot(RemoteProfile(displayName: "Sam", providerIDs: [], updatedAt: baseline,
+                                                  bio: "X", genreIDs: [35])))
+
+        #expect(await ProfileTestSupport.waitUntil { service.writes.count == 1 })
+        let upload = try #require(service.writes.first?.upload)
+        #expect(upload.displayName == "Offline")
+        #expect(upload.bio == nil)
+        #expect(upload.genreIDs == nil)
+        #expect(store.storedSettings(for: scope)?.profileBio == "X")
+        #expect(store.storedSettings(for: scope)?.favoriteGenreIDs == [35])
+    }
+
+    @Test("Clearing the bio on this device removes it from the account, even before the account's copy arrives")
+    func deliberateClearIsSent() async throws {
+        let store = ProfileTestSupport.makeStore()
+        store.applySynced(ProfileSettings(displayName: "Sam", avatarStyle: .classic, bio: "", subscribedProviderIDs: [],
+                                          accountUID: uid, profileBio: "X", favoriteGenreIDs: [35]), scope: scope)
+        let service = FakeProfileSyncService()
+        let controller = ProfileSyncController(service: service, store: store)
+        controller.authStateDidChange(.signedIn(uid: uid, email: email))
+
+        var settings = try #require(store.storedSettings(for: scope))
+        settings.profileBio = ""
+        settings.favoriteGenreIDs = []
+        store.save(settings: settings, scope: scope)
+        #expect(await ProfileTestSupport.waitUntil { service.writes.count == 1 })
+        let upload = try #require(service.writes.first?.upload)
+        #expect(upload.bio == "")
+        #expect(upload.genreIDs == [])
+    }
+
+    @Test("A save that leaves the bio and genres alone doesn't mark them edited")
+    func otherEditsDontMarkBio() throws {
+        let store = ProfileTestSupport.makeStore()
+        store.applySynced(ProfileSettings(displayName: "Sam", avatarStyle: .classic, bio: "", subscribedProviderIDs: [],
+                                          accountUID: uid, profileBio: "X", favoriteGenreIDs: [35]), scope: scope)
+        store.toggleProvider(8, for: scope)
+        let saved = try #require(store.storedSettings(for: scope))
+        #expect(!saved.hasUnsyncedBio)
+        #expect(!saved.hasUnsyncedGenres)
+        var edited = saved
+        edited.profileBio = "Y"
+        store.save(settings: edited, scope: scope)
+        store.toggleProvider(15, for: scope)
+        let after = try #require(store.storedSettings(for: scope))
+        #expect(after.hasUnsyncedBio, "Stays marked until the account confirms it")
+        #expect(!after.hasUnsyncedGenres)
     }
 
     @Test("The account's bio and genres replace the device's, keeping only curated genres")

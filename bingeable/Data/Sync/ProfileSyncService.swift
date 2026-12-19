@@ -520,6 +520,7 @@ final class ProfileSyncController {
             local.serverUpdatedAt = remote.updatedAt
             local.syncBaseline = remote.updatedAt
             local.accountUID = account.uid
+            Self.adoptUneditedFields(from: remote, into: &local)
             store.applySynced(local, scope: account.scope)
             if !snapshot.isFromCache, needsPush(local) { enqueuePush(generation: generation) }
             return
@@ -532,10 +533,20 @@ final class ProfileSyncController {
             accountUnchanged = true
         }
         if accountUnchanged {
-            if !snapshot.isFromCache, needsPush(local) { enqueuePush(generation: generation) }
+            // The edits go, but a bio or genres this device never edited come from the account.
+            var adopted = local
+            Self.adoptUneditedFields(from: remote, into: &adopted)
+            if adopted != local { store.applySynced(adopted, scope: account.scope) }
+            if !snapshot.isFromCache, needsPush(adopted) { enqueuePush(generation: generation) }
         } else {
             apply(remote, fromCache: snapshot.isFromCache, discardingUnsynced: true, generation: generation)
         }
+    }
+
+    /// Takes the account's bio and genres for whichever of them this device hasn't edited.
+    private static func adoptUneditedFields(from remote: RemoteProfile, into local: inout ProfileSettings) {
+        if !local.hasUnsyncedBio { local.profileBio = remote.bio ?? "" }
+        if !local.hasUnsyncedGenres { local.favoriteGenreIDs = ProfileGenreOption.sanitized(remote.genreIDs ?? []) }
     }
 
     /// Whether the copy holds something a push could send now.
@@ -571,6 +582,8 @@ final class ProfileSyncController {
         if discardingUnsynced {
             merged.hasUnsyncedChanges = false
             merged.hasUnsyncedPhoto = false
+            merged.hasUnsyncedBio = false
+            merged.hasUnsyncedGenres = false
         }
         if remote.photoUpdatedAt != local.photoUpdatedAt || (discardingUnsynced && local.hasUnsyncedPhoto) {
             if awaitingOwnPhotoStamp, !discardingUnsynced, remote.photoUpdatedAt != nil {
@@ -752,6 +765,8 @@ final class ProfileSyncController {
         settings.accountUID = account.uid
         if settings.editedAt == sent.editedAt {
             settings.hasUnsyncedChanges = false
+            settings.hasUnsyncedBio = false
+            settings.hasUnsyncedGenres = false
         }
         if photo != .unchanged, settings.photoFileName == sent.photoFileName {
             settings.hasUnsyncedPhoto = false
@@ -795,9 +810,10 @@ final class ProfileSyncController {
     }
 
     /// A field is left out when it matches the account's, so an unchanged value is never
-    /// rewritten. The bio and genres are also left out while the account's are unknown and
-    /// the device has none, so a device that hasn't seen them can't clear them. A bio the
-    /// app's own rules refuse is never sent. The older `bio` setting is never read here.
+    /// rewritten. The bio and genres go only when edited on this device, so a device that
+    /// never saw the account's can't clear them; a bio the person cleared is sent as a
+    /// removal. A bio the app's own rules refuse is never sent. The older `bio` setting is
+    /// never read here.
     static func upload(
         from settings: ProfileSettings, photo: ProfilePhotoUpload, account: AccountCopy = .unknown
     ) -> ProfileUpload {
@@ -805,20 +821,20 @@ final class ProfileSyncController {
             displayName: settings.displayName == account.displayName ? nil : settings.displayName,
             providerIDs: settings.subscribedProviderIDs.sorted(),
             photo: photo,
-            bio: uploadBio(settings.profileBio, account: account.bio),
-            genreIDs: uploadGenres(settings.favoriteGenreIDs, account: account.genreIDs)
+            bio: settings.hasUnsyncedBio ? uploadBio(settings.profileBio, account: account.bio) : nil,
+            genreIDs: settings.hasUnsyncedGenres ? uploadGenres(settings.favoriteGenreIDs, account: account.genreIDs) : nil
         )
     }
 
     private static func uploadBio(_ bio: String, account: String?) -> String? {
-        guard bio != (account ?? "") else { return nil }
-        if bio.isEmpty { return account == nil ? nil : "" }
+        guard bio != account else { return nil }
+        if bio.isEmpty { return "" }
         guard ProfileBio.normalized(bio) == bio, ProfileBio.problem(with: bio) == nil else { return nil }
         return bio
     }
 
     private static func uploadGenres(_ ids: [Int], account: [Int]?) -> [Int]? {
         let ids = ProfileGenreOption.sanitized(ids)
-        return ids == (account ?? []) ? nil : ids
+        return ids == account ? nil : ids
     }
 }

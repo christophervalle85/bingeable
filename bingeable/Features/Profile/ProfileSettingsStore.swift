@@ -130,6 +130,11 @@ struct ProfileSettings: Codable, Equatable {
     var profileBio: String
     /// Curated TMDB genre ids, in the order they were picked.
     var favoriteGenreIDs: [Int]
+    /// The bio was edited on this device and the account hasn't confirmed it. Only then is it
+    /// sent: a device that never saw the account's bio must not send its own empty one.
+    var hasUnsyncedBio: Bool
+    /// The same for the favorite genres.
+    var hasUnsyncedGenres: Bool
 
     init(
         displayName: String,
@@ -147,7 +152,9 @@ struct ProfileSettings: Codable, Equatable {
         syncBaseline: Date? = nil,
         hasEditedProfile: Bool = false,
         profileBio: String = "",
-        favoriteGenreIDs: [Int] = []
+        favoriteGenreIDs: [Int] = [],
+        hasUnsyncedBio: Bool = false,
+        hasUnsyncedGenres: Bool = false
     ) {
         self.displayName = displayName
         self.avatarStyle = avatarStyle
@@ -165,6 +172,8 @@ struct ProfileSettings: Codable, Equatable {
         self.hasEditedProfile = hasEditedProfile
         self.profileBio = profileBio
         self.favoriteGenreIDs = favoriteGenreIDs
+        self.hasUnsyncedBio = hasUnsyncedBio
+        self.hasUnsyncedGenres = hasUnsyncedGenres
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -184,6 +193,8 @@ struct ProfileSettings: Codable, Equatable {
         case hasEditedProfile
         case profileBio
         case favoriteGenreIDs
+        case hasUnsyncedBio
+        case hasUnsyncedGenres
     }
 
     // A failed decode discards every saved scope, so each key is optional and
@@ -206,6 +217,8 @@ struct ProfileSettings: Codable, Equatable {
         hasEditedProfile = (try? container.decodeIfPresent(Bool.self, forKey: .hasEditedProfile)) ?? false
         profileBio = (try? container.decodeIfPresent(String.self, forKey: .profileBio)) ?? ""
         favoriteGenreIDs = (try? container.decodeIfPresent([Int].self, forKey: .favoriteGenreIDs)) ?? []
+        hasUnsyncedBio = (try? container.decodeIfPresent(Bool.self, forKey: .hasUnsyncedBio)) ?? false
+        hasUnsyncedGenres = (try? container.decodeIfPresent(Bool.self, forKey: .hasUnsyncedGenres)) ?? false
     }
 
     /// Whether anything this device could send differs from the defaults for the scope.
@@ -301,8 +314,16 @@ final class ProfileSettingsStore: ObservableObject {
         if settings.displayName != previous.displayName {
             edited.displayName = ProfileDisplayName.normalized(settings.displayName)
         }
+        // A field stays marked edited until the account confirms it; an edit to another field
+        // doesn't mark it.
+        edited.hasUnsyncedBio = previous.hasUnsyncedBio
+        edited.hasUnsyncedGenres = previous.hasUnsyncedGenres
         if settings.profileBio != previous.profileBio {
             edited.profileBio = ProfileBio.normalized(settings.profileBio)
+            edited.hasUnsyncedBio = true
+        }
+        if ProfileGenreOption.sanitized(settings.favoriteGenreIDs) != previous.favoriteGenreIDs {
+            edited.hasUnsyncedGenres = true
         }
         edited.hasEditedProfile = true
         edited.hasUnsyncedChanges = true
@@ -419,7 +440,9 @@ final class ProfileSettingsStore: ObservableObject {
             hasEditedProfile: isAccount && settings.hasEditedProfile,
             // Bios and favorite genres belong to accounts, like photos.
             profileBio: isAccount ? profileBio : "",
-            favoriteGenreIDs: isAccount ? ProfileGenreOption.sanitized(settings.favoriteGenreIDs) : []
+            favoriteGenreIDs: isAccount ? ProfileGenreOption.sanitized(settings.favoriteGenreIDs) : [],
+            hasUnsyncedBio: isAccount && settings.hasUnsyncedBio,
+            hasUnsyncedGenres: isAccount && settings.hasUnsyncedGenres
         )
     }
 
