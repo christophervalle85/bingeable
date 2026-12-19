@@ -245,8 +245,8 @@ struct EditProfilePanel: View {
                 .contentShape(Circle())
         }
         .buttonStyle(.plain)
-        .accessibilityLabel(Text(verbatim: model.hasPhoto ? "Profile photo" : "Add a profile photo"))
-        .accessibilityHint(Text(verbatim: "Opens your photo library."))
+        // Change photo, just below, opens the same picker; VoiceOver stops there once.
+        .accessibilityHidden(true)
         .accessibilityIdentifier("edit-profile-avatar")
     }
 
@@ -526,7 +526,3 @@ struct EditProfilePanel: View {
         }
     }
 }
-
-// MARK: - Genre chip
-
-/// One genre to pick. Picked chips are filled with ink and carry a check.

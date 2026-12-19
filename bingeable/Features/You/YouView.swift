@@ -304,8 +304,7 @@ struct YouView: View {
 
     /// Picked genres first, in the order they were picked, then the rest in the usual order.
     private func sortGenres() {
-        let picked = settings.favoriteGenreIDs.filter(ProfileGenreOption.curatedIDs.contains)
-        genreOrder = picked + ProfileGenreOption.curatedIDs.filter { !picked.contains($0) }
+        genreOrder = ProfileGenreOption.pickedFirst(settings.favoriteGenreIDs)
         tappedGenres = nil
         isGenreLimitShown = false
     }

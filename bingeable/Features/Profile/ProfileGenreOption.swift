@@ -31,6 +31,12 @@ nonisolated struct ProfileGenreOption: Identifiable, Hashable, Sendable {
         ProfileGenreOption(id: $0, name: names[$0] ?? "")
     }
 
+    /// Every curated genre, the picked ones first in pick order, then the rest in list order.
+    static func pickedFirst(_ picked: [Int]) -> [Int] {
+        let kept = sanitized(picked)
+        return kept + curatedIDs.filter { !kept.contains($0) }
+    }
+
     static func option(for id: Int) -> ProfileGenreOption? {
         curatedOptions.first { $0.id == id }
     }

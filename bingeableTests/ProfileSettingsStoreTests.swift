@@ -92,6 +92,17 @@ struct ProfileSettingsStoreTests {
         #expect(store.load(scope: .guest).favoriteGenreIDs.isEmpty)
     }
 
+    @Test("Picked genres come first in pick order, then the rest in list order")
+    func pickedGenresComeFirst() {
+        let all = ProfileGenreOption.curatedIDs
+        #expect(ProfileGenreOption.pickedFirst([]) == all)
+        let order = ProfileGenreOption.pickedFirst([37, 18, 80])
+        #expect(Array(order.prefix(3)) == [37, 18, 80])
+        #expect(Array(order.dropFirst(3)) == all.filter { ![37, 18, 80].contains($0) })
+        #expect(ProfileGenreOption.pickedFirst([18, 10762, 18]).prefix(1) == [18], "Unknown and repeated picks are dropped.")
+        #expect(ProfileGenreOption.pickedFirst([18, 10762, 18]).count == all.count)
+    }
+
     @Test("Corrupt settings payload falls back to defaults")
     @MainActor
     func corruptPayloadFallbacksToDefaults() {

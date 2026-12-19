@@ -388,16 +388,15 @@ final class YouViewUITests: WatchGuideUITestCase {
     func testEditPageShowsPhotoAndUsernameThenNameBioAndGenres() throws {
         let app = try openYouSignedIn()
         app.buttons["you-edit-avatar"].tap()
-        let avatar = app.buttons["edit-profile-avatar"]
-        XCTAssertTrue(avatar.waitForExistence(timeout: 5))
-        XCTAssertFalse(element("edit-profile-preview", in: app).exists, "The photo hero replaces the preview card.")
         let photo = app.buttons["edit-profile-choose-photo"]
+        XCTAssertTrue(photo.waitForExistence(timeout: 5))
+        XCTAssertFalse(element("edit-profile-preview", in: app).exists, "The photo hero replaces the preview card.")
+        XCTAssertFalse(app.buttons["edit-profile-avatar"].exists, "VoiceOver stops once, on Change photo.")
         let locked = element("edit-profile-username-locked", in: app)
         let name = app.textFields["edit-profile-name"]
         let bio = app.textViews["edit-profile-bio"].exists ? app.textViews["edit-profile-bio"] : app.textFields["edit-profile-bio"]
         XCTAssertTrue(bio.exists)
-        XCTAssertEqual(avatar.frame.midX, app.frame.midX, accuracy: 2, "The picture is centred.")
-        XCTAssertLessThan(avatar.frame.maxY, photo.frame.minY)
+        XCTAssertEqual(photo.frame.midX, app.frame.midX, accuracy: 2, "The photo actions are centred.")
         XCTAssertLessThan(photo.frame.maxY, locked.frame.minY)
         XCTAssertLessThan(locked.frame.maxY, name.frame.minY)
         XCTAssertLessThan(name.frame.maxY, bio.frame.minY)
@@ -411,7 +410,7 @@ final class YouViewUITests: WatchGuideUITestCase {
     func testBioCounterAppearsNearTheLimitAndAnOverlongBioCantBeSaved() throws {
         let app = try openYouSignedIn()
         app.buttons["you-edit-avatar"].tap()
-        XCTAssertTrue(app.buttons["edit-profile-avatar"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["edit-profile-choose-photo"].waitForExistence(timeout: 5))
         let clear = app.buttons["edit-profile-bio-clear"]
         if clear.exists && clear.isHittable { clear.tap() }
         let bio = element("edit-profile-bio", in: app)
@@ -437,11 +436,19 @@ final class YouViewUITests: WatchGuideUITestCase {
         let app = try openYouSignedIn()
         let ids = [10759, 16, 35, 80, 99, 18, 10751, 9648, 10764, 10765, 10768, 37]
         // Start from no picks, and put the account's own picks back at the end.
-        var original: [Int] = []
+        // Picked chips are listed first, in pick order, so their positions give that order.
+        // Read in one pass without scrolling, so every frame comes from the same scroll position.
+        show(app.buttons["you-genre-\(ids[0])"], in: app)
+        var picked: [(id: Int, y: CGFloat, x: CGFloat)] = []
         for id in ids {
             let chip = app.buttons["you-genre-\(id)"]
+            if chip.isSelected { picked.append((id, chip.frame.minY, chip.frame.minX)) }
+        }
+        let original = picked.sorted { abs($0.y - $1.y) < 2 ? $0.x < $1.x : $0.y < $1.y }.map(\.id)
+        for id in original {
+            let chip = app.buttons["you-genre-\(id)"]
             show(chip, in: app)
-            if chip.isSelected { original.append(id); chip.tap() }
+            chip.tap()
         }
         let paramount = app.buttons["you-provider-531"]
         let first = app.buttons["you-genre-10759"]
