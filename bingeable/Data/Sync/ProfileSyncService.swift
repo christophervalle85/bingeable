@@ -497,6 +497,11 @@ final class ProfileSyncController {
         // A copy stamped with another uid is not this account's to send.
         let ownsLocal = local.map { $0.accountUID == nil || $0.accountUID == account.uid } ?? false
         let hasUnsynced = ownsLocal && (local.map { $0.hasUnsyncedChanges || $0.hasUnsyncedPhoto } ?? false)
+        let isOwnEcho = snapshot.profile.map { profile in lastWritten.map { Self.profile(profile, shows: $0) } ?? false } ?? false
+        // No write is running here, so a server copy already holds every write this device
+        // made. Once one is seen, the last upload is settled: a later copy that happens to
+        // match it is someone else's change, and must go through the baseline check.
+        if !snapshot.isFromCache { lastWritten = nil }
 
         guard let remote = snapshot.profile, remote.hasProfileFields else {
             guard !snapshot.isFromCache else { return }
@@ -514,7 +519,7 @@ final class ProfileSyncController {
             apply(remote, fromCache: snapshot.isFromCache, discardingUnsynced: true, generation: generation)
             return
         }
-        if let lastWritten, Self.profile(remote, shows: lastWritten) {
+        if isOwnEcho {
             // The account's copy of this device's own write. What is still
             // unsynced (an edit made since, or a photo waiting for a retry) stays.
             local.serverUpdatedAt = remote.updatedAt

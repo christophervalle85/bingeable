@@ -855,6 +855,73 @@ struct ProfileSyncControllerTests {
         #expect(!after.hasUnsyncedGenres)
     }
 
+    @Test("An older upload doesn't make a newer copy from another device look like this device's own write")
+    func settledUploadIsNotMistakenForEcho() async throws {
+        let store = ProfileTestSupport.makeStore()
+        let service = FakeProfileSyncService()
+        let controller = ProfileSyncController(service: service, store: store)
+        let t0 = Date(timeIntervalSince1970: 1_800_000_000)
+        controller.authStateDidChange(.signedIn(uid: uid, email: email))
+        service.send(serverSnapshot(RemoteProfile(displayName: "Sam", providerIDs: [], updatedAt: t0)))
+
+        // A confirmed write that only touched the services, and the account's copy of it.
+        store.toggleProvider(8, for: scope)
+        #expect(await ProfileTestSupport.waitUntil { service.writes.count == 1 })
+        #expect(service.writes[0].upload == ProfileUpload(displayName: nil, providerIDs: [8], photo: .unchanged))
+        service.send(serverSnapshot(RemoteProfile(displayName: "Sam", providerIDs: [8], updatedAt: t0 + 10)))
+        #expect(store.storedSettings(for: scope)?.hasUnsyncedChanges == false)
+
+        // An offline bio edit, based on that copy.
+        service.writeError = OfflineError()
+        var settings = try #require(store.storedSettings(for: scope))
+        settings.profileBio = "Mine"
+        store.save(settings: settings, scope: scope)
+        #expect(await ProfileTestSupport.waitUntil { service.writes.count == 2 })
+        try? await Task.sleep(for: .milliseconds(30))
+        #expect(store.storedSettings(for: scope)?.hasUnsyncedBio == true)
+        service.writeError = nil
+
+        // Another device sets a bio after that. The copy still matches the first upload.
+        service.send(serverSnapshot(RemoteProfile(displayName: "Sam", providerIDs: [8], updatedAt: t0 + 20, bio: "Z")))
+        try? await Task.sleep(for: .milliseconds(50))
+        #expect(service.writes.count == 2, "The older offline edit isn't pushed over the newer bio")
+        let local = try #require(store.storedSettings(for: scope))
+        #expect(local.profileBio == "Z")
+        #expect(!local.hasUnsyncedBio)
+        #expect(!local.hasUnsyncedChanges)
+    }
+
+    @Test("A cached copy of this device's write, then the server's, both count as its own")
+    func cachedThenServerEchoStillMatch() async throws {
+        let store = ProfileTestSupport.makeStore()
+        let service = FakeProfileSyncService()
+        let controller = ProfileSyncController(service: service, store: store)
+        let t0 = Date(timeIntervalSince1970: 1_800_000_000)
+        controller.authStateDidChange(.signedIn(uid: uid, email: email))
+        service.send(serverSnapshot(RemoteProfile(displayName: "Sam", providerIDs: [], updatedAt: t0)))
+
+        var settings = try #require(store.storedSettings(for: scope))
+        settings.profileBio = "First"
+        store.save(settings: settings, scope: scope)
+        #expect(await ProfileTestSupport.waitUntil { service.writes.count == 1 })
+        // A failing second edit keeps the copy unsynced, so the echo path is the one taken.
+        service.writeError = OfflineError()
+        settings = try #require(store.storedSettings(for: scope))
+        settings.favoriteGenreIDs = [35]
+        store.save(settings: settings, scope: scope)
+        #expect(await ProfileTestSupport.waitUntil { service.writes.count == 2 })
+        try? await Task.sleep(for: .milliseconds(30))
+        service.writeError = nil
+
+        let echo = RemoteProfile(displayName: "Sam", providerIDs: [], updatedAt: t0 + 10, bio: "First")
+        service.send(ProfileDocumentSnapshot(profile: echo, isFromCache: true, hasPendingWrites: false))
+        #expect(store.storedSettings(for: scope)?.favoriteGenreIDs == [35], "The cached echo keeps the pending genres")
+        service.send(serverSnapshot(echo))
+        #expect(await ProfileTestSupport.waitUntil { service.writes.count == 3 })
+        #expect(service.writes.last?.upload.genreIDs == [35])
+        #expect(store.storedSettings(for: scope)?.profileBio == "First")
+    }
+
     @Test("The account's bio and genres replace the device's, keeping only curated genres")
     func remoteBioAndGenresAreApplied() {
         let store = ProfileTestSupport.makeStore()
