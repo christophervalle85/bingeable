@@ -561,6 +561,20 @@ test('a display name saved before the current checks does not block other edits'
   await expectStatus(fresh, [createProfile(fresh, { displayName: string('sam@home') })], 403, 'create with @');
 });
 
+test('a provider list saved before the current list does not block other edits', async () => {
+  const legacy = await account();
+  await seedLegacyProfile(legacy, { displayName: string('Sam'), providerIDs: ints([8, 2, 2]) });
+
+  await expectStatus(legacy, [updateProfile(legacy, { displayName: string('Samantha') })], 200, 'display name only');
+  await expectStatus(legacy, [updateProfile(legacy, { providerIDs: ints([8, 2, 2]) })], 200, 'resend the unchanged list');
+  await expectStatus(legacy, [updateProfile(legacy, { providerIDs: ints([8, 2]) })], 403, 'change to another old list');
+  assert.deepEqual((await readAsAdmin(home(legacy))).providerIDs, ints([8, 2, 2]));
+  await expectStatus(legacy, [updateProfile(legacy, { providerIDs: ints([8]) })], 200, 'change to a valid list');
+
+  const fresh = await account();
+  await expectStatus(fresh, [createProfile(fresh, { providerIDs: ints([2]) })], 403, 'create with an old provider');
+});
+
 test('the rules and the migration script reserve the same names and prefixes', () => {
   const rules = readFileSync(path.join(__dirname, 'firestore.rules'), 'utf8');
   const list = rules.match(/function reservedUsernames\(\) \{\s*return \[([^\]]*)\]/);

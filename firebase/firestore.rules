@@ -131,8 +131,18 @@ service cloud.firestore {
       return [8, 15, 384, 9, 350, 337, 386, 531];
     }
 
+    // Profile writes merge into the stored document, so every field is checked
+    // on every write. A field the write leaves as stored passes as it is, so a
+    // value saved under older checks never blocks edits to other fields.
+    function isUnchanged(field) {
+      return resource != null
+        && field in resource.data
+        && request.resource.data[field] == resource.data[field];
+    }
+
     function hasValidProviderIDs() {
       return !("providerIDs" in request.resource.data)
+        || isUnchanged("providerIDs")
         || (
           request.resource.data.providerIDs is list
           && request.resource.data.providerIDs.size() <= 8
