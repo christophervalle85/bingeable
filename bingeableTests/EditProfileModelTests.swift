@@ -206,6 +206,8 @@ struct EditProfileModelTests {
         model.toggleGenre(16)
         #expect(model.genreIDs == [18, 35, 80, 9648, 37], "A sixth pick does nothing")
         #expect(model.isGenreLimitNoticeShown)
+        model.toggleGenre(10751)
+        #expect(model.refusedGenrePicks == 2, "Each refusal counts, so each can be announced")
 
         model.toggleGenre(35)
         #expect(model.genreIDs == [18, 80, 9648, 37])

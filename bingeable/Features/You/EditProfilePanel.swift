@@ -405,6 +405,12 @@ struct EditProfilePanel: View {
                 }
             }
         }
+        // The counter turning rust says nothing to VoiceOver; say it once as the limit is passed.
+        .onChange(of: model.isBioOverLimit) {
+            if model.isBioOverLimit {
+                AccessibilityNotification.Announcement("Bio is over \(ProfileBio.maxLength) characters.").post()
+            }
+        }
     }
 
     /// Empties a field. Hidden, but keeping its room, while the field is empty.
@@ -455,10 +461,8 @@ struct EditProfilePanel: View {
             }
         }
         .animation(.easeOut(duration: 0.15), value: model.isGenreLimitNoticeShown)
-        .onChange(of: model.isGenreLimitNoticeShown) {
-            if model.isGenreLimitNoticeShown {
-                AccessibilityNotification.Announcement("Pick up to \(ProfileGenreOption.maxPicks).").post()
-            }
+        .onChange(of: model.refusedGenrePicks) {
+            AccessibilityNotification.Announcement("Pick up to \(ProfileGenreOption.maxPicks).").post()
         }
     }
 

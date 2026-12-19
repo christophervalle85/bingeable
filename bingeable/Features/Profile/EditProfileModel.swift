@@ -30,6 +30,8 @@ final class EditProfileModel {
     private(set) var genreIDs: [Int]
     /// Set when a pick past the limit was refused; cleared by the next change to the picks.
     private(set) var isGenreLimitNoticeShown = false
+    /// Counts refused picks, so each one can be announced even while the notice already shows.
+    private(set) var refusedGenrePicks = 0
     private(set) var pendingPhoto: PendingPhoto = .unchanged
     private(set) var isSaving = false
     private(set) var photoErrorMessage: String?
@@ -101,6 +103,7 @@ final class EditProfileModel {
         guard ProfileGenreOption.name(for: id) != nil else { return }
         guard genreIDs.count < ProfileGenreOption.maxPicks else {
             isGenreLimitNoticeShown = true
+            refusedGenrePicks += 1
             return
         }
         genreIDs.append(id)
