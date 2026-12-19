@@ -25,6 +25,11 @@ final class EditProfileModel {
 
     let scope: ProfileScopeKey
     var displayName: String
+    var bio: String
+    /// Picked genres, in pick order.
+    private(set) var genreIDs: [Int]
+    /// Set when a pick past the limit was refused; cleared by the next change to the picks.
+    private(set) var isGenreLimitNoticeShown = false
     private(set) var pendingPhoto: PendingPhoto = .unchanged
     private(set) var isSaving = false
     private(set) var photoErrorMessage: String?
@@ -39,6 +44,8 @@ final class EditProfileModel {
         let settings = store.storedSettings(for: scope) ?? .defaults(for: scope)
         self.original = settings
         self.displayName = settings.displayName
+        self.bio = settings.profileBio
+        self.genreIDs = settings.favoriteGenreIDs
     }
 
     /// The account's username, shown locked. "" only until the account's copy arrives.
@@ -50,6 +57,54 @@ final class EditProfileModel {
         // A name that came from the account unchanged is kept even if it predates the rules.
         guard trimmedDisplayName != original.displayName else { return nil }
         return ProfileDisplayName.problem(with: displayName)?.message
+    }
+
+    var bioError: String? {
+        // A bio that came from the account unchanged is kept even if it predates the rules.
+        guard isBioChanged else { return nil }
+        return ProfileBio.problem(with: bio)?.message
+    }
+
+    /// Characters counted against the limit, as they will be saved.
+    var bioLength: Int {
+        normalizedBio.count
+    }
+
+    var isBioCounterShown: Bool {
+        bioLength >= ProfileBio.counterThreshold
+    }
+
+    var isBioOverLimit: Bool {
+        bioLength > ProfileBio.maxLength
+    }
+
+    /// The draft as the profile will show it.
+    var previewBio: String {
+        normalizedBio
+    }
+
+    var previewDisplayName: String {
+        trimmedDisplayName
+    }
+
+    func isGenreSelected(_ id: Int) -> Bool {
+        genreIDs.contains(id)
+    }
+
+    /// Adds or removes a pick. A pick past the limit is refused and shows a notice instead.
+    func toggleGenre(_ id: Int) {
+        if let index = genreIDs.firstIndex(of: id) {
+            genreIDs.remove(at: index)
+            isGenreLimitNoticeShown = false
+            return
+        }
+        guard ProfileGenreOption.name(for: id) != nil else { return }
+        guard genreIDs.count < ProfileGenreOption.maxPicks else {
+            isGenreLimitNoticeShown = true
+            return
+        }
+        genreIDs.append(id)
+        isGenreLimitNoticeShown = false
     }
 
     /// The saved photo, unless the draft replaces or removes it.
@@ -73,10 +128,12 @@ final class EditProfileModel {
     var hasChanges: Bool {
         pendingPhoto != .unchanged
             || trimmedDisplayName != original.displayName
+            || isBioChanged
+            || genreIDs != original.favoriteGenreIDs
     }
 
     var canSave: Bool {
-        !isSaving && hasChanges && displayNameError == nil
+        !isSaving && hasChanges && displayNameError == nil && bioError == nil
     }
 
     func choosePhoto(_ data: Data) {
@@ -100,6 +157,9 @@ final class EditProfileModel {
         guard !isSaving else { return }
         pendingPhoto = .unchanged
         displayName = original.displayName
+        bio = original.profileBio
+        genreIDs = original.favoriteGenreIDs
+        isGenreLimitNoticeShown = false
         photoErrorMessage = nil
     }
 
@@ -109,6 +169,8 @@ final class EditProfileModel {
         // The draft as it was when Save was tapped. Nothing below reads the editable
         // fields again, so a reset partway through can't change what is saved.
         let draftName = trimmedDisplayName
+        let draftBio = isBioChanged ? normalizedBio : original.profileBio
+        let draftGenres = genreIDs
         let draftPhoto = pendingPhoto
         isSaving = true
         defer { isSaving = false }
@@ -130,6 +192,8 @@ final class EditProfileModel {
         // Read after the photo step so a service toggled meanwhile is kept.
         var settings = store.storedSettings(for: scope) ?? original
         settings.displayName = draftName
+        settings.profileBio = draftBio
+        settings.favoriteGenreIDs = draftGenres
         switch draftPhoto {
         case .unchanged: break
         case .remove: settings.photoFileName = nil
@@ -141,5 +205,15 @@ final class EditProfileModel {
 
     private var trimmedDisplayName: String {
         ProfileDisplayName.normalized(displayName)
+    }
+
+    private var normalizedBio: String {
+        ProfileBio.normalized(bio)
+    }
+
+    /// The account's own bio, left untouched, never counts as an edit, even if tidying would
+    /// change it.
+    private var isBioChanged: Bool {
+        bio != original.profileBio && normalizedBio != original.profileBio
     }
 }
