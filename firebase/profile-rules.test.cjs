@@ -181,9 +181,9 @@ test('profile writes must use the server clock and keep createdAt', async () => 
 
 test('unknown fields are rejected on create and update', async () => {
   const user = await account();
-  await expectStatus(user, [createProfile(user, { bio: string('Hello') })], 403, 'create with bio');
+  await expectStatus(user, [createProfile(user, { pronouns: string('they') })], 403, 'create with pronouns');
   await expectStatus(user, [createProfile(user)], 200, 'create');
-  for (const field of ['bio', 'email', 'avatarStyle', 'isAdmin']) {
+  for (const field of ['pronouns', 'email', 'avatarStyle', 'isAdmin', 'favoriteShow']) {
     await expectStatus(user, [updateProfile(user, { [field]: string('x') })], 403, `update with ${field}`);
   }
 });
@@ -587,4 +587,178 @@ test('the rules and the migration script reserve the same names and prefixes', (
   const scriptPrefixes = RESERVED_PREFIX.source.match(/^\^\(([^)]*)\)$/);
   assert.ok(scriptPrefixes, 'RESERVED_PREFIX in the migration script');
   assert.deepEqual(prefixes[1].split('|').sort(), scriptPrefixes[1].split('|').sort());
+});
+
+test('an owner saves, changes and removes a bio and favorite genres', async () => {
+  const user = await account();
+  await expectStatus(user, [createProfile(user, {
+    displayName: string('Sam'), bio: string('Mostly comedies.'), genreIDs: ints([35, 18]),
+  })], 200, 'create with bio and genres');
+  await expectStatus(user, [updateProfile(user, { bio: string('Mostly dramas.'), genreIDs: ints([18]) })], 200, 'change');
+  const edited = await readAsAdmin(home(user));
+  assert.equal(edited.bio.stringValue, 'Mostly dramas.');
+  assert.deepEqual(edited.genreIDs, ints([18]));
+
+  await expectStatus(user, [updateProfile(user, {}, { removed: ['bio', 'genreIDs'] })], 200, 'remove both');
+  const removed = await readAsAdmin(home(user));
+  assert.equal(removed.bio, undefined);
+  assert.equal(removed.genreIDs, undefined);
+});
+
+test('bios within the limits are accepted', async () => {
+  const user = await newProfile();
+  const accepted = {
+    plain: 'Watching everything twice.',
+    'joined emoji': 'Family nights 👨‍👩‍👧 and coding 👩‍💻',
+    'two line breaks': 'Line one\nLine two\nLine three',
+    'at sign': 'Find me @ the cinema, or @sam elsewhere',
+    '300 units': 'b'.repeat(300),
+    '300 units of emoji': '😀'.repeat(150),
+    'five combining marks': 'é̂̃̄̅',
+    'zero-width non-joiner': 'می‌خواهم',
+    'inner no-break space': 'Sam Lee',
+  };
+  for (const [label, value] of Object.entries(accepted)) {
+    await expectStatus(user, [updateProfile(user, { bio: string(value) })], 200, label);
+    assert.equal((await readAsAdmin(home(user))).bio.stringValue, value, `${label} stored`);
+  }
+});
+
+test('bios refuse bad lengths, outer whitespace, hidden characters and extra lines', async () => {
+  const user = await newProfile({ bio: string('Keep me') });
+  const rejected = {
+    '301 units': 'b'.repeat(301),
+    '301 units with emoji': '😀'.repeat(150) + 'b',
+    empty: '',
+    'leading space': ' Hello',
+    'trailing space': 'Hello ',
+    'trailing newline': 'Hello\n',
+    'leading newline': '\nHello',
+    'leading no-break space': ' Hello',
+    'trailing ideographic space': 'Hello　',
+    'carriage return line break': 'Line one\r\nLine two',
+    'carriage return': 'Line one\rLine two',
+    tab: 'Hello\tthere',
+    'null character': 'Hel\u0000lo',
+    'vertical tab': 'Hel\u000blo',
+    'delete character': 'Hel\u007flo',
+    'C1 control': 'Hel\u0085lo',
+    'line separator': 'Hello there',
+    'paragraph separator': 'Hello there',
+    'right-to-left override': 'Hello‮',
+    'tag character': 'Hello\u{E0041}',
+    'soft hyphen': 'Hel­lo',
+    'zero-width space': 'Hel​lo',
+    'byte order mark': 'Hel﻿lo',
+    'three line breaks': 'One\nTwo\nThree\nFour',
+    'three line breaks in a row': 'One\n\n\nTwo',
+    'six combining marks': 'é̂̃̄̅̆',
+  };
+  for (const [label, value] of Object.entries(rejected)) {
+    await expectStatus(user, [updateProfile(user, { bio: string(value) })], 403, label);
+  }
+  await expectStatus(user, [updateProfile(user, { bio: { integerValue: '1' } })], 403, 'numeric bio');
+  await expectStatus(user, [updateProfile(user, { bio: { nullValue: null } })], 403, 'null bio');
+  await expectStatus(user, [updateProfile(user, { bio: ints([1]) })], 403, 'list bio');
+  assert.equal((await readAsAdmin(home(user))).bio.stringValue, 'Keep me');
+
+  const fresh = await account();
+  await expectStatus(fresh, [createProfile(fresh, { bio: string(' Hello') })], 403, 'create with a leading space');
+});
+
+test('genreIDs hold up to 5 curated genres, once each', async () => {
+  const user = await newProfile();
+  for (const ids of [[], [35], [10759, 16, 35, 80, 99], [37, 10768, 10765, 10764, 9648], [10751, 18]]) {
+    await expectStatus(user, [updateProfile(user, { genreIDs: ints(ids) })], 200, `genres ${ids}`);
+  }
+  assert.deepEqual((await readAsAdmin(home(user))).genreIDs, ints([10751, 18]), 'pick order is kept');
+
+  const rejected = [
+    [10759, 16, 35, 80, 99, 18], [10762], [10763], [10766], [10767], [28], [0], [-35], [35, 35], [18, 35, 18],
+  ];
+  for (const ids of rejected) {
+    await expectStatus(user, [updateProfile(user, { genreIDs: ints(ids) })], 403, `genres ${ids}`);
+  }
+  await expectStatus(user, [updateProfile(user, { genreIDs: { arrayValue: { values: [string('35')] } } })], 403,
+    'string genre');
+  await expectStatus(user, [updateProfile(user, { genreIDs: { integerValue: '35' } })], 403, 'non-list genres');
+  await expectStatus(user, [updateProfile(user, {
+    genreIDs: { arrayValue: { values: [{ mapValue: { fields: { id: { integerValue: '35' } } } }] } },
+  })], 403, 'map genre');
+  assert.deepEqual((await readAsAdmin(home(user))).genreIDs, ints([10751, 18]));
+});
+
+test('genreIDs refuse whole-number doubles', async () => {
+  const user = await newProfile();
+  const doubles = values => ({ arrayValue: { values: values.map(value => ({ doubleValue: value })) } });
+  await expectStatus(user, [updateProfile(user, { genreIDs: doubles([35]) })], 403, 'one double');
+  await expectStatus(user, [updateProfile(user, { genreIDs: {
+    arrayValue: { values: [{ integerValue: '18' }, { doubleValue: 35 }] },
+  } })], 403, 'a double after an int');
+  await expectStatus(user, [updateProfile(user, { genreIDs: doubles([35.5]) })], 403, 'a fractional double');
+});
+
+test('stored values outside today checks still allow a name-only edit', async () => {
+  const legacy = await account();
+  await seedLegacyProfile(legacy, {
+    displayName: string('Sam'),
+    bio: string(' an older bio\n\n\nwith extra lines '),
+    genreIDs: ints([10762, 35, 35, 10766, 10767, 10763]),
+    providerIDs: ints([8, 2, 2]),
+  });
+  const seeded = await readAsAdmin(home(legacy));
+
+  // The app merges a changed display name into the stored document.
+  await expectStatus(legacy, [updateProfile(legacy, { displayName: string('Samantha') })], 200, 'display name only');
+  await expectStatus(legacy, [updateProfile(legacy, {
+    displayName: string('Samantha Lee'), bio: seeded.bio, genreIDs: seeded.genreIDs, providerIDs: seeded.providerIDs,
+  })], 200, 'resend the unchanged values');
+  const after = await readAsAdmin(home(legacy));
+  assert.equal(after.displayName.stringValue, 'Samantha Lee');
+  assert.deepEqual(after.bio, seeded.bio);
+  assert.deepEqual(after.genreIDs, seeded.genreIDs);
+  assert.deepEqual(after.providerIDs, seeded.providerIDs);
+
+  // A changed value gets the full check.
+  await expectStatus(legacy, [updateProfile(legacy, { genreIDs: ints([10762, 35]) })], 403, 'change to other old genres');
+  await expectStatus(legacy, [updateProfile(legacy, { providerIDs: ints([8, 2]) })], 403, 'change to other old providers');
+  await expectStatus(legacy, [updateProfile(legacy, { bio: string(' still padded ') })], 403, 'change to another bad bio');
+  await expectStatus(legacy, [updateProfile(legacy, {
+    bio: string('Fixed'), genreIDs: ints([35]), providerIDs: ints([8]),
+  })], 200, 'replace with valid values');
+
+  // An unchanged value only counts when it was already stored.
+  const fresh = await account();
+  await expectStatus(fresh, [createProfile(fresh, { genreIDs: ints([10762]) })], 403, 'create with an old genre');
+});
+
+test('other accounts and anonymous users cannot write a bio or genres', async () => {
+  const user = await newProfile({ bio: string('Mine') });
+  for (const [who, stranger] of [['other account', other], ['anonymous', guest], ['signed out', null]]) {
+    await expectStatus(stranger, [updateProfile(user, { bio: string('Theirs') }, { target: user })], 403, `${who} bio`);
+    await expectStatus(stranger, [updateProfile(user, { genreIDs: ints([35]) }, { target: user })], 403,
+      `${who} genres`);
+  }
+  const stored = await readAsAdmin(home(user));
+  assert.equal(stored.bio.stringValue, 'Mine');
+  assert.equal(stored.genreIDs, undefined);
+});
+
+test('the rules and the app list the same curated genres', t => {
+  const swiftFile = path.join(__dirname, '..', 'bingeable', 'Features', 'Profile', 'ProfileGenreOption.swift');
+  let swift;
+  try {
+    swift = readFileSync(swiftFile, 'utf8');
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+    t.skip('bingeable/Features/Profile/ProfileGenreOption.swift is not in this checkout');
+    return;
+  }
+  const appList = swift.match(/static let curatedIDs: \[Int\] = \[([^\]]*)\]/);
+  assert.ok(appList, 'curatedIDs in ProfileGenreOption.swift');
+  const rules = readFileSync(path.join(__dirname, 'firestore.rules'), 'utf8');
+  const rulesList = rules.match(/function curatedGenreIDs\(\) \{\s*return \[([^\]]*)\]/);
+  assert.ok(rulesList, 'curatedGenreIDs() in firestore.rules');
+  const ids = list => list.split(',').map(id => Number(id.trim()));
+  assert.deepEqual(ids(rulesList[1]), ids(appList[1]));
 });

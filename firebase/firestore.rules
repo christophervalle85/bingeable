@@ -32,7 +32,9 @@ service cloud.firestore {
         "displayName",
         "username",
         "providerIDs",
-        "photoUpdatedAt"
+        "photoUpdatedAt",
+        "bio",
+        "genreIDs"
       ]);
     }
 
@@ -151,6 +153,46 @@ service cloud.firestore {
         );
     }
 
+    // A new or changed bio: 1 to 300 UTF-16 code units and at most 3 lines.
+    // No leading or trailing whitespace; no control characters other than \n,
+    // no line or paragraph separators and no invisible format characters
+    // (joiners are allowed, as in display names); no run of 6 or more
+    // combining marks. The app removes the field instead of saving "".
+    function isValidNewBio(b) {
+      return b is string
+        && b.size() >= 1
+        && b.size() <= 300
+        && !b.matches('(?s)^[\\s\\p{Z}].*|.*[\\s\\p{Z}]$')
+        && !b.matches('(?s).*[\\x{00}-\\x{09}\\x{0B}-\\x{1F}\\x{7F}-\\x{9F}\\x{2028}\\x{2029}' + formatCharacters() + '].*')
+        && !b.matches('(?s)(.*\\n){3}.*')
+        && !b.matches('(?s).*\\p{M}{6,}.*');
+    }
+
+    function hasValidBio() {
+      return !("bio" in request.resource.data)
+        || isUnchanged("bio")
+        || isValidNewBio(request.resource.data.bio);
+    }
+
+    // The TMDB TV genres in ProfileGenreOption.curatedIDs.
+    function curatedGenreIDs() {
+      return [10759, 16, 35, 80, 99, 18, 10751, 9648, 10764, 10765, 10768, 37];
+    }
+
+    // Up to 5 curated genres in pick order, once each.
+    function isValidNewGenreIDs(g) {
+      return g is list
+        && g.size() <= 5
+        && g.hasOnly(curatedGenreIDs())
+        && g.toSet().size() == g.size();
+    }
+
+    function hasValidGenreIDs() {
+      return !("genreIDs" in request.resource.data)
+        || isUnchanged("genreIDs")
+        || isValidNewGenreIDs(request.resource.data.genreIDs);
+    }
+
     // Set by the server clock when the photo changes, otherwise carried over.
     function hasValidPhotoUpdatedAt() {
       return !("photoUpdatedAt" in request.resource.data)
@@ -175,7 +217,9 @@ service cloud.firestore {
         && displayNameOK()
         && usernameOK()
         && hasValidProviderIDs()
-        && hasValidPhotoUpdatedAt();
+        && hasValidPhotoUpdatedAt()
+        && hasValidBio()
+        && hasValidGenreIDs();
     }
 
     function isValidUserDocCreate() {
