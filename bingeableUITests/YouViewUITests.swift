@@ -299,6 +299,13 @@ final class YouViewUITests: WatchGuideUITestCase {
         capture("You tab as a guest, Region first", app)
     }
 
+    func testGuestYouTabShowsNoBioOrGenres() {
+        let app = openYou(launchGuest())
+        XCTAssertTrue(identity(in: app).exists)
+        XCTAssertFalse(element("you-bio", in: app).exists, "Bios need an account.")
+        XCTAssertFalse(element("you-genres", in: app).exists, "Favorite genres need an account.")
+    }
+
     // MARK: Signed in
     //
     // These need an account already signed in on the simulator; local runs have none, so they skip.
@@ -377,7 +384,104 @@ final class YouViewUITests: WatchGuideUITestCase {
         XCTAssertTrue(panel.waitForNonExistence(timeout: 5))
     }
 
+    func testEditPageShowsPreviewThenAboutYouGenresAndAccount() throws {
+        let app = try openYouSignedIn()
+        app.buttons["you-edit-avatar"].tap()
+        let preview = element("edit-profile-preview", in: app)
+        XCTAssertTrue(preview.waitForExistence(timeout: 5))
+        XCTAssertTrue(preview.label.hasPrefix("Preview"), "Read as one element starting with Preview.")
+        let photo = app.buttons["edit-profile-choose-photo"]
+        let name = app.textFields["edit-profile-name"]
+        let bio = app.textViews["edit-profile-bio"].exists ? app.textViews["edit-profile-bio"] : app.textFields["edit-profile-bio"]
+        XCTAssertTrue(bio.exists)
+        XCTAssertLessThan(preview.frame.maxY, photo.frame.minY)
+        XCTAssertLessThan(photo.frame.maxY, name.frame.minY)
+        XCTAssertLessThan(name.frame.maxY, bio.frame.minY)
+        XCTAssertTrue(app.staticTexts["About you"].exists || app.staticTexts["ABOUT YOU"].exists)
+        capture("Edit profile with preview", app)
+
+        let firstGenre = app.buttons["edit-profile-genre-10759"]
+        show(firstGenre, in: app)
+        XCTAssertLessThan(bio.frame.maxY, firstGenre.frame.minY)
+        XCTAssertTrue(element("edit-profile-genre-count", in: app).label.hasSuffix("picked"))
+        let locked = element("edit-profile-username-locked", in: app)
+        show(locked, in: app)
+        XCTAssertLessThan(app.buttons["edit-profile-genre-37"].frame.maxY, locked.frame.minY)
+        capture("Edit profile genres and account", app)
+        app.buttons["edit-profile-cancel"].tap()
+        XCTAssertTrue(editPanel(in: app).waitForNonExistence(timeout: 5))
+    }
+
+    func testGenrePicksShowInThePreviewAndStopAtFive() throws {
+        let app = try openYouSignedIn()
+        app.buttons["you-edit-avatar"].tap()
+        XCTAssertTrue(element("edit-profile-preview", in: app).waitForExistence(timeout: 5))
+        let ids = [10759, 16, 35, 80, 99, 18, 10751, 9648, 10764, 10765, 10768, 37]
+        // Start from no picks, whatever the account has.
+        for id in ids {
+            let chip = app.buttons["edit-profile-genre-\(id)"]
+            show(chip, in: app)
+            if chip.isSelected { chip.tap() }
+        }
+        for id in ids.prefix(5) {
+            let chip = app.buttons["edit-profile-genre-\(id)"]
+            show(chip, in: app)
+            chip.tap()
+            assertSelected(chip, true)
+        }
+        let count = element("edit-profile-genre-count", in: app)
+        XCTAssertEqual(count.label, "5 of 5 picked")
+        let sixth = app.buttons["edit-profile-genre-18"]
+        show(sixth, in: app)
+        sixth.tap()
+        assertSelected(sixth, false)
+        XCTAssertTrue(element("edit-profile-genre-limit", in: app).waitForExistence(timeout: 3))
+        XCTAssertEqual(count.label, "5 of 5 picked")
+        capture("Edit profile with five genres picked", app)
+
+        let preview = element("edit-profile-preview", in: app)
+        show(preview, in: app)
+        XCTAssertTrue(preview.label.contains("Favorite genres: Action & Adventure, Animation, Comedy, Crime, Documentary"))
+        discardEdits(in: app)
+    }
+
+    func testBioCounterAppearsNearTheLimitAndAnOverlongBioCantBeSaved() throws {
+        let app = try openYouSignedIn()
+        app.buttons["you-edit-avatar"].tap()
+        XCTAssertTrue(element("edit-profile-preview", in: app).waitForExistence(timeout: 5))
+        let clear = app.buttons["edit-profile-bio-clear"]
+        if clear.exists && clear.isHittable { clear.tap() }
+        let bio = element("edit-profile-bio", in: app)
+        show(bio, in: app)
+        bio.tap()
+        bio.typeText(String(repeating: "a", count: 119))
+        XCTAssertFalse(element("edit-profile-bio-count", in: app).exists, "No counter until 120.")
+        bio.typeText("a")
+        let counter = element("edit-profile-bio-count", in: app)
+        XCTAssertTrue(counter.waitForExistence(timeout: 3))
+        XCTAssertEqual(counter.label, "120 of 150 characters")
+        XCTAssertTrue(element("edit-profile-preview", in: app).label.contains(String(repeating: "a", count: 120)))
+
+        bio.typeText(String(repeating: "b", count: 31))
+        XCTAssertEqual(counter.label, "151 of 150 characters")
+        XCTAssertTrue(element("edit-profile-bio-error", in: app).exists)
+        XCTAssertFalse(app.buttons["edit-profile-save"].isEnabled)
+        capture("Edit profile with a bio over the limit", app)
+        app.staticTexts["edit-profile-title"].tap()
+        discardEdits(in: app)
+    }
+
     // MARK: Helpers
+
+    private func element(_ identifier: String, in app: XCUIApplication) -> XCUIElement {
+        app.descendants(matching: .any).matching(identifier: identifier).firstMatch
+    }
+
+    /// Cancel throws the draft away without asking; the page closes.
+    private func discardEdits(in app: XCUIApplication) {
+        app.buttons["edit-profile-cancel"].tap()
+        XCTAssertTrue(editPanel(in: app).waitForNonExistence(timeout: 5))
+    }
 
     private func editPanel(in app: XCUIApplication) -> XCUIElement {
         app.descendants(matching: .any).matching(identifier: "edit-profile-panel").firstMatch
