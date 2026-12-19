@@ -472,12 +472,16 @@ struct EditProfilePanel: View {
 
     // MARK: Showing and closing
 
+    /// Opening and closing take the same time on mirrored curves, so the page moves at the
+    /// same pace both ways: it eases to a stop coming in and eases away going out.
+    private static let slideDuration = 0.34
+
     private var openAnimation: Animation {
-        reduceMotion ? .easeOut(duration: 0.2) : .timingCurve(0.16, 1, 0.3, 1, duration: 0.42)
+        reduceMotion ? .easeOut(duration: 0.2) : .timingCurve(0.2, 0.8, 0.2, 1, duration: Self.slideDuration)
     }
 
     private var closeAnimation: Animation {
-        reduceMotion ? .easeIn(duration: 0.16) : .timingCurve(0.4, 0, 0.9, 0.6, duration: 0.26)
+        reduceMotion ? .easeIn(duration: 0.2) : .timingCurve(0.8, 0, 0.8, 0.2, duration: Self.slideDuration)
     }
 
     private func animateIn() {
