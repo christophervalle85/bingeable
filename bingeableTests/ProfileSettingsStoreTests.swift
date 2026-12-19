@@ -68,6 +68,30 @@ struct ProfileSettingsStoreTests {
         #expect(second.load(scope: .guest) == saved)
     }
 
+    @Test("Genre toggles save at once, keep pick order and stop at five")
+    @MainActor
+    func genreTogglesKeepOrderAndStopAtFive() {
+        let defaults = isolatedDefaults()
+        let store = ProfileSettingsStore(defaults: defaults)
+        let account = ProfileScopeKey.signedIn("viewer")
+        for id in [18, 80, 35, 9648, 16] {
+            #expect(store.toggleGenre(id, for: account))
+        }
+        #expect(store.currentSettings.favoriteGenreIDs == [18, 80, 35, 9648, 16])
+        #expect(store.currentSettings.hasUnsyncedGenres, "A pick counts as a genre edit to send.")
+
+        #expect(!store.toggleGenre(37, for: account), "A sixth pick is refused.")
+        #expect(store.currentSettings.favoriteGenreIDs == [18, 80, 35, 9648, 16])
+
+        #expect(store.toggleGenre(80, for: account), "Unpicking always works.")
+        #expect(store.toggleGenre(37, for: account))
+        #expect(ProfileSettingsStore(defaults: defaults).load(scope: account).favoriteGenreIDs == [18, 35, 9648, 16, 37])
+
+        #expect(!store.toggleGenre(10762, for: account), "Genres outside the list are refused.")
+        #expect(!store.toggleGenre(18, for: .guest), "Guests have no favorite genres.")
+        #expect(store.load(scope: .guest).favoriteGenreIDs.isEmpty)
+    }
+
     @Test("Corrupt settings payload falls back to defaults")
     @MainActor
     func corruptPayloadFallbacksToDefaults() {

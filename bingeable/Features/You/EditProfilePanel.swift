@@ -3,8 +3,8 @@ import SwiftUI
 
 extension EditProfileModel: Identifiable {}
 
-/// Photo, name, bio and favorite genres for a signed-in account: the picture large at the
-/// top with the username locked under it, then open fields and the genre chips. It covers
+/// Photo, name and bio for a signed-in account: the picture large at the top with the
+/// username locked under it, then open fields. Favorite genres are picked on the You tab. It covers
 /// the whole screen, sliding in from the leading edge (a fade with Reduce Motion).
 ///
 /// Nothing is saved until Save. Cancel discards the draft. Swiping the page back toward the
@@ -121,8 +121,6 @@ struct EditProfilePanel: View {
                         nameField
                         bioField
                     }
-                    .padding(.bottom, 36)
-                    genreSection
                 }
                 .frame(maxWidth: 520, alignment: .leading)
                 .padding(.horizontal, 24)
@@ -420,49 +418,6 @@ struct EditProfilePanel: View {
         .accessibilityIdentifier(identifier)
     }
 
-    // MARK: Genres
-
-    private var genreSection: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(alignment: .firstTextBaseline, spacing: 12) {
-                Text(verbatim: "Favorite genres")
-                    .font(.footnote.weight(.semibold))
-                    .textCase(.uppercase)
-                    .tracking(0.8)
-                    .foregroundStyle(WatchGuide.muted)
-                    .accessibilityAddTraits(.isHeader)
-                Spacer(minLength: 0)
-                genreCount
-            }
-            fieldNote("Pick up to \(ProfileGenreOption.maxPicks). They show on your profile.")
-            FlowLayout(spacing: 8, lineSpacing: 8) {
-                ForEach(ProfileGenreOption.curatedOptions) { genre in
-                    GenreChip(genre: genre, isSelected: model.isGenreSelected(genre.id)) {
-                        model.toggleGenre(genre.id)
-                    }
-                }
-            }
-            .padding(.top, 4)
-            if model.isGenreLimitNoticeShown {
-                fieldNote("Pick up to \(ProfileGenreOption.maxPicks).", isError: true)
-                    .accessibilityIdentifier("edit-profile-genre-limit")
-                    .transition(.opacity)
-            }
-        }
-        .animation(.easeOut(duration: 0.15), value: model.isGenreLimitNoticeShown)
-        .onChange(of: model.refusedGenrePicks) {
-            AccessibilityNotification.Announcement("Pick up to \(ProfileGenreOption.maxPicks).").post()
-        }
-    }
-
-    private var genreCount: some View {
-        Text(verbatim: "\(model.genreIDs.count) of \(ProfileGenreOption.maxPicks)")
-            .font(.footnote.weight(.semibold).monospacedDigit())
-            .foregroundStyle(WatchGuide.muted)
-            .accessibilityLabel(Text(verbatim: "\(model.genreIDs.count) of \(ProfileGenreOption.maxPicks) picked"))
-            .accessibilityIdentifier("edit-profile-genre-count")
-    }
-
     private func fieldNote(_ text: String, isError: Bool = false) -> some View {
         Text(verbatim: text)
             .font(.footnote)
@@ -575,43 +530,3 @@ struct EditProfilePanel: View {
 // MARK: - Genre chip
 
 /// One genre to pick. Picked chips are filled with ink and carry a check.
-private struct GenreChip: View {
-    let genre: ProfileGenreOption
-    let isSelected: Bool
-    let toggle: () -> Void
-
-    var body: some View {
-        Button(action: toggle) {
-            HStack(spacing: 6) {
-                if isSelected {
-                    Image(systemName: "checkmark")
-                        .font(.caption.weight(.bold))
-                        .accessibilityHidden(true)
-                }
-                Text(verbatim: genre.name)
-                    .multilineTextAlignment(.leading)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            .font(.subheadline.weight(isSelected ? .semibold : .medium))
-            .foregroundStyle(isSelected ? WatchGuide.paper : WatchGuide.ink)
-            .padding(.horizontal, 14)
-            .padding(.vertical, 8)
-            .frame(minHeight: 36)
-            .background {
-                Capsule().fill(isSelected ? WatchGuide.ink : Color.white.opacity(0.5))
-            }
-            .overlay {
-                if !isSelected { Capsule().strokeBorder(WatchGuide.ink.opacity(0.22)) }
-            }
-            // A 36 pt chip with 4 pt of tappable margin keeps the 44 pt target.
-            .padding(.vertical, 4)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .sensoryFeedback(.selection, trigger: isSelected)
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(Text(verbatim: genre.name))
-        .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : .isButton)
-        .accessibilityIdentifier("edit-profile-genre-\(genre.id)")
-    }
-}

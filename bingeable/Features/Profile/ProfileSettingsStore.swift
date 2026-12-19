@@ -353,6 +353,22 @@ final class ProfileSettingsStore: ObservableObject {
         save(settings: settings, scope: scope)
     }
 
+    /// Picks or unpicks a favorite genre and saves at once. Genres belong to accounts; a guest's
+    /// pick, a pick past the limit or an unknown genre is refused and returns false.
+    @discardableResult
+    func toggleGenre(_ id: Int, for scope: ProfileScopeKey) -> Bool {
+        guard case .signedIn = scope, ProfileGenreOption.curatedIDs.contains(id) else { return false }
+        var settings = load(scope: scope)
+        if let index = settings.favoriteGenreIDs.firstIndex(of: id) {
+            settings.favoriteGenreIDs.remove(at: index)
+        } else {
+            guard settings.favoriteGenreIDs.count < ProfileGenreOption.maxPicks else { return false }
+            settings.favoriteGenreIDs.append(id)
+        }
+        save(settings: settings, scope: scope)
+        return true
+    }
+
     func reset(scope: ProfileScopeKey) {
         var byScope = loadSettingsByScope()
         byScope.removeValue(forKey: scope.storageKey)

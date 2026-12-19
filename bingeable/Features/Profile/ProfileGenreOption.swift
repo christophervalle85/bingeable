@@ -31,6 +31,10 @@ nonisolated struct ProfileGenreOption: Identifiable, Hashable, Sendable {
         ProfileGenreOption(id: $0, name: names[$0] ?? "")
     }
 
+    static func option(for id: Int) -> ProfileGenreOption? {
+        curatedOptions.first { $0.id == id }
+    }
+
     static func name(for id: Int) -> String? {
         names[id]
     }

@@ -88,3 +88,46 @@ struct ProfileBioText: View {
             .clipped()
     }
 }
+
+/// A genre to pick or unpick: ink-filled with a check when picked.
+struct GenreChip: View {
+    let genre: ProfileGenreOption
+    let isSelected: Bool
+    let identifier: String
+    let toggle: () -> Void
+
+    var body: some View {
+        Button(action: toggle) {
+            HStack(spacing: 6) {
+                if isSelected {
+                    Image(systemName: "checkmark")
+                        .font(.caption.weight(.bold))
+                        .accessibilityHidden(true)
+                }
+                Text(verbatim: genre.name)
+                    .multilineTextAlignment(.leading)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .font(.subheadline.weight(isSelected ? .semibold : .medium))
+            .foregroundStyle(isSelected ? WatchGuide.paper : WatchGuide.ink)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
+            .frame(minHeight: 36)
+            .background {
+                Capsule().fill(isSelected ? WatchGuide.ink : Color.white.opacity(0.5))
+            }
+            .overlay {
+                if !isSelected { Capsule().strokeBorder(WatchGuide.ink.opacity(0.22)) }
+            }
+            // A 36 pt chip with 4 pt of tappable margin keeps the 44 pt target.
+            .padding(.vertical, 4)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .sensoryFeedback(.selection, trigger: isSelected)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(Text(verbatim: genre.name))
+        .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : .isButton)
+        .accessibilityIdentifier(identifier)
+    }
+}

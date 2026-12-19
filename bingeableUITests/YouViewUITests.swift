@@ -303,7 +303,8 @@ final class YouViewUITests: WatchGuideUITestCase {
         let app = openYou(launchGuest())
         XCTAssertTrue(identity(in: app).exists)
         XCTAssertFalse(element("you-bio", in: app).exists, "Bios need an account.")
-        XCTAssertFalse(element("you-genres", in: app).exists, "Favorite genres need an account.")
+        XCTAssertFalse(app.staticTexts["Your genres"].exists, "Favorite genres need an account.")
+        XCTAssertFalse(app.buttons["you-genre-18"].exists)
     }
 
     // MARK: Signed in
@@ -402,42 +403,9 @@ final class YouViewUITests: WatchGuideUITestCase {
         XCTAssertLessThan(name.frame.maxY, bio.frame.minY)
         capture("Edit profile top", app)
 
-        let firstGenre = app.buttons["edit-profile-genre-10759"]
-        show(firstGenre, in: app)
-        XCTAssertLessThan(bio.frame.maxY, firstGenre.frame.minY)
-        XCTAssertTrue(element("edit-profile-genre-count", in: app).label.hasSuffix("picked"))
-        capture("Edit profile genres", app)
+        XCTAssertFalse(app.buttons["edit-profile-genre-10759"].exists, "Genres are picked on the You tab.")
         app.buttons["edit-profile-cancel"].tap()
         XCTAssertTrue(editPanel(in: app).waitForNonExistence(timeout: 5))
-    }
-
-    func testGenrePicksStopAtFive() throws {
-        let app = try openYouSignedIn()
-        app.buttons["you-edit-avatar"].tap()
-        XCTAssertTrue(app.buttons["edit-profile-avatar"].waitForExistence(timeout: 5))
-        let ids = [10759, 16, 35, 80, 99, 18, 10751, 9648, 10764, 10765, 10768, 37]
-        // Start from no picks, whatever the account has.
-        for id in ids {
-            let chip = app.buttons["edit-profile-genre-\(id)"]
-            show(chip, in: app)
-            if chip.isSelected { chip.tap() }
-        }
-        for id in ids.prefix(5) {
-            let chip = app.buttons["edit-profile-genre-\(id)"]
-            show(chip, in: app)
-            chip.tap()
-            assertSelected(chip, true)
-        }
-        let count = element("edit-profile-genre-count", in: app)
-        XCTAssertEqual(count.label, "5 of 5 picked")
-        let sixth = app.buttons["edit-profile-genre-18"]
-        show(sixth, in: app)
-        sixth.tap()
-        assertSelected(sixth, false)
-        XCTAssertTrue(element("edit-profile-genre-limit", in: app).waitForExistence(timeout: 3))
-        XCTAssertEqual(count.label, "5 of 5 picked")
-        capture("Edit profile with five genres picked", app)
-        discardEdits(in: app)
     }
 
     func testBioCounterAppearsNearTheLimitAndAnOverlongBioCantBeSaved() throws {
@@ -463,6 +431,58 @@ final class YouViewUITests: WatchGuideUITestCase {
         capture("Edit profile with a bio over the limit", app)
         app.staticTexts["edit-profile-title"].tap()
         discardEdits(in: app)
+    }
+
+    func testGenresSitUnderServicesStopAtFiveAndPickedOnesComeFirst() throws {
+        let app = try openYouSignedIn()
+        let ids = [10759, 16, 35, 80, 99, 18, 10751, 9648, 10764, 10765, 10768, 37]
+        // Start from no picks, and put the account's own picks back at the end.
+        var original: [Int] = []
+        for id in ids {
+            let chip = app.buttons["you-genre-\(id)"]
+            show(chip, in: app)
+            if chip.isSelected { original.append(id); chip.tap() }
+        }
+        let paramount = app.buttons["you-provider-531"]
+        let first = app.buttons["you-genre-10759"]
+        show(first, in: app)
+        XCTAssertLessThan(paramount.frame.maxY, first.frame.minY, "Genres sit under the services.")
+
+        for id in [37, 18, 80, 35, 9648] {
+            let chip = app.buttons["you-genre-\(id)"]
+            show(chip, in: app)
+            chip.tap()
+            assertSelected(chip, true)
+        }
+        let count = element("you-genre-count", in: app)
+        XCTAssertEqual(count.label, "5 of 5 picked")
+        let sixth = app.buttons["you-genre-16"]
+        show(sixth, in: app)
+        sixth.tap()
+        assertSelected(sixth, false)
+        XCTAssertTrue(element("you-genre-limit", in: app).waitForExistence(timeout: 3))
+        XCTAssertEqual(count.label, "5 of 5 picked")
+        capture("You tab with five genres picked", app)
+
+        // Leaving and coming back puts the picks first, in the order they were picked.
+        app.tabBars.buttons["Library"].tap()
+        openYou(app)
+        let order = [37, 18, 80, 35, 9648, 10759].map { app.buttons["you-genre-\($0)"] }
+        show(order[0], in: app)
+        for (earlier, later) in zip(order, order.dropFirst()) {
+            XCTAssertTrue(
+                earlier.frame.minY < later.frame.minY
+                    || (abs(earlier.frame.minY - later.frame.minY) < 2 && earlier.frame.minX < later.frame.minX),
+                "\(earlier.identifier) comes before \(later.identifier)"
+            )
+        }
+        capture("You tab genres, picked first", app)
+
+        for id in [37, 18, 80, 35, 9648] + original {
+            let chip = app.buttons["you-genre-\(id)"]
+            show(chip, in: app)
+            chip.tap()
+        }
     }
 
     // MARK: Helpers

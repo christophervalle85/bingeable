@@ -13,6 +13,13 @@ struct YouView: View {
     @State private var editing: EditProfileModel?
     @State private var isLeavingGuest = false
     @State private var signInMessage: String?
+    /// The genre chips' order, set when the tab appears: picked ones first, in pick order.
+    /// It holds still while chips are tapped, so nothing moves under a finger.
+    @State private var genreOrder: [Int] = ProfileGenreOption.curatedIDs
+    @State private var isGenreLimitShown = false
+    @State private var refusedGenrePicks = 0
+    /// The picks after this tab's last tap, so a change from elsewhere (sync) can be told apart.
+    @State private var tappedGenres: [Int]?
 
     private var scope: ProfileScopeKey {
         ProfileScopeKey(identifier: sessionManager.profileScopeIdentifier)
@@ -42,6 +49,11 @@ struct YouView: View {
                 services
                     .padding(.top, 26)
 
+                if isSignedIn {
+                    genres
+                        .padding(.top, 30)
+                }
+
                 aboutLink
                     .padding(.top, 26)
                     .frame(maxWidth: .infinity)
@@ -57,6 +69,12 @@ struct YouView: View {
         .onChange(of: scope, initial: true) {
             signInMessage = nil
             if scope != .signedOut { _ = profileSettingsStore.load(scope: scope) }
+            sortGenres()
+        }
+        .onAppear(perform: sortGenres)
+        // Picks that arrive from the account re-sort the chips; this tab's own taps don't.
+        .onChange(of: settings.favoriteGenreIDs) {
+            if settings.favoriteGenreIDs != tappedGenres { sortGenres() }
         }
         // Presented without the system animation: the panel slides itself in from the
         // leading edge (or fades, with Reduce Motion) over a clear cover.
@@ -158,22 +176,14 @@ struct YouView: View {
         .accessibilityIdentifier("you-identity")
     }
 
-    /// The account's bio and favorite genres, under the name. Guests have neither.
+    /// The account's bio, under the name. Guests have none.
     @ViewBuilder
     private var aboutYou: some View {
-        if isSignedIn, !settings.profileBio.isEmpty || !settings.favoriteGenreIDs.isEmpty {
-            VStack(alignment: .leading, spacing: 12) {
-                if !settings.profileBio.isEmpty {
-                    ProfileBioText(bio: settings.profileBio)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .accessibilityIdentifier("you-bio")
-                }
-                if !settings.favoriteGenreIDs.isEmpty {
-                    ProfileGenreTags(ids: settings.favoriteGenreIDs)
-                        .accessibilityIdentifier("you-genres")
-                }
-            }
-            .padding(.top, 10)
+        if isSignedIn, !settings.profileBio.isEmpty {
+            ProfileBioText(bio: settings.profileBio)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.top, 10)
+                .accessibilityIdentifier("you-bio")
         }
     }
 
@@ -234,6 +244,70 @@ struct YouView: View {
                 }
             }
         }
+    }
+
+    // MARK: Genres
+
+    /// Signed in only: favorite genres sync with the account, like the photo and bio.
+    private var genres: some View {
+        let picked = settings.favoriteGenreIDs
+        return VStack(alignment: .leading, spacing: 0) {
+            HStack(alignment: .firstTextBaseline, spacing: 12) {
+                Text(verbatim: "Your genres")
+                    .font(.system(.title, design: .serif))
+                    .tracking(-0.8)
+                    .accessibilityAddTraits(.isHeader)
+                Spacer(minLength: 0)
+                Text(verbatim: "\(picked.count) of \(ProfileGenreOption.maxPicks)")
+                    .font(.footnote.weight(.semibold).monospacedDigit())
+                    .foregroundStyle(WatchGuide.muted)
+                    .accessibilityLabel(Text(verbatim: "\(picked.count) of \(ProfileGenreOption.maxPicks) picked"))
+                    .accessibilityIdentifier("you-genre-count")
+            }
+            Text(verbatim: "Pick up to \(ProfileGenreOption.maxPicks) you like most.")
+                .font(.subheadline)
+                .foregroundStyle(WatchGuide.muted)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.top, 4)
+                .padding(.bottom, 14)
+
+            FlowLayout(spacing: 8, lineSpacing: 8) {
+                ForEach(genreOrder, id: \.self) { id in
+                    if let genre = ProfileGenreOption.option(for: id) {
+                        GenreChip(genre: genre, isSelected: picked.contains(id), identifier: "you-genre-\(id)") {
+                            toggleGenre(id)
+                        }
+                    }
+                }
+            }
+            if isGenreLimitShown {
+                Text(verbatim: "Pick up to \(ProfileGenreOption.maxPicks).")
+                    .font(.footnote)
+                    .foregroundStyle(StampMark.color)
+                    .padding(.top, 8)
+                    .transition(.opacity)
+                    .accessibilityIdentifier("you-genre-limit")
+            }
+        }
+        .animation(.easeOut(duration: 0.15), value: isGenreLimitShown)
+        .onChange(of: refusedGenrePicks) {
+            AccessibilityNotification.Announcement("Pick up to \(ProfileGenreOption.maxPicks).").post()
+        }
+    }
+
+    private func toggleGenre(_ id: Int) {
+        let accepted = profileSettingsStore.toggleGenre(id, for: scope)
+        tappedGenres = settings.favoriteGenreIDs
+        isGenreLimitShown = !accepted
+        if !accepted { refusedGenrePicks += 1 }
+    }
+
+    /// Picked genres first, in the order they were picked, then the rest in the usual order.
+    private func sortGenres() {
+        let picked = settings.favoriteGenreIDs.filter(ProfileGenreOption.curatedIDs.contains)
+        genreOrder = picked + ProfileGenreOption.curatedIDs.filter { !picked.contains($0) }
+        tappedGenres = nil
+        isGenreLimitShown = false
     }
 
     // MARK: Region and About
