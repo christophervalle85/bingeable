@@ -293,4 +293,27 @@ struct EditProfileModelTests {
         #expect(model.bio == "")
         #expect(model.previewBio == "")
     }
+
+    @Test("A name-only save keeps a bio and genres the account changed while the page was open")
+    func nameOnlySaveKeepsNewerAccountBio() async throws {
+        let store = ProfileTestSupport.makeStore()
+        store.applySynced(ProfileSettings(displayName: "Sam", avatarStyle: .classic, bio: "", subscribedProviderIDs: [],
+                                          username: "sam_99", accountUID: "uid-sam",
+                                          profileBio: "A", favoriteGenreIDs: [35]), scope: scope)
+        let model = EditProfileModel(store: store, scope: scope)
+        // Another device's edit arrives while the page is open.
+        var newer = try #require(store.storedSettings(for: scope))
+        newer.profileBio = "B"
+        newer.favoriteGenreIDs = [18, 80]
+        store.applySynced(newer, scope: scope)
+
+        model.displayName = "Samantha"
+        #expect(await model.save(currentScope: { self.scope }) == .saved)
+        let saved = try #require(store.storedSettings(for: scope))
+        #expect(saved.displayName == "Samantha")
+        #expect(saved.profileBio == "B")
+        #expect(saved.favoriteGenreIDs == [18, 80])
+        #expect(!saved.hasUnsyncedBio)
+        #expect(!saved.hasUnsyncedGenres)
+    }
 }

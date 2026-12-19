@@ -169,8 +169,10 @@ final class EditProfileModel {
         // The draft as it was when Save was tapped. Nothing below reads the editable
         // fields again, so a reset partway through can't change what is saved.
         let draftName = trimmedDisplayName
-        let draftBio = isBioChanged ? normalizedBio : original.profileBio
-        let draftGenres = genreIDs
+        // Nil for a field the draft didn't change, so a newer copy from the account, stored
+        // while the page was open, isn't overwritten with the one the page opened with.
+        let draftBio = isBioChanged ? normalizedBio : nil
+        let draftGenres = genreIDs != original.favoriteGenreIDs ? genreIDs : nil
         let draftPhoto = pendingPhoto
         isSaving = true
         defer { isSaving = false }
@@ -192,8 +194,8 @@ final class EditProfileModel {
         // Read after the photo step so a service toggled meanwhile is kept.
         var settings = store.storedSettings(for: scope) ?? original
         settings.displayName = draftName
-        settings.profileBio = draftBio
-        settings.favoriteGenreIDs = draftGenres
+        if let draftBio { settings.profileBio = draftBio }
+        if let draftGenres { settings.favoriteGenreIDs = draftGenres }
         switch draftPhoto {
         case .unchanged: break
         case .remove: settings.photoFileName = nil
