@@ -393,15 +393,27 @@ struct YouView: View {
     private func leaveGuest(to route: AuthRoute) {
         isLeavingGuest = true
         signInMessage = nil
-        authRouter.pendingRoute = route
         Task {
             defer { isLeavingGuest = false }
             do {
-                try await sessionManager.signOut()
+                try await authRouter.leaveGuest(to: route, using: sessionManager)
             } catch {
-                authRouter.pendingRoute = nil
                 signInMessage = error.localizedDescription
             }
+        }
+    }
+}
+
+extension AuthRouter {
+    /// Leaves guest mode for the auth screen, which opens on `route`. If leaving fails the
+    /// route is dropped and the error is thrown.
+    func leaveGuest(to route: AuthRoute, using sessionManager: SessionManager) async throws {
+        pendingRoute = route
+        do {
+            try await sessionManager.signOut()
+        } catch {
+            pendingRoute = nil
+            throw error
         }
     }
 }
@@ -415,7 +427,6 @@ struct YouSignOutButton: View {
 
     @State private var confirming = false
     @State private var isSigningOut = false
-    @State private var failure: String?
 
     private var isSignedIn: Bool {
         if case .signedIn = sessionManager.authState { true } else { false }
@@ -439,20 +450,41 @@ struct YouSignOutButton: View {
             }
             .buttonStyle(.plain)
             .foregroundStyle(WatchGuide.ink)
-            // Lines the glyph up with the content's 20 pt edge rather than the bar's 16.
-            .padding(.trailing, -8)
             .disabled(isSigningOut)
             .accessibilityLabel(Text(verbatim: "Sign out"))
             .accessibilityIdentifier("you-sign-out")
+            .signOutConfirmation(
+                isPresented: $confirming,
+                isSigningOut: $isSigningOut,
+                confirmIdentifier: "you-confirm-sign-out"
+            )
+        }
+    }
+}
+
+/// Asks before signing out, signs out, and says so if that fails. Shared by the header button
+/// and the Sign out row in Settings.
+private struct SignOutConfirmation: ViewModifier {
+    @Binding var isPresented: Bool
+    /// True while the sign-out is under way, so the control that asked can show progress.
+    @Binding var isSigningOut: Bool
+    let confirmIdentifier: String
+    let onSignedOut: () -> Void
+
+    @EnvironmentObject private var sessionManager: SessionManager
+    @State private var failure: String?
+
+    func body(content: Content) -> some View {
+        content
             .confirmationDialog(
                 Text(verbatim: "Sign out of Bingeable?"),
-                isPresented: $confirming,
+                isPresented: $isPresented,
                 titleVisibility: .visible
             ) {
                 Button(role: .destructive, action: signOut) {
                     Text(verbatim: "Sign out")
                 }
-                .accessibilityIdentifier("you-confirm-sign-out")
+                .accessibilityIdentifier(confirmIdentifier)
             } message: {
                 Text(verbatim: "Your profile and saved shows stay with your account and come back when you sign in.")
             }
@@ -464,7 +496,6 @@ struct YouSignOutButton: View {
             } message: {
                 Text(verbatim: failure ?? "")
             }
-        }
     }
 
     private func signOut() {
@@ -473,10 +504,29 @@ struct YouSignOutButton: View {
             defer { isSigningOut = false }
             do {
                 try await sessionManager.signOut()
+                onSignedOut()
             } catch {
                 failure = error.localizedDescription
             }
         }
+    }
+}
+
+extension View {
+    /// The sign-out question, shown while `isPresented` is true. `onSignedOut` runs after a
+    /// successful sign-out.
+    func signOutConfirmation(
+        isPresented: Binding<Bool>,
+        isSigningOut: Binding<Bool>,
+        confirmIdentifier: String,
+        onSignedOut: @escaping () -> Void = {}
+    ) -> some View {
+        modifier(SignOutConfirmation(
+            isPresented: isPresented,
+            isSigningOut: isSigningOut,
+            confirmIdentifier: confirmIdentifier,
+            onSignedOut: onSignedOut
+        ))
     }
 }
 

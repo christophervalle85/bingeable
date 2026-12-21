@@ -1,0 +1,91 @@
+import SwiftUI
+
+/// A plain account of what the app keeps and where. It has to agree with
+/// `PrivacyInfo.xcprivacy` and with what the sync services write: update all three together.
+struct StoredDataView: View {
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 0) {
+                Text(verbatim: "What Bingeable stores")
+                    .font(.system(.largeTitle, design: .serif).weight(.semibold))
+                    .tracking(-1)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityAddTraits(.isHeader)
+                    .accessibilityIdentifier("stored-data-heading")
+                paragraph("Here is what Bingeable keeps, and where. It has no advertising, no analytics and no tracking.")
+                    .padding(.top, 12)
+
+                heading("With your account")
+                paragraph("When you sign in, these are stored on Bingeable\u{2019}s servers, which run on Google Firebase, and are tied to your account:")
+                items([
+                    "Your email address and an account ID",
+                    "Your username, name, bio and profile photo",
+                    "Your favorite genres and the streaming services you picked",
+                    "The shows you saved and the shelf each one is on"
+                ])
+                paragraph("Your password goes to Firebase Authentication to sign you in. The app doesn\u{2019}t keep it.")
+
+                heading("On this device")
+                items([
+                    "Your saved shows, and the shows you recently opened from Search",
+                    "Your region and the streaming services you picked",
+                    "A copy of your profile and photo, when you\u{2019}re signed in",
+                    "Show details and artwork you\u{2019}ve already loaded, so pages open faster"
+                ])
+                paragraph("As a guest, your saved shows and choices stay on this device. The app still gets an anonymous ID, with no name or email attached, so it can ask Bingeable\u{2019}s servers for show information.")
+
+                heading("When you look something up")
+                paragraph("Your searches, and the show and region for each page you open, are sent to Bingeable\u{2019}s servers to get the answer. Those requests carry your account ID, or an anonymous ID when you\u{2019}re a guest. They also arrive with your network (IP) address, which is used to limit abuse. To find shows by name, Bingeable\u{2019}s servers pass your search text to TMDB, without your account ID or IP address. Artwork loads from TMDB\u{2019}s image servers.")
+
+                heading("Tracking")
+                paragraph("None. Bingeable doesn\u{2019}t follow you across other apps or websites, and it includes no advertising or analytics software.")
+            }
+            .frame(maxWidth: 500, alignment: .leading)
+            .padding(.horizontal, 20)
+            .padding(.top, 8)
+            .padding(.bottom, 32)
+            .frame(maxWidth: .infinity)
+        }
+        .foregroundStyle(WatchGuide.ink)
+        .background(WatchGuide.paper.ignoresSafeArea())
+        .navigationTitle(Text(verbatim: "Your data"))
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar(.visible, for: .navigationBar)
+        .toolbarBackground(WatchGuide.paper, for: .navigationBar)
+    }
+
+    private func heading(_ text: String) -> some View {
+        Text(verbatim: text)
+            .font(.system(.title3, design: .serif).weight(.semibold))
+            .fixedSize(horizontal: false, vertical: true)
+            .accessibilityAddTraits(.isHeader)
+            .padding(.top, 30)
+            .padding(.bottom, 8)
+    }
+
+    private func paragraph(_ text: String) -> some View {
+        Text(verbatim: text)
+            .font(.body)
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(.bottom, 10)
+    }
+
+    private func items(_ lines: [String]) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            ForEach(lines, id: \.self) { line in
+                HStack(alignment: .firstTextBaseline, spacing: 10) {
+                    Circle()
+                        .fill(WatchGuide.green)
+                        .frame(width: 5, height: 5)
+                        // Lifts the dot from the baseline to the middle of the first line.
+                        .alignmentGuide(.firstTextBaseline) { $0[.bottom] + 5 }
+                        .accessibilityHidden(true)
+                    Text(verbatim: line)
+                        .font(.body)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+        .padding(.bottom, 12)
+    }
+}

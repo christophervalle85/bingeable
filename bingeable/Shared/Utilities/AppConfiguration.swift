@@ -22,6 +22,82 @@ enum AppConfiguration {
         return nil
     }
 
+    // MARK: Settings links
+
+    /// The privacy policy page, from the `PRIVACY_POLICY_URL` build setting. Nil until one is set.
+    nonisolated static let privacyPolicyURL: URL? = httpsURL(
+        linkSetting(infoKey: "PrivacyPolicyURL", debugEnvironmentKey: "PRIVACY_POLICY_URL")
+    )
+
+    /// The terms of use page, from the `TERMS_OF_USE_URL` build setting. Nil until one is set.
+    nonisolated static let termsURL: URL? = httpsURL(
+        linkSetting(infoKey: "TermsOfUseURL", debugEnvironmentKey: "TERMS_OF_USE_URL")
+    )
+
+    /// The address Contact support writes to, from the `SUPPORT_EMAIL` build setting. Nil until
+    /// one is set.
+    nonisolated static let supportEmail: String? = emailAddress(
+        linkSetting(infoKey: "SupportEmail", debugEnvironmentKey: "SUPPORT_EMAIL")
+    )
+
+    /// The Info.plist value for a Settings link. In Debug builds a launch-environment value
+    /// replaces it, so a link can be tried, or left empty to act as unset, without changing
+    /// build settings.
+    private nonisolated static func linkSetting(infoKey: String, debugEnvironmentKey: String) -> String? {
+        let fromInfo = Bundle.main.object(forInfoDictionaryKey: infoKey) as? String
+#if DEBUG
+        return debugOverride(ProcessInfo.processInfo.environment[debugEnvironmentKey], of: fromInfo)
+#else
+        return fromInfo
+#endif
+    }
+
+#if DEBUG
+    /// An override that is present wins, even when empty; an absent one leaves the value alone.
+    nonisolated static func debugOverride(_ override: String?, of value: String?) -> String? {
+        override ?? value
+    }
+#endif
+
+    /// A web address the app may open: `https` only, with a host and no sign-in details.
+    /// Anything else, including an empty value, is treated as unset.
+    nonisolated static func httpsURL(_ value: String?) -> URL? {
+        guard let raw = value?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty,
+              raw.rangeOfCharacter(from: .whitespacesAndNewlines.union(.controlCharacters)) == nil,
+              let components = URLComponents(string: raw),
+              components.scheme?.lowercased() == "https",
+              let host = components.host, !host.isEmpty,
+              components.user == nil, components.password == nil else {
+            return nil
+        }
+        return components.url
+    }
+
+    /// A plain `name@domain.tld` address. Anything else, including an empty value, is treated
+    /// as unset, so nothing unexpected ends up in a `mailto:` link.
+    nonisolated static func emailAddress(_ value: String?) -> String? {
+        guard let raw = value?.trimmingCharacters(in: .whitespacesAndNewlines),
+              raw.wholeMatch(of: /[A-Za-z0-9._%+\-]+@[A-Za-z0-9\-]+(\.[A-Za-z0-9\-]+)+/) != nil else {
+            return nil
+        }
+        return raw
+    }
+
+    /// A `mailto:` link to `address` with a fixed subject. The body holds the app version and
+    /// nothing else.
+    nonisolated static func supportMailURL(address: String, versionText: String?) -> URL? {
+        var components = URLComponents()
+        components.scheme = "mailto"
+        components.path = address
+        var items = [URLQueryItem(name: "subject", value: "Bingeable support")]
+        if let versionText, !versionText.isEmpty {
+            // Mail bodies break lines with CRLF.
+            items.append(URLQueryItem(name: "body", value: "\r\n\r\n\(versionText)"))
+        }
+        components.queryItems = items
+        return components.url
+    }
+
     nonisolated static let tmdbBaseURL = URL(string: "https://api.themoviedb.org/3")!
     nonisolated static let tmdbImageBaseURL = URL(string: "https://image.tmdb.org/t/p")!
     nonisolated static let discoverPreviewDataLoadingEnabled: Bool = {
