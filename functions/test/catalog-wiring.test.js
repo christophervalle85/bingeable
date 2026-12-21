@@ -56,7 +56,8 @@ function fakeFirestore() {
 // run touches neither Firestore nor TMDB. `calls.created` holds each source
 // returned, so a test can tell which one the job got.
 const RECORDED_REPORT = Object.freeze({attempted: 0, published: 0, deferred: 0, failed: 0, errors: []});
-function catalogRecorder({throttle = false} = {}) {
+// `report` replaces the fixed report; `fail` is thrown after the job's checks.
+function catalogRecorder({throttle = false, report = RECORDED_REPORT, fail = null} = {}) {
   const realSource = require("../catalog-source");
   const realJob = require("../catalog-job");
   const calls = {sources: [], created: [], jobs: []};
@@ -78,7 +79,8 @@ function catalogRecorder({throttle = false} = {}) {
       calls.jobs.push(recorded);
       await realJob.runCatalogJob({...options, store: {acquire: async () => null}});
       if (throttle) await assert.rejects(options.source.show(1), {status: 429});
-      return {...RECORDED_REPORT};
+      if (fail) throw fail;
+      return structuredClone(report);
     }},
   };
 }
@@ -482,6 +484,45 @@ test("AC2: a run TMDB throttles is logged with tmdbThrottled true and the reques
     const run = await scheduledRun(t, {GCLOUD_PROJECT: project, CATALOG_SYNC_LIMIT: "500"}, 12, {throttle: true});
     assertRun(run, {...caps, throttled: true, requests: 1}, project + " throttled");
     assert.equal(run.catalog.created[0].remainingRequests, 0, project);
+  }
+});
+
+// ---- Run health decides the log severity --------------------------------------
+
+const DEV_RUN = {GCLOUD_PROJECT: "bingeable-b8e5e", CATALOG_SYNC_LIMIT: "500"};
+const runLogs = logs => logs.filter(log => log.message.startsWith("Catalog readiness run"));
+
+test("a run whose only news is a parked show still gone logs at info with an ok health", async t => {
+  const report = {...RECORDED_REPORT, attempted: 1, parked: 1, unchanged: 0, outOfBudget: 0,
+    parking: {newlyParked: 0, unparked: 0}, refreshFailures: [], errors: []};
+  const run = await scheduledRun(t, DEV_RUN, 12, {report});
+  assert.equal(run.error, null);
+  const [log] = runLogs(run.logs);
+  assert.deepEqual([log.severity, log.message], ["info", "Catalog readiness run completed"]);
+  assert.deepEqual(log.fields.health, {status: "ok", reasons: []});
+  assert.equal(log.fields.parked, 1);
+});
+
+test("a refresh failure or a failed count logs the follow-up warning with its reasons", async t => {
+  const errors = ["Refresh failed for show 42 (HTTP_404)", "Overdue count unavailable"];
+  const run = await scheduledRun(t, DEV_RUN, 12, {report: {...RECORDED_REPORT, attempted: 1, failed: 1, errors}});
+  const [log] = runLogs(run.logs);
+  assert.deepEqual([log.severity, log.message], ["warn", "Catalog readiness run requires follow-up"]);
+  assert.deepEqual(log.fields.health, {status: "degraded", reasons: ["refresh_failed", "count_failed"]});
+  assert.deepEqual(log.fields.errors, errors);
+});
+
+test("a run that throws logs one error with a code, never the message, and still throws", async t => {
+  for (const [fail, reason] of [[new Error("Catalog worker lease lost"), "lease_lost"],
+    [new Error("request to https://api.example/?api_key=secret failed"), "run_threw"]]) {
+    const run = await scheduledRun(t, DEV_RUN, 12, {fail});
+    assert.equal(run.error, fail, reason);
+    const logs = runLogs(run.logs);
+    assert.equal(logs.length, 1, reason);
+    assert.deepEqual([logs[0].severity, logs[0].message], ["error", "Catalog readiness run failed"], reason);
+    assert.deepEqual(logs[0].fields.health, {status: "failed", reasons: [reason]}, reason);
+    assert.ok(!JSON.stringify(logs[0].fields).includes("secret"), reason);
+    assert.equal(logs[0].fields.titleLimit, 60, reason);
   }
 });
 

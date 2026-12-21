@@ -16,6 +16,7 @@ const {runDiscoverVerification} = require("./discover-verification");
 const {DEV_PROJECT, CATALOG_SYNC_LIMIT_DEFAULT, catalogAdmissionSettings, catalogRunCaps, nearAdmissionLimit,
   searchLimits, searchLimitsProfile} = require("./catalog-projects");
 const {runCatalogJob, scheduledRunAllowed} = require("./catalog-job");
+const {runHealth, thrownRunHealth} = require("./run-health");
 const {createSearchStore} = require("./search-store");
 const {createSearchHandler, createSearchReporter, createTMDBSearch} = require("./search-catalog");
 const {createTMDBLimiter} = require("./tmdb-limiter");
@@ -96,27 +97,40 @@ exports.syncCatalogScheduled = onSchedule({
   const requestLimit = runCaps.requests;
   const source = createSource({requestLimit});
   const useEvidence = projectID === DEV_PROJECT && showEvidence.value();
-  const result = await runCatalogJob({
-    store, source, now: new Date(),
-    titleLimit,
-    publishBrowse: projectID === DEV_PROJECT,
-    admissionThreshold,
-    genreIntake: projectID === DEV_PROJECT && genreIntake.value(),
-    detailChangeInvalidation: projectID === DEV_PROJECT && detailChangeInvalidation.value(),
-    feedMeasure: projectID === DEV_PROJECT && feedMeasure.value(),
-    showEvidence: useEvidence,
-    continueVisible: useEvidence && continueVisible.value(),
-  });
+  let result;
+  try {
+    result = await runCatalogJob({
+      store, source, now: new Date(),
+      titleLimit,
+      publishBrowse: projectID === DEV_PROJECT,
+      admissionThreshold,
+      genreIntake: projectID === DEV_PROJECT && genreIntake.value(),
+      detailChangeInvalidation: projectID === DEV_PROJECT && detailChangeInvalidation.value(),
+      feedMeasure: projectID === DEV_PROJECT && feedMeasure.value(),
+      showEvidence: useEvidence,
+      continueVisible: useEvidence && continueVisible.value(),
+    });
+  } catch (error) {
+    // Only a code, never the error's message. The rethrow keeps the
+    // platform's own failure handling.
+    logger.error("Catalog readiness run failed", {health: thrownRunHealth(error), tmdbRequests: source.requestCount,
+      titleLimit, requestLimit, durationMs: Math.round(performance.now() - startedAt), tmdbThrottled: source.throttled});
+    throw error;
+  }
   // The caps used, the handler's elapsed time and whether TMDB throttled the
   // run. Added here rather than to the job's stats.
+  const health = runHealth(result);
   const report = {...result, tmdbRequests: source.requestCount, titleLimit, requestLimit,
-    durationMs: Math.round(performance.now() - startedAt), tmdbThrottled: source.throttled};
+    durationMs: Math.round(performance.now() - startedAt), tmdbThrottled: source.throttled, health};
   if (nearAdmissionLimit(result.admissions)) {
     const {workCount, showCount} = result.admissions;
     logger.warn("Catalog is nearing its development size limit", {workCount, showCount, admissionThreshold});
   }
-  if (result.errors?.length) logger.warn("Catalog readiness run requires follow-up", report);
-  else logger.info("Catalog readiness run completed", report);
+  // Severity comes from runHealth alone. A report without an errors list is
+  // degraded (no_report); failed here only means the job returned no object.
+  if (health.status === "ok") logger.info("Catalog readiness run completed", report);
+  else if (health.status === "degraded") logger.warn("Catalog readiness run requires follow-up", report);
+  else logger.error("Catalog readiness run failed", report);
 });
 
 // ---- Per-instance catalog protection -----------------------------------------
