@@ -54,7 +54,11 @@ struct bingeableApp: App {
         libraryStore.configure(syncService: appContainer.librarySyncService)
 
         let libraryViewModel = LibraryViewModel(retryHold: appContainer.retryAfterHold)
+#if DEBUG
+        let readinessStore = LibraryReadinessStore(directory: appContainer.catalogLaunch.readinessDirectory)
+#else
         let readinessStore = LibraryReadinessStore()
+#endif
         if environment["UI_TEST_RESET_LIBRARY"] == "1" {
             readinessStore.removeAll(except: nil)
             readinessStore.remove(scopeID: LibraryStore.guestScopeID)

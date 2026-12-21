@@ -167,22 +167,6 @@ enum AppConfiguration {
         return 9099
 #endif
     }()
-    // The owner’s Device Hub build keeps using the hosted development catalog
-    // when reopened from the Home Screen without Xcode launch arguments.
-#if DEBUG && targetEnvironment(simulator) && BINGEABLE_DEVICE_HUB
-    private nonisolated static let deviceHubCatalogDefault = true
-#else
-    private nonisolated static let deviceHubCatalogDefault = false
-#endif
-
-    nonisolated static let discoverUsesFirestore: Bool = {
-#if DEBUG
-        boolFlag(named: "DISCOVER_USE_FIRESTORE", default: deviceHubCatalogDefault)
-#else
-        return false
-#endif
-    }()
-
     nonisolated static let firestoreUseEmulator: Bool = {
 #if DEBUG
         boolFlag(named: "FIRESTORE_USE_EMULATOR", default: false)
@@ -204,28 +188,6 @@ enum AppConfiguration {
         return 8080
 #endif
     }()
-
-    nonisolated static let searchUsesCatalog: Bool = {
-#if DEBUG
-        boolFlag(named: "SEARCH_USE_CATALOG", default: deviceHubCatalogDefault)
-#else
-        return false
-#endif
-    }()
-
-    /// Show detail, providers and seasons through the `showDetail` function instead of TMDB.
-    /// On by default in the Device Hub build; Release builds keep the current source.
-    nonisolated static let showDetailUsesCatalog: Bool = resolveShowDetailUsesCatalog(
-        environment: ProcessInfo.processInfo.environment
-    )
-
-    nonisolated static func resolveShowDetailUsesCatalog(environment: [String: String]) -> Bool {
-#if DEBUG
-        boolFlag(named: "DETAIL_USE_CATALOG", default: deviceHubCatalogDefault, environment: environment)
-#else
-        return false
-#endif
-    }
 
     nonisolated static let functionsUseEmulator: Bool = {
 #if DEBUG
@@ -252,18 +214,18 @@ enum AppConfiguration {
         default defaultValue: Bool,
         environment: [String: String] = ProcessInfo.processInfo.environment
     ) -> Bool {
-        guard let rawValue = environment[key]?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !rawValue.isEmpty else {
-            return defaultValue
-        }
+        boolean(environment[key]) ?? defaultValue
+    }
 
+    nonisolated static func boolean(_ value: String?) -> Bool? {
+        guard let rawValue = value?.trimmingCharacters(in: .whitespacesAndNewlines) else { return nil }
         switch rawValue.lowercased() {
         case "1", "true", "yes", "on":
             return true
         case "0", "false", "no", "off":
             return false
         default:
-            return defaultValue
+            return nil
         }
     }
 

@@ -11,6 +11,15 @@ enum FirebaseBootstrap {
     private static var didAttemptConfigure = false
     private(set) static var isConfigured = false
 
+#if DEBUG
+    static var catalogProjectID: String? {
+#if canImport(FirebaseCore)
+        if isConfigured { return FirebaseApp.app()?.options.projectID }
+#endif
+        return nil
+    }
+#endif
+
     static func configureIfAvailable() {
         guard !didAttemptConfigure else {
             return

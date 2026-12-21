@@ -18,7 +18,23 @@ struct DiscoverBrowseOperation {
         self.page = page
     }
 
+#if DEBUG
+    static func diagnosticCode(for error: Error?) -> String {
+        switch error {
+        case nil: "ok"
+        case let catalog as DiscoverCatalogError: String(describing: catalog)
+        case is CancellationError: "cancelled"
+        default: "other"
+        }
+    }
+#endif
+
     func finish(publishedAt: Date?, cacheHit: Bool, error: Error? = nil, ignored: Bool = false) {
+#if DEBUG
+        guard CatalogLaunch.current.logging else { return }
+        let code = Self.diagnosticCode(for: error)
+        Self.logger.debug("Discover result=\(code, privacy: .public) cacheHit=\(cacheHit)")
+#else
         let elapsed = start.duration(to: .now).components
         let ms = elapsed.seconds * 1000 + elapsed.attoseconds / 1_000_000_000_000_000
         let code: String
@@ -36,9 +52,13 @@ struct DiscoverBrowseOperation {
             cacheHit=\(cacheHit) published=\(publication, privacy: .public) \
             result=\(code, privacy: .public) ignored=\(ignored)
             """)
+#endif
     }
 
     static func network(isOffline: Bool?) {
+#if DEBUG
+        guard CatalogLaunch.current.logging else { return }
+#endif
         let status = isOffline.map { $0 ? "offline" : "online" } ?? "unknown"
         logger.debug("path=\(status, privacy: .public)")
     }

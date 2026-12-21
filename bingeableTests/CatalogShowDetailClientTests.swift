@@ -1102,32 +1102,6 @@ struct CatalogShowDetailSettledTests {
 
 @MainActor
 struct CatalogShowDetailConfigurationTests {
-    @Test("DETAIL_USE_CATALOG selects the catalog source in Debug and is ignored in Release", arguments: [
-        ("1", true), ("true", true), (" YES ", true), ("on", true),
-        ("0", false), ("false", false), ("no", false), ("OFF", false)
-    ])
-    func flagValues(_ raw: String, _ enabled: Bool) {
-        let resolved = AppConfiguration.resolveShowDetailUsesCatalog(environment: ["DETAIL_USE_CATALOG": raw])
-#if DEBUG
-        #expect(resolved == enabled)
-#else
-        #expect(resolved == false)
-#endif
-    }
-
-    @Test("Unset or unreadable DETAIL_USE_CATALOG falls back to the build's default")
-    func flagDefault() {
-        let unset = AppConfiguration.resolveShowDetailUsesCatalog(environment: [:])
-        #expect(AppConfiguration.resolveShowDetailUsesCatalog(environment: ["DETAIL_USE_CATALOG": "maybe"]) == unset)
-        #expect(AppConfiguration.resolveShowDetailUsesCatalog(environment: ["DETAIL_USE_CATALOG": "  "]) == unset)
-        #expect(AppConfiguration.resolveShowDetailUsesCatalog(environment: ["OTHER": "1"]) == unset)
-#if DEBUG && targetEnvironment(simulator) && BINGEABLE_DEVICE_HUB
-        #expect(unset)
-#else
-        #expect(!unset)
-#endif
-    }
-
     @Test("The container builds the catalog source only when the flag is on")
     func containerSource() throws {
         #expect(AppContainer.makeDetailSource(usesCatalog: false, regionCode: "GB") == nil)

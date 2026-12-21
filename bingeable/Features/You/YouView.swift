@@ -53,10 +53,6 @@ struct YouView: View {
                     genres
                         .padding(.top, 30)
                 }
-
-                aboutLink
-                    .padding(.top, 26)
-                    .frame(maxWidth: .infinity)
             }
             .frame(maxWidth: 500, alignment: .leading)
             .padding(.horizontal, 20)
@@ -309,7 +305,7 @@ struct YouView: View {
         isGenreLimitShown = false
     }
 
-    // MARK: Region and About
+    // MARK: Region
 
     private var regionRow: some View {
         NavigationLink {
@@ -373,21 +369,6 @@ struct YouView: View {
 
     private var hairline: some View {
         Rectangle().fill(WatchGuide.ink.opacity(0.16)).frame(height: 1 / displayScale)
-    }
-
-    private var aboutLink: some View {
-        NavigationLink {
-            AboutView()
-        } label: {
-            Text(verbatim: "About Bingeable")
-                .font(.footnote)
-                .foregroundStyle(WatchGuide.muted)
-                .frame(minHeight: 44)
-                .padding(.horizontal, 12)
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityIdentifier("you-about")
     }
 
     // MARK: Actions

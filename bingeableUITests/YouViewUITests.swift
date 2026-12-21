@@ -12,6 +12,7 @@ final class YouViewUITests: WatchGuideUITestCase {
             XCTAssertTrue(root.isSelected)
             XCTAssertTrue(app.staticTexts["app-wordmark"].waitForExistence(timeout: 5))
             XCTAssertFalse(app.buttons["app-settings"].exists)
+            XCTAssertFalse(app.buttons["you-settings"].exists)
             XCTAssertFalse(app.buttons["Settings"].exists)
             XCTAssertFalse(app.buttons["library-profile-button"].exists)
             var libraryAnchor: XCUIElement?
@@ -239,18 +240,20 @@ final class YouViewUITests: WatchGuideUITestCase {
         paramount.tap()
         assertSelected(paramount, true)
         let region = app.buttons["you-region-row"]
-        let about = app.buttons["you-about"]
-        show(about, in: app)
-        XCTAssertLessThan(paramount.frame.maxY, about.frame.minY)
         show(region, in: app)
         XCTAssertLessThan(region.frame.maxY, netflix.frame.minY, "Region sits above the services.")
+        openSettings(in: app)
+        let about = app.buttons["you-about"]
         show(about, in: app)
-        XCTAssertLessThanOrEqual(about.frame.maxY, app.tabBars.firstMatch.frame.minY)
-        capture("You region and About at accessibility text size", app)
+        capture("Settings at accessibility text size", app)
+        about.tap()
+        XCTAssertTrue(app.staticTexts["about-heading"].waitForExistence(timeout: 5))
     }
 
     func testAboutShowsTheCatalogCredit() {
         let app = openYou(launchGuest())
+        openSettings(in: app)
+        capture("Guest Settings", app)
         let about = app.buttons["you-about"]
         show(about, in: app)
         XCTAssertEqual(about.label, "About Bingeable")
@@ -271,8 +274,28 @@ final class YouViewUITests: WatchGuideUITestCase {
         XCTAssertLessThan(credit.frame.maxY, justWatch.frame.minY)
         capture("About Bingeable credits", app)
         back(app)
-        XCTAssertTrue(identity(in: app).waitForExistence(timeout: 5))
+        XCTAssertTrue(about.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        closeSettings(in: app)
     }
+
+    #if DEBUG
+    func testGuestCanInspectDeveloperToolsWithoutChangingFixtureSettings() {
+        let app = openYou(launchGuest())
+        openSettings(in: app)
+        app.buttons["developer-tools"].tap()
+        XCTAssertTrue(element("developer-environment", in: app).waitForExistence(timeout: 5))
+        XCTAssertTrue(element("developer-current-source", in: app).exists)
+        capture("Developer tools with fixture data", app)
+        for id in ["developer-source", "developer-logging", "developer-reset"] {
+            let control = element(id, in: app)
+            XCTAssertTrue(control.exists, id)
+            XCTAssertFalse(control.isEnabled, id)
+        }
+        XCTAssertFalse(element("developer-relaunch", in: app).exists)
+        back(app)
+        closeSettings(in: app)
+    }
+    #endif
 
     func testGuestSignInOpensSignIn() {
         let app = openYou(launchGuest())
@@ -356,6 +379,12 @@ final class YouViewUITests: WatchGuideUITestCase {
         XCTAssertLessThan(signOut.frame.maxY, identity(in: app).frame.minY, "It sits in the header bar.")
         XCTAssertGreaterThan(signOut.frame.midX, app.frame.midX, "At the right end.")
         XCTAssertFalse(app.staticTexts["you-account-status"].exists)
+        let settings = app.buttons["you-settings"]
+        XCTAssertTrue(settings.waitForExistence(timeout: 5))
+        XCTAssertEqual(settings.frame.midY, signOut.frame.midY, accuracy: 2)
+        XCTAssertFalse(settings.frame.intersects(signOut.frame))
+        openSettings(in: app)
+        closeSettings(in: app)
         signOut.tap()
         XCTAssertTrue(app.buttons["you-confirm-sign-out"].waitForExistence(timeout: 5), "Asks first")
         capture("You tab header sign out", app)
@@ -493,6 +522,31 @@ final class YouViewUITests: WatchGuideUITestCase {
     }
 
     // MARK: Helpers
+
+    private func openSettings(in app: XCUIApplication) {
+        let settings = app.buttons["you-settings"]
+        XCTAssertTrue(settings.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        XCTAssertEqual(settings.label, "Settings")
+        XCTAssertFalse(app.buttons["you-about"].exists)
+        XCTAssertFalse(app.buttons["developer-tools"].exists)
+        settings.tap()
+        XCTAssertTrue(app.buttons["settings-done"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["you-about"].waitForExistence(timeout: 5))
+        #if DEBUG
+        XCTAssertTrue(app.buttons["developer-tools"].waitForExistence(timeout: 5))
+        #else
+        XCTAssertFalse(app.buttons["developer-tools"].exists)
+        #endif
+    }
+
+    private func closeSettings(in app: XCUIApplication) {
+        let done = app.buttons["settings-done"]
+        XCTAssertTrue(done.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        done.tap()
+        XCTAssertTrue(done.waitForNonExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["you-settings"].wait(for: \.isHittable, toEqual: true, timeout: 5))
+        XCTAssertTrue(app.tabBars.buttons["You"].isSelected)
+    }
 
     private func element(_ identifier: String, in app: XCUIApplication) -> XCUIElement {
         app.descendants(matching: .any).matching(identifier: identifier).firstMatch

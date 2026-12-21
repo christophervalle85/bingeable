@@ -2,14 +2,20 @@ import Foundation
 
 actor ShowDetailCache {
     private var storage: [Int: Show]
-    private let fileURL: URL
+    private let fileURL: URL?
     private let encoder = JSONEncoder()
     private let decoder = JSONDecoder()
 
-    init(fileManager: FileManager = .default) {
+    init(fileManager: FileManager = .default, inMemory: Bool = false) {
+        if inMemory {
+            fileURL = nil
+            storage = [:]
+            return
+        }
         let cacheDirectory = fileManager.urls(for: .cachesDirectory, in: .userDomainMask).first
             ?? URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
-        self.fileURL = cacheDirectory.appendingPathComponent("show_detail_cache.json")
+        let fileURL = cacheDirectory.appendingPathComponent("show_detail_cache.json")
+        self.fileURL = fileURL
 
         if
             let data = try? Data(contentsOf: fileURL),
@@ -36,6 +42,7 @@ actor ShowDetailCache {
     }
 
     private func persist() {
+        guard let fileURL else { return }
         do {
             let data = try encoder.encode(storage)
             try data.write(to: fileURL, options: .atomic)
