@@ -278,10 +278,167 @@ final class YouViewUITests: WatchGuideUITestCase {
         closeSettings(in: app)
     }
 
+    func testSettingsOpensAsAFullPageAndASwipeClosesItFromTheListOnly() {
+        let app = openYou(launchGuest())
+        openSettings(in: app)
+        let panel = element("settings-panel", in: app)
+        XCTAssertTrue(panel.exists)
+        XCTAssertEqual(panel.frame.width, app.frame.width, accuracy: 1, "The page covers the whole width.")
+        XCTAssertGreaterThan(panel.frame.height, app.frame.height * 0.8, "A full page, not a half-height sheet.")
+        XCTAssertTrue(app.staticTexts["settings-title"].exists)
+        XCTAssertFalse(app.tabBars.buttons["You"].isHittable, "The page covers the tab bar.")
+
+        show(app.buttons["you-about"], in: app)
+        app.buttons["you-about"].tap()
+        XCTAssertTrue(app.staticTexts["about-heading"].waitForExistence(timeout: 5))
+        swipeBack(app)
+        XCTAssertTrue(app.staticTexts["about-heading"].exists, "A swipe on a page behind the list closes nothing.")
+        back(app)
+
+        XCTAssertTrue(app.buttons["settings-done"].wait(for: \.isHittable, toEqual: true, timeout: 5))
+        swipeBack(app)
+        XCTAssertTrue(panel.waitForNonExistence(timeout: 5), "A swipe on the list closes the page.")
+        XCTAssertTrue(app.buttons["you-settings"].wait(for: \.isHittable, toEqual: true, timeout: 5))
+    }
+
+    func testGuestSettingsOffersSignInAndNoAccountRows() {
+        let app = openYou(launchGuest())
+        openSettings(in: app)
+        let signIn = app.buttons["settings-sign-in"]
+        XCTAssertTrue(signIn.exists)
+        XCTAssertEqual(signIn.label, "Sign in")
+        XCTAssertGreaterThanOrEqual(signIn.frame.height, 44)
+        XCTAssertFalse(element("settings-account-email", in: app).exists)
+        XCTAssertFalse(app.buttons["settings-reset-password"].exists)
+        XCTAssertFalse(app.buttons["settings-sign-out"].exists)
+        XCTAssertFalse(app.buttons["settings-delete-account"].exists)
+
+        // Sections run Account, Privacy, About.
+        let stored = app.buttons["settings-stored-data"]
+        let about = app.buttons["you-about"]
+        XCTAssertLessThan(signIn.frame.maxY, stored.frame.minY)
+        XCTAssertLessThan(stored.frame.maxY, about.frame.minY)
+        for heading in ["Account", "Privacy", "About"] {
+            XCTAssertTrue(app.staticTexts[heading].exists, heading)
+        }
+        closeSettings(in: app)
+    }
+
+    func testSettingsSignInClosesSettingsAndOpensSignIn() {
+        let app = openYou(launchGuest())
+        openSettings(in: app)
+        app.buttons["settings-sign-in"].tap()
+        let title = app.staticTexts["auth-title"]
+        XCTAssertTrue(title.waitForExistence(timeout: 8))
+        XCTAssertEqual(title.label, "Sign in")
+        XCTAssertFalse(app.buttons["settings-done"].exists, "Settings closed on the way.")
+        back(app)
+        XCTAssertTrue(app.buttons["auth-guest"].waitForExistence(timeout: 6))
+    }
+
+    func testStoredDataAcknowledgementsAndAboutOpenAndReturn() {
+        let app = openYou(launchGuest())
+        openSettings(in: app)
+
+        let stored = app.buttons["settings-stored-data"]
+        XCTAssertEqual(stored.label, "What Bingeable stores")
+        show(stored, in: app)
+        stored.tap()
+        XCTAssertTrue(app.staticTexts["stored-data-heading"].waitForExistence(timeout: 5))
+        for heading in ["With your account", "On this device", "When you look something up", "Tracking"] {
+            XCTAssertTrue(app.staticTexts[heading].exists, heading)
+        }
+        capture("What Bingeable stores", app)
+        back(app)
+
+        let acknowledgements = app.buttons["settings-acknowledgements"]
+        XCTAssertTrue(acknowledgements.waitForExistence(timeout: 5))
+        show(acknowledgements, in: app)
+        acknowledgements.tap()
+        let nuke = app.buttons["acknowledgement-Nuke"]
+        XCTAssertTrue(nuke.waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["acknowledgement-Firebase Apple SDK"].exists)
+        capture("Acknowledgements", app)
+        show(nuke, in: app)
+        nuke.tap()
+        let license = element("license-text", in: app)
+        XCTAssertTrue(license.waitForExistence(timeout: 5))
+        XCTAssertTrue(license.label.hasPrefix("The MIT License (MIT)"))
+        back(app)
+        XCTAssertTrue(nuke.waitForExistence(timeout: 5))
+        back(app)
+
+        let about = app.buttons["you-about"]
+        XCTAssertTrue(about.waitForExistence(timeout: 5))
+        show(about, in: app)
+        about.tap()
+        XCTAssertTrue(app.staticTexts["about-heading"].waitForExistence(timeout: 5))
+        back(app)
+        closeSettings(in: app)
+    }
+
     #if DEBUG
+    /// Without a policy, terms or support address, Debug builds list the rows as not set;
+    /// Release builds leave them out. Empty launch values stand in for empty build settings,
+    /// so this holds whatever the build settings say.
+    func testLinksWithoutABuildSettingReadNotSet() {
+        let app = openSettingsWithLinks(policy: "", terms: "", support: "")
+        for (id, name) in [
+            ("settings-privacy-policy", "Privacy policy"),
+            ("settings-terms", "Terms of use"),
+            ("settings-contact-support", "Contact support")
+        ] {
+            let row = element(id, in: app)
+            XCTAssertTrue(row.exists, id)
+            XCTAssertEqual(row.label, name)
+            XCTAssertEqual(row.value as? String, "Not set", id)
+            XCTAssertFalse(row.isEnabled, id)
+        }
+        closeSettings(in: app)
+    }
+
+    func testPolicyLinkOpensTheInAppBrowserAndOpensAgainAfterDone() {
+        // A host that never resolves: the browser view opens without reaching a real site.
+        let app = openSettingsWithLinks(policy: "https://policy.example.invalid/", terms: "", support: "")
+        let row = app.buttons["settings-privacy-policy"]
+        XCTAssertEqual(row.label, "Privacy policy")
+        XCTAssertTrue(row.isEnabled)
+
+        for visit in 1...2 {
+            row.tap()
+            // Settings has a Done of its own underneath; this is the browser's.
+            let done = app.buttons.matching(
+                NSPredicate(format: "label == %@ AND identifier != %@", "Done", "settings-done")
+            ).firstMatch
+            XCTAssertTrue(done.waitForExistence(timeout: 10), "The in-app browser opens, visit \(visit).")
+            XCTAssertFalse(app.buttons["settings-done"].isHittable, "The browser covers Settings.")
+            if visit == 1 { capture("Privacy policy in the in-app browser", app) }
+            done.tap()
+            XCTAssertTrue(app.buttons["settings-done"].wait(for: \.isHittable, toEqual: true, timeout: 8))
+            XCTAssertTrue(row.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        }
+        closeSettings(in: app)
+    }
+
+    func testContactSupportWithoutAMailAppCopiesTheAddressAndSaysSo() {
+        let app = openSettingsWithLinks(policy: "", terms: "", support: "help@example.com")
+        let row = app.buttons["settings-contact-support"]
+        XCTAssertEqual(row.label, "Contact support")
+        XCTAssertTrue(row.isEnabled)
+        XCTAssertFalse(element("settings-support-note", in: app).exists)
+        row.tap()
+        // The simulator has no mail app, so the row falls back to copying.
+        let note = element("settings-support-note", in: app)
+        XCTAssertTrue(note.waitForExistence(timeout: 8))
+        XCTAssertEqual(note.label, "No mail app could open. The address help@example.com was copied.")
+        capture("Contact support without a mail app", app)
+        closeSettings(in: app)
+    }
+
     func testGuestCanInspectDeveloperToolsWithoutChangingFixtureSettings() {
         let app = openYou(launchGuest())
         openSettings(in: app)
+        show(app.buttons["developer-tools"], in: app)
         app.buttons["developer-tools"].tap()
         XCTAssertTrue(element("developer-environment", in: app).waitForExistence(timeout: 5))
         XCTAssertTrue(element("developer-current-source", in: app).exists)
@@ -388,6 +545,30 @@ final class YouViewUITests: WatchGuideUITestCase {
         signOut.tap()
         XCTAssertTrue(app.buttons["you-confirm-sign-out"].waitForExistence(timeout: 5), "Asks first")
         capture("You tab header sign out", app)
+    }
+
+    func testSignedInSettingsShowsEmailResetAndSignOutAndAsksBeforeSigningOut() throws {
+        let app = try openYouSignedIn()
+        openSettings(in: app)
+        let email = element("settings-account-email", in: app)
+        XCTAssertTrue(email.exists)
+        XCTAssertTrue(email.label.hasPrefix("Signed in as "))
+        XCTAssertTrue(email.label.contains("@"))
+        let reset = app.buttons["settings-reset-password"]
+        let signOut = app.buttons["settings-sign-out"]
+        XCTAssertTrue(reset.exists)
+        XCTAssertTrue(signOut.exists)
+        XCTAssertLessThan(email.frame.maxY, reset.frame.minY)
+        XCTAssertLessThan(reset.frame.maxY, signOut.frame.minY)
+        XCTAssertFalse(app.buttons["settings-sign-in"].exists)
+        XCTAssertFalse(app.buttons["settings-delete-account"].exists)
+        XCTAssertFalse(app.textFields.firstMatch.exists, "Reset password has nothing to type.")
+        capture("Settings signed in", app)
+
+        signOut.tap()
+        let confirm = app.buttons["settings-confirm-sign-out"]
+        XCTAssertTrue(confirm.waitForExistence(timeout: 5), "Asks first")
+        XCTAssertTrue(app.staticTexts["Sign out of Bingeable?"].exists)
     }
 
     func testSwipingBackClosesThePageAndAsksFirstWithAnEdit() throws {
@@ -538,6 +719,23 @@ final class YouViewUITests: WatchGuideUITestCase {
         XCTAssertFalse(app.buttons["developer-tools"].exists)
         #endif
     }
+
+    #if DEBUG
+    /// Settings for a guest, with the three link values replaced for this launch. An empty
+    /// value means not set.
+    private func openSettingsWithLinks(policy: String, terms: String, support: String) -> XCUIApplication {
+        let app = launchGuest()
+        app.terminate()
+        app.launchEnvironment["PRIVACY_POLICY_URL"] = policy
+        app.launchEnvironment["TERMS_OF_USE_URL"] = terms
+        app.launchEnvironment["SUPPORT_EMAIL"] = support
+        app.launch()
+        XCTAssertTrue(app.tabBars.buttons["You"].waitForExistence(timeout: 8))
+        openYou(app)
+        openSettings(in: app)
+        return app
+    }
+    #endif
 
     private func closeSettings(in app: XCUIApplication) {
         let done = app.buttons["settings-done"]
