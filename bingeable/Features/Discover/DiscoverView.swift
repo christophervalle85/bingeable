@@ -106,11 +106,22 @@ struct DiscoverView: View {
             }
         }
         .navigationTitle("Discover")
+        .onDisappear { browseModel.suspend() }
+        .onChange(of: scenePhase) {
+            if scenePhase != .active { browseModel.suspend() }
+        }
         .task(id: observesCatalogNetwork) {
             guard observesCatalogNetwork else { return }
             await observeCatalogNetwork()
         }
-        .refreshReadiness(at: deadlines, onActivation: { await loadDiscover() }, onDeadline: checkCatalogDeadline)
+        .refreshReadiness(at: deadlines, onActivation: {
+            guard !Task.isCancelled else { return }
+            if let repository = appContainer.discoverBrowseRepository {
+                await browseModel.setActive(true, using: repository)
+                guard !Task.isCancelled else { return }
+            }
+            await loadDiscover()
+        }, onDeadline: checkCatalogDeadline)
         .refreshable { await loadDiscover(force: true) }
         .navigationDestination(for: Show.self) { show in
             ShowDetailView(seedShow: show)
@@ -125,13 +136,23 @@ struct DiscoverView: View {
 
         for await path in monitor {
             guard !Task.isCancelled else { return }
+            let wasOffline = viewModel.catalogIsOffline
+            let offline: Bool?
             switch path.status {
             case .satisfied:
-                viewModel.updateCatalogNetworkPath(isOffline: false)
+                offline = false
             case .unsatisfied:
-                viewModel.updateCatalogNetworkPath(isOffline: true)
+                offline = true
             default:
-                viewModel.updateCatalogNetworkPath(isOffline: nil)
+                offline = nil
+            }
+            viewModel.updateCatalogNetworkPath(isOffline: offline)
+            if let repository = appContainer.discoverBrowseRepository {
+                DiscoverBrowseOperation.network(isOffline: offline)
+                if wasOffline, offline == false {
+                    await browseModel.reconnected(using: repository)
+                    if browseModel.fallsBackToLegacy { await loadDiscover() }
+                }
             }
         }
     }
@@ -139,7 +160,7 @@ struct DiscoverView: View {
     private func loadDiscover(force: Bool = false) async {
         guard !AppConfiguration.isRunningInPreviewHost || AppConfiguration.discoverPreviewDataLoadingEnabled else { return }
         if let browse = appContainer.discoverBrowseRepository {
-            await browseModel.loadManifest(using: browse, force: force)
+            await browseModel.loadManifest(using: browse, force: force, trigger: force ? "manual" : "activation")
             guard browseModel.fallsBackToLegacy else { return }
         }
         if let repository = appContainer.discoverCatalogRepository {
@@ -153,8 +174,8 @@ struct DiscoverView: View {
 
     private func checkCatalogDeadline() async {
         if let browse = appContainer.discoverBrowseRepository {
-            await browseModel.deadlineReached(using: browse)
-            guard browseModel.fallsBackToLegacy else { return }
+            await browseModel.visibleDeadlineReached(using: browse)
+            guard !Task.isCancelled, browseModel.fallsBackToLegacy else { return }
             if let repository = appContainer.discoverCatalogRepository {
                 await viewModel.loadCatalog(using: repository)
             }
@@ -176,9 +197,11 @@ struct DiscoverView: View {
             ForEach(rows) { row in
                 DiscoverBrowseRail(row: row, generation: browseModel.generation, progress: browseModel.rowProgress(row.id),
                                    cards: browseModel.cards(in: row), width: width, edge: edge,
+                                   indexFailed: browseModel.errorMessage != nil,
+                                   visibilityChanged: { browseModel.setVisible($0, in: row.id) },
                                    load: { retry in
                                        await browseModel.loadNextPage(in: row.id, using: repository, retry: retry)
-                                       if retry, browseModel.fallsBackToLegacy { await loadDiscover() }
+                                       if browseModel.fallsBackToLegacy { await loadDiscover() }
                                    }) { card in
                     posterCard(card.show, fact: browseModel.fact(for: card), shelf: shelves[card.show.id],
                                posterWidth: width, uniformRailCaption: true, idPrefix: "discover-\(row.id)")

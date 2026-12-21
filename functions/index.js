@@ -40,6 +40,7 @@ const feedMeasure = defineBoolean("CATALOG_FEED_MEASURE", {default: false});
 // hint only. Read by the catalog job and by Search. Development only, and only
 // when this is true.
 const showEvidence = defineBoolean("CATALOG_SHOW_EVIDENCE", {default: false});
+const continueVisible = defineBoolean("CATALOG_CONTINUE_VISIBLE", {default: false});
 
 // Catalog request protection.
 // The iOS app's Firebase app ID; App Check tokens for any other app are
@@ -94,6 +95,7 @@ exports.syncCatalogScheduled = onSchedule({
   const titleLimit = Math.min(catalogLimit.value(), runCaps.titles);
   const requestLimit = runCaps.requests;
   const source = createSource({requestLimit});
+  const useEvidence = projectID === DEV_PROJECT && showEvidence.value();
   const result = await runCatalogJob({
     store, source, now: new Date(),
     titleLimit,
@@ -102,7 +104,8 @@ exports.syncCatalogScheduled = onSchedule({
     genreIntake: projectID === DEV_PROJECT && genreIntake.value(),
     detailChangeInvalidation: projectID === DEV_PROJECT && detailChangeInvalidation.value(),
     feedMeasure: projectID === DEV_PROJECT && feedMeasure.value(),
-    showEvidence: projectID === DEV_PROJECT && showEvidence.value(),
+    showEvidence: useEvidence,
+    continueVisible: useEvidence && continueVisible.value(),
   });
   // The caps used, the handler's elapsed time and whether TMDB throttled the
   // run. Added here rather than to the job's stats.

@@ -152,17 +152,18 @@ function listMeta(response) {
 
 function classifyChanges(data) {
   // A missing or truncated history cannot establish an exclusively cosmetic edit.
-  if (!Array.isArray(data?.changes) || !data.changes.length || data.total_pages > 1) {
-    return {relevant: true, changedAt: null};
-  }
+  const uncertain = historyOutcome => ({relevant: true, changedAt: null, historyOutcome});
+  if (!Array.isArray(data?.changes)) return uncertain("malformed");
+  if (data.total_pages > 1) return uncertain("incomplete");
+  if (!data.changes.length) return uncertain("empty");
   const relevant = data.changes.filter(change => !COSMETIC_KEYS.has(change?.key));
-  if (!relevant.length) return {relevant: false, changedAt: null};
+  if (!relevant.length) return {relevant: false, changedAt: null, historyOutcome: "cosmetic"};
   let latest = -Infinity;
   const affected = new Set();
   let completeScope = true;
   for (const group of relevant) {
     if (!Array.isArray(group?.items) || !group.items.length) {
-      return {relevant: true, changedAt: null};
+      return uncertain("malformed");
     }
     for (const item of group.items) {
       if (!["status", "in_production"].includes(group.key)) {
@@ -176,11 +177,12 @@ function classifyChanges(data) {
       // TMDB timestamps can have a space before the UTC suffix.
       const time = typeof item?.time === "string" ?
         Date.parse(item.time.replace(" ", "T").replace(/ UTC$/, "Z")) : NaN;
-      if (!Number.isFinite(time)) return {relevant: true, changedAt: null};
+      if (!Number.isFinite(time)) return uncertain("malformed");
       latest = Math.max(latest, time);
     }
   }
   return {relevant: true, changedAt: new Date(latest).toISOString(),
+    historyOutcome: completeScope ? "scoped" : "unscoped",
     ...(completeScope ? {affectedSeasons: [...affected].sort((a, b) => a - b)} : {})};
 }
 
