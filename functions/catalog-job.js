@@ -967,9 +967,14 @@ async function refreshTitle(ctx, w, progress = {}) {
     if (cutoff && (w.forceSeasonRefresh || !evidenceCovers(w.active, cutoff))) stage.repairThrough = cutoff;
     // TMDB has the show, so any run of show 404s is over.
     const found = w.notFoundStreak ? {notFoundStreak: 0} : {};
+    // Season work can span runs. End parking with the successful show lookup
+    // even if an edit invalidates this stage before publication.
+    const unpark = w.parkedAt != null;
+    if (unpark) Object.assign(found, {parkedAt: null, parkedReason: null});
     await store.apply(token, [[evidencePath(w.id, stage.slot, "show"), {detail}],
       [workPath(w.id), {stage, ...found}]]);
-    if (w.notFoundStreak) w.notFoundStreak = 0;
+    Object.assign(w, found);
+    if (unpark && stats.parking) stats.parking.unparked++;
   } else {
     progress.phase = "readEvidence";
     if (!stage.repairThrough && cutoff && !evidenceCovers(w.active, cutoff)) {
@@ -1099,7 +1104,7 @@ async function finishRefresh(ctx, {w, progress, stage, detail, numbers, cutoff, 
   if (ctx.continuing && !ctx.hasTime(PUBLISH_RESERVE_MS)) return recordDeferral(ctx, "time");
   const show = {...mapShowDocument(w.id, detail, observation), readiness, readinessV2};
   const work = {stage: null, active: stage, dueAt, refreshDueAt: dueAt, failures: 0, unconfirmedChecks, finaleCheck, dirtySeasons: [], forceSeasonRefresh: Boolean(owesRepair)};
-  // A parked show TMDB has again goes back to its ordinary schedule.
+  // A stage saved before parking was cleared on lookup may still carry these fields.
   const unpark = w.parkedAt != null;
   if (unpark) Object.assign(work, {parkedAt: null, parkedReason: null});
   if (w.notFoundStreak) work.notFoundStreak = 0;
@@ -1225,7 +1230,7 @@ async function runCatalogJob({store, source, now = new Date(), titleLimit = DEFA
     // no refresh needed after the change check, out of requests before the
     // refresh began (no deferral recorded), and a parked show still gone.
     unchanged: 0, outOfBudget: 0, parked: 0,
-    // Shows parked by this run (also counted as failed) and parked shows TMDB has again (also published).
+    // Shows parked by this run (also counted as failed) and parked shows found again, even if seasons are pending.
     parking: {newlyParked: 0, unparked: 0},
     // TMDB work counts for this run. Counts only, never IDs or titles.
     feedRequests: 0, recheckRequests: 0, changeSlotsUsed: 0, seasonBatchRequests: 0, seasonsFetched: 0, batchSplits: 0,
@@ -1425,7 +1430,7 @@ async function runCatalogJob({store, source, now = new Date(), titleLimit = DEFA
     if (ctx.hasTime()) {
       try { stats.discoverPage = await store.publishDiscoverPage(token, ranking, time, rankingMetadata, {showEvidence}); }
       catch { stats.errors.push("Discover page publication failed"); }
-    }
+    } else stats.errors.push("Discover page publication failed: deadline reached");
     if (publishBrowse && ctx.hasTime()) {
       try {
         stats.browseCatalog = await store.publishBrowseCatalog(token, time, {showEvidence});
@@ -1437,7 +1442,7 @@ async function runCatalogJob({store, source, now = new Date(), titleLimit = DEFA
       // Anything other than a fresh publish clears the figures.
       try { await store.apply(token, [[CONTROL, {browseHeadroom: browseHeadroom(stats.browseCatalog, time)}]]); }
       catch { stats.errors.push("Browse headroom not recorded"); }
-    }
+    } else if (publishBrowse) stats.errors.push("Browse catalog was not published: deadline reached");
     if (stats.refresh) stats.refresh.publicationMs = Math.round(performance.now() - publicationStart);
     // After both publishes, before the release; it catches all of its own errors.
     if (ctx.feedMeasure) await finishFeedMeasure(ctx, readChangePage);

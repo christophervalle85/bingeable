@@ -41,6 +41,9 @@ function runHealth(stats) {
   const add = reason => { if (!reasons.includes(reason)) reasons.push(reason); };
   if (!Array.isArray(stats.errors)) add("no_report");
   else for (const message of stats.errors) add(errorReason(message));
+  if (stats.admissions?.skippedReason === "count_failed" || stats.intake?.skippedReason === "count_failed") {
+    add("count_failed");
+  }
   return {status: reasons.length ? "degraded" : "ok", reasons};
 }
 

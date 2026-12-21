@@ -79,3 +79,10 @@ test("a thrown run is failed, as lease_lost or run_threw, without the error's me
   assert.ok(!JSON.stringify(health).includes("secret"));
   assert.deepEqual(thrownRunHealth(undefined), {status: "failed", reasons: ["run_threw"]});
 });
+
+test("a failed count in either admission path degrades the run only once", () => {
+  const failed = {skippedReason: "count_failed"};
+  for (const fields of [{admissions: failed}, {intake: failed}, {admissions: failed, intake: failed}]) {
+    assert.deepEqual(runHealth({...clean, ...fields}), {status: "degraded", reasons: ["count_failed"]});
+  }
+});

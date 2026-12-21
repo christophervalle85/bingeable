@@ -20,6 +20,7 @@ after(() => {
 });
 
 const {runCatalogJob} = require("../catalog-job");
+const {runHealth} = require("../run-health");
 const {CONTROL, workPath, showPath: showPathOf, createMemoryCatalogStore} = require("../catalog-store");
 const {createCatalogSource} = require("../catalog-source");
 const pilot = require("../../bingeable/Data/Repositories/pilot-catalog.json");
@@ -1336,7 +1337,8 @@ test("intake is skipped as no_time when the run is out of time", async (t) => {
     late = true;
     return {ids: [], complete: true, metadata: []};
   };
-  const run = await intakeRun(store, source);
+  const run = await intakeRun(store, source, {publishBrowse: true});
+  assert.deepEqual(runHealth(run), {status: "degraded", reasons: ["publish_failed"]});
   assert.deepEqual(source.genreCalls, []);
   assert.equal(run.intake.ran, false);
   assert.equal(run.intake.skippedReason, "no_time");
@@ -1483,8 +1485,26 @@ async function runWithElapsed(t, elapsed) {
   return {run, source, store};
 }
 
+test("a deadline between Discover and Browse reports the missed publication", async t => {
+  const start = performance.now();
+  let elapsed = 0;
+  t.mock.method(performance, "now", () => start + elapsed);
+  const store = await intakeStore({shows: comedyShows});
+  const publish = store.publishDiscoverPage.bind(store);
+  store.publishDiscoverPage = async (...args) => {
+    const result = await publish(...args);
+    elapsed = 481000;
+    return result;
+  };
+  const run = await intakeRun(store, new IntakeSource([]), {publishBrowse: true});
+  assert.equal(run.discoverPage, "published");
+  assert.equal(run.browseCatalog, undefined);
+  assert.deepEqual(runHealth(run), {status: "degraded", reasons: ["publish_failed"]});
+});
+
 test("with about 30 s left, intake is skipped as no_time and both publishes still run", async (t) => {
   const {run, source, store} = await runWithElapsed(t, 450000);
+  assert.equal(runHealth(run).status, "ok");
   assert.deepEqual(source.genreCalls, []);
   assert.equal(run.intake.ran, false);
   assert.equal(run.intake.skippedReason, "no_time");
@@ -1565,6 +1585,7 @@ test("a failed count during intake admits nothing, reports count_failed and retr
   assert.deepEqual(source.genreCalls, [{genreID: 10759, page: 1}]);
   assert.equal(run.intake.skippedReason, "count_failed");
   assert.equal(run.intake.admitted, 0);
+  assert.deepEqual(runHealth(run), {status: "degraded", reasons: ["count_failed"]});
   for (const id of [arcane, 5001]) assert.equal(await store.readWork(id), undefined);
   // The page was never evaluated, so it counts as a failure: same genre and page, failures 1.
   assert.deepEqual((await store.readCampaign(CONTROL)).genreIntake, intakeCursor({next: 0, pages: {10759: 1}, failures: 1}));

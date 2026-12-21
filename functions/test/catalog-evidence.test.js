@@ -722,8 +722,9 @@ test("a 404 from a show's change history leaves the not-found count and any park
 });
 
 test("a show request TMDB answers ends a run of show 404s, even if the refresh is then deferred", async () => {
-  for (const showEvidence of [true, false]) {
-    const label = String(showEvidence);
+  for (const {showEvidence, misses} of [true, false].flatMap(showEvidence =>
+    [2, 3].map(misses => ({showEvidence, misses})))) {
+    const label = `evidence=${showEvidence}, misses=${misses}`;
     const store = createMemoryCatalogStore();
     await seed(store, plus(NOW, -HOUR), [[workPath(94), {dueAt: NOW}]]);
     // Three batches of seasons: one run takes two, so the third waits and the stage is kept.
@@ -733,15 +734,24 @@ test("a show request TMDB answers ends a run of show 404s, even if the refresh i
     let gone = true;
     world.fetchImpl = async url => gone && url.pathname === "/3/tv/94" ?
       (world.requests.push({path: url.pathname}), new Response("{}", {status: 404})) : fetchImpl(url);
-    const log = await retryRuns(world, store, 94, [null, null, () => { gone = false; }], showEvidence);
-    assert.deepEqual(log.map(run => run.work.notFoundStreak), [1, 2, 0], label);
-    assert.ok(log[2].work.stage, label + ": precondition: the third run was deferred with its stage");
+    const log = await retryRuns(world, store, 94, [...Array(misses).fill(null), () => { gone = false; }], showEvidence);
+    const recovered = log.at(-1).work;
+    assert.equal(Boolean(log.at(-2).work.parkedAt), misses === 3, label);
+    assert.equal(recovered.notFoundStreak, 0, label);
+    assert.equal(recovered.parkedAt ?? null, null, label);
+    assert.equal(recovered.parkedReason ?? null, null, label);
+    assert.ok(recovered.stage, label);
     // A relevant change discards the stage, and the show is gone again: the count starts over.
-    const lease = await store.acquire(plus(NOW, 2 * DAY));
+    const at = plus(recovered.dueAt, HOUR);
+    const lease = await store.acquire(at);
     await store.apply(lease.token, [[workPath(94), {stage: null}], [CONTROL, {token: null, leaseUntil: null}]]);
     gone = true;
-    await world.run(store, plus(NOW, 2 * DAY + HOUR), {showEvidence});
+    const run = await world.run(store, plus(at, HOUR), {showEvidence});
     const work = await store.readWork(94);
-    assert.deepEqual([work.notFoundStreak, work.parkedAt], [1, undefined], label);
+    assert.equal(work.notFoundStreak, 1, label);
+    assert.equal(work.parkedAt ?? null, null, label);
+    assert.equal(run.failed, 1, label);
+    assert.equal(run.parked, 0, label);
+    assert.ok(Date.parse(work.dueAt) <= Date.parse(at) + HOUR + DAY, label);
   }
 });
