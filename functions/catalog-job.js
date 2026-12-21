@@ -8,8 +8,8 @@ const {nextCatalogCheck, nextEvidenceCheck, evidenceDue, freshUntil, seasonCopyS
 const {CONTROL, showPath, workPath, evidencePath} = require("./catalog-store");
 const {DEV_PROJECT} = require("./catalog-projects");
 const {SEASON_TIMEOUT_MS, SEASON_BATCH_TIMEOUT_MS, SEASON_BATCH_MAX_SEASONS} = require("./catalog-source");
-const {INTAKE_GENRES, INTAKE_THRESHOLD, INTAKE_MAX_ADMISSIONS, INTAKE_TIME_RESERVE_MS, normalizeGenreCursor,
-  nextGenreCursor, intakeHeadroom} = require("./genre-intake");
+const {INTAKE_GENRES, INTAKE_THRESHOLD, INTAKE_MAX_ADMISSIONS, INTAKE_TIME_RESERVE_MS, INTAKE_LATE_TOLERANCE_MS,
+  SHORTFALL_REASONS, normalizeGenreCursor, nextGenreCursor, intakeHeadroom, backlogCauses} = require("./genre-intake");
 const {refreshErrorCode, MAX_REFRESH_FAILURES} = require("./refresh-errors");
 const {createFeedMeasure, measureReport, finishFeedMeasure, MAX_PAGES_PER_DAY, MAX_TOTAL_RESULTS} = require("./catalog-feed");
 const {publicReadiness} = require("./discover-page");
@@ -937,7 +937,9 @@ async function refreshTitle(ctx, w, progress = {}) {
   if (w.dueAt === null || w.dueAt > now) return;
   if (stats.refresh && w.stage?.recheckThrough) stats.refresh.requiredRechecks++;
   if (remaining(source) <= 0) {
-    if (stats.refresh) recordDeferral(stats, source.throttled ? "throttled" : "requests");
+    const reason = source.throttled ? "throttled" : "requests";
+    if (stats.refresh) recordDeferral(ctx, reason);
+    else noteShortfall(ctx, reason);
     return;
   }
 
@@ -1000,7 +1002,7 @@ async function refreshTitle(ctx, w, progress = {}) {
       turn.batches = remainingBatches;
       return turn;
     }
-    recordDeferral(stats, reason);
+    recordDeferral(ctx, reason);
     return;
   }
   await finishRefresh(ctx, turn);
@@ -1013,24 +1015,31 @@ function stopReason(ctx, turn) {
   return null;
 }
 
-function recordDeferral(stats, reason) {
-  stats.deferred++;
-  if (stats.refresh) stats.refresh.deferrals[reason]++;
+function recordDeferral(ctx, reason) {
+  ctx.stats.deferred++;
+  if (ctx.stats.refresh) ctx.stats.refresh.deferrals[reason]++;
+  noteShortfall(ctx, reason);
+}
+
+// Counts deferrals that mean the run ran short, for the intake gate. A context
+// built outside runCatalogJob may have no tally.
+function noteShortfall(ctx, reason) {
+  if (ctx.shortfalls && SHORTFALL_REASONS.includes(reason)) ctx.shortfalls[reason]++;
 }
 
 async function resumeRefresh(ctx, turn) {
   const reason = stopReason(ctx, turn);
-  if (reason) return recordDeferral(ctx.stats, reason);
-  if (!ctx.hasTime(PUBLISH_RESERVE_MS + FINALIZE_RESERVE_MS)) return recordDeferral(ctx.stats, "time");
+  if (reason) return recordDeferral(ctx, reason);
+  if (!ctx.hasTime(PUBLISH_RESERVE_MS + FINALIZE_RESERVE_MS)) return recordDeferral(ctx, "time");
   // Recheck ownership after yielding to other titles, before spending requests.
   await ctx.store.apply(ctx.token, []);
-  if (!await stageSeasons(ctx, turn)) return recordDeferral(ctx.stats, stopReason(ctx, turn) ?? "time");
+  if (!await stageSeasons(ctx, turn)) return recordDeferral(ctx, stopReason(ctx, turn) ?? "time");
   await finishRefresh(ctx, turn);
 }
 
 async function finishRefresh(ctx, {w, progress, stage, detail, numbers, cutoff, stored, legacyRows}) {
   const {now, stats, store, token} = ctx;
-  if (ctx.continuing && !ctx.hasTime(PUBLISH_RESERVE_MS + FINALIZE_RESERVE_MS)) return recordDeferral(stats, "time");
+  if (ctx.continuing && !ctx.hasTime(PUBLISH_RESERVE_MS + FINALIZE_RESERVE_MS)) return recordDeferral(ctx, "time");
   progress.phase = "readEvidence";
   const seasons = [];
   let oldest = stage.observedAt;
@@ -1038,10 +1047,10 @@ async function finishRefresh(ctx, {w, progress, stage, detail, numbers, cutoff, 
     const part = stage.parts[number];
     if (part.observedAt < oldest) oldest = part.observedAt;
     const season = await readSeason(ctx, w.id, number, part);
-    if (!season) return recordDeferral(stats, "time");
+    if (!season) return recordDeferral(ctx, "time");
     seasons.push(season);
   }
-  if (ctx.continuing && !ctx.hasTime(PUBLISH_RESERVE_MS)) return recordDeferral(stats, "time");
+  if (ctx.continuing && !ctx.hasTime(PUBLISH_RESERVE_MS)) return recordDeferral(ctx, "time");
   progress.phase = "publish";
   // Reusing a current inventory never renews its original observation time.
   let readiness = evaluateReadiness({show: detail, seasons}, oldest, now);
@@ -1066,10 +1075,10 @@ async function finishRefresh(ctx, {w, progress, stage, detail, numbers, cutoff, 
   }
   const publication = {id: w.id, observedAt: stage.observedAt};
   while (legacyWrites.length > 300) {
-    if (ctx.continuing && !ctx.hasTime(PUBLISH_RESERVE_MS)) return recordDeferral(stats, "time");
+    if (ctx.continuing && !ctx.hasTime(PUBLISH_RESERVE_MS)) return recordDeferral(ctx, "time");
     if (!await store.apply(token, legacyWrites.splice(0, 300), publication)) break;
   }
-  if (ctx.continuing && !ctx.hasTime(PUBLISH_RESERVE_MS)) return recordDeferral(stats, "time");
+  if (ctx.continuing && !ctx.hasTime(PUBLISH_RESERVE_MS)) return recordDeferral(ctx, "time");
   const show = {...mapShowDocument(w.id, detail, observation), readiness, readinessV2};
   legacyWrites.push([showPath(w.id), show],
       [workPath(w.id), {stage: null, active: stage, dueAt, refreshDueAt: dueAt, failures: 0, unconfirmedChecks, finaleCheck, dirtySeasons: [], forceSeasonRefresh: Boolean(owesRepair)}]);
@@ -1083,7 +1092,7 @@ async function finishRefresh(ctx, {w, progress, stage, detail, numbers, cutoff, 
   } else {
     // Another catalog writer has already fetched more recent series facts.
     await store.apply(token, [[workPath(w.id), {stage: null, dueAt: now, refreshDueAt: now}]]);
-    recordDeferral(stats, "newerWriter");
+    recordDeferral(ctx, "newerWriter");
   }
 }
 
@@ -1098,11 +1107,13 @@ async function admitRanked(ctx, ids, threshold) {
 // Spends only capacity the due work left over: one TMDB request, at most four
 // admissions, and the cursor written in the same transaction as the admissions.
 // The report carries counts only, never IDs or titles.
-async function runGenreIntake(ctx, {backlog}) {
+// `gate` holds the backlog causes and the counts they came from.
+async function runGenreIntake(ctx, gate) {
   const {store, source, token, now, stats, control} = ctx;
   const report = {ran: false, skippedReason: null, genre: null, page: null, returned: null, totalPages: null,
-    alreadyKnown: null, admitted: null, workCount: null};
-  if (backlog) return {...report, skippedReason: "backlog"};
+    alreadyKnown: null, admitted: null, workCount: null,
+    backlogCauses: gate.causes, dueCount: gate.dueCount, overdueCount: gate.overdueCount};
+  if (gate.causes.length) return {...report, skippedReason: "backlog"};
   if (remaining(source) < 1) return {...report, skippedReason: "no_requests"};
   if (!ctx.hasTime(INTAKE_TIME_RESERVE_MS)) return {...report, skippedReason: "no_time"};
   const headroom = intakeHeadroom(control.browseHeadroom, now);
@@ -1182,8 +1193,10 @@ async function runCatalogJob({store, source, now = new Date(), titleLimit = DEFA
   if (typeof feedMeasure !== "boolean") throw new Error("Catalog feedMeasure must be a boolean");
   if (typeof showEvidence !== "boolean") throw new Error("Catalog showEvidence must be a boolean");
   if (typeof continueVisible !== "boolean") throw new Error("Catalog continueVisible must be a boolean");
-  const lease = await store.acquire(time);
-  if (!lease) return {skipped: true};
+  const skip = {};
+  const lease = await store.acquire(time, skip);
+  // A store that does not say why gives the bare result.
+  if (!lease) return skip.reason ? {skipped: true, skippedReason: skip.reason} : {skipped: true};
   const stats = {attempted: 0, published: 0, deferred: 0, failed: 0, changePages: 0, changeGaps: 0, recoveryQueued: 0, errors: [],
     // TMDB work counts for this run. Counts only, never IDs or titles.
     feedRequests: 0, recheckRequests: 0, changeSlotsUsed: 0, seasonBatchRequests: 0, seasonsFetched: 0, batchSplits: 0,
@@ -1194,6 +1207,7 @@ async function runCatalogJob({store, source, now = new Date(), titleLimit = DEFA
   // the lease. Wall time for execution is separate from the evidence clock.
   const deadline = performance.now() + 480000;
   const ctx = {...lease, store, source, now: time, stats, showEvidence,
+    shortfalls: Object.fromEntries(SHORTFALL_REASONS.map(reason => [reason, 0])),
     hasTime: (reserveMs = 0) => performance.now() < deadline - reserveMs};
   const {token, control} = lease;
   if (showEvidence) {
@@ -1261,7 +1275,7 @@ async function runCatalogJob({store, source, now = new Date(), titleLimit = DEFA
       }
     } else await reconcileGap(ctx);
     const due = await store.due(time, titleLimit);
-    // Captured before selection consumes the list. A full list means a backlog.
+    // Captured before selection consumes the list. Capped at titleLimit.
     const dueCount = due.length;
     // Queue age: unconfirmed finale checks give up after 3 days of delay.
     stats.oldestDueAt = due.reduce((oldest, row) => typeof row?.dueAt === "string" &&
@@ -1342,8 +1356,18 @@ async function runCatalogJob({store, source, now = new Date(), titleLimit = DEFA
       await runTurn(row);
     }
     if (genreIntake) {
-      stats.intake = await runGenreIntake(ctx, {
-        backlog: dueCount >= titleLimit || stats.attempted < selection.size || stats.deferred !== 0 || pending.length > 0});
+      // Late work left after this run's refreshes, or a run that ran short,
+      // holds intake back. A full queue, long-show pacing and pending
+      // continuations do not.
+      let overdueCount = null;
+      try {
+        const count = await store.countDue(iso(Date.parse(time) - INTAKE_LATE_TOLERANCE_MS));
+        if (!Number.isSafeInteger(count) || count < 0) throw new Error("Invalid overdue count");
+        overdueCount = count;
+      } catch { stats.errors.push("Overdue count unavailable"); }
+      const causes = backlogCauses({overdueCount, notAttempted: selection.size - stats.attempted,
+        shortfalls: ctx.shortfalls});
+      stats.intake = await runGenreIntake(ctx, {causes, dueCount, overdueCount});
     }
     for (const turn of pending) await runTurn(turn.w, turn);
     const publicationStart = performance.now();

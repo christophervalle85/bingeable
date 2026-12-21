@@ -276,3 +276,26 @@ test("a continued refresh commits all season parts before both Discover publicat
     assert.equal((await db.doc(path).get()).data().publishedAt, NOW);
   }
 });
+
+test("store.countDue counts work rows due at or before a time on the Firestore driver", {
+  skip: offline ? false : "Set FIRESTORE_EMULATOR_HOST to a loopback Firestore emulator",
+}, async t => {
+  const db = new Firestore({projectId: "demo-count-due-" + randomBytes(5).toString("hex")});
+  t.after(() => db.terminate());
+  const store = createFirestoreCatalogStore(db);
+  const before = "2026-12-04T12:00:00.000Z";
+  const batch = db.batch();
+  // Three late rows (one exactly at the bound), one due later, one parked
+  // without a time, one far ahead, and an evidence subdocument that is not a row.
+  for (const [id, dueAt] of [[1, "2026-12-01T00:00:00.000Z"], [2, "2026-12-03T00:00:00.000Z"], [3, before],
+    [4, "2026-12-05T00:00:00.000Z"], [5, null], [6, LATER]]) {
+    batch.set(db.doc(workPath(id)), {dueAt});
+  }
+  batch.set(db.doc(workPath(1) + "/evidence/a-show"), {dueAt: "2026-11-01T00:00:00.000Z"});
+  await batch.commit();
+  assert.equal(await store.countDue(before), 3);
+  assert.equal(await store.countDue("2026-11-30T00:00:00.000Z"), 0);
+  assert.equal(await store.countDue(NOW), 4);
+  // The same range as store.due, without its limit.
+  assert.equal((await store.due(NOW, 60)).length, 4);
+});

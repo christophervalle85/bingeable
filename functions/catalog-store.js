@@ -37,11 +37,17 @@ const validCount = value => Number.isSafeInteger(value) && value >= 0;
 
 function catalogStore(driver) {
   return {
-    async acquire(now) {
+    // Null when another run holds the lease or this slot already ran; `skip`,
+    // when given, gets the reason as `skip.reason`.
+    async acquire(now, skip) {
       const token = randomUUID();
       return driver.transaction(async (tx) => {
         const control = await tx.get(CONTROL) || {};
-        if (control.leaseUntil > now || control.lastRun >= now) return null;
+        const reason = control.leaseUntil > now ? "lease_held" : control.lastRun >= now ? "already_ran" : null;
+        if (reason) {
+          if (skip) skip.reason = reason;
+          return null;
+        }
         // Longer than the scheduled function's 540-second timeout. A stolen
         // lease also fences an old invocation's writes and cursor advancement.
         tx.patch(CONTROL, {token, leaseUntil: new Date(Date.parse(now) + 600000).toISOString()});
@@ -257,6 +263,8 @@ function catalogStore(driver) {
       return [...tracked];
     },
     due: (now, limit) => driver.due(WORK, now, limit),
+    // How many work rows are due at or before `before`, with no limit.
+    countDue: (before) => driver.countDue(WORK, before),
     scan: (after, limit) => driver.scan(SHOWS, after, limit),
   };
 }
@@ -298,6 +306,12 @@ function createFirestoreCatalogStore(db) {
           .where("dueAt", ">=", "").where("dueAt", "<=", now).orderBy("dueAt").limit(limit).get();
       return snap.docs.map((doc) => ({id: Number(doc.id), ...doc.data()}));
     },
+    // The same range as `due`, as an aggregate count: about one read per 1000 rows.
+    async countDue(collection, before) {
+      const snap = await db.collection(collection)
+          .where("dueAt", ">=", "").where("dueAt", "<=", before).count().get();
+      return snap.data().count;
+    },
     async scan(collection, after, limit) {
       let query = db.collection(collection).orderBy(documentID).limit(limit).select();
       if (after) query = query.startAfter(after);
@@ -309,7 +323,8 @@ function createFirestoreCatalogStore(db) {
 // Uses the same state transitions and patch semantics as the Firestore store.
 // Transactions run in order, including when tests start overlapping invocations.
 // `countError` makes every count fail, to exercise the count_failed path.
-function createMemoryCatalogStore({shows = [], countError = null} = {}) {
+// `dueCountError` makes only countDue fail.
+function createMemoryCatalogStore({shows = [], countError = null, dueCountError = null} = {}) {
   const docs = new Map(shows.map((show) => [showPath(show.showID), structuredClone(show)]));
   let previous = Promise.resolve();
   const read = (path) => structuredClone(docs.get(path));
@@ -346,6 +361,10 @@ function createMemoryCatalogStore({shows = [], countError = null} = {}) {
         .filter(([, row]) => typeof row.dueAt === "string" && row.dueAt <= now)
         .sort(([a, x], [b, y]) => x.dueAt.localeCompare(y.dueAt) || a.localeCompare(b))
         .slice(0, limit).map(([key, value]) => ({id: Number(key.split("/")[1]), ...structuredClone(value)})),
+    async countDue(collection, before) {
+      if (dueCountError) throw dueCountError;
+      return entries(collection).filter(([, row]) => typeof row.dueAt === "string" && row.dueAt <= before).length;
+    },
     scan: (collection, after, limit) => entries(collection).map(([key]) => key.split("/")[1])
         .filter((id) => !after || id > after).sort().slice(0, limit),
   }), readDiscoverPage: () => read(DISCOVER_PATH), readDocument: read};

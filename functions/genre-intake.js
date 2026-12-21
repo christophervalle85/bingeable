@@ -19,6 +19,11 @@ const HEADROOM_MAX_AGE_HOURS = 36;
 // never use up the Discover and Browse publish window.
 const INTAKE_TIME_RESERVE_MS = 60000;
 const HOUR = 3600000;
+// Work due longer ago than this is late, and late work holds intake back.
+const INTAKE_LATE_TOLERANCE_MS = 24 * HOUR;
+// Deferral reasons that mean the run ran short. Pacing (batchLimit, callLimit)
+// and conflicts (newerWriter) do not.
+const SHORTFALL_REASONS = Object.freeze(["requests", "time", "throttled"]);
 
 const isObject = value => value !== null && typeof value === "object" && !Array.isArray(value);
 const inRange = (value, min, max) => Number.isSafeInteger(value) && value >= min && value <= max;
@@ -89,6 +94,17 @@ function intakeHeadroom(browseHeadroom, now) {
   return {ok: true};
 }
 
+// Why due work should keep intake waiting, in a fixed order; empty when
+// nothing should. `overdueCount` is null when the count failed.
+function backlogCauses({overdueCount, notAttempted, shortfalls}) {
+  const causes = [];
+  if (overdueCount === null) causes.push("count_failed");
+  else if (overdueCount > 0) causes.push("overdue");
+  if (notAttempted > 0) causes.push("not_attempted");
+  for (const reason of SHORTFALL_REASONS) if (shortfalls?.[reason] > 0) causes.push("deferred_" + reason);
+  return causes;
+}
+
 module.exports = {INTAKE_GENRES, INTAKE_THRESHOLD, INTAKE_MAX_ADMISSIONS, MAX_GENRE_PAGE,
   INTAKE_WRITE_LIMIT, INTAKE_BYTE_LIMIT, HEADROOM_MAX_AGE_HOURS, INTAKE_TIME_RESERVE_MS,
-  normalizeGenreCursor, nextGenreCursor, intakeHeadroom};
+  INTAKE_LATE_TOLERANCE_MS, SHORTFALL_REASONS, normalizeGenreCursor, nextGenreCursor, intakeHeadroom, backlogCauses};
