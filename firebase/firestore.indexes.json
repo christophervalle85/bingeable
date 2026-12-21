@@ -6,6 +6,11 @@
     {"collectionGroup": "catalogDetailCache", "fieldPath": "purgeAt", "ttl": true, "indexes": []},
     {"collectionGroup": "catalogDetailCache", "fieldPath": "payload", "indexes": []},
     {"collectionGroup": "catalogDetailShows", "fieldPath": "purgeAt", "ttl": true, "indexes": []},
+    {"collectionGroup": "passwordResetChallenges", "fieldPath": "purgeAt", "ttl": true, "indexes": []},
+    {"collectionGroup": "passwordResetJobs", "fieldPath": "purgeAt", "ttl": true, "indexes": []},
+    {"collectionGroup": "passwordResetJobs", "fieldPath": "email", "indexes": []},
+    {"collectionGroup": "passwordResetLimits", "fieldPath": "purgeAt", "ttl": true, "indexes": []},
+    {"collectionGroup": "passwordResetLimits", "fieldPath": "at", "indexes": []},
     {"collectionGroup": "profile", "fieldPath": "jpeg", "indexes": []}
   ]
 }

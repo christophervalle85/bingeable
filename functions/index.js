@@ -1,6 +1,7 @@
 const {initializeApp} = require("firebase-admin/app");
 const {getFirestore} = require("firebase-admin/firestore");
 const {defineBoolean, defineInt, defineSecret, defineString} = require("firebase-functions/params");
+const {onDocumentCreated} = require("firebase-functions/v2/firestore");
 const {onRequest} = require("firebase-functions/v2/https");
 const {onMessagePublished} = require("firebase-functions/v2/pubsub");
 const {onSchedule} = require("firebase-functions/v2/scheduler");
@@ -21,6 +22,8 @@ const {createSearchHandler, createSearchReporter, createTMDBSearch} = require(".
 const {createTMDBLimiter} = require("./tmdb-limiter");
 const {createShowDetailStore} = require("./show-detail-store");
 const {createShowDetailHandler, createTMDBDetail} = require("./show-detail");
+const {createPasswordReset} = require("./password-reset");
+const {createResetMailer} = require("./reset-mail");
 
 initializeApp();
 const tmdbKey = defineSecret("TMDB_API_KEY");
@@ -321,3 +324,55 @@ exports.catalogBudgetShutoff = onMessagePublished({
     }
   }
 });
+
+// ---- Password reset by emailed code -----------------------------------------
+// Separate from the catalog guard and its kill switch: `config/passwordReset`
+// must hold `enabled: true`, or the endpoints answer 503.
+//
+// These settings are plain environment variables and the secret is bound by
+// name, not declared with define*. The CLI resolves every declared parameter
+// and secret on every deploy, so declaring them would stop the other functions
+// from deploying until they are set.
+//   PASSWORD_RESET_FROM         the From address
+//   PASSWORD_RESET_RECIPIENTS   who may be sent email: a comma-separated list,
+//                               or * outside development
+//   PASSWORD_RESET_DAILY_SENDS  emails a day (default 50, the development maximum)
+const RESET_HASH_KEY = "PASSWORD_RESET_HASH_KEY";
+const PRODUCTION_PROJECT = "bingeable-prod";
+
+let resetInstance;
+function passwordReset() {
+  resetInstance ??= createPasswordReset({
+    db: getFirestore(),
+    auth: () => require("firebase-admin/auth").getAuth(),
+    hashKey: process.env[RESET_HASH_KEY],
+    // No email provider yet, so there is no mailer and every request gets 503.
+    mailer: createResetMailer({from: process.env.PASSWORD_RESET_FROM, transport: null,
+      onInvalidFrom: () => logger.error("Password reset is misconfigured: check PASSWORD_RESET_FROM")}),
+    recipients: process.env.PASSWORD_RESET_RECIPIENTS,
+    dailySends: process.env.PASSWORD_RESET_DAILY_SENDS,
+    development: projectID !== PRODUCTION_PROJECT,
+    // Tokens are not accepted when an Auth emulator host is set, except inside
+    // the Functions emulator.
+    acceptTokens: !process.env.FIREBASE_AUTH_EMULATOR_HOST || process.env.FUNCTIONS_EMULATOR === "true",
+    keyHealth: defaultKeyHealth().auth,
+    log: logger,
+  });
+  return resetInstance;
+}
+
+const RESET_ENDPOINT = {
+  region: "us-central1", invoker: "public", timeoutSeconds: 20,
+  memory: "256MiB", maxInstances: 2, concurrency: 8, secrets: [RESET_HASH_KEY],
+};
+
+exports.requestPasswordReset = onRequest(RESET_ENDPOINT, (req, res) => passwordReset().requestPasswordReset(req, res));
+exports.verifyPasswordResetCode = onRequest(RESET_ENDPOINT, (req, res) => passwordReset().verifyPasswordResetCode(req, res));
+exports.completePasswordReset = onRequest(RESET_ENDPOINT, (req, res) => passwordReset().completePasswordReset(req, res));
+
+// Looks the account up, stores the code's hash and sends the email. A job may
+// be delivered more than once; it is deleted before its email is sent.
+exports.sendPasswordResetCode = onDocumentCreated({
+  document: "passwordResetJobs/{jobId}", region: "us-central1", retry: true,
+  memory: "256MiB", timeoutSeconds: 60, maxInstances: 2, concurrency: 1, secrets: [RESET_HASH_KEY],
+}, event => passwordReset().sendPasswordResetCode(event.params.jobId));
