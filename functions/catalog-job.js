@@ -57,8 +57,13 @@ const HINT_TOTALS_DAYS = 4;
 const SWEEP_SIZE = 200;
 // The ranked shows that count as on screen, with the last browse publish's list.
 const VISIBLE_RANKED = 24;
-// How long a show TMDB answers 404 for waits once its ordinary retries are used.
+// The weekly 404 retry earlier versions set. Only the sweep still reads it, so
+// rows already waiting on one keep it.
 const NOT_FOUND_RETRY_MS = 7 * DAY;
+// A show TMDB answers 404 for at the failure cap is parked and checked again
+// this long after. The row and its data are kept.
+const PARK_RECHECK_MS = 30 * DAY;
+const MAX_FAILURES = 3;
 const DAY_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
 const iso = (ms) => new Date(ms).toISOString();
 const validID = (value) => Number.isSafeInteger(value) && value > 0;
@@ -184,6 +189,10 @@ function changeFeedDiagnostic(cursor, result, reason) {
   };
 }
 
+// A show on a failure retry or parked keeps the time the job gave it: a
+// listing or a gap repair must not bring it back early.
+const onRetry = w => (w?.failures > 0 || Boolean(w?.parkedAt)) && typeof w?.dueAt === "string";
+
 function dayCoveredByParking(day, parkedAt) {
   return Date.parse(day) + DAY <= Date.parse(parkedAt);
 }
@@ -203,7 +212,7 @@ async function changeWork(ctx, data, day) {
     const window = mergeWindow(w?.window, day);
     // A show on a failure retry keeps its retry time: a listing must not bring
     // a show TMDB no longer has back every day. It still gets the window.
-    const failing = ctx.showEvidence && w?.failures > 0;
+    const failing = onRetry(w);
     const dueAt = failing ? w.dueAt : ctx.showEvidence ? hintDueAt(w, ctx.now) :
       w?.dueAt && w.dueAt < ctx.now ? w.dueAt : ctx.now;
     if (!isDeepStrictEqual(w?.window, window) || dueAt !== w?.dueAt) {
@@ -542,9 +551,10 @@ async function sweepSchedule(ctx) {
     chunk.forEach((id, j) => {
       const w = works[j];
       if (!w) return;
-      // The longest failure retry is NOT_FOUND_RETRY_MS from the run that set it.
+      // The longest failure retry is NOT_FOUND_RETRY_MS from the run that set
+      // it (older rows), or PARK_RECHECK_MS for a parked show.
       if (w.failures > 0 && typeof w.dueAt === "string" &&
-          Date.parse(w.dueAt) <= Date.parse(ctx.now) + NOT_FOUND_RETRY_MS) return;
+          Date.parse(w.dueAt) <= Date.parse(ctx.now) + (w.parkedAt ? PARK_RECHECK_MS : NOT_FOUND_RETRY_MS)) return;
       const target = evidenceDue(shows[j], ctx.now);
       const fields = {};
       for (const key of ["dueAt", "refreshDueAt"]) {
@@ -647,7 +657,7 @@ async function reconcileGap(ctx) {
     // the target. Publication checks the newest cutoff and schedules the rest.
     if (w?.stage?.repairThrough || evidenceCovers(w?.stage, repair.through) ||
         (w?.forceSeasonRefresh && w.dueAt)) continue;
-    const dueAt = w?.dueAt && w.dueAt < ctx.now ? w.dueAt : ctx.now;
+    const dueAt = onRetry(w) || (w?.dueAt && w.dueAt < ctx.now) ? w.dueAt : ctx.now;
     writes.push([workPath(id), {forceSeasonRefresh: true, dueAt, refreshDueAt: dueAt}]);
     ctx.stats.recoveryQueued++;
   }
@@ -934,12 +944,17 @@ async function refreshTitle(ctx, w, progress = {}) {
     if (stats.refresh) stats.refresh.discardedStages++;
   }
   await checkChange(ctx, w, current);
-  if (w.dueAt === null || w.dueAt > now) return;
+  // The change check found nothing that needs a refresh yet.
+  if (w.dueAt === null || w.dueAt > now) return bump(stats, "unchanged");
   if (stats.refresh && w.stage?.recheckThrough) stats.refresh.requiredRechecks++;
   if (remaining(source) <= 0) {
     const reason = source.throttled ? "throttled" : "requests";
     if (stats.refresh) recordDeferral(ctx, reason);
-    else noteShortfall(ctx, reason);
+    else {
+      // Without per-show evidence no deferral is recorded here.
+      noteShortfall(ctx, reason);
+      bump(stats, "outOfBudget");
+    }
     return;
   }
 
@@ -950,8 +965,11 @@ async function refreshTitle(ctx, w, progress = {}) {
     detail = compactDetail(await source.show(w.id), w.id);
     stage = {slot: w.active?.slot === "a" ? "b" : "a", observedAt: now, proofVersion: 2, parts: {}};
     if (cutoff && (w.forceSeasonRefresh || !evidenceCovers(w.active, cutoff))) stage.repairThrough = cutoff;
+    // TMDB has the show, so any run of show 404s is over.
+    const found = w.notFoundStreak ? {notFoundStreak: 0} : {};
     await store.apply(token, [[evidencePath(w.id, stage.slot, "show"), {detail}],
-      [workPath(w.id), {stage}]]);
+      [workPath(w.id), {stage, ...found}]]);
+    if (w.notFoundStreak) w.notFoundStreak = 0;
   } else {
     progress.phase = "readEvidence";
     if (!stage.repairThrough && cutoff && !evidenceCovers(w.active, cutoff)) {
@@ -1080,10 +1098,15 @@ async function finishRefresh(ctx, {w, progress, stage, detail, numbers, cutoff, 
   }
   if (ctx.continuing && !ctx.hasTime(PUBLISH_RESERVE_MS)) return recordDeferral(ctx, "time");
   const show = {...mapShowDocument(w.id, detail, observation), readiness, readinessV2};
-  legacyWrites.push([showPath(w.id), show],
-      [workPath(w.id), {stage: null, active: stage, dueAt, refreshDueAt: dueAt, failures: 0, unconfirmedChecks, finaleCheck, dirtySeasons: [], forceSeasonRefresh: Boolean(owesRepair)}]);
+  const work = {stage: null, active: stage, dueAt, refreshDueAt: dueAt, failures: 0, unconfirmedChecks, finaleCheck, dirtySeasons: [], forceSeasonRefresh: Boolean(owesRepair)};
+  // A parked show TMDB has again goes back to its ordinary schedule.
+  const unpark = w.parkedAt != null;
+  if (unpark) Object.assign(work, {parkedAt: null, parkedReason: null});
+  if (w.notFoundStreak) work.notFoundStreak = 0;
+  legacyWrites.push([showPath(w.id), show], [workPath(w.id), work]);
   if (await store.apply(token, legacyWrites, publication)) {
     stats.published++;
+    if (unpark && stats.parking) stats.parking.unparked++;
     if (stats.refresh) {
       const proof = publicReadiness(show, now, 2, {freshUntil: freshUntil(show)});
       if (proof?.verifiedAt && proof.lifecycle !== "upcoming" &&
@@ -1198,6 +1221,12 @@ async function runCatalogJob({store, source, now = new Date(), titleLimit = DEFA
   // A store that does not say why gives the bare result.
   if (!lease) return skip.reason ? {skipped: true, skippedReason: skip.reason} : {skipped: true};
   const stats = {attempted: 0, published: 0, deferred: 0, failed: 0, changePages: 0, changeGaps: 0, recoveryQueued: 0, errors: [],
+    // With published, deferred and failed, one outcome per attempted title:
+    // no refresh needed after the change check, out of requests before the
+    // refresh began (no deferral recorded), and a parked show still gone.
+    unchanged: 0, outOfBudget: 0, parked: 0,
+    // Shows parked by this run (also counted as failed) and parked shows TMDB has again (also published).
+    parking: {newlyParked: 0, unparked: 0},
     // TMDB work counts for this run. Counts only, never IDs or titles.
     feedRequests: 0, recheckRequests: 0, changeSlotsUsed: 0, seasonBatchRequests: 0, seasonsFetched: 0, batchSplits: 0,
     maxBatchBytes: 0, missingAppendedSeasons: 0,
@@ -1330,19 +1359,41 @@ async function runCatalogJob({store, source, now = new Date(), titleLimit = DEFA
         }
       } catch (error) {
         if (error?.message === "Catalog worker lease lost") throw error;
-        stats.failed++;
         // Never the error's own message: it can hold a URL or response text.
         const code = refreshErrorCode(error);
-        if (stats.refreshFailures.length < MAX_REFRESH_FAILURES) {
-          stats.refreshFailures.push({id: row.id, code, phase: progress.phase});
-        }
-        stats.errors.push("Refresh failed for show " + row.id + " (" + code + ")");
-        const failures = Math.min(3, (row.failures || 0) + 1);
+        const failures = Math.min(MAX_FAILURES, (row.failures || 0) + 1);
+        // Only the show request itself answering 404, several runs in a row,
+        // means TMDB no longer has the show. A missing season does not.
+        const showGone = code === "HTTP_404" && progress.phase === "show";
+        // A 404 from the per-show change history says nothing either way: the
+        // streak and any parking stay as they are.
+        const neutral = code === "HTTP_404" && progress.phase === "history";
+        // A parked show is already known to be gone: one more 404 keeps it parked.
+        const notFoundStreak = neutral ? row.notFoundStreak || 0 : !showGone ? 0 :
+          row.parkedAt ? MAX_FAILURES : Math.min(MAX_FAILURES, (row.notFoundStreak || 0) + 1);
         // A show TMDB no longer has would otherwise come back every day.
-        const wait = showEvidence && code === "HTTP_404" && failures === 3 ? NOT_FOUND_RETRY_MS : 6 * HOUR * 2 ** (failures - 1);
+        const park = !neutral && notFoundStreak === MAX_FAILURES;
+        if (park && row.parkedAt) {
+          // Still gone at its recheck: an expected state, not a new failure.
+          stats.parked++;
+        } else {
+          stats.failed++;
+          if (park) stats.parking.newlyParked++;
+          if (stats.refreshFailures.length < MAX_REFRESH_FAILURES) {
+            stats.refreshFailures.push({id: row.id, code, phase: progress.phase});
+          }
+          stats.errors.push("Refresh failed for show " + row.id + " (" + code + ")");
+        }
+        const wait = park || (neutral && row.parkedAt) ? PARK_RECHECK_MS : 6 * HOUR * 2 ** (failures - 1);
         const dueAt = iso(Date.parse(time) + wait);
         const retry = {failures, dueAt, refreshDueAt: dueAt};
-        if (error.code === "INCOMPLETE_INVENTORY") retry.stage = null;
+        if (!neutral && (notFoundStreak || row.notFoundStreak)) retry.notFoundStreak = notFoundStreak;
+        if (park) Object.assign(retry, {parkedAt: row.parkedAt ?? time, parkedReason: "not_found"});
+        // Any other failure means TMDB still knows the show: back to ordinary retries.
+        else if (!neutral && row.parkedAt != null) Object.assign(retry, {parkedAt: null, parkedReason: null});
+        // A season 404 starts the next attempt from the show request, so a
+        // show TMDB has removed is caught there.
+        if (error.code === "INCOMPLETE_INVENTORY" || (code === "HTTP_404" && progress.phase === "seasons")) retry.stage = null;
         await store.apply(token, [[workPath(row.id), retry]]);
       }
       const after = requestCount();
@@ -1352,7 +1403,7 @@ async function runCatalogJob({store, source, now = new Date(), titleLimit = DEFA
       if (remaining(source) <= 0 || !ctx.hasTime()) break;
       stats.attempted++;
       if (!row.active) stats.firstPassTitles++;
-      if (showEvidence && row.failures >= 3) stats.evidence.failingAttempted++;
+      if (showEvidence && row.failures >= 3 && !row.parkedAt) stats.evidence.failingAttempted++;
       await runTurn(row);
     }
     if (genreIntake) {

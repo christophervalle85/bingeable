@@ -20,7 +20,7 @@ after(() => {
 });
 
 const {runCatalogJob} = require("../catalog-job");
-const {CONTROL, workPath, createMemoryCatalogStore} = require("../catalog-store");
+const {CONTROL, workPath, showPath: showPathOf, createMemoryCatalogStore} = require("../catalog-store");
 const {createCatalogSource} = require("../catalog-source");
 const pilot = require("../../bingeable/Data/Repositories/pilot-catalog.json");
 const breakingBad = 1396;
@@ -102,6 +102,13 @@ function appendedSeasons(url) {
 const capturedAt = new Date(pilot.captured_at);
 function hoursAfterCapture(hours) {
   return new Date(capturedAt.getTime() + hours * 60 * 60 * 1000);
+}
+
+// Every attempted title ends with exactly one outcome.
+function assertOutcomes(run, label) {
+  const {attempted, published, deferred, failed, unchanged, outOfBudget, parked} = run;
+  assert.equal(published + deferred + failed + unchanged + outOfBudget + parked, attempted,
+    (label ? label + ": " : "") + JSON.stringify({attempted, published, deferred, failed, unchanged, outOfBudget, parked}));
 }
 
 test("Firebase schedules a catalog run every 6 hours UTC", () => {
@@ -1445,6 +1452,7 @@ test("a long title deferred by its per-run season limit no longer stops intake",
   assert.equal(run.attempted, 1);
   assert.equal(run.failed, 0, run.errors.join("; "));
   assert.equal(run.deferred, 1, "precondition: the long series is deferred");
+  assertOutcomes(run);
   assert.ok(source.remainingRequests > 1, "precondition: requests remain");
   // The deferral is pacing: the title is due again at once, so it is not late.
   assert.deepEqual(source.genreCalls, [{genreID: 10759, page: 1}]);
@@ -1566,7 +1574,7 @@ test("a failed count during intake admits nothing, reports count_failed and retr
 test("the flag-off report has no intake key and otherwise the same keys as before", async () => {
   const observability = ["oldestDueAt", "firstPassRequests", "firstPassTitles", "feedRequests", "recheckRequests",
     "changeSlotsUsed", "seasonBatchRequests", "seasonsFetched", "batchSplits", "maxBatchBytes", "missingAppendedSeasons",
-    "refreshFailures"];
+    "refreshFailures", "unchanged", "outOfBudget", "parked", "parking"];
   const before = ["attempted", "published", "deferred", "failed", "changePages", "changeGaps", "recoveryQueued",
     "errors", "admissions", "discoverPage", "browseCatalog"].sort();
   const keys = run => Object.keys(run).filter(key => !observability.includes(key)).sort();
@@ -2202,6 +2210,7 @@ test("AC3: with 61 due shows the job attempts 30 by default and 60 with titleLim
     const run = await runCatalogJob({store, source, now: capturedAt, ...options});
     assert.equal(run.attempted, attempted, JSON.stringify(options));
     assert.equal(run.failed, attempted);
+    assertOutcomes(run, JSON.stringify(options));
     assert.equal(paths().filter(path => /^\/3\/tv\/\d+$/.test(path)).length, attempted);
   }
 });
@@ -2249,6 +2258,7 @@ test("AC4(a): 60 due shows needing more than 200 requests stop at exactly 200, b
   assert.ok(run.published > 0);
   assert.equal(run.missingAppendedSeasons, run.seasonBatchRequests * COSTLY_SEASONS);
   assert.equal(run.deferred, 1);
+  assertOutcomes(run);
 });
 
 test("AC4(b): 25 changed shows and 65 backlog rows fill 20 change places and 40 backlog places", async () => {
@@ -2260,6 +2270,7 @@ test("AC4(b): 25 changed shows and 65 backlog rows fill 20 change places and 40 
   const run = await runCatalogJob({store, source, now: capturedAt, titleLimit: devCaps.titles});
   assert.equal(run.changeSlotsUsed, 20);
   assert.equal(run.attempted, 60);
+  assertOutcomes(run);
   // A changed show starts with its history request, a backlog show with its
   // show request; each then fails on the fake's 404.
   const historyIDs = paths().filter(path => /^\/3\/tv\/\d+\/changes$/.test(path)).map(path => Number(path.split("/")[3]));
@@ -2354,6 +2365,7 @@ test("steady state: 60 due, none late, one long show paced by its batch limit, i
   assert.equal(run.attempted, 60);
   assert.equal(run.failed, 59);
   assert.equal(run.deferred, 1, "precondition: the long show is deferred");
+  assertOutcomes(run);
   assert.equal(paths().filter(path => path === "/3/tv/" + longID).length, 3, "show and two batches, then paced");
   assert.ok(source.remainingRequests > 1, "precondition: requests remain");
   // The old gate skipped this run: a full queue and a deferral.
@@ -2407,6 +2419,7 @@ test("a show deferred because the request budget ran out skips intake with the b
   assert.equal(source.remainingRequests, 0);
   assert.equal(run.attempted, 1);
   assert.equal(run.deferred, 1);
+  assertOutcomes(run);
   assert.equal(run.intake.ran, false);
   assert.equal(run.intake.skippedReason, "backlog");
   assert.deepEqual(run.intake.backlogCauses, ["deferred_requests"]);
@@ -2424,6 +2437,7 @@ test("selected titles the budget never reached skip intake with not_attempted", 
   const run = await intakeRun(store, source);
   assert.equal(run.attempted, 3);
   assert.equal(run.deferred, 0);
+  assertOutcomes(run);
   assert.equal(run.intake.skippedReason, "backlog");
   assert.deepEqual(run.intake.backlogCauses, ["not_attempted"]);
   assert.equal(run.intake.overdueCount, 0);
@@ -2457,6 +2471,41 @@ test("without genre intake the overdue count is never read", async () => {
   const run = await runCatalogJob({store, source, now: capturedAt, admissionThreshold: 950});
   assert.deepEqual(run.errors, []);
   assert.ok(!("intake" in run));
+});
+
+test("a parked show waiting for its recheck is not late work and does not hold intake back", async () => {
+  // Parked 40 days ago, rechecked 10 days ago, next recheck in 20 days.
+  const writes = [[workPath(7001), {dueAt: hoursAfterCapture(20 * 24).toISOString(), failures: 3,
+    parkedAt: beforeCapture(40 * 24 * HOUR_MS), parkedReason: "not_found"}]];
+  const store = await intakeStore({writes});
+  const source = new IntakeSource([], {"10759:1": {ids: [arcane], totalPages: 1, page: 1}});
+  const run = await intakeRun(store, source);
+  assert.equal(run.attempted, 0);
+  assert.equal(run.intake.overdueCount, 0);
+  assert.deepEqual(run.intake.backlogCauses, []);
+  assert.equal(run.intake.ran, true);
+});
+
+test("a gap repair queues a show for repair but keeps a failing or parked show's retry time", async () => {
+  const retry = hoursAfterCapture(10).toISOString();
+  const recheck = hoursAfterCapture(20 * 24).toISOString();
+  const store = createMemoryCatalogStore();
+  await seedCatalog(store, [
+    [showPathOf(7101), {showID: 7101, name: "Show 7101"}], [workPath(7101), {dueAt: retry, refreshDueAt: retry, failures: 2}],
+    [showPathOf(7102), {showID: 7102, name: "Show 7102"}], [workPath(7102), {dueAt: recheck, refreshDueAt: recheck,
+      failures: 3, parkedAt: beforeCapture(HOUR_MS), parkedReason: "not_found"}],
+    [showPathOf(7103), {showID: 7103, name: "Show 7103"}], [workPath(7103), {dueAt: retry, refreshDueAt: retry}],
+    [CONTROL, {scanDone: true, repair: {through: beforeCapture(HOUR_MS), after: null}}]]);
+  const run = await runCatalogJob({store, source: new RecordedSource([]), now: capturedAt});
+  assert.equal(run.recoveryQueued, 3);
+  const [failing, parked, healthy] = await Promise.all([7101, 7102, 7103].map(id => store.readWork(id)));
+  assert.deepEqual([failing.dueAt, failing.forceSeasonRefresh], [retry, true]);
+  assert.deepEqual([parked.dueAt, parked.forceSeasonRefresh], [recheck, true]);
+  // A show that is not failing is still brought forward, so this run tries it.
+  assert.equal(healthy.forceSeasonRefresh, true);
+  assert.equal(run.attempted, 1);
+  assert.deepEqual(run.refreshFailures.map(failure => failure.id), [7103]);
+  assertOutcomes(run);
 });
 
 test("a skipped run says whether another run holds the lease or this slot already ran", async () => {
