@@ -5,7 +5,7 @@ const {test} = require("node:test");
 const {
   INTAKE_GENRES, INTAKE_THRESHOLD, INTAKE_MAX_ADMISSIONS, MAX_GENRE_PAGE,
   INTAKE_WRITE_LIMIT, INTAKE_BYTE_LIMIT, HEADROOM_MAX_AGE_HOURS, INTAKE_TIME_RESERVE_MS,
-  normalizeGenreCursor, nextGenreCursor, intakeHeadroom,
+  INTAKE_LATE_TOLERANCE_MS, SHORTFALL_REASONS, normalizeGenreCursor, nextGenreCursor, intakeHeadroom, backlogCauses,
 } = require("../genre-intake");
 
 const GENRES = [10759, 16, 35, 80, 99, 18, 10751, 10762, 9648, 10765, 10768, 37];
@@ -285,4 +285,43 @@ test("headroom reasons are checked in the specified order", () => {
   assert.equal(intakeHeadroom(stats({status: "overflow", at: stale, pages: 400}), NOW).reason, "browse_not_published");
   assert.equal(intakeHeadroom(stats({at: stale, pages: 400, totalBytes: 5 * MiB}), NOW).reason, "browse_stats_stale");
   assert.equal(intakeHeadroom(stats({pages: 400, totalBytes: 5 * MiB}), NOW).reason, "browse_writes");
+});
+
+// ---- Backlog causes ----
+
+const QUIET = {requests: 0, time: 0, throttled: 0};
+
+test("late work is 24 hours past due, and only requests, time and throttling count as running short", () => {
+  assert.equal(INTAKE_LATE_TOLERANCE_MS, 24 * HOUR);
+  assert.deepEqual([...SHORTFALL_REASONS], ["requests", "time", "throttled"]);
+  assert.ok(Object.isFrozen(SHORTFALL_REASONS));
+});
+
+test("no late work, every title reached and no shortfall gives no causes", () => {
+  assert.deepEqual(backlogCauses({overdueCount: 0, notAttempted: 0, shortfalls: QUIET}), []);
+});
+
+test("pacing and conflict deferrals are not causes", () => {
+  assert.deepEqual(backlogCauses({overdueCount: 0, notAttempted: 0,
+    shortfalls: {...QUIET, batchLimit: 3, callLimit: 2, newerWriter: 1}}), []);
+});
+
+test("each cause is reported on its own and all of them in a fixed order", () => {
+  assert.deepEqual(backlogCauses({overdueCount: 1, notAttempted: 0, shortfalls: QUIET}), ["overdue"]);
+  assert.deepEqual(backlogCauses({overdueCount: null, notAttempted: 0, shortfalls: QUIET}), ["count_failed"]);
+  assert.deepEqual(backlogCauses({overdueCount: 0, notAttempted: 2, shortfalls: QUIET}), ["not_attempted"]);
+  assert.deepEqual(backlogCauses({overdueCount: 0, notAttempted: 0, shortfalls: {...QUIET, requests: 1}}),
+    ["deferred_requests"]);
+  assert.deepEqual(backlogCauses({overdueCount: 0, notAttempted: 0, shortfalls: {...QUIET, time: 1}}),
+    ["deferred_time"]);
+  assert.deepEqual(backlogCauses({overdueCount: 0, notAttempted: 0, shortfalls: {...QUIET, throttled: 1}}),
+    ["deferred_throttled"]);
+  assert.deepEqual(backlogCauses({overdueCount: 5, notAttempted: 1, shortfalls: {throttled: 1, time: 2, requests: 3}}),
+    ["overdue", "not_attempted", "deferred_requests", "deferred_time", "deferred_throttled"]);
+  assert.deepEqual(backlogCauses({overdueCount: null, notAttempted: 1, shortfalls: QUIET}),
+    ["count_failed", "not_attempted"]);
+});
+
+test("missing shortfalls count as none", () => {
+  assert.deepEqual(backlogCauses({overdueCount: 0, notAttempted: 0}), []);
 });

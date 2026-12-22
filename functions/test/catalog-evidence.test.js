@@ -34,6 +34,13 @@ const control = store => store.readDocument(CONTROL);
 const pickEpisode = episode => ({id: episode.id, season_number: episode.season_number,
   episode_number: episode.episode_number, episode_type: episode.episode_type, air_date: episode.air_date});
 
+// Every attempted title ends with exactly one outcome.
+function assertOutcomes(report, label) {
+  const {attempted, published, deferred, failed, unchanged, outOfBudget, parked} = report;
+  assert.equal(published + deferred + failed + unchanged + outOfBudget + parked, attempted,
+    (label ? label + ": " : "") + JSON.stringify({attempted, published, deferred, failed, unchanged, outOfBudget, parked}));
+}
+
 const fullSeries = id => title(id, {status: "Ended", seasons: [{airDate: "2024-01-01", episodes: 3},
   {airDate: "2025-01-06", episodes: 3}]});
 const idle = id => title(id, {seasons: [{airDate: "2025-01-06", episodes: 3}, {airDate: "2025-06-02", episodes: 3}]});
@@ -56,6 +63,7 @@ test("AC7/AC6: every published refresh leaves a time no later than the refresh p
   const report = await world.run(store, NOW, {publishBrowse: true});
   assert.deepEqual(report.errors, []);
   assert.equal(report.published, 4);
+  assertOutcomes(report);
   const expected = {
     11: ["closed", plus(NOW, 30 * DAY)], // a full series is checked again in 30 days
     12: ["open", plus(NOW, 7 * DAY)],
@@ -392,7 +400,7 @@ test("AC15: the sweep covers 200 shows a run in document-ID order and starts aga
   }
 });
 
-test("AC22: a show TMDB answers 404 for is retried weekly once its ordinary retries are used", async () => {
+test("AC22: a show TMDB answers 404 for is parked for 30 days once its ordinary retries are used", async () => {
   async function failing(showEvidence) {
     const store = createMemoryCatalogStore();
     await seed(store, plus(NOW, -HOUR), [[workPath(50), {dueAt: NOW}], [workPath(51), {dueAt: NOW}]]);
@@ -400,28 +408,41 @@ test("AC22: a show TMDB answers 404 for is retried weekly once its ordinary retr
     world.titles.set(51, 500);
     const log = [];
     let at = NOW;
+    let firstParkedAt = null;
     for (let run = 0; run < 4; run++) {
       const report = await world.run(store, at, {showEvidence});
+      assertOutcomes(report);
       const [gone, broken] = await Promise.all([50, 51].map(id => store.readWork(id)));
+      firstParkedAt ??= gone.parkedAt ?? null;
       log.push({failures: gone.failures, wait: Date.parse(gone.dueAt) - Date.parse(at),
         otherWait: Date.parse(broken.dueAt) - Date.parse(at), failingAttempted: report.evidence?.failingAttempted,
-        codes: report.refreshFailures.map(failure => failure.code).sort()});
+        codes: report.refreshFailures.map(failure => failure.code).sort(), parked: report.parked,
+        newlyParked: report.parking.newlyParked, parkedReason: gone.parkedReason ?? null,
+        keptParkedAt: gone.parkedAt == null ? null : gone.parkedAt === firstParkedAt, otherParked: broken.parkedAt ?? null});
       // The next run comes a minute after the 404 show is due again.
       at = plus(gone.dueAt, 60000);
     }
     return log;
   }
-  const codes = ["HTTP_404", "HTTP_500"];
-  assert.deepEqual(await failing(true), [
-    {failures: 1, wait: 6 * HOUR, otherWait: 6 * HOUR, failingAttempted: 0, codes},
-    {failures: 2, wait: 12 * HOUR, otherWait: 12 * HOUR, failingAttempted: 0, codes},
-    // The third failure: a week for the 404, a day for anything else.
-    {failures: 3, wait: 7 * DAY, otherWait: DAY, failingAttempted: 0, codes},
-    {failures: 3, wait: 7 * DAY, otherWait: DAY, failingAttempted: 2, codes},
-  ]);
-  const off = await failing(false);
-  assert.deepEqual(off.map(run => run.wait), [6 * HOUR, 12 * HOUR, DAY, DAY]);
-  assert.deepEqual(off.map(run => run.failingAttempted), [undefined, undefined, undefined, undefined]);
+  const both = ["HTTP_404", "HTTP_500"];
+  const base = {parked: 0, newlyParked: 0, parkedReason: null, keptParkedAt: null, otherParked: null};
+  for (const showEvidence of [true, false]) {
+    const log = await failing(showEvidence);
+    // A parked recheck is not counted as a failing show attempted.
+    const attempted = showEvidence ? 1 : undefined;
+    assert.deepEqual(log, [
+      {failures: 1, wait: 6 * HOUR, otherWait: 6 * HOUR, failingAttempted: showEvidence ? 0 : undefined, codes: both, ...base},
+      {failures: 2, wait: 12 * HOUR, otherWait: 12 * HOUR, failingAttempted: showEvidence ? 0 : undefined, codes: both,
+        ...base},
+      // The third failure parks the 404 show for 30 days, once, as a failure.
+      // Anything else keeps its daily retry.
+      {failures: 3, wait: 30 * DAY, otherWait: DAY, failingAttempted: showEvidence ? 0 : undefined, codes: both, ...base,
+        newlyParked: 1, parkedReason: "not_found", keptParkedAt: true},
+      // At its recheck it is still gone: parked again, without a failure.
+      {failures: 3, wait: 30 * DAY, otherWait: DAY, failingAttempted: attempted, codes: ["HTTP_500"], ...base,
+        parked: 1, parkedReason: "not_found", keptParkedAt: true},
+    ], "showEvidence " + showEvidence);
+  }
 });
 
 test("a listed show whose edit was cosmetic goes back to an age refresh, never to no time at all", async () => {
@@ -443,6 +464,9 @@ test("a listed show whose edit was cosmetic goes back to an age refresh, never t
     assert.equal(requests.filter(request => request.path === "/3/tv/60/changes").length, 1);
     assert.deepEqual(showRequests(requests), []);
     assert.equal(report.attempted, 1);
+    // No refresh was needed after the change check: one outcome, "unchanged".
+    assert.equal(report.unchanged, 1);
+    assertOutcomes(report);
     return store.readWork(60);
   }
   const on = await check(true);
@@ -461,4 +485,273 @@ test("AC17: a lease that ran out is counted as expired in the browse report", as
   const report = await tmdb().run(store, NOW, {requestLimit: 0, publishBrowse: true});
   assert.deepEqual(report.browseCatalog.evidence, {tiers: {airing: 0, open: 2, closed: 0}, expired: 1});
   assert.deepEqual([report.browseCatalog.captions.shown, report.browseCatalog.captions.expired], [1, 1]);
+});
+
+// ---- Outcomes and parked shows ----------------------------------------------
+
+const parkedRow = (id, {dueAt, parkedAt = plus(NOW, -20 * DAY)} = {}) =>
+  [workPath(id), {dueAt, refreshDueAt: dueAt, failures: 3, parkedAt, parkedReason: "not_found"}];
+
+test("a parked show is not refreshed before its recheck, whatever lists it, and the sweep leaves it alone", async () => {
+  const recheck = plus(NOW, 10 * DAY);
+  for (const showEvidence of [true, false]) {
+    const store = createMemoryCatalogStore();
+    // On screen and in today's change list, with a show document so the sweep reads it.
+    await seed(store, plus(NOW, -HOUR), [tracked(80, OLD)[0], parkedRow(80, {dueAt: recheck}),
+      [CONTROL, {browseVisible: [80]}]]);
+    const world = tmdb({titles: [fullSeries(80)], ranking: [80], feed: (_day, number) => page(number, 1, 1, [80])});
+    const report = await world.run(store, NOW, {showEvidence, publishBrowse: true});
+    assertOutcomes(report, String(showEvidence));
+    assert.equal(report.attempted, 0, String(showEvidence));
+    assert.deepEqual(showRequests(world.take()), [], String(showEvidence));
+    const work = await store.readWork(80);
+    assert.deepEqual([work.dueAt, work.refreshDueAt, work.parkedReason, work.failures], [recheck, recheck, "not_found", 3],
+      String(showEvidence));
+    if (showEvidence) assert.equal(report.evidence.rescheduled, 0);
+  }
+});
+
+test("a parked show TMDB has again is published and goes back to its ordinary schedule", async () => {
+  for (const showEvidence of [true, false]) {
+    const store = createMemoryCatalogStore();
+    await seed(store, plus(NOW, -HOUR), [parkedRow(81, {dueAt: plus(NOW, -HOUR)})]);
+    const world = tmdb({titles: [fullSeries(81)]});
+    const report = await world.run(store, NOW, {showEvidence});
+    assert.deepEqual(report.errors, [], String(showEvidence));
+    assert.equal(report.published, 1, String(showEvidence));
+    assert.deepEqual(report.parking, {newlyParked: 0, unparked: 1}, String(showEvidence));
+    assertOutcomes(report, String(showEvidence));
+    const work = await store.readWork(81);
+    assert.deepEqual([work.parkedAt, work.parkedReason, work.failures], [null, null, 0], String(showEvidence));
+    // Its age refresh with show evidence; without it a finished series leaves the queue, as any other does.
+    assert.equal(work.dueAt, showEvidence ? plus(NOW, 30 * DAY) : null, String(showEvidence));
+  }
+});
+
+test("a parked show still gone at its recheck is parked again without an error", async () => {
+  const parkedAt = plus(NOW, -31 * DAY);
+  for (const showEvidence of [true, false]) {
+    const store = createMemoryCatalogStore();
+    await seed(store, plus(NOW, -HOUR), [parkedRow(82, {dueAt: plus(NOW, -HOUR), parkedAt})]);
+    const report = await tmdb().run(store, NOW, {showEvidence});
+    assert.deepEqual(report.errors, [], String(showEvidence));
+    assert.deepEqual(report.refreshFailures, [], String(showEvidence));
+    assert.equal(report.failed, 0, String(showEvidence));
+    assert.equal(report.parked, 1, String(showEvidence));
+    assert.deepEqual(report.parking, {newlyParked: 0, unparked: 0}, String(showEvidence));
+    assertOutcomes(report, String(showEvidence));
+    const work = await store.readWork(82);
+    assert.deepEqual([work.dueAt, work.parkedAt, work.parkedReason, work.failures],
+      [plus(NOW, 30 * DAY), parkedAt, "not_found", 3], String(showEvidence));
+  }
+});
+
+test("a parked show that fails another way goes back to the daily retry and is reported", async () => {
+  const store = createMemoryCatalogStore();
+  await seed(store, plus(NOW, -HOUR), [parkedRow(83, {dueAt: plus(NOW, -HOUR)})]);
+  const world = tmdb();
+  world.titles.set(83, 500);
+  const report = await world.run(store, NOW);
+  assert.equal(report.failed, 1);
+  assert.deepEqual(report.refreshFailures.map(failure => failure.code), ["HTTP_500"]);
+  assertOutcomes(report);
+  const work = await store.readWork(83);
+  assert.deepEqual([work.dueAt, work.parkedAt, work.parkedReason, work.failures], [plus(NOW, DAY), null, null, 3]);
+});
+
+test("a work row TMDB never had, with no show document, reaches parking through its own retries", async () => {
+  // The sweep reads the shows collection, so it never sees this row; parking does not need it to.
+  const store = createMemoryCatalogStore();
+  await seed(store, plus(NOW, -HOUR), [[workPath(84), {dueAt: NOW}]]);
+  const world = tmdb();
+  let at = NOW;
+  for (let run = 0; run < 3; run++) {
+    const report = await world.run(store, at);
+    assertOutcomes(report);
+    at = plus((await store.readWork(84)).dueAt, 60000);
+  }
+  const parked = await store.readWork(84);
+  assert.equal(parked.parkedReason, "not_found");
+  assert.equal(await store.readShow(84), undefined);
+  // Sweep passes before the recheck leave it where it is.
+  for (const days of [1, 15, 29]) {
+    const report = await world.run(store, plus(parked.parkedAt, days * DAY), {requestLimit: 0});
+    assert.equal(report.evidence.rescheduled, 0, String(days));
+  }
+  assert.deepEqual(await store.readWork(84), parked);
+});
+
+test("with show evidence off, a change listing keeps a failing or parked show's retry time", async () => {
+  const retry = plus(NOW, 10 * HOUR);
+  const recheck = plus(NOW, 20 * DAY);
+  const store = createMemoryCatalogStore();
+  await seed(store, plus(NOW, -HOUR), [
+    ...tracked(85, plus(NOW, -20 * DAY), {work: {dueAt: retry, refreshDueAt: retry, failures: 2}}),
+    tracked(86, OLD)[0], parkedRow(86, {dueAt: recheck}),
+  ]);
+  const world = tmdb({feed: (_day, number) => page(number, 1, 2, [85, 86])});
+  const report = await world.run(store, NOW, {showEvidence: false});
+  assert.deepEqual(report.errors, []);
+  assert.equal(report.attempted, 0);
+  const [failing, parked] = await Promise.all([85, 86].map(id => store.readWork(id)));
+  assert.equal(failing.dueAt, retry);
+  assert.equal(parked.dueAt, recheck);
+  // The listing is still recorded for the change check at the retry.
+  assert.deepEqual(failing.window, {startDate: TODAY, endDate: TODAY});
+  assert.deepEqual(parked.window, {startDate: TODAY, endDate: TODAY});
+});
+
+test("with show evidence off, running out of requests after the change check is counted as outOfBudget", async () => {
+  const yesterday = dayOf(NOW, -1);
+  const writes = [...tracked(87, plus(NOW, -20 * DAY), {work: {dueAt: plus(NOW, -HOUR), refreshDueAt: plus(NOW, -HOUR),
+    window: {startDate: yesterday, endDate: yesterday}}})];
+  const histories = new Map([[87, {changes: [{key: "season"}]}]]);
+  // Measure the requests before the history check, then allow exactly those and the check.
+  const probe = createMemoryCatalogStore();
+  await seed(probe, plus(NOW, -HOUR), writes);
+  const measured = tmdb({titles: [fullSeries(87)], histories});
+  await measured.run(probe, NOW, {showEvidence: false});
+  const before = measured.take().findIndex(request => request.path === "/3/tv/87/changes");
+  assert.ok(before > 0, "precondition: the probe checked show 87's history");
+  const store = createMemoryCatalogStore();
+  await seed(store, plus(NOW, -HOUR), writes);
+  const world = tmdb({titles: [fullSeries(87)], histories});
+  const report = await world.run(store, NOW, {showEvidence: false, requestLimit: before + 1});
+  assert.equal(report.attempted, 1);
+  assert.equal(report.outOfBudget, 1);
+  assert.equal(report.deferred, 0);
+  assertOutcomes(report);
+  assert.deepEqual(showRequests(world.take()), []);
+});
+
+// One run per step, each a minute after the show is due again. A step may
+// change the fixture first. Returns each run's row, wait, show requests and codes.
+async function retryRuns(world, store, id, steps, showEvidence = true) {
+  const log = [];
+  let at = NOW;
+  for (const step of steps) {
+    step?.();
+    const report = await world.run(store, at, {showEvidence});
+    assertOutcomes(report);
+    const work = await store.readWork(id);
+    log.push({work, wait: Date.parse(work.dueAt) - Date.parse(at), shows: showRequests(world.take()),
+      codes: report.refreshFailures.map(failure => failure.code)});
+    at = plus(work.dueAt, 60000);
+  }
+  return log;
+}
+
+test("a season TMDB answers 404 for never parks the show: ordinary retries, and the next try starts from the show", async () => {
+  for (const showEvidence of [true, false]) {
+    const store = createMemoryCatalogStore();
+    await seed(store, plus(NOW, -HOUR), [[workPath(90), {dueAt: NOW}]]);
+    const world = tmdb({titles: [fullSeries(90)]});
+    // The show is there; its seasons are not, alone or appended.
+    world.titles.get(90).seasons = [];
+    const fetchImpl = world.fetchImpl;
+    world.fetchImpl = async url => /\/season\/\d+$/.test(url.pathname) ?
+      (world.requests.push({path: url.pathname}), new Response("{}", {status: 404})) : fetchImpl(url);
+    const log = await retryRuns(world, store, 90, [null, null, null], showEvidence);
+    assert.deepEqual(log.map(run => run.wait), [6 * HOUR, 12 * HOUR, DAY], String(showEvidence));
+    for (const run of log) {
+      assert.deepEqual(run.codes, ["HTTP_404"], String(showEvidence));
+      assert.deepEqual(run.shows, [90], String(showEvidence) + ": the show is requested again each time");
+      assert.equal(run.work.stage, null, String(showEvidence));
+      assert.equal(run.work.parkedAt, undefined, String(showEvidence));
+      assert.equal(run.work.notFoundStreak, undefined, String(showEvidence));
+    }
+  }
+});
+
+test("only consecutive show 404s park: other failures in between reset the count", async () => {
+  for (const showEvidence of [true, false]) {
+    const store = createMemoryCatalogStore();
+    await seed(store, plus(NOW, -HOUR), [[workPath(91), {dueAt: NOW}]]);
+    const world = tmdb();
+    const fetchImpl = world.fetchImpl;
+    let down = false;
+    world.fetchImpl = async url => {
+      if (down && url.pathname === "/3/tv/91") {
+        world.requests.push({path: url.pathname});
+        throw new TypeError("fetch failed");
+      }
+      return fetchImpl(url);
+    };
+    const setDown = value => () => { down = value; };
+    // Down, down, 404, 404, down, 404, 404, 404.
+    const log = await retryRuns(world, store, 91, [setDown(true), null, setDown(false), null, setDown(true),
+      setDown(false), null, null], showEvidence);
+    const label = String(showEvidence);
+    assert.deepEqual(log.map(run => run.work.notFoundStreak ?? 0), [0, 0, 1, 2, 0, 1, 2, 3], label);
+    assert.deepEqual(log.map(run => run.work.parkedReason ?? null),
+      [null, null, null, null, null, null, null, "not_found"], label);
+    // Failures count every kind for the backoff, as before; only the third show 404 in a row parks.
+    assert.deepEqual(log.map(run => run.wait), [6 * HOUR, 12 * HOUR, DAY, DAY, DAY, DAY, DAY, 30 * DAY], label);
+    assert.deepEqual(log.map(run => run.codes[0] === "HTTP_404"), [false, false, true, true, false, true, true, true], label);
+  }
+});
+
+test("a 404 from a show's change history leaves the not-found count and any parking as they are", async () => {
+  for (const showEvidence of [true, false]) {
+    const label = String(showEvidence);
+    const store = createMemoryCatalogStore();
+    // Listed today, so a 404 for the history range is not an expired range and fails the refresh.
+    const window = {startDate: TODAY, endDate: TODAY};
+    await seed(store, plus(NOW, -HOUR), [
+      [workPath(92), {dueAt: plus(NOW, -HOUR), refreshDueAt: plus(NOW, -HOUR), failures: 2, notFoundStreak: 2, window}],
+      [workPath(93), {dueAt: plus(NOW, -HOUR), refreshDueAt: plus(NOW, -HOUR), failures: 3, notFoundStreak: 3,
+        parkedAt: OLD, parkedReason: "not_found", window}]]);
+    const world = tmdb();
+    const fetchImpl = world.fetchImpl;
+    world.fetchImpl = async url => /^\/3\/tv\/9[23]\/changes$/.test(url.pathname) ?
+      (world.requests.push({path: url.pathname}), new Response("{}", {status: 404})) : fetchImpl(url);
+    const report = await world.run(store, NOW, {showEvidence});
+    assertOutcomes(report, label);
+    assert.deepEqual(report.refreshFailures.map(failure => [failure.id, failure.code, failure.phase]),
+      [[92, "HTTP_404", "history"], [93, "HTTP_404", "history"]].sort(), label);
+    assert.deepEqual(showRequests(world.take()), [], label);
+    assert.equal(report.parking.newlyParked, 0, label);
+    const [listed, parked] = await Promise.all([92, 93].map(id => store.readWork(id)));
+    // Ordinary backoff, streak unchanged.
+    assert.deepEqual([listed.failures, listed.notFoundStreak, listed.dueAt, listed.parkedAt],
+      [3, 2, plus(NOW, DAY), undefined], label);
+    // Still parked, still on its parked recheck time.
+    assert.deepEqual([parked.notFoundStreak, parked.parkedAt, parked.parkedReason, parked.dueAt],
+      [3, OLD, "not_found", plus(NOW, 30 * DAY)], label);
+  }
+});
+
+test("a show request TMDB answers ends a run of show 404s, even if the refresh is then deferred", async () => {
+  for (const {showEvidence, misses} of [true, false].flatMap(showEvidence =>
+    [2, 3].map(misses => ({showEvidence, misses})))) {
+    const label = `evidence=${showEvidence}, misses=${misses}`;
+    const store = createMemoryCatalogStore();
+    await seed(store, plus(NOW, -HOUR), [[workPath(94), {dueAt: NOW}]]);
+    // Three batches of seasons: one run takes two, so the third waits and the stage is kept.
+    const seasons = Array.from({length: 41}, () => ({episodes: 1, airDate: "2025-01-01"}));
+    const world = tmdb({titles: [title(94, {status: "Ended", seasons})]});
+    const fetchImpl = world.fetchImpl;
+    let gone = true;
+    world.fetchImpl = async url => gone && url.pathname === "/3/tv/94" ?
+      (world.requests.push({path: url.pathname}), new Response("{}", {status: 404})) : fetchImpl(url);
+    const log = await retryRuns(world, store, 94, [...Array(misses).fill(null), () => { gone = false; }], showEvidence);
+    const recovered = log.at(-1).work;
+    assert.equal(Boolean(log.at(-2).work.parkedAt), misses === 3, label);
+    assert.equal(recovered.notFoundStreak, 0, label);
+    assert.equal(recovered.parkedAt ?? null, null, label);
+    assert.equal(recovered.parkedReason ?? null, null, label);
+    assert.ok(recovered.stage, label);
+    // A relevant change discards the stage, and the show is gone again: the count starts over.
+    const at = plus(recovered.dueAt, HOUR);
+    const lease = await store.acquire(at);
+    await store.apply(lease.token, [[workPath(94), {stage: null}], [CONTROL, {token: null, leaseUntil: null}]]);
+    gone = true;
+    const run = await world.run(store, plus(at, HOUR), {showEvidence});
+    const work = await store.readWork(94);
+    assert.equal(work.notFoundStreak, 1, label);
+    assert.equal(work.parkedAt ?? null, null, label);
+    assert.equal(run.failed, 1, label);
+    assert.equal(run.parked, 0, label);
+    assert.ok(Date.parse(work.dueAt) <= Date.parse(at) + HOUR + DAY, label);
+  }
 });

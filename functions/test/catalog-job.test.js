@@ -20,7 +20,8 @@ after(() => {
 });
 
 const {runCatalogJob} = require("../catalog-job");
-const {CONTROL, workPath, createMemoryCatalogStore} = require("../catalog-store");
+const {runHealth} = require("../run-health");
+const {CONTROL, workPath, showPath: showPathOf, createMemoryCatalogStore} = require("../catalog-store");
 const {createCatalogSource} = require("../catalog-source");
 const pilot = require("../../bingeable/Data/Repositories/pilot-catalog.json");
 const breakingBad = 1396;
@@ -102,6 +103,13 @@ function appendedSeasons(url) {
 const capturedAt = new Date(pilot.captured_at);
 function hoursAfterCapture(hours) {
   return new Date(capturedAt.getTime() + hours * 60 * 60 * 1000);
+}
+
+// Every attempted title ends with exactly one outcome.
+function assertOutcomes(run, label) {
+  const {attempted, published, deferred, failed, unchanged, outOfBudget, parked} = run;
+  assert.equal(published + deferred + failed + unchanged + outOfBudget + parked, attempted,
+    (label ? label + ": " : "") + JSON.stringify({attempted, published, deferred, failed, unchanged, outOfBudget, parked}));
 }
 
 test("Firebase schedules a catalog run every 6 hours UTC", () => {
@@ -1046,8 +1054,9 @@ class SpentIntakeSource extends RankingSource {
 }
 
 // `headroom: null` leaves browseHeadroom unrecorded.
-async function intakeStore({headroom = freshHeadroom(), control = {}, writes = [], shows, countError = null} = {}) {
-  const store = createMemoryCatalogStore({shows, countError});
+async function intakeStore({headroom = freshHeadroom(), control = {}, writes = [], shows, countError = null,
+  dueCountError = null} = {}) {
+  const store = createMemoryCatalogStore({shows, countError, dueCountError});
   const fields = {scanDone: true, ...control};
   if (headroom !== null) fields.browseHeadroom = headroom;
   await seedCatalog(store, [...writes, [CONTROL, fields]]);
@@ -1070,10 +1079,11 @@ test("intake is off by default and with genreIntake false: no discover request a
   }
 });
 
-test("with 30 due titles intake is skipped as backlog, makes no request and keeps the cursor", async () => {
+test("a late title the run could not reach skips intake as backlog, makes no request and keeps the cursor", async () => {
   const oldest = "2026-11-01T00:00:00.000Z";
-  // Unknown IDs: each refresh fails after one request, which still counts as attempted.
-  const writes = range(7001, 30).map((id, i) =>
+  // Unknown IDs: each refresh fails after one request, which still counts as
+  // attempted and moves the title's time on. The 31st stays a month late.
+  const writes = range(7001, 31).map((id, i) =>
     [workPath(id), {dueAt: new Date(Date.parse(oldest) + i * 60 * 60 * 1000).toISOString()}]);
   const cursor = intakeCursor({next: 4, pages: {99: 3}});
   const store = await intakeStore({writes, control: {genreIntake: cursor}});
@@ -1083,6 +1093,9 @@ test("with 30 due titles intake is skipped as backlog, makes no request and keep
   assert.deepEqual(source.genreCalls, []);
   assert.equal(run.intake.ran, false);
   assert.equal(run.intake.skippedReason, "backlog");
+  assert.deepEqual(run.intake.backlogCauses, ["overdue"]);
+  assert.equal(run.intake.dueCount, 30);
+  assert.equal(run.intake.overdueCount, 1);
   assert.equal(run.oldestDueAt, oldest);
   assert.deepEqual((await store.readCampaign(CONTROL)).genreIntake, cursor);
   assert.equal(await store.readWork(arcane), undefined);
@@ -1127,7 +1140,7 @@ test("a short backlog admits up to 4 titles from one genre page and refreshes th
   assert.equal(intakeAdmits[0].options.limit, 4);
   assert.equal(intakeAdmits[0].options.now, capturedAt.toISOString());
   assert.deepEqual(first.intake, {ran: true, skippedReason: null, genre: 10759, page: 1, returned: 6, totalPages: 3,
-    alreadyKnown: 1, admitted: 4, workCount: 1});
+    alreadyKnown: 1, admitted: 4, workCount: 1, backlogCauses: [], dueCount: 1, overdueCount: 0});
   const admitted = [arcane, houseOfTheDragon, severance, 5001];
   for (const id of admitted) assert.equal((await store.readWork(id))?.dueAt, capturedAt.toISOString(), "show " + id);
   assert.equal(await store.readWork(5002), undefined, "the fifth unknown title is refused");
@@ -1324,7 +1337,8 @@ test("intake is skipped as no_time when the run is out of time", async (t) => {
     late = true;
     return {ids: [], complete: true, metadata: []};
   };
-  const run = await intakeRun(store, source);
+  const run = await intakeRun(store, source, {publishBrowse: true});
+  assert.deepEqual(runHealth(run), {status: "degraded", reasons: ["publish_failed"]});
   assert.deepEqual(source.genreCalls, []);
   assert.equal(run.intake.ran, false);
   assert.equal(run.intake.skippedReason, "no_time");
@@ -1414,7 +1428,7 @@ test("a lease lost before admission writes neither admissions nor the cursor, an
     assert.deepEqual((await store.readCampaign(CONTROL)).genreIntake, intakeCursor({next: 1}));
   });
 
-test("a deferred title stops intake even when requests and time remain", async () => {
+test("a long title deferred by its per-run season limit no longer stops intake", async () => {
   // A synthetic 41-season series: one turn fetches at most 2 batches of 20
   // seasons, so the title is deferred to the next run with budget unused.
   // (Was 21 seasons when the limit was 20 seasons per turn.)
@@ -1440,12 +1454,14 @@ test("a deferred title stops intake even when requests and time remain", async (
   assert.equal(run.attempted, 1);
   assert.equal(run.failed, 0, run.errors.join("; "));
   assert.equal(run.deferred, 1, "precondition: the long series is deferred");
+  assertOutcomes(run);
   assert.ok(source.remainingRequests > 1, "precondition: requests remain");
-  assert.deepEqual(source.genreCalls, []);
-  assert.equal(run.intake.ran, false);
-  assert.equal(run.intake.skippedReason, "backlog");
-  assert.equal(await store.readWork(arcane), undefined);
-  assert.equal((await store.readCampaign(CONTROL)).genreIntake, undefined);
+  // The deferral is pacing: the title is due again at once, so it is not late.
+  assert.deepEqual(source.genreCalls, [{genreID: 10759, page: 1}]);
+  assert.equal(run.intake.ran, true);
+  assert.deepEqual(run.intake.backlogCauses, []);
+  assert.equal(run.intake.overdueCount, 0);
+  assert.equal((await store.readWork(arcane))?.dueAt, capturedAt.toISOString());
 });
 
 // ---- Review fixes (genre-discovery-intake phase 4, second pass) ----
@@ -1469,8 +1485,26 @@ async function runWithElapsed(t, elapsed) {
   return {run, source, store};
 }
 
+test("a deadline between Discover and Browse reports the missed publication", async t => {
+  const start = performance.now();
+  let elapsed = 0;
+  t.mock.method(performance, "now", () => start + elapsed);
+  const store = await intakeStore({shows: comedyShows});
+  const publish = store.publishDiscoverPage.bind(store);
+  store.publishDiscoverPage = async (...args) => {
+    const result = await publish(...args);
+    elapsed = 481000;
+    return result;
+  };
+  const run = await intakeRun(store, new IntakeSource([]), {publishBrowse: true});
+  assert.equal(run.discoverPage, "published");
+  assert.equal(run.browseCatalog, undefined);
+  assert.deepEqual(runHealth(run), {status: "degraded", reasons: ["publish_failed"]});
+});
+
 test("with about 30 s left, intake is skipped as no_time and both publishes still run", async (t) => {
   const {run, source, store} = await runWithElapsed(t, 450000);
+  assert.equal(runHealth(run).status, "ok");
   assert.deepEqual(source.genreCalls, []);
   assert.equal(run.intake.ran, false);
   assert.equal(run.intake.skippedReason, "no_time");
@@ -1551,6 +1585,7 @@ test("a failed count during intake admits nothing, reports count_failed and retr
   assert.deepEqual(source.genreCalls, [{genreID: 10759, page: 1}]);
   assert.equal(run.intake.skippedReason, "count_failed");
   assert.equal(run.intake.admitted, 0);
+  assert.deepEqual(runHealth(run), {status: "degraded", reasons: ["count_failed"]});
   for (const id of [arcane, 5001]) assert.equal(await store.readWork(id), undefined);
   // The page was never evaluated, so it counts as a failure: same genre and page, failures 1.
   assert.deepEqual((await store.readCampaign(CONTROL)).genreIntake, intakeCursor({next: 0, pages: {10759: 1}, failures: 1}));
@@ -1560,7 +1595,7 @@ test("a failed count during intake admits nothing, reports count_failed and retr
 test("the flag-off report has no intake key and otherwise the same keys as before", async () => {
   const observability = ["oldestDueAt", "firstPassRequests", "firstPassTitles", "feedRequests", "recheckRequests",
     "changeSlotsUsed", "seasonBatchRequests", "seasonsFetched", "batchSplits", "maxBatchBytes", "missingAppendedSeasons",
-    "refreshFailures"];
+    "refreshFailures", "unchanged", "outOfBudget", "parked", "parking"];
   const before = ["attempted", "published", "deferred", "failed", "changePages", "changeGaps", "recoveryQueued",
     "errors", "admissions", "discoverPage", "browseCatalog"].sort();
   const keys = run => Object.keys(run).filter(key => !observability.includes(key)).sort();
@@ -2196,6 +2231,7 @@ test("AC3: with 61 due shows the job attempts 30 by default and 60 with titleLim
     const run = await runCatalogJob({store, source, now: capturedAt, ...options});
     assert.equal(run.attempted, attempted, JSON.stringify(options));
     assert.equal(run.failed, attempted);
+    assertOutcomes(run, JSON.stringify(options));
     assert.equal(paths().filter(path => /^\/3\/tv\/\d+$/.test(path)).length, attempted);
   }
 });
@@ -2243,6 +2279,7 @@ test("AC4(a): 60 due shows needing more than 200 requests stop at exactly 200, b
   assert.ok(run.published > 0);
   assert.equal(run.missingAppendedSeasons, run.seasonBatchRequests * COSTLY_SEASONS);
   assert.equal(run.deferred, 1);
+  assertOutcomes(run);
 });
 
 test("AC4(b): 25 changed shows and 65 backlog rows fill 20 change places and 40 backlog places", async () => {
@@ -2254,6 +2291,7 @@ test("AC4(b): 25 changed shows and 65 backlog rows fill 20 change places and 40 
   const run = await runCatalogJob({store, source, now: capturedAt, titleLimit: devCaps.titles});
   assert.equal(run.changeSlotsUsed, 20);
   assert.equal(run.attempted, 60);
+  assertOutcomes(run);
   // A changed show starts with its history request, a backlog show with its
   // show request; each then fails on the fake's 404.
   const historyIDs = paths().filter(path => /^\/3\/tv\/\d+\/changes$/.test(path)).map(path => Number(path.split("/")[3]));
@@ -2264,14 +2302,27 @@ test("AC4(b): 25 changed shows and 65 backlog rows fill 20 change places and 40 
   assert.equal(new Set(showIDs).size, 40);
 });
 
-test("AC4(c): with 60 due titles intake is skipped as backlog and makes no request", async () => {
+test("AC4(c): with 60 due titles, all reached, a full queue alone does not stop intake", async () => {
+  const store = await intakeStore({writes: dueRows(range(7001, 60))});
+  const {source, paths} = fakeTMDB({requestLimit: devCaps.requests, genre: [arcane]});
+  const run = await intakeRun(store, source, {titleLimit: devCaps.titles});
+  assert.equal(run.attempted, 60);
+  assert.equal(run.intake.dueCount, 60);
+  assert.deepEqual(run.intake.backlogCauses, []);
+  assert.equal(run.intake.ran, true);
+  assert.ok(paths().includes("/3/discover/tv"));
+  assert.equal((await store.readWork(arcane))?.dueAt, capturedAt.toISOString());
+});
+
+test("AC4(c): with 61 month-old due titles the one left over skips intake as overdue", async () => {
   const cursor = intakeCursor({next: 0});
-  const store = await intakeStore({writes: dueRows(range(7001, 60)), control: {genreIntake: cursor}});
+  const store = await intakeStore({writes: dueRows(range(7001, 61)), control: {genreIntake: cursor}});
   const {source, paths} = fakeTMDB({requestLimit: devCaps.requests, genre: [arcane]});
   const run = await intakeRun(store, source, {titleLimit: devCaps.titles});
   assert.equal(run.attempted, 60);
   assert.equal(run.intake.ran, false);
   assert.equal(run.intake.skippedReason, "backlog");
+  assert.deepEqual(run.intake.backlogCauses, ["overdue"]);
   assert.ok(!paths().includes("/3/discover/tv"));
   assert.deepEqual((await store.readCampaign(CONTROL)).genreIntake, cursor);
   assert.equal(await store.readWork(arcane), undefined);
@@ -2288,6 +2339,214 @@ test("AC4(c): with 59 due titles, all attempted, intake runs", async () => {
     [["10759", "1"]]);
   assert.equal(run.intake.ran, true);
   assert.equal((await store.readWork(arcane))?.dueAt, capturedAt.toISOString());
+});
+
+// ---- Intake backlog gate: late work and runs that ran short ----------------
+
+const MINUTE_MS = 60 * 1000;
+const beforeCapture = ms => new Date(capturedAt.getTime() - ms).toISOString();
+// Due within the last hour, a minute apart: due, but not late.
+const recentRows = ids => ids.map((id, i) => [workPath(id), {dueAt: beforeCapture((i + 1) * MINUTE_MS)}]);
+
+// A finished show with LONG_SEASONS one-episode seasons: three batches, of
+// which one turn takes two. Every other show is a 404.
+const LONG_SEASONS = 41;
+function longShowRoute(longID) {
+  const season = number => ({id: longID * 100 + number, season_number: number, episodes: [{id: longID * 1000 + number,
+    show_id: longID, season_number: number, episode_number: 1, air_date: "2020-01-01"}]});
+  return url => {
+    if (showIDOf(url) !== longID) return 404;
+    const single = /\/season\/(\d+)$/.exec(url.pathname);
+    if (single) return season(Number(single[1]));
+    const body = {id: longID, name: "Show " + longID, status: "Ended", number_of_seasons: LONG_SEASONS,
+      number_of_episodes: LONG_SEASONS, next_episode_to_air: null, seasons: range(1, LONG_SEASONS).map(number =>
+        ({id: longID * 100 + number, season_number: number, episode_count: 1, air_date: "2020-01-01"}))};
+    for (const number of appendedSeasons(url) ?? []) body["season/" + number] = season(number);
+    return body;
+  };
+}
+
+// Requests a run makes before its first refresh, measured on a copy.
+async function requestsBeforeFirstShow(writes, firstID, options = {}) {
+  const store = await intakeStore({writes});
+  const {source, paths} = fakeTMDB({requestLimit: devCaps.requests, route: longShowRoute(firstID)});
+  await intakeRun(store, source, options);
+  const index = paths().indexOf("/3/tv/" + firstID);
+  assert.ok(index > 0, "precondition: the probe reached show " + firstID);
+  return index;
+}
+
+test("steady state: 60 due, none late, one long show paced by its batch limit, intake runs", async () => {
+  const longID = 880002;
+  // The long show is the oldest, 23 hours due; 59 more are due within the hour.
+  const writes = [[workPath(longID), {dueAt: beforeCapture(23 * HOUR_MS)}], ...recentRows(range(7001, 59))];
+  const store = await intakeStore({writes});
+  const {source, paths} = fakeTMDB({requestLimit: devCaps.requests, genre: [arcane], route: longShowRoute(longID)});
+  const run = await intakeRun(store, source, {titleLimit: devCaps.titles});
+  assert.equal(run.attempted, 60);
+  assert.equal(run.failed, 59);
+  assert.equal(run.deferred, 1, "precondition: the long show is deferred");
+  assertOutcomes(run);
+  assert.equal(paths().filter(path => path === "/3/tv/" + longID).length, 3, "show and two batches, then paced");
+  assert.ok(source.remainingRequests > 1, "precondition: requests remain");
+  // The old gate skipped this run: a full queue and a deferral.
+  assert.equal(run.intake.dueCount, devCaps.titles);
+  assert.deepEqual(run.intake.backlogCauses, []);
+  assert.equal(run.intake.overdueCount, 0);
+  assert.equal(run.intake.skippedReason, null);
+  assert.equal(run.intake.ran, true);
+  assert.ok(paths().includes("/3/discover/tv"));
+  assert.equal((await store.readWork(arcane))?.dueAt, capturedAt.toISOString());
+});
+
+test("work left 30 hours past due skips intake with the overdue cause and its count", async () => {
+  // One title per run: the older is attempted, the 30-hour one is left late.
+  const writes = [[workPath(7001), {dueAt: beforeCapture(31 * HOUR_MS)}],
+    [workPath(7002), {dueAt: beforeCapture(30 * HOUR_MS)}]];
+  const store = await intakeStore({writes});
+  const source = new IntakeSource([], {"10759:1": {ids: [arcane], totalPages: 1, page: 1}});
+  const run = await intakeRun(store, source, {titleLimit: 1});
+  assert.equal(run.attempted, 1);
+  assert.equal(run.intake.ran, false);
+  assert.equal(run.intake.skippedReason, "backlog");
+  assert.deepEqual(run.intake.backlogCauses, ["overdue"]);
+  assert.equal(run.intake.overdueCount, 1);
+  assert.equal(run.intake.dueCount, 1);
+  assert.deepEqual(source.genreCalls, []);
+  assert.equal(await store.readWork(arcane), undefined);
+});
+
+test("work exactly 24 hours past due is late; 23 hours is not", async () => {
+  for (const [hours, late] of [[24, true], [23, false]]) {
+    const writes = [[workPath(7001), {dueAt: beforeCapture(40 * HOUR_MS)}],
+      [workPath(7002), {dueAt: beforeCapture(hours * HOUR_MS)}]];
+    const store = await intakeStore({writes});
+    const source = new IntakeSource([], {"10759:1": {ids: [arcane], totalPages: 1, page: 1}});
+    const run = await intakeRun(store, source, {titleLimit: 1});
+    assert.equal(run.intake.ran, !late, String(hours));
+    assert.deepEqual(run.intake.backlogCauses, late ? ["overdue"] : [], String(hours));
+    assert.equal(run.intake.overdueCount, late ? 1 : 0, String(hours));
+  }
+});
+
+test("a show deferred because the request budget ran out skips intake with the budget cause", async () => {
+  const longID = 880003;
+  const writes = [[workPath(longID), {dueAt: beforeCapture(HOUR_MS)}]];
+  // Enough for the run's first requests, the show and one batch.
+  const requestLimit = await requestsBeforeFirstShow(writes, longID) + 2;
+  const store = await intakeStore({writes});
+  const {source, paths} = fakeTMDB({requestLimit, genre: [arcane], route: longShowRoute(longID)});
+  const run = await intakeRun(store, source);
+  assert.equal(source.remainingRequests, 0);
+  assert.equal(run.attempted, 1);
+  assert.equal(run.deferred, 1);
+  assertOutcomes(run);
+  assert.equal(run.intake.ran, false);
+  assert.equal(run.intake.skippedReason, "backlog");
+  assert.deepEqual(run.intake.backlogCauses, ["deferred_requests"]);
+  assert.equal(run.intake.overdueCount, 0);
+  assert.ok(!paths().includes("/3/discover/tv"));
+});
+
+test("selected titles the budget never reached skip intake with not_attempted", async () => {
+  const writes = recentRows(range(7001, 10));
+  // Enough for the run's first requests and three 404 shows.
+  const requestLimit = await requestsBeforeFirstShow([[workPath(880004), {dueAt: beforeCapture(2 * HOUR_MS)}],
+    ...writes], 880004) + 3;
+  const store = await intakeStore({writes});
+  const {source} = fakeTMDB({requestLimit, genre: [arcane]});
+  const run = await intakeRun(store, source);
+  assert.equal(run.attempted, 3);
+  assert.equal(run.deferred, 0);
+  assertOutcomes(run);
+  assert.equal(run.intake.skippedReason, "backlog");
+  assert.deepEqual(run.intake.backlogCauses, ["not_attempted"]);
+  assert.equal(run.intake.overdueCount, 0);
+});
+
+test("a failed or invalid overdue count skips intake as count_failed and the run still publishes", async () => {
+  const failing = await intakeStore({dueCountError: new Error("aggregate unavailable")});
+  const invalid = await intakeStore();
+  invalid.countDue = async () => -1;
+  for (const [name, store] of [["thrown", failing], ["invalid", invalid]]) {
+    const source = new IntakeSource([breakingBad], {"10759:1": {ids: [arcane], totalPages: 1, page: 1}});
+    const run = await intakeRun(store, source, {publishBrowse: true});
+    assert.equal(run.intake.ran, false, name);
+    assert.equal(run.intake.skippedReason, "backlog", name);
+    assert.deepEqual(run.intake.backlogCauses, ["count_failed"], name);
+    assert.equal(run.intake.overdueCount, null, name);
+    assert.deepEqual(run.errors, ["Overdue count unavailable"], name);
+    assert.deepEqual(source.genreCalls, [], name);
+    assert.equal(run.published, 1, name);
+    assert.equal(run.browseCatalog.status, "published", name);
+    assert.ok(store.readDiscoverPage(), name);
+    const control = await store.readCampaign(CONTROL);
+    assert.equal(control.lastRun, capturedAt.toISOString(), name);
+    assert.equal(control.token, null, name);
+  }
+});
+
+test("without genre intake the overdue count is never read", async () => {
+  const store = await intakeStore({dueCountError: new Error("aggregate unavailable")});
+  const source = new IntakeSource([breakingBad]);
+  const run = await runCatalogJob({store, source, now: capturedAt, admissionThreshold: 950});
+  assert.deepEqual(run.errors, []);
+  assert.ok(!("intake" in run));
+});
+
+test("a parked show waiting for its recheck is not late work and does not hold intake back", async () => {
+  // Parked 40 days ago, rechecked 10 days ago, next recheck in 20 days.
+  const writes = [[workPath(7001), {dueAt: hoursAfterCapture(20 * 24).toISOString(), failures: 3,
+    parkedAt: beforeCapture(40 * 24 * HOUR_MS), parkedReason: "not_found"}]];
+  const store = await intakeStore({writes});
+  const source = new IntakeSource([], {"10759:1": {ids: [arcane], totalPages: 1, page: 1}});
+  const run = await intakeRun(store, source);
+  assert.equal(run.attempted, 0);
+  assert.equal(run.intake.overdueCount, 0);
+  assert.deepEqual(run.intake.backlogCauses, []);
+  assert.equal(run.intake.ran, true);
+});
+
+test("a gap repair queues a show for repair but keeps a failing or parked show's retry time", async () => {
+  const retry = hoursAfterCapture(10).toISOString();
+  const recheck = hoursAfterCapture(20 * 24).toISOString();
+  const store = createMemoryCatalogStore();
+  await seedCatalog(store, [
+    [showPathOf(7101), {showID: 7101, name: "Show 7101"}], [workPath(7101), {dueAt: retry, refreshDueAt: retry, failures: 2}],
+    [showPathOf(7102), {showID: 7102, name: "Show 7102"}], [workPath(7102), {dueAt: recheck, refreshDueAt: recheck,
+      failures: 3, parkedAt: beforeCapture(HOUR_MS), parkedReason: "not_found"}],
+    [showPathOf(7103), {showID: 7103, name: "Show 7103"}], [workPath(7103), {dueAt: retry, refreshDueAt: retry}],
+    [CONTROL, {scanDone: true, repair: {through: beforeCapture(HOUR_MS), after: null}}]]);
+  const run = await runCatalogJob({store, source: new RecordedSource([]), now: capturedAt});
+  assert.equal(run.recoveryQueued, 3);
+  const [failing, parked, healthy] = await Promise.all([7101, 7102, 7103].map(id => store.readWork(id)));
+  assert.deepEqual([failing.dueAt, failing.forceSeasonRefresh], [retry, true]);
+  assert.deepEqual([parked.dueAt, parked.forceSeasonRefresh], [recheck, true]);
+  // A show that is not failing is still brought forward, so this run tries it.
+  assert.equal(healthy.forceSeasonRefresh, true);
+  assert.equal(run.attempted, 1);
+  assert.deepEqual(run.refreshFailures.map(failure => failure.id), [7103]);
+  assertOutcomes(run);
+});
+
+test("a skipped run says whether another run holds the lease or this slot already ran", async () => {
+  // Another run took the lease a minute ago and still holds it.
+  const held = async control => {
+    const store = await intakeStore({control});
+    assert.ok(await store.acquire(beforeCapture(MINUTE_MS)), "precondition: the other run holds the lease");
+    return store;
+  };
+  const cases = [
+    [await held({}), "lease_held"],
+    [await intakeStore({control: {lastRun: capturedAt.toISOString()}}), "already_ran"],
+    [await intakeStore({control: {lastRun: hoursAfterCapture(1).toISOString()}}), "already_ran"],
+  ];
+  for (const [store, reason] of cases) {
+    const source = new IntakeSource([breakingBad]);
+    const run = await intakeRun(store, source);
+    assert.deepEqual(run, {skipped: true, skippedReason: reason}, reason);
+    assert.deepEqual(source.calls, [], reason);
+  }
 });
 
 // ---- Phase 1 diagnostics: windowAt, lastCheck, re-hide counts ---------------

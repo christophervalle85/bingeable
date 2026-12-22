@@ -691,10 +691,17 @@ test("a work row written before batching resumes its staged seasons in batches",
 
 // A season of 205 episodes occupies a planned batch on its own.
 const longTitle = (id, seasons = 14) => synthetic(id, Array(seasons).fill(205));
+// Every attempted title, continued or not, ends with exactly one outcome.
 async function runVisible(store, upstream, {requestLimit = 200, now = capturedAt, ...options} = {}) {
   const source = sourceFor(upstream, {requestLimit});
-  return runCatalogJob({store, source, now, titleLimit: 60, showEvidence: true,
+  const report = await runCatalogJob({store, source, now, titleLimit: 60, showEvidence: true,
     publishBrowse: true, continueVisible: true, ...options});
+  if (!report.skipped) {
+    const {attempted, published, deferred, failed, unchanged, outOfBudget, parked} = report;
+    assert.equal(published + deferred + failed + unchanged + outOfBudget + parked, attempted,
+      JSON.stringify({attempted, published, deferred, failed, unchanged, outOfBudget, parked}));
+  }
+  return report;
 }
 
 function assertBothPages(report) {
