@@ -35,13 +35,18 @@ final class AppContainer: ObservableObject {
     let catalogLaunch: CatalogLaunch
 #endif
 
-    init() {
+    /// Tests pass their own session and sync services.
+    init(
+        sessionManager injectedSession: SessionManager? = nil,
+        librarySyncService: (any LibrarySyncServicing)? = nil,
+        profileSyncService: (any ProfileSyncServicing)? = nil
+    ) {
         let environment = ProcessInfo.processInfo.environment
 #if DEBUG
         let resetScript = PasswordResetUITestScript(environment: environment)
-        let sessionManager = SessionManager(authAdapter: resetScript?.makeAuthAdapter())
+        let sessionManager = injectedSession ?? SessionManager(authAdapter: resetScript?.makeAuthAdapter())
 #else
-        let sessionManager = SessionManager()
+        let sessionManager = injectedSession ?? SessionManager()
 #endif
         self.sessionManager = sessionManager
         let useFixtureRepositoryForUITests = environment["UI_TEST_USE_FIXTURE_REPOSITORY"] == "1"
@@ -78,8 +83,10 @@ final class AppContainer: ObservableObject {
             : nil
         // One provider for detail and providers, reading the Region choice at request time.
         let regionProvider = StoredRegionProvider()
-        self.librarySyncService = useLocalOnlySync ? NoopLibrarySyncService() : FirestoreLibrarySyncService()
-        self.profileSyncService = useLocalOnlySync ? NoopProfileSyncService() : FirestoreProfileSyncService()
+        self.librarySyncService = librarySyncService
+            ?? (useLocalOnlySync ? NoopLibrarySyncService() : FirestoreLibrarySyncService())
+        self.profileSyncService = profileSyncService
+            ?? (useLocalOnlySync ? NoopProfileSyncService() : FirestoreProfileSyncService())
         let passwordResetToken: PasswordResetClient.AccountToken = { [weak sessionManager] in
             try await sessionManager?.accountIDToken()
         }

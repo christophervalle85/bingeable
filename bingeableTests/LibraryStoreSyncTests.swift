@@ -579,6 +579,45 @@ struct LibraryStoreSyncTests {
         #expect(profile.observedUserIDs == [uid, uid])
     }
 
+    @Test("Launch connects a finished password reset to the library and the profile")
+    @MainActor
+    func launchReconnectsAfterReset() async throws {
+        let session = SessionManager(
+            defaults: ProfileTestSupport.isolatedDefaults(), authAdapter: FakeAuthAdapter(),
+            isProtectedDataAvailable: { true }
+        )
+        try await session.signIn(email: "viewer@example.com", password: "old password")
+        #expect(await waitUntil { session.authState.libraryScopeIdentifier == "uid_viewer@example.com" })
+        let uid = session.authState.libraryScopeIdentifier
+        let library = MockLibrarySyncService()
+        let profile = FakeProfileSyncService()
+        let container = try ModelContainer(
+            for: TrackedShowEntity.self, RecentSearchEntity.self,
+            configurations: ModelConfiguration(isStoredInMemoryOnly: true)
+        )
+
+        let app = bingeableApp(
+            modelContainer: container,
+            appContainer: AppContainer(
+                sessionManager: session, librarySyncService: library, profileSyncService: profile
+            ),
+            profileSettingsStore: ProfileTestSupport.makeStore()
+        )
+        // With no Library on screen, the library reads once instead of listening.
+        #expect(await waitUntil { library.snapshot().fetchCalls == [uid] })
+        #expect(profile.observedUserIDs == [uid])
+
+        _ = try await session.finishPasswordReset(
+            PasswordResetSubmission(
+                email: "viewer@example.com", challengeID: "ch-1", ticket: "t-1", newPassword: "new password"
+            ),
+            using: FakePasswordResetService()
+        )
+        #expect(await waitUntil { library.snapshot().fetchCalls == [uid, uid] })
+        #expect(profile.observedUserIDs == [uid, uid])
+        withExtendedLifetime(app) {}
+    }
+
     @Test("A renewed sign-in for a guest does nothing")
     @MainActor
     func reconnectIgnoresGuests() async throws {

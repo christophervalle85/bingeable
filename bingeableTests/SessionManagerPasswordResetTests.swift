@@ -215,6 +215,86 @@ struct SessionManagerPasswordResetTests {
         #expect(fixture.published == [.signedOut])
     }
 
+    @Test("A second reset that stops early still checks the session on leaving", arguments: SecondReset.allCases)
+    func secondResetStopsAfterAnUnconfirmedSave(second: SecondReset) async throws {
+        let fixture = try await Fixture.signedIn()
+        fixture.service.errors = [.unavailable]
+        fixture.auth.emailAuthError = mismatchError
+        _ = try await fixture.finish()
+
+        switch second {
+        case .offline:
+            fixture.auth.idTokenErrors = [offlineError]
+            await #expect(throws: PasswordResetError.offline) {
+                _ = try await fixture.finish(password: "newer password")
+            }
+            #expect(fixture.service.completions.count == 1)
+        case .refused:
+            fixture.service.errors = [.weakPassword]
+            await #expect(throws: PasswordResetError.weakPassword) {
+                _ = try await fixture.finish(password: "newer password")
+            }
+        }
+        await settle()
+        #expect(!fixture.session.canRetryPasswordReset, "Neither password is kept.")
+        #expect(fixture.session.authState == account)
+
+        let requests = fixture.auth.idTokenRequests.count
+        fixture.auth.idTokenErrors = [staleSessionError]
+        await fixture.session.abandonPasswordReset()
+        await settle()
+        #expect(fixture.auth.idTokenRequests.count == requests + 1)
+        #expect(fixture.published == [.signedOut])
+    }
+
+    enum SecondReset: CaseIterable, Sendable {
+        /// The device is offline before anything is sent.
+        case offline
+        /// The service turns the password down.
+        case refused
+    }
+
+    @Test("A first reset that can't reach the account lets go of it at once")
+    func firstResetOffline() async throws {
+        let fixture = try await Fixture.signedIn()
+        fixture.auth.idTokenErrors = [offlineError]
+        await #expect(throws: PasswordResetError.offline) { _ = try await fixture.finish() }
+
+        // Not held: Firebase signing out counts without the person leaving first.
+        let requests = fixture.auth.idTokenRequests.count
+        fixture.auth.setCurrentAndNotify(nil)
+        await settle()
+        #expect(fixture.published == [.signedOut])
+        await fixture.session.abandonPasswordReset()
+        #expect(fixture.auth.idTokenRequests.count == requests)
+    }
+
+    @Test("A session check that never answers is given up, and a waiting sign-in goes ahead", .timeLimit(.minutes(1)))
+    func sessionCheckTimesOut() async throws {
+        let fixture = try await Fixture.signedIn(sessionCheckTimeout: .milliseconds(100))
+        fixture.auth.emailAuthError = offlineError
+        _ = try await fixture.finish()
+        fixture.auth.emailAuthError = nil
+        fixture.auth.holdsIDToken = true
+
+        let leaving = Task { await fixture.session.abandonPasswordReset() }
+        #expect(await ProfileTestSupport.waitUntil { fixture.auth.isIDTokenHeld })
+        fixture.auth.setCurrentAndNotify(nil)
+        let signIn = Task { try await fixture.session.signIn(email: "other@example.com", password: "other password") }
+
+        let other = SessionManager.AuthState.signedIn(uid: "uid_other@example.com", email: "other@example.com")
+        #expect(await ProfileTestSupport.waitUntil { fixture.session.authState == other })
+        // The check is still waiting: only its limit let the sign-in through.
+        #expect(fixture.auth.isIDTokenHeld)
+        #expect(fixture.published == [.signedOut, other])
+
+        fixture.auth.releaseIDToken()
+        await leaving.value
+        try await signIn.value
+        await settle()
+        #expect(fixture.session.authState == other)
+    }
+
     @Test("Leaving before anything was saved doesn't check the session")
     func leavingWithNothingSaved() async throws {
         let fixture = try await Fixture.signedIn()
@@ -429,15 +509,18 @@ private final class Fixture {
     private(set) var restored: [String] = []
     private var subscriptions: Set<AnyCancellable> = []
 
-    init() {
+    init(sessionCheckTimeout: Duration = .seconds(5)) {
         defaults = ProfileTestSupport.isolatedDefaults()
-        session = SessionManager(defaults: defaults, authAdapter: auth, isProtectedDataAvailable: { true })
+        session = SessionManager(
+            defaults: defaults, authAdapter: auth, isProtectedDataAvailable: { true },
+            heldSessionCheckTimeout: sessionCheckTimeout
+        )
         session.$authState.dropFirst().sink { [weak self] in self?.published.append($0) }.store(in: &subscriptions)
         session.accountSessionRestored.sink { [weak self] in self?.restored.append($0) }.store(in: &subscriptions)
     }
 
-    static func signedIn() async throws -> Fixture {
-        let fixture = Fixture()
+    static func signedIn(sessionCheckTimeout: Duration = .seconds(5)) async throws -> Fixture {
+        let fixture = Fixture(sessionCheckTimeout: sessionCheckTimeout)
         try await fixture.session.signIn(email: accountEmail, password: "old password")
         for _ in 0..<50 { await Task.yield() }
         fixture.published = []

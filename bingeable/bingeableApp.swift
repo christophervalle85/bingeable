@@ -42,13 +42,20 @@ struct bingeableApp: App {
         FirebaseBootstrap.configureIfAvailable()
         ArtworkPipeline.install()
 
-        let container = Self.makeModelContainer()
+        self.init(modelContainer: Self.makeModelContainer(), appContainer: AppContainer())
+    }
+
+    /// Everything launch connects. Tests pass storage and services of their own.
+    init(
+        modelContainer container: ModelContainer,
+        appContainer: AppContainer,
+        profileSettingsStore injectedSettingsStore: ProfileSettingsStore? = nil
+    ) {
         self.modelContainer = container
 
-        let appContainer = AppContainer()
         let libraryStore = LibraryStore(context: container.mainContext)
         let recentSearchStore = RecentSearchStore(context: container.mainContext)
-        let profileSettingsStore = ProfileSettingsStore()
+        let profileSettingsStore = injectedSettingsStore ?? ProfileSettingsStore()
         let regionSettings = RegionSettings()
         let environment = ProcessInfo.processInfo.environment
 

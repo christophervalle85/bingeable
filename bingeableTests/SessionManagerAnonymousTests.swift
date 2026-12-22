@@ -683,6 +683,10 @@ final class FakeAuthAdapter: FirebaseAuthAdapting {
     var holdsEmailSignIn = false
     /// Thrown, in order, by the next `idToken` calls.
     var idTokenErrors: [Error] = []
+    /// When true, `idToken` waits until `releaseIDToken()`, even if its task is cancelled.
+    var holdsIDToken = false
+    private(set) var isIDTokenHeld = false
+    private var idTokenGates: [CheckedContinuation<Void, Never>] = []
     /// Like Firebase 12.9 (`User.signOutIfTokenIsInvalid`): a stale-user token error signs
     /// the user out and notifies listeners before the error reaches the caller.
     var staleTokenErrorsSignOut = true
@@ -774,6 +778,10 @@ final class FakeAuthAdapter: FirebaseAuthAdapting {
     func idToken(forceRefresh: Bool) async throws -> String? {
         guard let current else { return nil }
         idTokenRequests.append(forceRefresh ? "\(current.uid)+forced" : current.uid)
+        if holdsIDToken {
+            isIDTokenHeld = true
+            await withCheckedContinuation { idTokenGates.append($0) }
+        }
         if !idTokenErrors.isEmpty {
             let error = idTokenErrors.removeFirst()
             if staleTokenErrorsSignOut, CatalogCredentialFailure.isStaleUser(error) {
@@ -805,6 +813,14 @@ final class FakeAuthAdapter: FirebaseAuthAdapting {
     func releasePasswordReset() {
         passwordResetGate?.resume()
         passwordResetGate = nil
+    }
+
+    func releaseIDToken() {
+        holdsIDToken = false
+        isIDTokenHeld = false
+        let gates = idTokenGates
+        idTokenGates = []
+        gates.forEach { $0.resume() }
     }
 
     func waitForHeldAnonymousSignIn() async {

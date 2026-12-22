@@ -132,6 +132,8 @@ final class SessionManager: ObservableObject {
     /// Set once a reset has, or may have, saved its new password: the server then ends the held
     /// account's session.
     private var heldSessionMayHaveEnded = false
+    /// How long leaving a reset waits to hear whether the held account's session ended.
+    private let heldSessionCheckTimeout: Duration
     private let accountSessionRestoredSubject = PassthroughSubject<String, Never>()
     /// The uid of an account a reset signed in again without `authState` changing. Firestore
     /// may have closed the account's listeners in between, so they need reattaching.
@@ -155,9 +157,11 @@ final class SessionManager: ObservableObject {
         defaults: UserDefaults = .standard,
         authAdapter: (any FirebaseAuthAdapting)? = nil,
         isProtectedDataAvailable: @escaping @MainActor () -> Bool = SessionManager.deviceProtectedDataAvailable,
-        now: @escaping @MainActor () -> ContinuousClock.Instant = { ContinuousClock.now }
+        now: @escaping @MainActor () -> ContinuousClock.Instant = { ContinuousClock.now },
+        heldSessionCheckTimeout: Duration = .seconds(5)
     ) {
         self.defaults = defaults
+        self.heldSessionCheckTimeout = heldSessionCheckTimeout
         self.isProtectedDataAvailable = isProtectedDataAvailable
         self.now = now
         if let authAdapter {
@@ -401,7 +405,9 @@ final class SessionManager: ObservableObject {
     /// ends the account's sessions. Signed out or in guest mode, it changes once, when the
     /// sign-in succeeds; a guest stays a guest until then.
     ///
-    /// Throws `PasswordResetError` when the service refused and the password was not changed.
+    /// Throws `PasswordResetError` when the device is offline or the service refused, and this
+    /// password was not saved. If an earlier save may have gone through, a signed-in account
+    /// stays on screen after that too, until `abandonPasswordReset()` or another reset.
     /// Otherwise returns how it ended. After `.signInFailed` or `.offline`, call
     /// `retryPasswordReset()` or, when the person leaves, `abandonPasswordReset()`. Until one of
     /// them ends it, the new password stays in memory and a signed-in account stays on screen.
@@ -421,7 +427,7 @@ final class SessionManager: ObservableObject {
                 do {
                     try await confirmAccountIsReachable()
                 } catch {
-                    endPasswordReset()
+                    stopRefusedPasswordReset()
                     throw error
                 }
             }
@@ -456,12 +462,10 @@ final class SessionManager: ObservableObject {
         }
     }
 
-    private static let heldSessionCheckTimeout: Duration = .seconds(5)
-
     private func signOutHeldAccountIfEnded() async {
         guard let heldAccount else { return }
         do {
-            _ = try await CatalogTokenDeadline.value(within: Self.heldSessionCheckTimeout) { [authAdapter] in
+            _ = try await CatalogTokenDeadline.value(within: heldSessionCheckTimeout) { [authAdapter] in
                 try await authAdapter.idToken(forceRefresh: true)
             }
         } catch where CatalogCredentialFailure.isStaleUser(error) {
@@ -521,14 +525,10 @@ final class SessionManager: ObservableObject {
             } catch {
                 let failure = error as? PasswordResetError ?? .network
                 if !failure.leavesOutcomeUnknown {
-                    guard attempt.stage == .unconfirmed else {
-                        endPasswordReset()
-                        throw failure
+                    if attempt.stage == .unconfirmed, case .rateLimited = failure {
+                        return keepForRetry(attempt, reason: .tooManyRequests)
                     }
-                    if case .rateLimited = failure { return keepForRetry(attempt, reason: .tooManyRequests) }
-                    // Refused now, but the save whose reply was lost may have gone through. The
-                    // account stays held until the person leaves or resets again.
-                    unfinishedPasswordReset = nil
+                    stopRefusedPasswordReset()
                     throw failure
                 }
                 attempt.stage = .unconfirmed
@@ -568,6 +568,14 @@ final class SessionManager: ObservableObject {
         guard remoteUser?.uid == previous.uid else { return .signedInToAnotherAccount }
         accountSessionRestoredSubject.send(previous.uid)
         return .signedIn
+    }
+
+    /// Forgets the new password of a reset that was refused or never sent. If an earlier save
+    /// may have gone through, the account stays held until the person leaves, which checks its
+    /// session, or resets again.
+    private func stopRefusedPasswordReset() {
+        unfinishedPasswordReset = nil
+        if !heldSessionMayHaveEnded { endPasswordReset() }
     }
 
     /// Forgets the new password, stops holding the account and applies Firebase's real user.
