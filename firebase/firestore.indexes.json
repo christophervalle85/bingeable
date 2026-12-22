@@ -11,6 +11,7 @@
     {"collectionGroup": "passwordResetJobs", "fieldPath": "email", "indexes": []},
     {"collectionGroup": "passwordResetLimits", "fieldPath": "purgeAt", "ttl": true, "indexes": []},
     {"collectionGroup": "passwordResetLimits", "fieldPath": "at", "indexes": []},
+    {"collectionGroup": "deletions", "fieldPath": "expiresAt", "ttl": true, "indexes": []},
     {"collectionGroup": "profile", "fieldPath": "jpeg", "indexes": []}
   ]
 }

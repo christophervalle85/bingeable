@@ -52,6 +52,18 @@ service cloud.firestore {
         && request.auth.token.firebase.sign_in_provider != 'anonymous';
     }
 
+    // deletions/{uid} marks an account whose deletion has started. Until its
+    // expiresAt, nothing can be created or changed for that account. A marker
+    // without expiresAt makes the comparison fail, which refuses the write. The
+    // same test is isLiveMarker in functions/deletion-marker.js. No rule matches
+    // deletions, so clients can't read or write them.
+    // It costs one document read, or two calls for the same document while a
+    // marker exists. Call it after the checks that need no read.
+    function isNotBeingDeleted(userId) {
+      let marker = /databases/$(database)/documents/deletions/$(userId);
+      return !exists(marker) || get(marker).data.expiresAt <= request.time;
+    }
+
     // A new or changed display name: 1 to 64 UTF-16 code units, no leading or
     // trailing whitespace, and no @ signs, control characters, line or paragraph
     // separators, or invisible format characters. Joiners (U+200C, U+200D) are
@@ -336,31 +348,34 @@ service cloud.firestore {
         && request.resource.data.createdAt == request.time
         && getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data.username == name
         && !(exists(/databases/$(database)/documents/users/$(request.auth.uid))
-          && "username" in get(/databases/$(database)/documents/users/$(request.auth.uid)).data);
+          && "username" in get(/databases/$(database)/documents/users/$(request.auth.uid)).data)
+        && isNotBeingDeleted(request.auth.uid);
       allow update, delete: if false;
     }
 
     match /users/{userId} {
       allow get: if isOwner(userId);
       allow list: if false;
-      allow create: if isOwner(userId) && isValidUserDocCreate();
-      allow update: if isOwner(userId) && isValidUserDocUpdate();
+      allow create: if isOwner(userId) && isValidUserDocCreate() && isNotBeingDeleted(userId);
+      allow update: if isOwner(userId) && isValidUserDocUpdate() && isNotBeingDeleted(userId);
       allow delete: if false;
 
       match /profile/photo {
         allow get, delete: if isOwner(userId);
-        allow create: if isOwner(userId) && isValidProfilePhoto();
+        allow create: if isOwner(userId) && isValidProfilePhoto() && isNotBeingDeleted(userId);
         // At most one photo change every 5 seconds.
         allow update: if isOwner(userId)
           && isValidProfilePhoto()
-          && request.time >= resource.data.updatedAt + duration.value(5, 's');
+          && request.time >= resource.data.updatedAt + duration.value(5, 's')
+          && isNotBeingDeleted(userId);
       }
 
       match /library/{showId} {
         allow get: if isOwner(userId) && isValidShowDocumentID(showId);
         // The app restores this owner's complete Library with a collection query.
         allow list: if isOwner(userId);
-        allow create, update: if isOwner(userId) && isValidShowDocumentID(showId) && isValidLibraryDoc(showId);
+        allow create, update: if isOwner(userId) && isValidShowDocumentID(showId) && isValidLibraryDoc(showId)
+          && isNotBeingDeleted(userId);
         allow delete: if isOwner(userId) && isValidShowDocumentID(showId);
       }
     }
