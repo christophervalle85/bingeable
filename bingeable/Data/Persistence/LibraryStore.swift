@@ -119,6 +119,15 @@ final class LibraryStore: ObservableObject {
         if isVisible || !hasRestoredSession { startReader() }
     }
 
+    /// Reads `scopeID`'s cloud library again after its sign-in was renewed, since Firestore may
+    /// have closed the listener. Keeps the rows, unsent edits and any write in progress. Does
+    /// nothing if another scope is active.
+    func reconnect(scopeID: String) {
+        guard Self.normalizeScopeID(scopeID) == activeScopeID else { return }
+        stopReading()
+        startReader()
+    }
+
     private func restartSession() {
         session = UUID()
         hasRestoredSession = false

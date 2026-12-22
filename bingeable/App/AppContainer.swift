@@ -13,6 +13,8 @@ final class AppContainer: ObservableObject {
     let usernameService: any UsernameServicing
     /// Whether the signed-in account still has to choose a username.
     let usernameGate = AccountUsernameGate()
+    /// Emails reset codes and sets new passwords. Unavailable in local-only runs.
+    let passwordResetClient: any PasswordResetServing
     let discoverCatalogRepository: (any DiscoverCatalogServing)?
     let discoverBrowseRepository: (any DiscoverBrowseServing)?
     let searchCatalogRepository: (any SearchCatalogServing)?
@@ -34,9 +36,14 @@ final class AppContainer: ObservableObject {
 #endif
 
     init() {
-        let sessionManager = SessionManager()
-        self.sessionManager = sessionManager
         let environment = ProcessInfo.processInfo.environment
+#if DEBUG
+        let resetScript = PasswordResetUITestScript(environment: environment)
+        let sessionManager = SessionManager(authAdapter: resetScript?.makeAuthAdapter())
+#else
+        let sessionManager = SessionManager()
+#endif
+        self.sessionManager = sessionManager
         let useFixtureRepositoryForUITests = environment["UI_TEST_USE_FIXTURE_REPOSITORY"] == "1"
         let useLocalOnlySync = useFixtureRepositoryForUITests || AppConfiguration.isRunningInPreviewHost
 
@@ -73,6 +80,17 @@ final class AppContainer: ObservableObject {
         let regionProvider = StoredRegionProvider()
         self.librarySyncService = useLocalOnlySync ? NoopLibrarySyncService() : FirestoreLibrarySyncService()
         self.profileSyncService = useLocalOnlySync ? NoopProfileSyncService() : FirestoreProfileSyncService()
+        let passwordResetToken: PasswordResetClient.AccountToken = { [weak sessionManager] in
+            try await sessionManager?.accountIDToken()
+        }
+        let passwordResetClient: any PasswordResetServing = useLocalOnlySync
+            ? PasswordResetClient(endpoint: { _ in nil }, accountToken: passwordResetToken)
+            : PasswordResetClient(accountToken: passwordResetToken)
+#if DEBUG
+        self.passwordResetClient = resetScript?.makeClient() ?? passwordResetClient
+#else
+        self.passwordResetClient = passwordResetClient
+#endif
         self.usernameService = useLocalOnlySync ? UnavailableUsernameService() : FirestoreUsernameService()
 
         if useFixtureRepositoryForUITests

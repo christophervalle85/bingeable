@@ -123,6 +123,22 @@ final class SessionManager: ObservableObject {
     /// True while a reset request is waiting on Firebase, however long it takes.
     private var isPasswordResetInFlight = false
 
+    /// The account that stays on screen while its password is being changed. Changing it ends
+    /// every session, this one included, so until the new sign-in finishes Firebase's auth
+    /// events are ignored and `authState` keeps showing this account.
+    private var heldAccount: AuthSessionUser?
+    /// A reset waiting for `retryPasswordReset()`. Holds the new password, in memory only.
+    private var unfinishedPasswordReset: PasswordResetAttempt?
+    /// Set once a reset has, or may have, saved its new password: the server then ends the held
+    /// account's session.
+    private var heldSessionMayHaveEnded = false
+    private let accountSessionRestoredSubject = PassthroughSubject<String, Never>()
+    /// The uid of an account a reset signed in again without `authState` changing. Firestore
+    /// may have closed the account's listeners in between, so they need reattaching.
+    var accountSessionRestored: AnyPublisher<String, Never> {
+        accountSessionRestoredSubject.eraseToAnyPublisher()
+    }
+
     static let initialAnonymousSignInBackoff: Duration = .seconds(60)
     static let maxAnonymousSignInBackoff: Duration = .seconds(300)
 
@@ -214,7 +230,7 @@ final class SessionManager: ObservableObject {
     func ensureCatalogIdentity() async throws {
         try await performSerializedAuthOperation { [self] in
             noteProtectedDataAvailability()
-            guard authAdapter.currentUser() == nil, !isRealAccountMarked else {
+            guard heldAccount == nil, authAdapter.currentUser() == nil, !isRealAccountMarked else {
                 return
             }
             try await signInAnonymouslyWithBackoff()
@@ -293,6 +309,7 @@ final class SessionManager: ObservableObject {
         guard !password.isEmpty else { throw AuthError.missingPassword }
 
         try await performSerializedAuthOperation { [self] in
+            endPasswordReset()
             clearGuestLocalFlag()
             do {
                 try await authAdapter.signIn(email: normalizedEmail, password: password)
@@ -310,6 +327,7 @@ final class SessionManager: ObservableObject {
         guard password.count >= Self.minimumNewPasswordLength else { throw AuthError.passwordTooShort }
 
         try await performSerializedAuthOperation { [self] in
+            endPasswordReset()
             clearGuestLocalFlag()
             do {
                 try await authAdapter.signUp(email: normalizedEmail, password: password)
@@ -362,6 +380,211 @@ final class SessionManager: ObservableObject {
         passwordResetBlockedUntil = now() + Self.passwordResetCooldown
     }
 
+    // MARK: - Password reset by code
+
+    /// The signed-in account's ID token for `PasswordResetRecipient.signedInAccount`, or nil when
+    /// signed out or a guest: an anonymous catalog identity never counts. Adapter errors are
+    /// rethrown unmapped.
+    func accountIDToken() async throws -> String? {
+        guard case .signedIn = authState, let current = authAdapter.currentUser(), !current.isAnonymous else {
+            return nil
+        }
+        return try await authAdapter.idToken(forceRefresh: false)
+    }
+
+    /// Whether `retryPasswordReset()` has something to retry.
+    var canRetryPasswordReset: Bool { unfinishedPasswordReset != nil }
+
+    /// Saves the new password and signs in with it, as one step in the serial auth queue.
+    ///
+    /// For a signed-in account `authState` doesn't change along the way, even though the server
+    /// ends the account's sessions. Signed out or in guest mode, it changes once, when the
+    /// sign-in succeeds; a guest stays a guest until then.
+    ///
+    /// Throws `PasswordResetError` when the service refused and the password was not changed.
+    /// Otherwise returns how it ended. After `.signInFailed` or `.offline`, call
+    /// `retryPasswordReset()` or, when the person leaves, `abandonPasswordReset()`. Until one of
+    /// them ends it, the new password stays in memory and a signed-in account stays on screen.
+    ///
+    /// Runs to the end even if the calling task is cancelled.
+    func finishPasswordReset(
+        _ submission: PasswordResetSubmission,
+        using service: any PasswordResetServing
+    ) async throws -> PasswordResetResult {
+        guard let email = try? validateEmail(submission.email) else { throw PasswordResetError.invalidEmail }
+        guard submission.newPassword.count >= Self.minimumNewPasswordLength else { throw PasswordResetError.weakPassword }
+
+        return try await performSerializedAuthOperation { [self] in
+            unfinishedPasswordReset = nil
+            if heldAccount == nil { heldAccount = remoteUser }
+            if heldAccount != nil {
+                do {
+                    try await confirmAccountIsReachable()
+                } catch {
+                    endPasswordReset()
+                    throw error
+                }
+            }
+            return try await runPasswordReset(
+                PasswordResetAttempt(submission: submission, email: email, service: service, stage: .notSaved)
+            )
+        }
+    }
+
+    /// Picks up a reset that ended in `.signInFailed`, with the password already entered.
+    /// Returns the same as `finishPasswordReset`. Throws when the service refused; if an earlier
+    /// reply was lost, the password may have been changed by then, and a signed-in account stays
+    /// on screen until `abandonPasswordReset()` or another `finishPasswordReset`.
+    func retryPasswordReset() async throws -> PasswordResetResult {
+        try await performSerializedAuthOperation { [self] in
+            guard let attempt = unfinishedPasswordReset else { throw PasswordResetError.startAgain }
+            return try await runPasswordReset(attempt)
+        }
+    }
+
+    /// Ends a reset the person left, forgets the new password and shows whatever account
+    /// Firebase really has. Waits for a step already running. Does nothing when no reset is open.
+    ///
+    /// If the new password was saved, or may have been, the account's token is refreshed first,
+    /// so a session the server ended is signed out now and not when the token next expires.
+    /// Offline, the account stays until Firebase finds out.
+    func abandonPasswordReset() async {
+        try? await performSerializedAuthOperation { [self] in
+            unfinishedPasswordReset = nil
+            if heldSessionMayHaveEnded { await signOutHeldAccountIfEnded() }
+            endPasswordReset()
+        }
+    }
+
+    private static let heldSessionCheckTimeout: Duration = .seconds(5)
+
+    private func signOutHeldAccountIfEnded() async {
+        guard let heldAccount else { return }
+        do {
+            _ = try await CatalogTokenDeadline.value(within: Self.heldSessionCheckTimeout) { [authAdapter] in
+                try await authAdapter.idToken(forceRefresh: true)
+            }
+        } catch where CatalogCredentialFailure.isStaleUser(error) {
+            // Firebase normally signs the user out itself before reporting this.
+            if authAdapter.currentUser()?.uid == heldAccount.uid { try? authAdapter.signOut() }
+        } catch {}
+    }
+
+    private struct PasswordResetAttempt {
+        enum Stage {
+            /// The new password hasn't been saved.
+            case notSaved
+            /// The reply was lost, so the new password may or may not have been saved.
+            case unconfirmed
+            case saved
+        }
+
+        let submission: PasswordResetSubmission
+        let email: String
+        let service: any PasswordResetServing
+        var stage: Stage
+        /// The save got no reply because the device was offline.
+        var wentOffline = false
+    }
+
+    /// Stops before anything changes when the connection is down. A session that already ended
+    /// doesn't stop the reset: signing in with the new password replaces it.
+    private func confirmAccountIsReachable() async throws {
+        do {
+            _ = try await authAdapter.idToken(forceRefresh: true)
+        } catch where CatalogCredentialFailure.isStaleUser(error) {
+            return
+        } catch {
+            throw CatalogCredentialFailure.isOffline(error) ? PasswordResetError.offline : .network
+        }
+    }
+
+    private func runPasswordReset(_ start: PasswordResetAttempt) async throws -> PasswordResetResult {
+        var attempt = start
+        if attempt.stage == .unconfirmed {
+            guard let error = await signInAfterReset(attempt) else { return completePasswordReset() }
+            guard error == .credentialsMismatch else { return keepForRetry(attempt, reason: error) }
+            // The new password still doesn't work, so save it again. That alone doesn't show it
+            // was never saved: the server may only just be finishing.
+        }
+
+        if attempt.stage != .saved {
+            do {
+                try await attempt.service.complete(
+                    challengeID: attempt.submission.challengeID,
+                    ticket: attempt.submission.ticket,
+                    newPassword: attempt.submission.newPassword
+                )
+                attempt.stage = .saved
+                attempt.wentOffline = false
+                heldSessionMayHaveEnded = true
+            } catch {
+                let failure = error as? PasswordResetError ?? .network
+                if !failure.leavesOutcomeUnknown {
+                    guard attempt.stage == .unconfirmed else {
+                        endPasswordReset()
+                        throw failure
+                    }
+                    if case .rateLimited = failure { return keepForRetry(attempt, reason: .tooManyRequests) }
+                    // Refused now, but the save whose reply was lost may have gone through. The
+                    // account stays held until the person leaves or resets again.
+                    unfinishedPasswordReset = nil
+                    throw failure
+                }
+                attempt.stage = .unconfirmed
+                attempt.wentOffline = failure == .offline
+                heldSessionMayHaveEnded = true
+            }
+        }
+
+        guard let error = await signInAfterReset(attempt) else { return completePasswordReset() }
+        return keepForRetry(attempt, reason: error)
+    }
+
+    /// Nil when the sign-in worked.
+    private func signInAfterReset(_ attempt: PasswordResetAttempt) async -> AuthError? {
+        do {
+            try await authAdapter.signIn(email: attempt.email, password: attempt.submission.newPassword)
+            return nil
+        } catch {
+            return mapAuthError(error)
+        }
+    }
+
+    private func keepForRetry(_ attempt: PasswordResetAttempt, reason: AuthError) -> PasswordResetResult {
+        unfinishedPasswordReset = attempt
+        if attempt.wentOffline, reason == .network { return .offline }
+        return .signInFailed(passwordChanged: attempt.stage == .saved, reason: reason)
+    }
+
+    private func completePasswordReset() -> PasswordResetResult {
+        let previous = heldAccount
+        endPasswordReset()
+        markRealAccountIfCurrent()
+        guard let previous else {
+            handleRemoteAuthStateChange(authAdapter.currentUser())
+            return .signedIn
+        }
+        guard remoteUser?.uid == previous.uid else { return .signedInToAnotherAccount }
+        accountSessionRestoredSubject.send(previous.uid)
+        return .signedIn
+    }
+
+    /// Forgets the new password, stops holding the account and applies Firebase's real user.
+    private func endPasswordReset() {
+        unfinishedPasswordReset = nil
+        heldSessionMayHaveEnded = false
+        guard heldAccount != nil else { return }
+        heldAccount = nil
+        let current = authAdapter.currentUser()
+        if current == nil || current?.isAnonymous == true {
+            setRealAccountMarker(false)
+        }
+        handleRemoteAuthStateChange(current)
+    }
+
+    // MARK: - Sign out
+
     /// Signs out a real account. In guest mode this only leaves guest mode and
     /// keeps the anonymous Firebase session. When signed out, it does nothing.
     ///
@@ -394,6 +617,7 @@ final class SessionManager: ObservableObject {
     /// queued sign-out never removes an anonymous catalog identity.
     private func signOutRealAccount() throws {
         guard let current = authAdapter.currentUser(), !current.isAnonymous else {
+            endPasswordReset()
             return
         }
 
@@ -403,6 +627,7 @@ final class SessionManager: ObservableObject {
             throw mapAuthError(error)
         }
         setRealAccountMarker(false)
+        endPasswordReset()
     }
 
     private func markRealAccountIfCurrent() {
@@ -419,15 +644,15 @@ final class SessionManager: ObservableObject {
     /// Runs `operation` after every previously queued auth operation has
     /// finished, whether it succeeded or failed. Ordering is fixed when this
     /// is called, because the queue is only touched on the main actor.
-    private func performSerializedAuthOperation(
-        _ operation: @escaping @MainActor () async throws -> Void
-    ) async throws {
+    private func performSerializedAuthOperation<Value: Sendable>(
+        _ operation: @escaping @MainActor () async throws -> Value
+    ) async throws -> Value {
         try await enqueueAuthOperation(operation).value
     }
 
-    private func enqueueAuthOperation(
-        _ operation: @escaping @MainActor () async throws -> Void
-    ) -> Task<Void, Error> {
+    private func enqueueAuthOperation<Value: Sendable>(
+        _ operation: @escaping @MainActor () async throws -> Value
+    ) -> Task<Value, Error> {
         let previous = authOperationTail
         pendingAuthOperationCount += 1
         let current = Task { @MainActor in
@@ -435,7 +660,7 @@ final class SessionManager: ObservableObject {
             // idle signOut() right after it takes the immediate path.
             defer { pendingAuthOperationCount -= 1 }
             await previous?.value
-            try await operation()
+            return try await operation()
         }
         authOperationTail = Task { @MainActor in
             _ = await current.result
@@ -457,6 +682,9 @@ final class SessionManager: ObservableObject {
     }
 
     private func handleRemoteAuthStateChange(_ user: AuthSessionUser?) {
+        // `endPasswordReset()` applies the real user once the reset is over.
+        guard heldAccount == nil else { return }
+
         if let user, user.isAnonymous {
             // A delayed anonymous event must not undo a real account that is
             // already current.
@@ -503,17 +731,15 @@ final class SessionManager: ObservableObject {
     }
 
     private func updateAuthStateFromSources() {
-        if let user = remoteUser {
-            authState = .signedIn(uid: user.uid, email: user.email)
-            return
+        let state: AuthState = if let user = remoteUser {
+            .signedIn(uid: user.uid, email: user.email)
+        } else if isGuestLocalEnabled {
+            .guestLocal
+        } else {
+            .signedOut
         }
-
-        if isGuestLocalEnabled {
-            authState = .guestLocal
-            return
-        }
-
-        authState = .signedOut
+        // Assigning an equal value would still publish it.
+        if state != authState { authState = state }
     }
 
     nonisolated static let deviceProtectedDataAvailable: @MainActor () -> Bool = {
@@ -563,6 +789,30 @@ final class SessionManager: ObservableObject {
             return .unknown
         }
     }
+}
+
+/// What `SessionManager.finishPasswordReset` needs. Keep it in memory only.
+struct PasswordResetSubmission: Sendable {
+    /// The address the code was sent to. In Settings, the account's own.
+    let email: String
+    let challengeID: String
+    let ticket: String
+    let newPassword: String
+}
+
+/// How a reset ended when the new password was, or may have been, saved.
+enum PasswordResetResult: Equatable, Sendable {
+    /// Signed in with the new password, to the same account if one was signed in before.
+    case signedIn
+    /// The address now belongs to a different account from the one that was signed in. The app
+    /// has switched to it, so screens about the earlier account should close.
+    case signedInToAnotherAccount
+    /// Not signed in yet; `SessionManager.retryPasswordReset()` tries again. `passwordChanged`
+    /// is false when the reply was lost and it isn't known whether the password was saved.
+    case signInFailed(passwordChanged: Bool, reason: SessionManager.AuthError)
+    /// The device was offline for the save and the sign-in. `SessionManager.retryPasswordReset()`
+    /// tries again.
+    case offline
 }
 
 /// Firebase Auth error codes the session maps to its own messages.

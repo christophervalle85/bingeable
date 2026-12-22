@@ -36,6 +36,7 @@ struct bingeableApp: App {
     /// Held for the app's lifetime; the subscription below feeds it every auth state.
     private let profileSyncController: ProfileSyncController
     private let profileScopeSubscription: AnyCancellable
+    private let sessionRestoredSubscription: AnyCancellable
 
     init() {
         FirebaseBootstrap.configureIfAvailable()
@@ -118,6 +119,12 @@ struct bingeableApp: App {
                 }
             }
 
+        sessionRestoredSubscription = Self.reconnectAfterReset(
+            session: appContainer.sessionManager,
+            libraryStore: libraryStore,
+            profileSyncController: profileSyncController
+        )
+
         if let rawSeedCount = environment["UI_TEST_LIBRARY_SEED_COUNT"],
            let seedCount = Int(rawSeedCount),
            seedCount > 0 {
@@ -150,6 +157,17 @@ struct bingeableApp: App {
                 }
         }
         .modelContainer(modelContainer)
+    }
+
+    /// After a password reset the account signs in again with no change of auth state, so the
+    /// auth state subscriptions stay quiet. Reattaches what Firestore may have closed.
+    static func reconnectAfterReset(
+        session: SessionManager, libraryStore: LibraryStore, profileSyncController: ProfileSyncController
+    ) -> AnyCancellable {
+        session.accountSessionRestored.sink { uid in
+            libraryStore.reconnect(scopeID: uid)
+            profileSyncController.reconnect(uid: uid)
+        }
     }
 
     /// The profile scope for an auth state, matching `SessionManager.profileScopeIdentifier`.

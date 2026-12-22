@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import SwiftData
 import Testing
@@ -492,6 +493,102 @@ struct LibraryStoreSyncTests {
         echo.updatedAt = echo.updatedAt.addingTimeInterval(1)
         sync.send([echo])
         #expect(store.trackedShow(for: row.id) == echo)
+    }
+
+    @Test("A renewed sign-in reattaches the listener, keeps unsent changes and receives later ones")
+    @MainActor
+    func reconnectKeepsPendingChanges() async throws {
+        let harness = try makeStoreHarness()
+        let store = harness.store
+        let sync = MockLibrarySyncService()
+        let uid = "uid-reconnect"
+        store.setLiveLibraryVisible(true, for: UUID())
+        store.setActiveScope(uid)
+        store.configure(syncService: sync)
+        let row = liveRow()
+        sync.seedRemote([row], for: uid)
+        sync.send([row])
+
+        sync.offline = true
+        store.move(showID: row.id, to: .finished)
+        store.upsert(show: makeShow(id: 902, name: "Unsent"), shelf: .watching)
+        #expect(await waitUntil { sync.failedCalls >= 2 })
+
+        var counts: [Int] = []
+        var scopes: [String] = []
+        let itemsWatch = store.$items.sink { counts.append($0.count) }
+        let scopeWatch = store.$activeScopeID.sink { scopes.append($0) }
+        defer { itemsWatch.cancel(); scopeWatch.cancel() }
+        let registrations = sync.observations.count
+
+        // Another account's renewal is ignored.
+        store.reconnect(scopeID: "uid-someone-else")
+        #expect(sync.observations.count == registrations)
+
+        sync.offline = false
+        store.reconnect(scopeID: uid)
+        #expect(sync.observations.count == registrations + 1)
+        #expect(sync.observations.last?.user == uid)
+        #expect(sync.cancellations.last == registrations - 1)
+        #expect(await waitUntil { sync.remoteByUser[uid]?[902] != nil && sync.remoteByUser[uid]?[901]?.shelf == .finished })
+        #expect(await waitUntil { store.trackedShow(for: 901)?.shelf == .finished && store.trackedShow(for: 902) != nil })
+
+        var remote = Array((sync.remoteByUser[uid] ?? [:]).values)
+        remote.append(TrackedShow(id: 903, shelf: .waiting, addedAt: row.addedAt, updatedAt: row.updatedAt,
+                                  name: "Added elsewhere", posterPath: nil, overview: ""))
+        sync.send(remote)
+        #expect(await waitUntil { store.trackedShow(for: 903) != nil })
+        #expect(counts.allSatisfy { $0 >= 2 })
+        #expect(Set(scopes) == [uid])
+    }
+
+    @Test("A finished password reset reattaches both the library and the profile")
+    @MainActor
+    func resetReconnectsLibraryAndProfile() async throws {
+        let auth = FakeAuthAdapter()
+        let session = SessionManager(
+            defaults: ProfileTestSupport.isolatedDefaults(), authAdapter: auth, isProtectedDataAvailable: { true }
+        )
+        try await session.signIn(email: "viewer@example.com", password: "old password")
+        #expect(await waitUntil { session.authState.libraryScopeIdentifier == "uid_viewer@example.com" })
+        let uid = session.authState.libraryScopeIdentifier
+
+        let harness = try makeStoreHarness()
+        let library = MockLibrarySyncService()
+        harness.store.setLiveLibraryVisible(true, for: UUID())
+        harness.store.setActiveScope(uid)
+        harness.store.configure(syncService: library)
+        let profile = FakeProfileSyncService()
+        let controller = ProfileSyncController(service: profile, store: ProfileTestSupport.makeStore())
+        controller.authStateDidChange(session.authState)
+        #expect(library.observations.map(\.user) == [uid])
+        #expect(profile.observedUserIDs == [uid])
+
+        let subscription = bingeableApp.reconnectAfterReset(
+            session: session, libraryStore: harness.store, profileSyncController: controller
+        )
+        defer { subscription.cancel() }
+        let result = try await session.finishPasswordReset(
+            PasswordResetSubmission(
+                email: "viewer@example.com", challengeID: "ch-1", ticket: "t-1", newPassword: "new password"
+            ),
+            using: FakePasswordResetService()
+        )
+        #expect(result == .signedIn)
+        #expect(library.observations.map(\.user) == [uid, uid])
+        #expect(profile.observedUserIDs == [uid, uid])
+    }
+
+    @Test("A renewed sign-in for a guest does nothing")
+    @MainActor
+    func reconnectIgnoresGuests() async throws {
+        let harness = try makeStoreHarness()
+        let sync = MockLibrarySyncService()
+        harness.store.setLiveLibraryVisible(true, for: UUID())
+        harness.store.configure(syncService: sync)
+        harness.store.reconnect(scopeID: "uid-reconnect")
+        #expect(sync.observations.isEmpty)
+        #expect(sync.snapshot().fetchCalls.isEmpty)
     }
 
     private func liveRow(name: String = "Live save") -> TrackedShow {

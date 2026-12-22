@@ -696,6 +696,8 @@ final class FakeAuthAdapter: FirebaseAuthAdapting {
     var emailAuthError: Error?
     /// Passwords exactly as the session passed them.
     private(set) var receivedPasswords: [String] = []
+    /// The uid the next email sign-ins get, instead of one made from the address.
+    var signInUID: String?
     /// Addresses passed to `sendPasswordReset`.
     private(set) var passwordResetEmails: [String] = []
     /// Thrown by the next password reset requests while set.
@@ -741,7 +743,7 @@ final class FakeAuthAdapter: FirebaseAuthAdapting {
             }
         }
         log.append("email.signIn")
-        setCurrentAndNotify(AuthSessionUser(uid: "uid_\(email)", email: email))
+        setCurrentAndNotify(AuthSessionUser(uid: signInUID ?? "uid_\(email)", email: email))
     }
 
     func signUp(email: String, password: String) async throws {

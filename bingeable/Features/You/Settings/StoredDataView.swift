@@ -23,7 +23,7 @@ struct StoredDataView: View {
                     "Your favorite genres and the streaming services you picked",
                     "The shows you saved and the shelf each one is on"
                 ])
-                paragraph("Your password goes to Firebase Authentication to sign you in. The app doesn\u{2019}t keep it.")
+                paragraph("Your password is handled by Firebase Authentication, and the app doesn\u{2019}t keep it. When you reset it, the new password passes through Bingeable\u{2019}s server, which doesn\u{2019}t keep it either.")
 
                 heading("On this device")
                 items([

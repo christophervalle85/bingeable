@@ -28,6 +28,9 @@ struct SignUpRuleTests {
         ("short", "sam@example.com", SignUpRules.PasswordProblem.tooShort),
         ("1234567", "sam@example.com", .tooShort),
         (String(repeating: "a", count: 65), "sam@example.com", .tooLong),
+        // 25 bytes each: 1,000 fit in the 1,024 allowed, 1,025 don't.
+        (String(repeating: "👨‍👩‍👧‍👦", count: 40), "sam@example.com", nil),
+        (String(repeating: "👨‍👩‍👧‍👦", count: 41), "sam@example.com", .tooLong),
         ("password", "sam@example.com", .common),
         ("PASSWORD1", "sam@example.com", .common),
         ("qwerty123", "sam@example.com", .common),

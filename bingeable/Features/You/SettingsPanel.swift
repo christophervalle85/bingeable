@@ -57,6 +57,8 @@ private struct SettingsPanel: View {
     @Environment(\.dynamicTypeSize) private var typeSize
     @Environment(\.displayScale) private var displayScale
     @Environment(\.openURL) private var openURL
+    @EnvironmentObject private var appContainer: AppContainer
+    @EnvironmentObject private var sessionManager: SessionManager
     @AccessibilityFocusState private var isTitleFocused: Bool
 
     private typealias Route = SettingsRoute
@@ -65,6 +67,9 @@ private struct SettingsPanel: View {
     @State private var acknowledgements = Acknowledgement.load()
     /// The policy or terms page open in the in-app browser.
     @State private var webPage: SafariView.Page?
+    /// The password reset in progress. Kept here because the rows change with the account.
+    @State private var passwordReset: PasswordResetModel?
+    @State private var passwordChanged = false
     /// Shown under Contact support when no mail app could take the message.
     @State private var supportNote: String?
 
@@ -123,6 +128,22 @@ private struct SettingsPanel: View {
             SafariView(url: page.url) { webPage = nil }
                 .ignoresSafeArea()
         }
+        .passwordResetSheet($passwordReset) { outcome in
+            switch outcome {
+            case .signedIn:
+                passwordChanged = true
+                AccessibilityNotification.Announcement(SettingsAccountSection.passwordChangedNote).post()
+            case .signedInToAnotherAccount:
+                close()
+            }
+        }
+    }
+
+    private func resetPassword(email: String) {
+        passwordChanged = false
+        passwordReset = PasswordResetModel(
+            entry: .account(email: email), client: appContainer.passwordResetClient, session: sessionManager
+        )
     }
 
     // MARK: List
@@ -140,7 +161,10 @@ private struct SettingsPanel: View {
                         title
                             .font(.system(.largeTitle, design: .serif))
                     }
-                    SettingsAccountSection(closeThen: { animateOut(then: $0) }, closeNow: close)
+                    SettingsAccountSection(
+                        closeThen: { animateOut(then: $0) }, closeNow: close,
+                        passwordChanged: passwordChanged, resetPassword: resetPassword
+                    )
                     privacySection
                     supportSection
                     SettingsSection(title: "About") {
