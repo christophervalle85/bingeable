@@ -79,7 +79,29 @@ final class SessionManager: ObservableObject {
     /// Shown after any reset request that reached Firebase, whether or not the account exists.
     static let passwordResetSentMessage = "If an account exists for that email, a reset link is on its way."
 
-    @Published private(set) var authState: AuthState = .signedOut
+    @Published private(set) var authState: AuthState = .signedOut {
+        didSet { if authState != .signedOut { dismissAccountDeletedNotice() } }
+    }
+
+    enum AccountDeletionState: Equatable {
+        case none
+        /// The server no longer has the account's document. Whether the account was deleted on
+        /// another device is being checked, and nothing is uploaded for it.
+        case checking
+        /// Deleting the account was asked for here, and it isn't known to have finished.
+        case unfinished
+    }
+
+    /// Where a deletion of the signed-in account stands. Doesn't change while `deleteAccount`
+    /// runs, so the screen that started it stays up.
+    @Published private(set) var accountDeletion: AccountDeletionState = .none
+
+    /// Whether the welcome screen should say that the account was deleted. Kept across launches
+    /// until the screen calls `dismissAccountDeletedNotice()`, or someone signs in or goes on
+    /// as a guest.
+    @Published private(set) var showsAccountDeletedNotice = false {
+        didSet { defaults.set(showsAccountDeletedNotice, forKey: Keys.accountDeletedNotice) }
+    }
 
     var profileScopeIdentifier: String {
         switch authState {
@@ -123,11 +145,11 @@ final class SessionManager: ObservableObject {
     /// True while a reset request is waiting on Firebase, however long it takes.
     private var isPasswordResetInFlight = false
 
-    /// The account that stays on screen while its password is being changed. Changing it ends
-    /// every session, this one included, so until the new sign-in finishes Firebase's auth
-    /// events are ignored and `authState` keeps showing this account.
+    /// The account that stays on screen while its password is being changed or it is being
+    /// deleted. Either one ends every session, this one included, so until it finishes Firebase's
+    /// auth events are ignored and `authState` keeps showing this account.
     private var heldAccount: AuthSessionUser? {
-        didSet { publishSessionCheckNeeded() }
+        didSet { publishAccountRecords() }
     }
     /// A reset waiting for `retryPasswordReset()`. Holds the new password, in memory only.
     private var unfinishedPasswordReset: PasswordResetAttempt?
@@ -136,25 +158,81 @@ final class SessionManager: ObservableObject {
     private var heldSessionMayHaveEnded = false
     /// An account whose session a password reset may have ended, until Firebase says whether it
     /// did. Kept across launches.
-    private var pendingSessionCheck: PendingSessionCheck? {
-        didSet {
-            guard pendingSessionCheck != oldValue else { return }
-            defaults.set(pendingSessionCheck?.stored, forKey: Keys.pendingSessionCheck)
-            publishSessionCheckNeeded()
-        }
+    private var pendingSessionCheck: AccountRecord? {
+        didSet { save(pendingSessionCheck, replacing: oldValue, forKey: Keys.pendingSessionCheck) }
     }
     /// Whether the server confirmed every save behind `pendingSessionCheck`. It ends the
     /// account's sessions before it replies, so a later sign-in needs no check. In memory only:
     /// after a relaunch this isn't known, and the check is kept.
     private var isPendingSaveConfirmed = false
-    private let sessionCheckNeededSubject = CurrentValueSubject<Bool, Never>(false)
-    /// Whether `recheckSessionIfNeeded()` has something to do: false while a reset is open,
-    /// which does its own check on leaving. Sends the current value first, then each change.
-    var sessionCheckNeeded: AnyPublisher<Bool, Never> {
-        sessionCheckNeededSubject.eraseToAnyPublisher()
+    /// An account whose deletion was asked for on this device, until it finishes, is refused
+    /// before anything ran, or another account signs in. Kept across launches and sign-outs.
+    private var deletionRequest: AccountRecord? {
+        didSet { save(deletionRequest, replacing: oldValue, forKey: Keys.deletionRequest) }
+    }
+    /// An account whose document the server no longer has, which may mean it was deleted on
+    /// another device. Kept across launches.
+    private var missingDocument: AccountRecord? {
+        didSet { save(missingDocument, replacing: oldValue, forKey: Keys.missingDocument) }
+    }
+    /// Whether the account behind `missingDocument` was still there `deletionCheckWindow` after
+    /// its document went missing. The app then works as usual again, and keeps checking until
+    /// `sessionCheckMargin`.
+    private var hasOutlivedDocument = false {
+        didSet { publishAccountRecords() }
+    }
+    /// The last account Firebase said no longer exists.
+    private var deletedUID: String?
+    /// A deleted account whose data hasn't been removed from this device yet. Kept across
+    /// launches, so a removal that was cut short is picked up again.
+    private var accountToRemove: EndedAccount? {
+        didSet {
+            guard accountToRemove != oldValue else { return }
+            defaults.set(accountToRemove?.stored, forKey: Keys.accountToRemove)
+        }
+    }
+    /// The last account that stopped being signed in, while the reason may still arrive.
+    private var endedAccount: AuthSessionUser?
+    /// The account whose session the app's own check found ended for a reason that is final, until
+    /// it is signed in again. There is nothing more to ask about it.
+    private var explainedEndUID: String?
+    /// How many calls to `deleteAccount` are waiting for their turn or running.
+    private var deletionCount = 0
+    /// The account this app itself is signing out, until its auth event arrives.
+    private var signedOutUID: String?
+    private let accountEndedSubject = PassthroughSubject<EndedAccount, Never>()
+    /// An account that is no longer signed in because it was deleted or Firebase ended its
+    /// session, sent after `authState` changes. The same account is sent again, as `.deleted`,
+    /// if that answer arrives later.
+    var accountEnded: AnyPublisher<EndedAccount, Never> {
+        accountEndedSubject.eraseToAnyPublisher()
+    }
+
+    enum SessionCheckNeed: Equatable {
+        /// Also while a reset or deletion runs, which does its own check.
+        case none
+        /// The next activation or returning connection is soon enough.
+        case routine
+        /// The account may have been deleted, so check at once.
+        case urgent
+    }
+
+    private let sessionCheckNeedSubject = CurrentValueSubject<SessionCheckNeed, Never>(.none)
+    /// Whether `recheckSessionIfNeeded()` has something to do. Sends the current value first,
+    /// then each change.
+    var sessionCheckNeed: AnyPublisher<SessionCheckNeed, Never> {
+        sessionCheckNeedSubject.eraseToAnyPublisher()
+    }
+    private let pausedSyncUIDSubject = CurrentValueSubject<String?, Never>(nil)
+    /// The signed-in account when nothing may be uploaded for it, because it is being deleted or
+    /// may be gone. Sends the current value first, then each change.
+    var pausedSyncUID: AnyPublisher<String?, Never> {
+        pausedSyncUIDSubject.eraseToAnyPublisher()
     }
     /// How long a session check waits for Firebase.
     private let sessionCheckTimeout: Duration
+    /// How long a deletion waits for the fresh token it starts with.
+    private let deletionTokenTimeout: Duration
     /// Wall-clock time, which unlike `now` still means something after a relaunch.
     private let date: @MainActor () -> Date
     private let accountSessionRestoredSubject = PassthroughSubject<String, Never>()
@@ -170,6 +248,12 @@ final class SessionManager: ObservableObject {
     /// can run for 20 seconds on the server, and the SDK can answer a check with a refresh that
     /// started up to 60 seconds before it. The rest is slack.
     static let sessionCheckMargin: TimeInterval = 120
+    /// How long after the last attempt an unfinished deletion is given up, if the account is still
+    /// there. The server refuses writes for the account that long.
+    static let deletionRequestLifetime: TimeInterval = 2 * 60 * 60
+    /// How long after its document went missing an account has to pass its check to count as
+    /// still there. A little less than `SessionCheckScheduler.urgentDelays` add up to.
+    static let deletionCheckWindow: TimeInterval = 25
 
     private enum Keys {
         static let guestLocalEnabled = "session.guestLocal.enabled"
@@ -179,11 +263,17 @@ final class SessionManager: ObservableObject {
         /// the keychain and reports no user even though a real account is stored.
         static let realAccountSignedIn = "session.realAccount.signedIn"
         static let pendingSessionCheck = "session.pendingCheck"
+        static let deletionRequest = "session.deletionRequested"
+        static let missingDocument = "session.missingDocument"
+        static let accountToRemove = "session.accountToRemove"
+        static let accountDeletedNotice = "session.accountDeletedNotice"
     }
 
-    private struct PendingSessionCheck: Equatable {
+    /// Something about one account that has to survive a relaunch.
+    private struct AccountRecord: Equatable {
         let uid: String
-        /// The latest moment the save may have been on its way to the server.
+        /// When it happened. For a password reset, the latest moment the save may have been on
+        /// its way to the server.
         let savedAt: Date
 
         init(uid: String, savedAt: Date) {
@@ -205,11 +295,13 @@ final class SessionManager: ObservableObject {
         isProtectedDataAvailable: @escaping @MainActor () -> Bool = SessionManager.deviceProtectedDataAvailable,
         now: @escaping @MainActor () -> ContinuousClock.Instant = { ContinuousClock.now },
         date: @escaping @MainActor () -> Date = { Date() },
-        sessionCheckTimeout: Duration = .seconds(5)
+        sessionCheckTimeout: Duration = .seconds(5),
+        deletionTokenTimeout: Duration = .seconds(20)
     ) {
         self.defaults = defaults
         self.date = date
         self.sessionCheckTimeout = sessionCheckTimeout
+        self.deletionTokenTimeout = deletionTokenTimeout
         self.isProtectedDataAvailable = isProtectedDataAvailable
         self.now = now
         if let authAdapter {
@@ -221,8 +313,10 @@ final class SessionManager: ObservableObject {
         }
         self.isGuestLocalEnabled = defaults.bool(forKey: Keys.guestLocalEnabled)
         self.authState = isGuestLocalEnabled ? .guestLocal : .signedOut
-        self.pendingSessionCheck = PendingSessionCheck(stored: defaults.dictionary(forKey: Keys.pendingSessionCheck))
-        publishSessionCheckNeeded()
+        if authState == .signedOut, defaults.bool(forKey: Keys.accountDeletedNotice) {
+            showsAccountDeletedNotice = true
+        }
+        loadAccountRecords()
         attachAuthListener()
         noteProtectedDataAvailability()
 #if canImport(UIKit)
@@ -230,7 +324,11 @@ final class SessionManager: ObservableObject {
             .publisher(for: UIApplication.protectedDataDidBecomeAvailableNotification)
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
-                MainActor.assumeIsolated { self?.noteProtectedDataAvailability() }
+                MainActor.assumeIsolated {
+                    self?.noteProtectedDataAvailability()
+                    // While the device was locked, the data couldn't be removed.
+                    self?.resumeRemovingDeletedAccountData()
+                }
             }
 #endif
     }
@@ -244,9 +342,13 @@ final class SessionManager: ObservableObject {
     func noteProtectedDataAvailability() {
         guard !hasSeenProtectedData, isProtectedDataAvailable() else { return }
         hasSeenProtectedData = true
+        // Saved settings can't be read before the first unlock either.
+        loadAccountRecords()
         if authAdapter.currentUser() == nil {
             forgetRealAccount()
         }
+        // Read only now, and the data couldn't be removed before either.
+        resumeRemovingDeletedAccountData()
     }
 
     func enterGuestLocal() {
@@ -299,7 +401,29 @@ final class SessionManager: ObservableObject {
     /// The current Firebase user's ID token, or nil when there is no user. Adapter errors
     /// are rethrown unmapped (see `CatalogCredentialFailure`).
     func catalogIDToken(forceRefresh: Bool) async throws -> String? {
-        try await authAdapter.idToken(forceRefresh: forceRefresh)
+        try await idToken(forceRefresh: forceRefresh)
+    }
+
+    /// Every token request goes through here, so an answer that the account no longer exists is
+    /// noticed whoever asked, and however late it arrives.
+    private func idToken(forceRefresh: Bool) async throws -> String? {
+        let user = authAdapter.currentUser()
+        do {
+            return try await authAdapter.idToken(forceRefresh: forceRefresh)
+        } catch {
+            if let user, !user.isAnonymous, CatalogCredentialFailure.isDeletedUser(error) {
+                noteDeleted(user)
+            }
+            throw error
+        }
+    }
+
+    /// Firebase, or the deletion itself, says the account no longer exists.
+    private func noteDeleted(_ account: AuthSessionUser) {
+        deletedUID = account.uid
+        accountToRemove = EndedAccount(account, reason: .deleted)
+        // Firebase can sign the account out before its answer gets here.
+        if let endedAccount, endedAccount.uid == account.uid { accountWasDeleted(endedAccount) }
     }
 
     /// Replaces an anonymous catalog identity that Firebase no longer accepts (anonymous
@@ -332,10 +456,16 @@ final class SessionManager: ObservableObject {
         defaults.set(value, forKey: Keys.realAccountSignedIn)
     }
 
-    /// The account is no longer signed in on this device, so nothing about it needs checking.
+    /// The account is no longer signed in on this device. A check is kept only while the server
+    /// may still be saving a password, which would end a new session of the same account too.
     private func forgetRealAccount() {
         setRealAccountMarker(false)
-        pendingSessionCheck = nil
+        if !mayStillBeSavingPassword { pendingSessionCheck = nil }
+    }
+
+    private var mayStillBeSavingPassword: Bool {
+        guard let pendingSessionCheck, !isPendingSaveConfirmed else { return false }
+        return date() < pendingSessionCheck.savedAt.addingTimeInterval(Self.sessionCheckMargin)
     }
 
     private var isAnonymousSignInBackingOff: Bool {
@@ -451,7 +581,7 @@ final class SessionManager: ObservableObject {
         guard case .signedIn = authState, let current = authAdapter.currentUser(), !current.isAnonymous else {
             return nil
         }
-        return try await authAdapter.idToken(forceRefresh: false)
+        return try await idToken(forceRefresh: false)
     }
 
     /// Whether `retryPasswordReset()` has something to retry.
@@ -511,7 +641,7 @@ final class SessionManager: ObservableObject {
     ///
     /// If the new password was saved, or may have been, the account's session is checked first,
     /// so one the server ended is signed out now and not when the token next expires. Without a
-    /// final answer the account stays, and `sessionCheckNeeded` asks for another check.
+    /// final answer the account stays, and `sessionCheckNeed` asks for another check.
     func abandonPasswordReset() async {
         try? await performSerializedAuthOperation { [self] in
             unfinishedPasswordReset = nil
@@ -545,7 +675,7 @@ final class SessionManager: ObservableObject {
     /// doesn't stop the reset: signing in with the new password replaces it.
     private func confirmAccountIsReachable() async throws {
         do {
-            _ = try await authAdapter.idToken(forceRefresh: true)
+            _ = try await idToken(forceRefresh: true)
         } catch where CatalogCredentialFailure.isStaleUser(error) {
             return
         } catch {
@@ -624,7 +754,7 @@ final class SessionManager: ObservableObject {
         if attempt.hasUnansweredSave, let savedAt = attempt.savedAt, let current = authAdapter.currentUser() {
             // The server may still be saving, and would end this new session too. Recorded here
             // because a reset started while signed out had no account to record until now.
-            pendingSessionCheck = PendingSessionCheck(uid: current.uid, savedAt: savedAt)
+            pendingSessionCheck = AccountRecord(uid: current.uid, savedAt: savedAt)
             isPendingSaveConfirmed = false
         } else {
             dropSessionCheckAfterSignIn()
@@ -652,6 +782,11 @@ final class SessionManager: ObservableObject {
     private func endPasswordReset() {
         unfinishedPasswordReset = nil
         heldSessionMayHaveEnded = false
+        releaseHeldAccount()
+    }
+
+    /// Stops holding the account and applies Firebase's real user.
+    private func releaseHeldAccount() {
         guard heldAccount != nil else { return }
         heldAccount = nil
         let current = authAdapter.currentUser()
@@ -661,14 +796,221 @@ final class SessionManager: ObservableObject {
         handleRemoteAuthStateChange(current)
     }
 
+    // MARK: - Account deletion
+
+    /// Deletes the signed-in account on the server, then signs it out and has its data removed
+    /// from this device (see `accountEnded`). One step in the serial auth queue; `authState`
+    /// doesn't change until it ends, which can take over two minutes.
+    ///
+    /// Throws `AccountDeletionError` when it didn't finish. If `nothingWasDeleted`, everything is
+    /// as it was, unless Firebase ended the session. Otherwise the account stays signed in with
+    /// `accountDeletion` `.unfinished`, and calling this again picks it up.
+    ///
+    /// Runs to the end even if the calling task is cancelled.
+    func deleteAccount(using service: any AccountDeleting) async throws {
+        deletionCount += 1
+        defer { deletionCount -= 1 }
+        try await performSerializedAuthOperation { [self] in
+            endPasswordReset()
+            guard let account = remoteUser, authAdapter.currentUser()?.uid == account.uid else {
+                throw AccountDeletionError.unauthorized
+            }
+            heldAccount = account
+            defer { releaseHeldAccount() }
+
+            let token: String
+            do {
+                token = try await freshTokenForDeletion()
+            } catch {
+                // An earlier attempt got through, or the account was deleted elsewhere.
+                if deletedUID == account.uid { return try finishDeletion(of: account) }
+                throw error
+            }
+
+            let earlierRequest = deletionRequest
+            // Before sending, so an unfinished deletion survives the app being closed.
+            deletionRequest = AccountRecord(uid: account.uid, savedAt: date())
+            do {
+                try await service.deleteAccount(idToken: token)
+                noteDeleted(account)
+            } catch {
+                let failure = error as? AccountDeletionError ?? .unconfirmed
+                // The reply can get lost after the account is gone, and a repeat is then refused
+                // as unauthorized. Only Firebase saying the account is gone counts.
+                if failure == .unauthorized || !failure.nothingWasDeleted {
+                    _ = await verifyCurrentSession()
+                }
+                if deletedUID != account.uid {
+                    // This attempt changed nothing, so only an earlier one can be unfinished.
+                    // Otherwise the server's own time limit runs from about now.
+                    deletionRequest = failure.nothingWasDeleted
+                        ? earlierRequest : AccountRecord(uid: account.uid, savedAt: date())
+                    throw failure
+                }
+            }
+            try finishDeletion(of: account)
+        }
+    }
+
+    private func freshTokenForDeletion() async throws -> String {
+        let answer: String??
+        do {
+            answer = try await CatalogTokenDeadline.value(within: deletionTokenTimeout) { [self] in
+                try await idToken(forceRefresh: true)
+            }
+        } catch where CatalogCredentialFailure.isStaleUser(error) {
+            throw AccountDeletionError.unauthorized
+        } catch {
+            throw CatalogCredentialFailure.isOffline(error) ? AccountDeletionError.offline : .unavailable
+        }
+        // No answer in time. Nothing was sent, and the auth queue has to go on.
+        guard let answer else { throw AccountDeletionError.unavailable }
+        guard let token = answer else { throw AccountDeletionError.unauthorized }
+        return token
+    }
+
+    /// The account is gone from the server. If signing out fails it stays unfinished, and the
+    /// next try ends here again.
+    private func finishDeletion(of account: AuthSessionUser) throws {
+        if authAdapter.currentUser()?.uid == account.uid {
+            do {
+                try authAdapter.signOut()
+            } catch {
+                deletionRequest = deletionRequest ?? AccountRecord(uid: account.uid, savedAt: date())
+                throw AccountDeletionError.incomplete
+            }
+        }
+        realAccountDidEnd()
+    }
+
+    /// The welcome screen has shown that the account was deleted.
+    func dismissAccountDeletedNotice() {
+        if showsAccountDeletedNotice { showsAccountDeletedNotice = false }
+    }
+
+    /// Shows that no real account is signed in any more, and says why if Firebase did it.
+    private func realAccountDidEnd() {
+        let ended = remoteUser
+        remoteUser = nil
+        updateAuthStateFromSources()
+        if let ended {
+            forgetRealAccount()
+            missingDocument = nil
+            if deletedUID == ended.uid {
+                accountWasDeleted(ended)
+            } else {
+                endedAccount = ended
+                if signedOutUID != ended.uid {
+                    accountEndedSubject.send(EndedAccount(ended, reason: .sessionEnded))
+                    askWhyItEnded(ended)
+                }
+            }
+            signedOutUID = nil
+        }
+        // After `authState`, so nothing held back for the account is sent now.
+        publishAccountRecords()
+    }
+
+    private func accountWasDeleted(_ account: AuthSessionUser) {
+        endedAccount = nil
+        // First, so that something is left to pick up again if this is cut short.
+        accountEndedSubject.send(EndedAccount(account, reason: .deleted))
+        dropRecords { $0.uid == account.uid }
+        if authState == .signedOut { showsAccountDeletedNotice = true }
+    }
+
+    /// Firebase doesn't say why it signed an account out. The server still does, when asked once
+    /// more with the sign-in it had. Only "no longer exists" changes anything (see `noteDeleted`).
+    /// Runs in the auth queue, so no newer session of the same account starts meanwhile. Only an
+    /// answer that arrives after the time limit can end such a session.
+    private func askWhyItEnded(_ account: AuthSessionUser) {
+        _ = enqueueAuthOperation { [self] in
+            // Decided in the queue: Firebase can sign the account out before the check that is
+            // running gets its answer.
+            guard endedAccount?.uid == account.uid, explainedEndUID != account.uid else { return }
+            _ = try? await CatalogTokenDeadline.value(within: sessionCheckTimeout) { [self] in
+                await noteWhetherDeleted(account)
+            }
+        }
+    }
+
+    private func noteWhetherDeleted(_ account: AuthSessionUser) async {
+        do {
+            _ = try await authAdapter.idTokenAfterSignOut(uid: account.uid)
+        } catch {
+            if CatalogCredentialFailure.isDeletedUser(error) { noteDeleted(account) }
+        }
+    }
+
+    /// The data of a deleted account is gone from this device.
+    func deletedAccountDataWasRemoved(uid: String) {
+        if accountToRemove?.uid == uid { accountToRemove = nil }
+    }
+
+    /// Sends a deleted account to `accountEnded` again if its data may still be on this device.
+    /// Call it at launch, once something listens. Runs again when protected data becomes available.
+    func resumeRemovingDeletedAccountData() {
+        guard let accountToRemove, remoteUser?.uid != accountToRemove.uid,
+              authAdapter.currentUser()?.uid != accountToRemove.uid else { return }
+        accountEndedSubject.send(accountToRemove)
+    }
+
+    // MARK: - Account records
+
+    private func loadAccountRecords() {
+        func stored(_ key: String) -> AccountRecord? { AccountRecord(stored: defaults.dictionary(forKey: key)) }
+        pendingSessionCheck = pendingSessionCheck ?? stored(Keys.pendingSessionCheck)
+        deletionRequest = deletionRequest ?? stored(Keys.deletionRequest)
+        missingDocument = missingDocument ?? stored(Keys.missingDocument)
+        accountToRemove = accountToRemove ?? EndedAccount(stored: defaults.dictionary(forKey: Keys.accountToRemove))
+    }
+
+    private func save(_ record: AccountRecord?, replacing old: AccountRecord?, forKey key: String) {
+        guard record != old else { return }
+        defaults.set(record?.stored, forKey: key)
+        publishAccountRecords()
+    }
+
+    private func dropRecords(where matches: (AccountRecord) -> Bool) {
+        if let record = pendingSessionCheck, matches(record) { pendingSessionCheck = nil }
+        if let record = deletionRequest, matches(record) { deletionRequest = nil }
+        if let record = missingDocument, matches(record) { missingDocument = nil }
+    }
+
+    /// Publishes what the records mean for the signed-in account.
+    private func publishAccountRecords() {
+        let uid = remoteUser?.uid
+        let isUnfinished = uid != nil && deletionRequest?.uid == uid
+        let isDocumentMissing = uid != nil && missingDocument?.uid == uid
+        let isChecking = isDocumentMissing && !hasOutlivedDocument
+
+        let need: SessionCheckNeed = if heldAccount != nil {
+            .none
+        } else if isDocumentMissing {
+            .urgent
+        } else if isUnfinished || (uid != nil && pendingSessionCheck?.uid == uid) {
+            .routine
+        } else {
+            .none
+        }
+        if need != sessionCheckNeedSubject.value { sessionCheckNeedSubject.send(need) }
+
+        let pausedUID = isUnfinished || isChecking ? uid : nil
+        if pausedUID != pausedSyncUIDSubject.value { pausedSyncUIDSubject.send(pausedUID) }
+
+        guard heldAccount == nil else { return }
+        let deletion: AccountDeletionState = isUnfinished ? .unfinished : isChecking ? .checking : .none
+        if deletion != accountDeletion { accountDeletion = deletion }
+    }
+
     // MARK: - Session check
 
-    /// Checks a session that a password reset may have ended and signs it out if it did. Does
-    /// nothing when `sessionCheckNeeded` is false. Offline, or with no answer in time, the
-    /// session stays and still needs checking, as it does after passing within
-    /// `sessionCheckMargin` of the save.
+    /// Checks the session of an account that `sessionCheckNeed` is about, and signs it out if
+    /// Firebase no longer accepts it. Does nothing when that is `.none`. Offline, or with no
+    /// answer in time, the session stays and still needs checking, as it does after passing too
+    /// soon to settle the matter.
     func recheckSessionIfNeeded() async {
-        guard sessionCheckNeededSubject.value else { return }
+        guard sessionCheckNeedSubject.value != .none else { return }
         try? await performSerializedAuthOperation { [self] in
             guard heldAccount == nil else { return }
             await runPendingSessionCheck()
@@ -677,22 +1019,42 @@ final class SessionManager: ObservableObject {
 
     /// Runs inside the auth queue.
     private func runPendingSessionCheck() async {
-        guard let check = pendingSessionCheck, let current = authAdapter.currentUser() else { return }
-        guard !current.isAnonymous, current.uid == check.uid else {
-            pendingSessionCheck = nil
-            return
-        }
+        guard let current = authAdapter.currentUser(), !current.isAnonymous else { return }
+        let records = [pendingSessionCheck, deletionRequest, missingDocument]
+        guard records.contains(where: { $0?.uid == current.uid }) else { return }
         let startedAt = date()
-        if startedAt < check.savedAt {
-            // The device clock was set back, so the time since the save isn't known. Count again.
-            pendingSessionCheck = PendingSessionCheck(uid: check.uid, savedAt: startedAt)
+        // If the device clock was set back, the time since isn't known. Count again.
+        if let check = pendingSessionCheck, startedAt < check.savedAt {
+            pendingSessionCheck = AccountRecord(uid: check.uid, savedAt: startedAt)
+        }
+        if let missing = missingDocument, startedAt < missing.savedAt {
+            missingDocument = AccountRecord(uid: missing.uid, savedAt: startedAt)
+        }
+        if let request = deletionRequest, startedAt < request.savedAt {
+            deletionRequest = AccountRecord(uid: request.uid, savedAt: startedAt)
         }
         switch await verifyCurrentSession() {
         case .open:
             // Before the margin the server may still be saving, and would end the session next.
-            if startedAt >= check.savedAt.addingTimeInterval(Self.sessionCheckMargin) { pendingSessionCheck = nil }
+            if let check = pendingSessionCheck, startedAt >= check.savedAt.addingTimeInterval(Self.sessionCheckMargin) {
+                pendingSessionCheck = nil
+            }
+            // The same goes for a deletion. If the account is still there a while later, its
+            // document is missing for another reason.
+            if let missing = missingDocument, startedAt >= missing.savedAt.addingTimeInterval(Self.deletionCheckWindow) {
+                hasOutlivedDocument = true
+                if startedAt >= missing.savedAt.addingTimeInterval(Self.sessionCheckMargin) { missingDocument = nil }
+            }
+            // No deletion can still be running, and the account can be written to again. The app
+            // goes back to what the account has left. Not under a new attempt, which would lose
+            // the screen it was started from.
+            if deletionCount == 0, let request = deletionRequest,
+               startedAt >= request.savedAt.addingTimeInterval(Self.deletionRequestLifetime) {
+                deletionRequest = nil
+            }
         case .ended:
-            pendingSessionCheck = nil
+            // A save that may still be running would end the next session as well.
+            if !mayStillBeSavingPassword { pendingSessionCheck = nil }
         case .unknown:
             break
         }
@@ -706,22 +1068,26 @@ final class SessionManager: ObservableObject {
         case unknown
     }
 
-    /// Asks Firebase whether the signed-in account's session is still accepted, and signs out
-    /// like `signOut()` if it isn't. Call it inside the auth queue, so no sign-in can finish
-    /// while it runs. A guest's or signed-out device's Firebase user is left alone.
+    /// Asks Firebase whether the signed-in account's session is still accepted, and signs it out
+    /// if it isn't. Call it inside the auth queue, so no sign-in can finish while it runs. A
+    /// guest's or signed-out device's Firebase user is left alone.
     private func verifyCurrentSession() async -> SessionStatus {
         guard let user = authAdapter.currentUser(), !user.isAnonymous else { return .unknown }
         do {
-            let answer = try await CatalogTokenDeadline.value(within: sessionCheckTimeout) { [authAdapter] in
-                try await authAdapter.idToken(forceRefresh: true)
+            let answer = try await CatalogTokenDeadline.value(within: sessionCheckTimeout) { [self] in
+                try await idToken(forceRefresh: true)
             }
             guard let token = answer, token != nil else { return .unknown }
             return .open
         } catch where CatalogCredentialFailure.isStaleUser(error) {
             // Firebase normally signs the user out itself before reporting this.
-            guard authAdapter.currentUser()?.uid == user.uid else { return .ended }
+            guard authAdapter.currentUser()?.uid == user.uid else {
+                explainedEndUID = user.uid
+                return .ended
+            }
             do {
-                try signOutRealAccount()
+                try authAdapter.signOut()
+                explainedEndUID = user.uid
                 return .ended
             } catch {
                 return .unknown
@@ -734,7 +1100,7 @@ final class SessionManager: ObservableObject {
     /// After a sign-in, forgets the check unless a save may still be running on the server for
     /// this same account: that would end the new session as well.
     private func dropSessionCheckAfterSignIn() {
-        guard !isPendingSaveConfirmed, pendingSessionCheck?.uid == authAdapter.currentUser()?.uid else {
+        guard mayStillBeSavingPassword, pendingSessionCheck?.uid == authAdapter.currentUser()?.uid else {
             pendingSessionCheck = nil
             return
         }
@@ -744,12 +1110,7 @@ final class SessionManager: ObservableObject {
     private func notePasswordSave() {
         guard let heldAccount else { return }
         isPendingSaveConfirmed = false
-        pendingSessionCheck = PendingSessionCheck(uid: heldAccount.uid, savedAt: date())
-    }
-
-    private func publishSessionCheckNeeded() {
-        let needed = pendingSessionCheck != nil && heldAccount == nil
-        if needed != sessionCheckNeededSubject.value { sessionCheckNeededSubject.send(needed) }
+        pendingSessionCheck = AccountRecord(uid: heldAccount.uid, savedAt: date())
     }
 
     // MARK: - Sign out
@@ -786,7 +1147,6 @@ final class SessionManager: ObservableObject {
     /// queued sign-out never removes an anonymous catalog identity.
     private func signOutRealAccount() throws {
         guard let current = authAdapter.currentUser(), !current.isAnonymous else {
-            pendingSessionCheck = nil
             endPasswordReset()
             return
         }
@@ -796,6 +1156,7 @@ final class SessionManager: ObservableObject {
         } catch {
             throw mapAuthError(error)
         }
+        signedOutUID = current.uid
         forgetRealAccount()
         endPasswordReset()
     }
@@ -852,7 +1213,7 @@ final class SessionManager: ObservableObject {
     }
 
     private func handleRemoteAuthStateChange(_ user: AuthSessionUser?) {
-        // `endPasswordReset()` applies the real user once the reset is over.
+        // `releaseHeldAccount()` applies the real user once the reset or deletion is over.
         guard heldAccount == nil else { return }
 
         if let user, user.isAnonymous {
@@ -863,8 +1224,7 @@ final class SessionManager: ObservableObject {
             }
             // Anonymous users are a catalog identity only: keep the guest flag
             // and stay .guestLocal or .signedOut.
-            remoteUser = nil
-            updateAuthStateFromSources()
+            realAccountDidEnd()
             return
         }
 
@@ -880,23 +1240,25 @@ final class SessionManager: ObservableObject {
             return
         }
 
-        if user != nil {
-            setRealAccountMarker(true)
-        } else if remoteUser != nil {
+        guard let user else {
             // A real account this process saw is gone (for example Firebase signed out a
             // deleted or disabled account), whatever the protected-data state. A nil at
             // launch, when no real user was seen, is handled by
             // noteProtectedDataAvailability() instead.
-            forgetRealAccount()
+            realAccountDidEnd()
+            return
         }
 
-        if let user, let pendingSessionCheck, pendingSessionCheck.uid != user.uid {
-            self.pendingSessionCheck = nil
-        }
-
+        setRealAccountMarker(true)
+        dropRecords { $0.uid != user.uid }
+        if endedAccount?.uid == user.uid { endedAccount = nil }
+        explainedEndUID = nil
+        signedOutUID = nil
         remoteUser = user
+        // Before `authState`, so uploads for an account being deleted never start.
+        publishAccountRecords()
 
-        if user != nil, isGuestLocalEnabled {
+        if isGuestLocalEnabled {
             isGuestLocalEnabled = false
             defaults.set(false, forKey: Keys.guestLocalEnabled)
         }
@@ -965,6 +1327,41 @@ final class SessionManager: ObservableObject {
     }
 }
 
+extension SessionManager: AccountDeletionWatching {
+    func accountDocumentIsMissing(uid: String) {
+        // A deletion asked for here explains it, and is already checked.
+        guard remoteUser?.uid == uid, deletionRequest?.uid != uid, missingDocument?.uid != uid else { return }
+        hasOutlivedDocument = false
+        missingDocument = AccountRecord(uid: uid, savedAt: date())
+    }
+
+    func accountDocumentIsPresent(uid: String) {
+        if missingDocument?.uid == uid { missingDocument = nil }
+    }
+
+    func isSyncPaused(for uid: String) -> Bool {
+        pausedSyncUIDSubject.value == uid
+    }
+}
+
+private extension EndedAccount {
+    init(_ user: AuthSessionUser, reason: Reason) {
+        self.init(uid: user.uid, email: user.email, reason: reason)
+    }
+
+    /// Only deleted accounts are stored.
+    init?(stored: [String: Any]?) {
+        guard let uid = stored?["uid"] as? String else { return nil }
+        self.init(uid: uid, email: stored?["email"] as? String, reason: .deleted)
+    }
+
+    var stored: [String: Any] {
+        var fields = ["uid": uid]
+        fields["email"] = email
+        return fields
+    }
+}
+
 /// What `SessionManager.finishPasswordReset` needs. Keep it in memory only.
 struct PasswordResetSubmission: Sendable {
     /// The address the code was sent to. In Settings, the account's own.
@@ -990,7 +1387,7 @@ enum PasswordResetResult: Equatable, Sendable {
 }
 
 /// Firebase Auth error codes the session maps to its own messages.
-enum FirebaseAuthCode {
+nonisolated enum FirebaseAuthCode {
 #if canImport(FirebaseAuth)
     static let invalidCredential = AuthErrorCode.invalidCredential.rawValue
     static let userDisabled = AuthErrorCode.userDisabled.rawValue
@@ -1037,6 +1434,10 @@ private struct DisabledFirebaseAuthAdapter: FirebaseAuthAdapting {
     }
 
     func idToken(forceRefresh _: Bool) async throws -> String? {
+        nil
+    }
+
+    func idTokenAfterSignOut(uid _: String) async throws -> String? {
         nil
     }
 

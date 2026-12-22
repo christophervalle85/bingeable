@@ -750,7 +750,7 @@ private struct StoreHarness {
 }
 
 @MainActor
-private final class MockLibrarySyncService: LibrarySyncServicing {
+final class MockLibrarySyncService: LibrarySyncServicing {
     struct UpsertCall: Equatable {
         let userID: String
         let showID: Int

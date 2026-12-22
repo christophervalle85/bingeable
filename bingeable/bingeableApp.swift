@@ -38,6 +38,7 @@ struct bingeableApp: App {
     private let profileScopeSubscription: AnyCancellable
     private let sessionRestoredSubscription: AnyCancellable
     private let sessionCheckScheduler: SessionCheckScheduler
+    private let accountDeletionSubscriptions: [AnyCancellable]
 
     init() {
         FirebaseBootstrap.configureIfAvailable()
@@ -50,7 +51,8 @@ struct bingeableApp: App {
     init(
         modelContainer container: ModelContainer,
         appContainer: AppContainer,
-        profileSettingsStore injectedSettingsStore: ProfileSettingsStore? = nil
+        profileSettingsStore injectedSettingsStore: ProfileSettingsStore? = nil,
+        defaults: UserDefaults = .standard
     ) {
         self.modelContainer = container
 
@@ -87,6 +89,9 @@ struct bingeableApp: App {
         // The sink holds the observer, and the subscription lives as long as the app.
         // Its first value arrives during init, so the Library's saved state loads before the first frame.
         let artworkScopeObserver = ArtworkScopeObserver(clearer: NukeArtworkCacheClearer())
+        // Before the scope, so a launch into an account being deleted uploads nothing.
+        let libraryPause = appContainer.sessionManager.pausedSyncUID
+            .sink { libraryStore.setUploadsPaused(scopeID: $0) }
         libraryScopeSubscription = appContainer.sessionManager.$authState
             .map(\.libraryScopeIdentifier)
             .removeDuplicates()
@@ -115,7 +120,8 @@ struct bingeableApp: App {
         let profileSyncController = ProfileSyncController(
             service: appContainer.profileSyncService,
             store: profileSettingsStore,
-            usernameGate: appContainer.usernameGate
+            usernameGate: appContainer.usernameGate,
+            deletionWatch: appContainer.sessionManager
         )
         self.profileSyncController = profileSyncController
         profileScopeSubscription = appContainer.sessionManager.$authState
@@ -132,6 +138,22 @@ struct bingeableApp: App {
             libraryStore: libraryStore,
             profileSyncController: profileSyncController
         )
+
+        let localData = LocalAccountData(
+            libraryStore: libraryStore, profileSettingsStore: profileSettingsStore,
+            readinessStore: readinessStore, showDetailSnapshots: appContainer.showDetailSnapshots, defaults: defaults
+        )
+        accountDeletionSubscriptions = [
+            libraryPause,
+            appContainer.sessionManager.pausedSyncUID.sink { _ in profileSyncController.syncPauseDidChange() },
+            appContainer.sessionManager.accountEnded.sink { [weak session = appContainer.sessionManager] ended in
+                if localData.accountDidEnd(ended), ended.reason == .deleted {
+                    session?.deletedAccountDataWasRemoved(uid: ended.uid)
+                }
+            }
+        ]
+        // The app may have been closed while it removed a deleted account's data.
+        appContainer.sessionManager.resumeRemovingDeletedAccountData()
 
         sessionCheckScheduler = SessionCheckScheduler(session: appContainer.sessionManager)
 
@@ -160,14 +182,18 @@ struct bingeableApp: App {
                 .environmentObject(regionSettings)
                 .environmentObject(libraryViewModel)
                 .onChange(of: scenePhase, initial: true) { _, phase in
-                    if phase == .active {
-                        appContainer.prewarmCatalogCredentials()
-                    }
-                    libraryRefreshCoordinator.scenePhaseDidChange(phase)
-                    sessionCheckScheduler.scenePhaseDidChange(phase)
+                    scenePhaseDidChange(phase)
                 }
         }
         .modelContainer(modelContainer)
+    }
+
+    func scenePhaseDidChange(_ phase: ScenePhase) {
+        if phase == .active {
+            appContainer.prewarmCatalogCredentials()
+        }
+        libraryRefreshCoordinator.scenePhaseDidChange(phase)
+        sessionCheckScheduler.scenePhaseDidChange(phase)
     }
 
     /// After a password reset the account signs in again with no change of auth state, so the

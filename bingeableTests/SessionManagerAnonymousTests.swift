@@ -696,6 +696,10 @@ final class FakeAuthAdapter: FirebaseAuthAdapting {
     var pendingReload: AuthSessionUser?
     /// `uid` or `uid+forced` for each `idToken` call made with a current user.
     private(set) var idTokenRequests: [String] = []
+    /// The uid of each account asked about after Firebase signed it out.
+    private(set) var signedOutTokenRequests: [String] = []
+    /// What the server answers about them.
+    var signedOutTokenError: Error?
     /// Thrown by the next email sign-ins and sign-ups while set.
     var emailAuthError: Error?
     /// Passwords exactly as the session passed them.
@@ -790,6 +794,12 @@ final class FakeAuthAdapter: FirebaseAuthAdapting {
             throw error
         }
         return "id-\(current.uid)"
+    }
+
+    func idTokenAfterSignOut(uid: String) async throws -> String? {
+        signedOutTokenRequests.append(uid)
+        if let signedOutTokenError { throw signedOutTokenError }
+        return nil
     }
 
     func signOut() throws {

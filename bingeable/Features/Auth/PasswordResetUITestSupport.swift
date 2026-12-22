@@ -73,14 +73,17 @@ private actor UITestPasswordResetService: PasswordResetServing {
     func complete(challengeID _: String, ticket _: String, newPassword _: String) async throws {}
 }
 
-private final class UITestAuthAdapter: FirebaseAuthAdapting {
+/// Firebase sign-in for a UI test. Any email and password are accepted.
+final class UITestAuthAdapter: FirebaseAuthAdapting {
     private var user: AuthSessionUser?
     private var failsNextSignIn: Bool
+    private var failsNextTokenRefresh: Bool
     private var listeners: [UUID: @Sendable (AuthSessionUser?) -> Void] = [:]
 
-    init(startsSignedIn: Bool, failsFirstSignIn: Bool) {
+    init(startsSignedIn: Bool, failsFirstSignIn: Bool = false, failsFirstTokenRefresh: Bool = false) {
         user = startsSignedIn ? AuthSessionUser(uid: "ui-test", email: "viewer@example.com") : nil
         failsNextSignIn = failsFirstSignIn
+        failsNextTokenRefresh = failsFirstTokenRefresh
     }
 
     func currentUser() -> AuthSessionUser? { user }
@@ -102,7 +105,14 @@ private final class UITestAuthAdapter: FirebaseAuthAdapting {
 
     func signUp(email _: String, password _: String) async throws { throw FirebaseAuthAdapterError.unavailable }
     func signInAnonymously() async throws { throw FirebaseAuthAdapterError.unavailable }
-    func idToken(forceRefresh _: Bool) async throws -> String? { user.map { _ in "ui-test" } }
+    func idToken(forceRefresh: Bool) async throws -> String? {
+        if forceRefresh, failsNextTokenRefresh {
+            failsNextTokenRefresh = false
+            throw URLError(.notConnectedToInternet)
+        }
+        return user.map { _ in "ui-test" }
+    }
+    func idTokenAfterSignOut(uid _: String) async throws -> String? { nil }
     func signOut() throws { setUser(nil) }
     func sendPasswordReset(email _: String) async throws {}
 

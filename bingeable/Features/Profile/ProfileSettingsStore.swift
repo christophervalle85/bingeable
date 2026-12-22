@@ -390,6 +390,15 @@ final class ProfileSettingsStore: ObservableObject {
         }
     }
 
+    /// The same, for a deleted account. A copy that belongs to another account using the same
+    /// address stays, with its photos.
+    func removeDeviceCopy(for scope: ProfileScopeKey, ownedBy uid: String) {
+        guard case .signedIn = scope else { return }
+        let owner = storedSettings(for: scope)?.accountUID
+        guard owner == nil || owner == uid else { return }
+        removeDeviceCopy(for: scope)
+    }
+
     func clearAll() {
         defaults.removeObject(forKey: Keys.settingsByScope)
         photoStore.deleteAllFiles()

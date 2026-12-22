@@ -48,6 +48,10 @@ protocol FirebaseAuthAdapting {
     /// The current user's ID token, or nil when there is no user. Errors are the SDK's own,
     /// unmapped, so callers can tell offline and deleted users apart.
     func idToken(forceRefresh: Bool) async throws -> String?
+    /// Asks the server for a token with the sign-in that account `uid` had when Firebase signed it
+    /// out, which can say why it did. Works once for each sign-out, and never after `signOut()`.
+    /// Returns nil when there is nothing to ask with. Errors are the SDK's own, unmapped.
+    func idTokenAfterSignOut(uid: String) async throws -> String?
     func signOut() throws
     /// Asks Firebase to email a password reset link. Errors are the SDK's own, unmapped.
     func sendPasswordReset(email: String) async throws
@@ -68,6 +72,13 @@ enum FirebaseAuthAdapterError: LocalizedError {
 import FirebaseAuth
 
 struct FirebaseAuthAdapter: FirebaseAuthAdapting {
+    /// The last real user seen, kept because Firebase drops its own reference on signing out.
+    private final class LastUser {
+        var user: User?
+    }
+
+    private let lastUser = LastUser()
+
     init() {
 #if DEBUG
         if AppConfiguration.firebaseAuthUseEmulator, FirebaseBootstrap.isConfigured {
@@ -83,7 +94,9 @@ struct FirebaseAuthAdapter: FirebaseAuthAdapting {
         guard FirebaseBootstrap.isConfigured else {
             return nil
         }
-        return map(user: Auth.auth().currentUser)
+        let user = Auth.auth().currentUser
+        remember(user)
+        return map(user: user)
     }
 
     func listenAuthState(_ handler: @escaping @Sendable (AuthSessionUser?) -> Void) -> AuthStateListenerHandle {
@@ -93,6 +106,7 @@ struct FirebaseAuthAdapter: FirebaseAuthAdapting {
         }
 
         let listener = Auth.auth().addStateDidChangeListener { _, user in
+            remember(user)
             handler(map(user: user))
         }
 
@@ -129,11 +143,20 @@ struct FirebaseAuthAdapter: FirebaseAuthAdapting {
         return try await user.getIDToken(forcingRefresh: forceRefresh)
     }
 
+    func idTokenAfterSignOut(uid: String) async throws -> String? {
+        guard let user = lastUser.user, user.uid == uid, Auth.auth().currentUser?.uid != uid else { return nil }
+        lastUser.user = nil
+        // For a user that isn't current the SDK stores nothing, and signs nobody out unless the
+        // same account has signed in again meanwhile.
+        return try await user.getIDToken(forcingRefresh: true)
+    }
+
     func signOut() throws {
         guard FirebaseBootstrap.isConfigured else {
             return
         }
         try Auth.auth().signOut()
+        lastUser.user = nil
     }
 
     func sendPasswordReset(email: String) async throws {
@@ -141,6 +164,10 @@ struct FirebaseAuthAdapter: FirebaseAuthAdapting {
             throw FirebaseAuthAdapterError.unavailable
         }
         try await Auth.auth().sendPasswordReset(withEmail: email)
+    }
+
+    private func remember(_ user: User?) {
+        if let user, !user.isAnonymous { lastUser.user = user }
     }
 
     private func map(user: User?) -> AuthSessionUser? {
@@ -176,6 +203,10 @@ struct FirebaseAuthAdapter: FirebaseAuthAdapting {
     }
 
     func idToken(forceRefresh _: Bool) async throws -> String? {
+        nil
+    }
+
+    func idTokenAfterSignOut(uid _: String) async throws -> String? {
         nil
     }
 

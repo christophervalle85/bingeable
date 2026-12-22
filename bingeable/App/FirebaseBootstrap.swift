@@ -88,6 +88,7 @@ enum FirebaseBootstrap {
 
 #if canImport(FirebaseFirestore)
 import FirebaseFirestore
+import os
 
 extension FirebaseBootstrap {
     static let firestore: Firestore? = {
@@ -101,8 +102,29 @@ extension FirebaseBootstrap {
             db.settings = settings
         }
 #endif
+        FirestoreCacheReset.performIfRequested { clearCache(of: db) }
         return db
     }()
+
+    /// Clears Firestore's disk cache and waits for it. Call it only before `db` is first used:
+    /// Firestore stops the app if its settings change after that.
+    /// Firestore reports back on its callback queue, normally the main queue this blocks, so
+    /// another queue takes the reply.
+    static func clearCache(of db: Firestore, timeout: DispatchTimeInterval = .seconds(3)) -> Bool {
+        let usualSettings = db.settings
+        let settings = db.settings
+        settings.dispatchQueue = DispatchQueue(label: "FirebaseBootstrap.clearCache")
+        db.settings = settings
+        defer { db.settings = usualSettings }
+
+        let failed = OSAllocatedUnfairLock(initialState: false)
+        let finished = DispatchSemaphore(value: 0)
+        db.clearPersistence { @Sendable error in
+            if error != nil { failed.withLock { $0 = true } }
+            finished.signal()
+        }
+        return finished.wait(timeout: .now() + timeout) == .success && !failed.withLock { $0 }
+    }
 }
 #endif
 

@@ -14,6 +14,66 @@ struct ProfileSyncControllerTests {
         ProfileDocumentSnapshot(profile: profile, isFromCache: false, hasPendingWrites: false)
     }
 
+    // MARK: Paused while the account may be gone
+
+    @Test("A first upload that was being prepared when the pause began is sent only after it ends")
+    func pauseStopsAFirstUpload() async throws {
+        let store = ProfileTestSupport.makeStore()
+        let service = FakeProfileSyncService()
+        let watch = FakeDeletionWatch()
+        let controller = ProfileSyncController(service: service, store: store, deletionWatch: watch)
+        // Saved before profiles synced, so it isn't marked as an unsent edit.
+        store.applySynced(ProfileSettings(
+            displayName: "Sam", avatarStyle: .classic, bio: "", subscribedProviderIDs: [337]
+        ), scope: scope)
+        controller.authStateDidChange(.signedIn(uid: uid, email: email))
+        // Starts preparing the upload, which waits for its turn on the main actor.
+        service.send(serverSnapshot(nil))
+        #expect(service.uploads.isEmpty)
+        watch.isPaused = true
+        service.send(serverSnapshot(nil))
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(service.uploads.isEmpty)
+        #expect(service.writes.isEmpty)
+
+        watch.isPaused = false
+        controller.syncPauseDidChange()
+        #expect(await ProfileTestSupport.waitUntil { !service.uploads.isEmpty })
+        #expect(service.uploads.map(\.upload.providerIDs) == [[337]])
+    }
+
+    @Test("A copy held back by a write is used when a pause ends, not overwritten")
+    func pauseEndsWithAHeldCopy() async throws {
+        let store = ProfileTestSupport.makeStore()
+        let service = FakeProfileSyncService()
+        let watch = FakeDeletionWatch()
+        let controller = ProfileSyncController(service: service, store: store, deletionWatch: watch)
+        let stamp = Date(timeIntervalSince1970: 1_700_000_000)
+        controller.authStateDidChange(.signedIn(uid: uid, email: email))
+        service.send(serverSnapshot(RemoteProfile(displayName: "Sam", providerIDs: [8], updatedAt: stamp)))
+        service.holdsWrites = true
+        store.toggleProvider(337, for: scope)
+        #expect(await ProfileTestSupport.waitUntil { service.hasHeldWrite })
+
+        // Another device's change arrives, then the pause, and the write fails during it.
+        service.send(serverSnapshot(RemoteProfile(
+            displayName: "Newer", providerIDs: [15], updatedAt: stamp.addingTimeInterval(60)
+        )))
+        watch.isPaused = true
+        service.writeError = OfflineError()
+        service.releaseWrites()
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(store.storedSettings(for: scope)?.displayName == "Sam")
+
+        service.holdsWrites = false
+        service.writeError = nil
+        watch.isPaused = false
+        controller.syncPauseDidChange()
+        #expect(store.storedSettings(for: scope)?.displayName == "Newer")
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(service.writes.count == 1, "The older edit isn't sent again.")
+    }
+
     @Test("Guests and signed-out sessions never sync")
     func guestsNeverSync() {
         let store = ProfileTestSupport.makeStore()
@@ -1192,6 +1252,15 @@ struct ProfileSyncControllerTests {
 private struct OfflineError: Error {}
 
 @MainActor
+private final class FakeDeletionWatch: AccountDeletionWatching {
+    var isPaused = false
+
+    func accountDocumentIsMissing(uid _: String) {}
+    func accountDocumentIsPresent(uid _: String) {}
+    func isSyncPaused(for _: String) -> Bool { isPaused }
+}
+
+@MainActor
 final class FakeProfileSyncService: ProfileSyncServicing {
     struct Write { let upload: ProfileUpload; let userID: String; let documentExists: Bool }
     struct Upload { let upload: ProfileUpload; let userID: String }
@@ -1214,6 +1283,10 @@ final class FakeProfileSyncService: ProfileSyncServicing {
 
     func send(_ snapshot: ProfileDocumentSnapshot) {
         onChange?(.success(snapshot))
+    }
+
+    func fail(_ error: Error) {
+        onChange?(.failure(error))
     }
 
     func observeProfile(
