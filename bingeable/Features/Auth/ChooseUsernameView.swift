@@ -1,20 +1,23 @@
 import SwiftUI
 
 /// "Choose your username": required once for every account, right after Create account and on
-/// any launch where the account still has none. Sign out is always offered, so nobody is stuck.
+/// any launch where the account still has none. Sign out and Delete account are always offered,
+/// so nobody is stuck.
 struct ChooseUsernameView: View {
     @State private var model: ChooseUsernameModel
     let email: String?
 
     @EnvironmentObject private var sessionManager: SessionManager
     @EnvironmentObject private var usernameGate: AccountUsernameGate
+    @EnvironmentObject private var appContainer: AppContainer
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private enum Field: Hashable { case username, name }
 
     @FocusState private var focus: Field?
     @State private var isSigningOut = false
-    @State private var signOutMessage: String?
+    @State private var confirmingDeletion = false
+    @State private var deletion = AccountDeletionModel()
 
     init(model: ChooseUsernameModel, email: String?) {
         _model = State(initialValue: model)
@@ -68,9 +71,15 @@ struct ChooseUsernameView: View {
                 .accessibilityIdentifier("choose-username-continue")
                 .padding(.top, 24)
 
-                signOutArea
-                    .padding(.top, 20)
+                AuthSignOutArea(
+                    email: email, identifier: "choose-username-sign-out",
+                    isDisabled: model.isClaiming, isSigningOut: $isSigningOut
+                )
+                .padding(.top, 20)
+
+                deleteAccountArea
             }
+            .disabled(deletion.isDeleting)
             .frame(maxWidth: 460, alignment: .leading)
             .padding(.horizontal, 24)
             .padding(.top, 24)
@@ -217,49 +226,30 @@ struct ChooseUsernameView: View {
         }
     }
 
-    // MARK: Sign out
+    // MARK: Leaving
 
-    private var signOutArea: some View {
+    private var deleteAccountArea: some View {
         VStack(spacing: 2) {
-            if let email {
-                Text(verbatim: "Signed in as \(email)")
-                    .font(.footnote)
-                    .foregroundStyle(WatchGuide.muted)
-                    .multilineTextAlignment(.center)
-            }
-            Button {
-                signOut()
-            } label: {
-                HStack(spacing: 8) {
-                    if isSigningOut { ProgressView().controlSize(.small) }
-                    Text(verbatim: "Sign out")
+            if deletion.isDeleting {
+                AccountDeletionProgress(isTakingLong: deletion.isTakingLong)
+                    .padding(.vertical, 12)
+            } else {
+                Button("Delete account") {
+                    focus = nil
+                    confirmingDeletion = true
                 }
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(WatchGuide.ink)
-                .underline(color: WatchGuide.ink.opacity(0.35))
-                .frame(minWidth: 44, minHeight: 44)
-                .contentShape(Rectangle())
+                .buttonStyle(AuthLinkButtonStyle(color: WatchGuide.muted, weight: .regular))
+                .disabled(isSigningOut || model.isClaiming)
+                .accessibilityIdentifier("choose-username-delete-account")
             }
-            .buttonStyle(.plain)
-            .disabled(isSigningOut || model.isClaiming)
-            .accessibilityIdentifier("choose-username-sign-out")
-            if let signOutMessage {
-                AuthMessage(text: signOutMessage)
+            if let message = deletion.message {
+                AuthMessage(text: message)
+                    .accessibilityIdentifier("choose-username-delete-error")
             }
         }
         .frame(maxWidth: .infinity)
-    }
-
-    private func signOut() {
-        isSigningOut = true
-        signOutMessage = nil
-        Task {
-            defer { isSigningOut = false }
-            do {
-                try await sessionManager.signOut()
-            } catch {
-                signOutMessage = error.localizedDescription
-            }
+        .accountDeletionConfirmation(isPresented: $confirmingDeletion) {
+            Task { await deletion.delete(using: appContainer.accountDeletionClient, session: sessionManager) }
         }
     }
 }
@@ -269,10 +259,8 @@ struct ChooseUsernameView: View {
 struct AccountCheckView: View {
     let email: String?
 
-    @EnvironmentObject private var sessionManager: SessionManager
     @ScaledMetric(relativeTo: .title2) private var stampSize = 44.0
     @State private var isSigningOut = false
-    @State private var signOutMessage: String?
 
     var body: some View {
         VStack(spacing: 0) {
@@ -293,32 +281,9 @@ struct AccountCheckView: View {
                 .accessibilityIdentifier("account-check-status")
             }
             Spacer(minLength: 24)
-            VStack(spacing: 2) {
-                if let email {
-                    Text(verbatim: "Signed in as \(email)")
-                        .font(.footnote)
-                        .foregroundStyle(WatchGuide.muted)
-                        .multilineTextAlignment(.center)
-                }
-                Button {
-                    signOut()
-                } label: {
-                    Text(verbatim: "Sign out")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(WatchGuide.ink)
-                        .underline(color: WatchGuide.ink.opacity(0.35))
-                        .frame(minWidth: 44, minHeight: 44)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .disabled(isSigningOut)
-                .accessibilityIdentifier("account-check-sign-out")
-                if let signOutMessage {
-                    AuthMessage(text: signOutMessage)
-                }
-            }
-            .padding(.horizontal, 24)
-            .padding(.bottom, 16)
+            AuthSignOutArea(email: email, identifier: "account-check-sign-out", isSigningOut: $isSigningOut)
+                .padding(.horizontal, 24)
+                .padding(.bottom, 16)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .foregroundStyle(WatchGuide.ink)
@@ -326,18 +291,5 @@ struct AccountCheckView: View {
         .tint(WatchGuide.ink)
         .preferredColorScheme(.light)
         .accessibilityIdentifier("account-check")
-    }
-
-    private func signOut() {
-        isSigningOut = true
-        signOutMessage = nil
-        Task {
-            defer { isSigningOut = false }
-            do {
-                try await sessionManager.signOut()
-            } catch {
-                signOutMessage = error.localizedDescription
-            }
-        }
     }
 }

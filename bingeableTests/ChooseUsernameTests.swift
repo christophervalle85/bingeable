@@ -259,6 +259,24 @@ struct AccountUsernameGateTests {
         #expect(LaunchGateView.screen(for: .signedOut, gate: status) == .auth)
     }
 
+    @Test("An unfinished deletion wins over every username state", arguments: [
+        AccountUsernameGate.Status.notRequired, .checking, .required, .satisfied
+    ])
+    func unfinishedDeletionWins(status: AccountUsernameGate.Status) {
+        let state = SessionManager.AuthState.signedIn(uid: "uid-sam", email: "sam@example.com")
+        #expect(LaunchGateView.screen(for: state, gate: status, deletion: .unfinished)
+                == .unfinishedDeletion(email: "sam@example.com"))
+        #expect(LaunchGateView.screen(for: .signedOut, gate: status, deletion: .unfinished) == .auth)
+        #expect(LaunchGateView.screen(for: .guestLocal, gate: status, deletion: .unfinished) == .app)
+    }
+
+    @Test("While the account may have been deleted elsewhere, no username is asked for")
+    func checkingDeletionNeverAsks() {
+        let state = SessionManager.AuthState.signedIn(uid: "uid-sam", email: nil)
+        #expect(LaunchGateView.screen(for: state, gate: .required, deletion: .checking) == .accountCheck(email: nil))
+        #expect(LaunchGateView.screen(for: state, gate: .satisfied, deletion: .checking) == .app)
+    }
+
     @Test("A listener failure shows the screen in its offline state")
     func listenerFailure() {
         let gate = AccountUsernameGate(sleep: { _ in try await Task.sleep(for: .seconds(60)) })

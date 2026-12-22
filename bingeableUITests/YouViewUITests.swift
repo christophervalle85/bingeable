@@ -345,7 +345,7 @@ final class YouViewUITests: WatchGuideUITestCase {
         show(stored, in: app)
         stored.tap()
         XCTAssertTrue(app.staticTexts["stored-data-heading"].waitForExistence(timeout: 5))
-        for heading in ["With your account", "On this device", "When you look something up", "Tracking"] {
+        for heading in ["With your account", "On this device", "If you delete your account", "When you look something up", "Tracking"] {
             XCTAssertTrue(app.staticTexts[heading].exists, heading)
         }
         capture("What Bingeable stores", app)
@@ -561,7 +561,7 @@ final class YouViewUITests: WatchGuideUITestCase {
         XCTAssertLessThan(email.frame.maxY, reset.frame.minY)
         XCTAssertLessThan(reset.frame.maxY, signOut.frame.minY)
         XCTAssertFalse(app.buttons["settings-sign-in"].exists)
-        XCTAssertFalse(app.buttons["settings-delete-account"].exists)
+        XCTAssertLessThan(signOut.frame.minY, app.buttons["settings-delete-account"].frame.minY)
         XCTAssertFalse(app.textFields.firstMatch.exists, "Reset password asks for no email.")
         capture("Settings signed in", app)
 

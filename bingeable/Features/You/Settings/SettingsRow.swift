@@ -20,6 +20,8 @@ struct SettingsRow: View {
     /// How VoiceOver reads the note, when the short form doesn't read well aloud.
     var spokenValue: String?
     var isBusy = false
+    /// For an action that can't be undone.
+    var isDestructive = false
 
     @Environment(\.dynamicTypeSize) private var typeSize
     @Environment(\.isEnabled) private var isEnabled
@@ -28,7 +30,7 @@ struct SettingsRow: View {
         HStack(spacing: 12) {
             if !typeSize.isAccessibilitySize {
                 Image(systemName: icon)
-                    .foregroundStyle(isEnabled ? WatchGuide.green : WatchGuide.muted)
+                    .foregroundStyle(isEnabled ? (isDestructive ? AuthStyle.error : WatchGuide.green) : WatchGuide.muted)
                     // Symbols differ in width; a shared column keeps the titles lined up.
                     .frame(width: 26)
                     .accessibilityHidden(true)
@@ -52,7 +54,7 @@ struct SettingsRow: View {
     private var words: some View {
         let title = Text(verbatim: title)
             .font(.body.weight(.semibold))
-            .foregroundStyle(isEnabled ? WatchGuide.ink : WatchGuide.muted)
+            .foregroundStyle(isEnabled ? (isDestructive ? AuthStyle.error : WatchGuide.ink) : WatchGuide.muted)
         if let value {
             let note = Text(verbatim: value)
                 .font(.body.monospacedDigit())

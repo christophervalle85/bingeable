@@ -63,6 +63,25 @@ struct AuthTextButtonStyle: ButtonStyle {
     }
 }
 
+/// A quieter text action: small underlined text with a 44 pt target.
+struct AuthLinkButtonStyle: ButtonStyle {
+    var color = WatchGuide.ink
+    var weight = Font.Weight.semibold
+
+    @Environment(\.isEnabled) private var isEnabled
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.subheadline.weight(weight))
+            .foregroundStyle(color)
+            .underline(color: color.opacity(0.35))
+            .multilineTextAlignment(.center)
+            .frame(minWidth: 44, minHeight: 44)
+            .contentShape(Rectangle())
+            .opacity(isEnabled ? (configuration.isPressed ? 0.6 : 1) : 0.5)
+    }
+}
+
 /// Serif title with an optional line under it, as on the You tab.
 struct AuthHeader: View {
     let title: String
@@ -134,6 +153,54 @@ struct AuthMessage: View {
         .foregroundStyle(isError ? AuthStyle.error : WatchGuide.ink)
         .frame(maxWidth: .infinity, alignment: .leading)
         .accessibilityElement(children: .combine)
+    }
+}
+
+/// Which account is signed in, with Sign out: the way out of a screen that an account can't skip.
+struct AuthSignOutArea: View {
+    let email: String?
+    let identifier: String
+    var isDisabled = false
+    @Binding var isSigningOut: Bool
+
+    @EnvironmentObject private var sessionManager: SessionManager
+    @State private var message: String?
+
+    var body: some View {
+        VStack(spacing: 2) {
+            if let email {
+                Text(verbatim: "Signed in as \(email)")
+                    .font(.footnote)
+                    .foregroundStyle(WatchGuide.muted)
+                    .multilineTextAlignment(.center)
+            }
+            Button(action: signOut) {
+                HStack(spacing: 8) {
+                    if isSigningOut { ProgressView().controlSize(.small) }
+                    Text(verbatim: "Sign out")
+                }
+            }
+            .buttonStyle(AuthLinkButtonStyle())
+            .disabled(isSigningOut || isDisabled)
+            .accessibilityIdentifier(identifier)
+            if let message {
+                AuthMessage(text: message)
+            }
+        }
+        .frame(maxWidth: .infinity)
+    }
+
+    private func signOut() {
+        isSigningOut = true
+        message = nil
+        Task {
+            defer { isSigningOut = false }
+            do {
+                try await sessionManager.signOut()
+            } catch {
+                message = error.localizedDescription
+            }
+        }
     }
 }
 

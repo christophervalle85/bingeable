@@ -34,6 +34,10 @@ struct StoredDataView: View {
                 ])
                 paragraph("As a guest, your saved shows and choices stay on this device. The app still gets an anonymous ID, with no name or email attached, so it can ask Bingeable\u{2019}s servers for show information.")
 
+                heading("If you delete your account")
+                paragraph("You can delete your account in Settings, under Account. That removes your account and everything listed under \u{201C}With your account\u{201D} from Bingeable\u{2019}s servers, right away and for good. For a day or so the servers keep the old account ID and the time it was deleted, so that a device still signed in can\u{2019}t save to a deleted account.")
+                paragraph("On this device, the account\u{2019}s saved shows, profile and photo are removed too. The last cached copies are cleared the next time you open the app. The shows you recently opened from Search stay on the device until you clear them in Search, and so does your region.")
+
                 heading("When you look something up")
                 paragraph("Your searches, and the show and region for each page you open, are sent to Bingeable\u{2019}s servers to get the answer. Those requests carry your account ID, or an anonymous ID when you\u{2019}re a guest. They also arrive with your network (IP) address, which is used to limit abuse. To find shows by name, Bingeable\u{2019}s servers pass your search text to TMDB, without your account ID or IP address. Artwork loads from TMDB\u{2019}s image servers.")
 

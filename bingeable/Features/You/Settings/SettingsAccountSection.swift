@@ -1,6 +1,7 @@
 import SwiftUI
 
-/// The Account rows in Settings. Signed in: the account's email, Reset password and Sign out.
+/// The Account rows in Settings. Signed in: the account's email, Reset password, Sign out and
+/// Delete account.
 /// A guest gets a single Sign in row.
 struct SettingsAccountSection: View {
     /// Slides Settings away, then runs the action once the page is gone.
@@ -11,6 +12,9 @@ struct SettingsAccountSection: View {
     let passwordChanged: Bool
     /// Opens the reset sheet for the account's own address.
     let resetPassword: (_ email: String) -> Void
+    let deletion: AccountDeletionModel
+    /// Deletes the account, once the person has confirmed it.
+    let deleteAccount: () -> Void
 
     @EnvironmentObject private var sessionManager: SessionManager
     @EnvironmentObject private var authRouter: AuthRouter
@@ -20,6 +24,7 @@ struct SettingsAccountSection: View {
 
     @State private var confirmingSignOut = false
     @State private var isSigningOut = false
+    @State private var confirmingDeletion = false
 
     var body: some View {
         SettingsSection(title: "Account") {
@@ -30,6 +35,7 @@ struct SettingsAccountSection: View {
                     resetRow(email)
                 }
                 signOutRow
+                deleteRow
             case .guestLocal, .signedOut:
                 signInRow
             }
@@ -97,6 +103,30 @@ struct SettingsAccountSection: View {
             // The welcome screen replaces the tabs; Settings goes with them.
             onSignedOut: closeNow
         )
+    }
+
+    /// The deletion's progress takes the row's place. The rest of Settings is off meanwhile.
+    private var deleteRow: some View {
+        VStack(spacing: 0) {
+            if deletion.isDeleting {
+                AccountDeletionProgress(isTakingLong: deletion.isTakingLong)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.vertical, 17)
+            } else {
+                Button {
+                    confirmingDeletion = true
+                } label: {
+                    SettingsRow(title: "Delete account", icon: "trash", accessory: .none, isDestructive: true)
+                }
+                .disabled(isSigningOut)
+                .accessibilityIdentifier("settings-delete-account")
+            }
+            if let message = deletion.message {
+                SettingsRowNote(text: message)
+                    .accessibilityIdentifier("settings-delete-note")
+            }
+        }
+        .accountDeletionConfirmation(isPresented: $confirmingDeletion, delete: deleteAccount)
     }
 
     // MARK: Guest
