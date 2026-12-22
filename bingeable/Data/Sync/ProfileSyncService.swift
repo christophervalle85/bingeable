@@ -387,6 +387,16 @@ final class ProfileSyncController {
         }
     }
 
+    /// Listens to `uid`'s document again after its sign-in was renewed, since Firestore may have
+    /// closed the listener. Keeps the device copy, unsent edits and any write in progress. Does
+    /// nothing if another account is active.
+    func reconnect(uid: String) {
+        guard let account, account.uid == uid else { return }
+        observation?.cancel()
+        observation = nil
+        observe(account)
+    }
+
     /// Stops syncing. Deletes this device's copy of the account's profile and
     /// photo when the account already holds all of it.
     func signOut() {
@@ -429,6 +439,11 @@ final class ProfileSyncController {
             .filter { $0.scope == next.scope }
             .sink { [weak self] _ in self?.localEditDidHappen(generation: generation) }
 
+        observe(next)
+    }
+
+    private func observe(_ next: Account) {
+        let generation = generation
         do {
             observation = try service.observeProfile(for: next.uid) { [weak self] result in
                 guard let self, self.generation == generation else { return }

@@ -21,6 +21,8 @@ struct LaunchGateView: View {
             }
         }
         .environmentObject(router)
+        // Here, not on Sign in, which is replaced as soon as the new sign-in works.
+        .passwordResetSheet($router.passwordReset)
     }
 
     enum Screen: Equatable {
@@ -74,11 +76,13 @@ enum AuthRoute: Hashable {
     case signUp
 }
 
-/// Which auth screen to open when leaving guest mode from the You tab.
+/// Which auth screen to open when leaving guest mode from the You tab, and the password reset
+/// opened from Sign in.
 @MainActor
 final class AuthRouter: ObservableObject {
     /// Read once by the welcome screen, then cleared.
     var pendingRoute: AuthRoute?
+    @Published var passwordReset: PasswordResetModel?
 }
 
 /// The welcome screen: what the app does, then create an account, sign in, or go on as a guest.

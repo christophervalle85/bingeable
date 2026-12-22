@@ -5,6 +5,8 @@ import Foundation
 nonisolated enum SignUpRules {
     static let minPasswordLength = 8
     static let maxPasswordLength = 64
+    /// The reset server's limit. Only long runs of combined emoji reach it within 64 characters.
+    static let maxPasswordBytes = 1_024
     static let maxEmailLength = 254
     /// The part of the email before "@" is only checked against the password from this length.
     static let minEmailNameLength = 4
@@ -41,6 +43,8 @@ nonisolated enum SignUpRules {
     enum PasswordProblem: Equatable, Sendable {
         case tooShort
         case tooLong
+        /// Few enough characters, but too many bytes for the server.
+        case tooManyBytes
         case common
         case containsEmailName
 
@@ -48,6 +52,7 @@ nonisolated enum SignUpRules {
             switch self {
             case .tooShort: "Use at least \(SignUpRules.minPasswordLength) characters."
             case .tooLong: "Use \(SignUpRules.maxPasswordLength) characters or fewer."
+            case .tooManyBytes: "That password is too long. Try a shorter one."
             case .common: "That password is too common. Try something less guessable."
             case .containsEmailName: "Don't use your email's name in your password."
             }
@@ -72,6 +77,7 @@ nonisolated enum SignUpRules {
     static func passwordProblem(_ password: String, email: String) -> PasswordProblem? {
         if password.count < minPasswordLength { return .tooShort }
         if password.count > maxPasswordLength { return .tooLong }
+        if password.utf8.count > maxPasswordBytes { return .tooManyBytes }
         let lowered = password.lowercased()
         if commonPasswords.contains(lowered) { return .common }
         let name = normalizedEmail(email).lowercased().split(separator: "@", maxSplits: 1).first.map(String.init) ?? ""

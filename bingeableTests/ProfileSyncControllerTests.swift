@@ -40,6 +40,66 @@ struct ProfileSyncControllerTests {
         #expect(controller.activeUserID == uid)
     }
 
+    @Test("A renewed sign-in reattaches the listener, keeps unsent edits and receives later changes")
+    func reconnectKeepsUnsentEdits() async {
+        let store = ProfileTestSupport.makeStore()
+        let service = FakeProfileSyncService()
+        let gate = AccountUsernameGate()
+        let controller = ProfileSyncController(service: service, store: store, usernameGate: gate)
+        let stamp = Date(timeIntervalSince1970: 1_700_000_000)
+        var remote = RemoteProfile(displayName: "Sam", username: "sam_99", providerIDs: [8], updatedAt: stamp)
+        controller.authStateDidChange(.signedIn(uid: uid, email: email))
+        service.send(serverSnapshot(remote))
+
+        // The write fails while the session is gone, so the edit stays unsent.
+        service.writeError = OfflineError()
+        store.toggleProvider(337, for: scope)
+        #expect(await ProfileTestSupport.waitUntil { service.writes.count == 1 })
+        try? await Task.sleep(for: .milliseconds(50))
+        #expect(store.storedSettings(for: scope)?.hasUnsyncedChanges == true)
+
+        var statuses: [AccountUsernameGate.Status] = []
+        let watch = gate.$status.sink { statuses.append($0) }
+        defer { watch.cancel() }
+
+        // Another account's renewal is ignored.
+        controller.reconnect(uid: "uid-someone-else")
+        #expect(service.observedUserIDs == [uid])
+
+        service.writeError = nil
+        controller.reconnect(uid: uid)
+        #expect(service.observedUserIDs == [uid, uid])
+        #expect(service.cancellations == 1)
+        #expect(controller.activeUserID == uid)
+        #expect(store.storedSettings(for: scope)?.displayName == "Sam")
+        #expect(store.storedSettings(for: scope)?.subscribedProviderIDs == [8, 337])
+
+        service.send(serverSnapshot(remote))
+        #expect(await ProfileTestSupport.waitUntil { service.writes.count == 2 })
+        #expect(service.writes.last?.upload.providerIDs == [8, 337])
+        #expect(await ProfileTestSupport.waitUntil { store.storedSettings(for: scope)?.hasUnsyncedChanges == false })
+
+        remote.displayName = "Sam on another device"
+        remote.providerIDs = [8, 337]
+        remote.updatedAt = stamp.addingTimeInterval(60)
+        service.send(serverSnapshot(remote))
+        #expect(await ProfileTestSupport.waitUntil {
+            store.storedSettings(for: scope)?.displayName == "Sam on another device"
+        })
+        #expect(statuses.allSatisfy { $0 == .satisfied })
+    }
+
+    @Test("A renewed sign-in after signing out does nothing")
+    func reconnectAfterSignOut() {
+        let service = FakeProfileSyncService()
+        let controller = ProfileSyncController(service: service, store: ProfileTestSupport.makeStore())
+        controller.authStateDidChange(.signedIn(uid: uid, email: email))
+        controller.authStateDidChange(.signedOut)
+        controller.reconnect(uid: uid)
+        #expect(service.observedUserIDs == [uid])
+        #expect(controller.activeUserID == nil)
+    }
+
     @Test("First sign-in uploads this device's settings once when the account has none")
     func firstSignInUploadsLocalSettings() async throws {
         let store = ProfileTestSupport.makeStore()
@@ -1132,7 +1192,7 @@ struct ProfileSyncControllerTests {
 private struct OfflineError: Error {}
 
 @MainActor
-private final class FakeProfileSyncService: ProfileSyncServicing {
+final class FakeProfileSyncService: ProfileSyncServicing {
     struct Write { let upload: ProfileUpload; let userID: String; let documentExists: Bool }
     struct Upload { let upload: ProfileUpload; let userID: String }
 

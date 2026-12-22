@@ -67,6 +67,7 @@ struct AuthTextButtonStyle: ButtonStyle {
 struct AuthHeader: View {
     let title: String
     var subtitle: String?
+    var identifier = "auth-title"
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -74,7 +75,7 @@ struct AuthHeader: View {
                 .font(.system(.largeTitle, design: .serif))
                 .tracking(-1.1)
                 .accessibilityAddTraits(.isHeader)
-                .accessibilityIdentifier("auth-title")
+                .accessibilityIdentifier(identifier)
             if let subtitle {
                 Text(verbatim: subtitle)
                     .font(.subheadline)
@@ -154,6 +155,9 @@ struct AuthEmailInput: View {
 /// Password field with a show/hide button. Nothing is trimmed.
 struct AuthPasswordField<Focus: Hashable>: View {
     @Binding var password: String
+    var label = "Password"
+    /// Also names the show/hide button, with "-visibility" added.
+    var identifier = "auth-password"
     let contentType: UITextContentType
     var prompt: String = ""
     let focus: FocusState<Focus?>.Binding
@@ -162,19 +166,19 @@ struct AuthPasswordField<Focus: Hashable>: View {
     @State private var isRevealed = false
 
     var body: some View {
-        AuthField(label: "Password") {
+        AuthField(label: label) {
             Group {
                 if isRevealed {
-                    TextField("Password", text: $password, prompt: promptText)
+                    TextField(label, text: $password, prompt: promptText)
                         .autocorrectionDisabled()
                         .textInputAutocapitalization(.never)
                 } else {
-                    SecureField("Password", text: $password, prompt: promptText)
+                    SecureField(label, text: $password, prompt: promptText)
                 }
             }
             .textContentType(contentType)
             .focused(focus, equals: field)
-            .accessibilityIdentifier("auth-password")
+            .accessibilityIdentifier(identifier)
         } accessory: {
             Button {
                 let wasFocused = focus.wrappedValue == field
@@ -184,13 +188,15 @@ struct AuthPasswordField<Focus: Hashable>: View {
             } label: {
                 Image(systemName: isRevealed ? "eye.slash" : "eye")
                     .font(.body)
+                    // Bigger than this it no longer fits its 44 pt button.
+                    .dynamicTypeSize(...DynamicTypeSize.accessibility1)
                     .foregroundStyle(WatchGuide.muted)
                     .frame(width: 44, height: 44)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .accessibilityLabel(Text(verbatim: isRevealed ? "Hide password" : "Show password"))
-            .accessibilityIdentifier("auth-password-visibility")
+            .accessibilityIdentifier("\(identifier)-visibility")
         }
     }
 

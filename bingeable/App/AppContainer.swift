@@ -13,6 +13,8 @@ final class AppContainer: ObservableObject {
     let usernameService: any UsernameServicing
     /// Whether the signed-in account still has to choose a username.
     let usernameGate = AccountUsernameGate()
+    /// Emails reset codes and sets new passwords. Unavailable in local-only runs.
+    let passwordResetClient: any PasswordResetServing
     let discoverCatalogRepository: (any DiscoverCatalogServing)?
     let discoverBrowseRepository: (any DiscoverBrowseServing)?
     let searchCatalogRepository: (any SearchCatalogServing)?
@@ -33,10 +35,20 @@ final class AppContainer: ObservableObject {
     let catalogLaunch: CatalogLaunch
 #endif
 
-    init() {
-        let sessionManager = SessionManager()
-        self.sessionManager = sessionManager
+    /// Tests pass their own session and sync services.
+    init(
+        sessionManager injectedSession: SessionManager? = nil,
+        librarySyncService: (any LibrarySyncServicing)? = nil,
+        profileSyncService: (any ProfileSyncServicing)? = nil
+    ) {
         let environment = ProcessInfo.processInfo.environment
+#if DEBUG
+        let resetScript = PasswordResetUITestScript(environment: environment)
+        let sessionManager = injectedSession ?? SessionManager(authAdapter: resetScript?.makeAuthAdapter())
+#else
+        let sessionManager = injectedSession ?? SessionManager()
+#endif
+        self.sessionManager = sessionManager
         let useFixtureRepositoryForUITests = environment["UI_TEST_USE_FIXTURE_REPOSITORY"] == "1"
         let useLocalOnlySync = useFixtureRepositoryForUITests || AppConfiguration.isRunningInPreviewHost
 
@@ -71,8 +83,21 @@ final class AppContainer: ObservableObject {
             : nil
         // One provider for detail and providers, reading the Region choice at request time.
         let regionProvider = StoredRegionProvider()
-        self.librarySyncService = useLocalOnlySync ? NoopLibrarySyncService() : FirestoreLibrarySyncService()
-        self.profileSyncService = useLocalOnlySync ? NoopProfileSyncService() : FirestoreProfileSyncService()
+        self.librarySyncService = librarySyncService
+            ?? (useLocalOnlySync ? NoopLibrarySyncService() : FirestoreLibrarySyncService())
+        self.profileSyncService = profileSyncService
+            ?? (useLocalOnlySync ? NoopProfileSyncService() : FirestoreProfileSyncService())
+        let passwordResetToken: PasswordResetClient.AccountToken = { [weak sessionManager] in
+            try await sessionManager?.accountIDToken()
+        }
+        let passwordResetClient: any PasswordResetServing = useLocalOnlySync
+            ? PasswordResetClient(endpoint: { _ in nil }, accountToken: passwordResetToken)
+            : PasswordResetClient(accountToken: passwordResetToken)
+#if DEBUG
+        self.passwordResetClient = resetScript?.makeClient() ?? passwordResetClient
+#else
+        self.passwordResetClient = passwordResetClient
+#endif
         self.usernameService = useLocalOnlySync ? UnavailableUsernameService() : FirestoreUsernameService()
 
         if useFixtureRepositoryForUITests

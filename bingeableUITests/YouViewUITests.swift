@@ -562,7 +562,7 @@ final class YouViewUITests: WatchGuideUITestCase {
         XCTAssertLessThan(reset.frame.maxY, signOut.frame.minY)
         XCTAssertFalse(app.buttons["settings-sign-in"].exists)
         XCTAssertFalse(app.buttons["settings-delete-account"].exists)
-        XCTAssertFalse(app.textFields.firstMatch.exists, "Reset password has nothing to type.")
+        XCTAssertFalse(app.textFields.firstMatch.exists, "Reset password asks for no email.")
         capture("Settings signed in", app)
 
         signOut.tap()

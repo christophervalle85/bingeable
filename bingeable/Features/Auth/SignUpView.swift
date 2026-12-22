@@ -153,7 +153,7 @@ struct SignUpView: View {
 }
 
 /// Three short bars and a word: "Too short", "Fine" or "Strong".
-private struct PasswordStrengthLine: View {
+struct PasswordStrengthLine: View {
     let strength: SignUpRules.PasswordStrength
 
     private var filled: Int {

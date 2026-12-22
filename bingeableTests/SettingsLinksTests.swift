@@ -128,17 +128,17 @@ struct SettingsLinksTests {
     }
 }
 
-/// What the Reset password row in Settings reports after a request.
+/// The emailed link as Settings offers it, when codes can't be sent.
 @MainActor
 struct SettingsPasswordResetTests {
-    @Test func aRequestThatGoesThroughReportsSent() async {
+    @Test func aRequestThatGoesThroughNeverSaysALinkWasSent() async {
         let auth = FakeAuthAdapter()
-        let session = makeSession(auth)
+        let (session, model) = makeReset(auth)
 
-        let note = await PasswordResetNote.send(to: "viewer@example.com", using: session)
+        await requestLink(model)
 
-        #expect(note == .sent)
-        #expect(note.text == "A reset link is on its way to your email.")
+        #expect(model.link == .requested)
+        #expect(SessionManager.passwordResetSentMessage == "If an account exists for that email, a reset link is on its way.")
         #expect(auth.passwordResetEmails == ["viewer@example.com"])
         #expect(session.passwordResetCooldownRemaining != nil)
     }
@@ -149,45 +149,49 @@ struct SettingsPasswordResetTests {
             domain: "FIRAuthErrorDomain", code: FirebaseAuthCode.networkError,
             userInfo: [NSUnderlyingErrorKey: URLError(.notConnectedToInternet)]
         )
-        let session = makeSession(auth)
+        let (session, model) = makeReset(auth)
 
-        let note = await PasswordResetNote.send(to: "viewer@example.com", using: session)
+        await requestLink(model)
 
-        #expect(note == .failed(SessionManager.AuthError.network.localizedDescription))
-        #expect(note.text == "You\u{2019}re offline. Check your connection and try again.")
+        #expect(model.link == .failed("You\u{2019}re offline. Check your connection and try again."))
         #expect(session.passwordResetCooldownRemaining == nil)
     }
 
     @Test func aRequestThatCannotBeMadeSaysSo() async {
         let auth = FakeAuthAdapter()
         auth.passwordResetError = FirebaseAuthAdapterError.unavailable
-        let session = makeSession(auth)
+        let (session, model) = makeReset(auth)
 
-        let note = await PasswordResetNote.send(to: "viewer@example.com", using: session)
+        await requestLink(model)
 
-        #expect(note == .failed(SessionManager.AuthError.backendUnavailable.localizedDescription))
+        #expect(model.link == .failed(SessionManager.AuthError.backendUnavailable.localizedDescription))
         #expect(session.passwordResetCooldownRemaining == nil)
     }
 
-    @Test func aSecondRequestDuringTheCooldownIsRefusedWithItsOwnMessage() async {
-        let session = makeSession(FakeAuthAdapter())
-        _ = await PasswordResetNote.send(to: "viewer@example.com", using: session)
+    @Test func aSecondRequestDuringTheCooldownIsRefusedWithoutClaimingALinkWasSent() async {
+        let auth = FakeAuthAdapter()
+        let (_, model) = makeReset(auth)
+        await requestLink(model)
+        await requestLink(model)
 
-        let note = await PasswordResetNote.send(to: "viewer@example.com", using: session)
-
-        #expect(note == .failed(SessionManager.AuthError.resetCooldown.localizedDescription))
+        #expect(model.link == .failed("Wait a moment before asking for another link."))
+        #expect(auth.passwordResetEmails.count == 1)
     }
 
-    private func makeSession(_ auth: FakeAuthAdapter) -> SessionManager {
-        let suiteName = "SettingsPasswordResetTests.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
-        defaults.removePersistentDomain(forName: suiteName)
+    private func requestLink(_ model: PasswordResetModel) async {
+        model.requestLink()
+        await model.pending?.value
+    }
+
+    private func makeReset(_ auth: FakeAuthAdapter) -> (SessionManager, PasswordResetModel) {
         let now = ContinuousClock.now
-        return SessionManager(
-            defaults: defaults,
+        let session = SessionManager(
+            defaults: ProfileTestSupport.isolatedDefaults(),
             authAdapter: auth,
             isProtectedDataAvailable: { true },
             now: { now }
         )
+        let client = PasswordResetClient(endpoint: { _ in nil }, appCheckToken: { nil }, accountToken: { nil })
+        return (session, PasswordResetModel(entry: .account(email: "viewer@example.com"), client: client, session: session))
     }
 }

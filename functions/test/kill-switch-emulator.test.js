@@ -12,6 +12,8 @@ const offline = /^127\.0\.0\.1:\d+$/.test(host ?? "");
 const tick = () => new Promise(resolve => setImmediate(resolve));
 const INTERVAL = "2026-12-01T08:00:00Z";
 const NOW = Date.parse("2026-12-07T10:00:00Z");
+// The emulator can be slow on a busy machine; the read timeouts have their own unit tests.
+const PATIENT = {readTimeoutMs: 60_000, coldReadTimeoutMs: 60_000};
 
 test("the catalog kill switch against the local Firestore emulator (AC7, AC8)", {
   skip: offline ? false : "Set FIRESTORE_EMULATOR_HOST to a loopback Firestore emulator",
@@ -27,7 +29,7 @@ test("the catalog kill switch against the local Firestore emulator (AC7, AC8)", 
   await t.test("a cold instance reads the document first; a set switch is seen after one refresh", async () => {
     const db = fresh();
     let reads = 0;
-    const killSwitch = createKillSwitch({readDoc: () => { reads++; return readKillSwitchDoc(db); }});
+    const killSwitch = createKillSwitch({...PATIENT, readDoc: () => { reads++; return readKillSwitchDoc(db); }});
     // No document: both functions on.
     assert.equal(await killSwitch.isOff("showDetail", 0), false);
     assert.equal(await killSwitch.isOff("searchCatalog", 1), false);
@@ -42,7 +44,7 @@ test("the catalog kill switch against the local Firestore emulator (AC7, AC8)", 
     assert.equal(await killSwitch.isOff("searchCatalog", REFRESH_MS + 1), false);
     assert.equal(reads, 2);
     // A new instance reads it before serving its first request.
-    const cold = createKillSwitch({readDoc: () => readKillSwitchDoc(db)});
+    const cold = createKillSwitch({...PATIENT, readDoc: () => readKillSwitchDoc(db)});
     assert.equal(await cold.isOff("showDetail", 0), true);
   });
 
@@ -51,6 +53,7 @@ test("the catalog kill switch against the local Firestore emulator (AC7, AC8)", 
     let broken = false;
     const failures = [];
     const killSwitch = createKillSwitch({
+      ...PATIENT,
       readDoc: () => (broken ? Promise.reject(Object.assign(new Error("unavailable"), {code: 14})) : readKillSwitchDoc(db)),
       log: {readFailed: failure => failures.push(failure)},
     });
@@ -76,7 +79,7 @@ test("the catalog kill switch against the local Firestore emulator (AC7, AC8)", 
     assert.equal(tripped.trippedCostAmount, 25.5);
     assert.equal(tripped.trippedInterval, INTERVAL);
     // The kill switch reads the tripped document as off for both functions.
-    const killSwitch = createKillSwitch({readDoc: () => readKillSwitchDoc(db)});
+    const killSwitch = createKillSwitch({...PATIENT, readDoc: () => readKillSwitchDoc(db)});
     assert.equal(await killSwitch.isOff("showDetail", 0), true);
     assert.equal(await killSwitch.isOff("searchCatalog", 0), true);
 

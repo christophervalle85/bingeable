@@ -36,18 +36,27 @@ struct bingeableApp: App {
     /// Held for the app's lifetime; the subscription below feeds it every auth state.
     private let profileSyncController: ProfileSyncController
     private let profileScopeSubscription: AnyCancellable
+    private let sessionRestoredSubscription: AnyCancellable
+    private let sessionCheckScheduler: SessionCheckScheduler
 
     init() {
         FirebaseBootstrap.configureIfAvailable()
         ArtworkPipeline.install()
 
-        let container = Self.makeModelContainer()
+        self.init(modelContainer: Self.makeModelContainer(), appContainer: AppContainer())
+    }
+
+    /// Everything launch connects. Tests pass storage and services of their own.
+    init(
+        modelContainer container: ModelContainer,
+        appContainer: AppContainer,
+        profileSettingsStore injectedSettingsStore: ProfileSettingsStore? = nil
+    ) {
         self.modelContainer = container
 
-        let appContainer = AppContainer()
         let libraryStore = LibraryStore(context: container.mainContext)
         let recentSearchStore = RecentSearchStore(context: container.mainContext)
-        let profileSettingsStore = ProfileSettingsStore()
+        let profileSettingsStore = injectedSettingsStore ?? ProfileSettingsStore()
         let regionSettings = RegionSettings()
         let environment = ProcessInfo.processInfo.environment
 
@@ -118,6 +127,14 @@ struct bingeableApp: App {
                 }
             }
 
+        sessionRestoredSubscription = Self.reconnectAfterReset(
+            session: appContainer.sessionManager,
+            libraryStore: libraryStore,
+            profileSyncController: profileSyncController
+        )
+
+        sessionCheckScheduler = SessionCheckScheduler(session: appContainer.sessionManager)
+
         if let rawSeedCount = environment["UI_TEST_LIBRARY_SEED_COUNT"],
            let seedCount = Int(rawSeedCount),
            seedCount > 0 {
@@ -147,9 +164,21 @@ struct bingeableApp: App {
                         appContainer.prewarmCatalogCredentials()
                     }
                     libraryRefreshCoordinator.scenePhaseDidChange(phase)
+                    sessionCheckScheduler.scenePhaseDidChange(phase)
                 }
         }
         .modelContainer(modelContainer)
+    }
+
+    /// After a password reset the account signs in again with no change of auth state, so the
+    /// auth state subscriptions stay quiet. Reattaches what Firestore may have closed.
+    static func reconnectAfterReset(
+        session: SessionManager, libraryStore: LibraryStore, profileSyncController: ProfileSyncController
+    ) -> AnyCancellable {
+        session.accountSessionRestored.sink { uid in
+            libraryStore.reconnect(scopeID: uid)
+            profileSyncController.reconnect(uid: uid)
+        }
     }
 
     /// The profile scope for an auth state, matching `SessionManager.profileScopeIdentifier`.

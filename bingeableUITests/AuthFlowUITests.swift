@@ -125,9 +125,10 @@ final class AuthFlowUITests: WatchGuideUITestCase {
         app.buttons["reset-send"].tap()
         let error = app.descendants(matching: .any).matching(identifier: "reset-error").firstMatch
         XCTAssertTrue(error.waitForExistence(timeout: 5))
-        XCTAssertEqual(error.label, "Enter a valid email address.")
-        XCTAssertFalse(app.descendants(matching: .any).matching(identifier: "reset-message").firstMatch.exists)
-        XCTAssertTrue(app.buttons["reset-send"].isEnabled, "A rejected address starts no cooldown.")
+        XCTAssertEqual(error.label, "Enter an email like name@example.com.")
+        XCTAssertFalse(app.textFields["reset-code"].exists, "Nothing was sent.")
+        XCTAssertFalse(app.buttons["reset-link"].exists, "The link is only offered when codes can't be sent.")
+        XCTAssertTrue(app.buttons["reset-send"].isEnabled, "A rejected address starts no wait.")
         capture("Reset password with a malformed email", app)
 
         app.buttons["reset-close"].tap()

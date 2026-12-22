@@ -5,6 +5,8 @@ struct SignInView: View {
     let showSignUp: () -> Void
 
     @EnvironmentObject private var sessionManager: SessionManager
+    @EnvironmentObject private var appContainer: AppContainer
+    @EnvironmentObject private var router: AuthRouter
 
     private enum Field: Hashable { case email, password }
 
@@ -12,8 +14,6 @@ struct SignInView: View {
     @State private var password = ""
     @State private var errorMessage: String?
     @State private var isLoading = false
-    /// The address to start the reset sheet with, captured when it opens.
-    @State private var resetRequest: ResetRequest?
     @FocusState private var focus: Field?
 
     var body: some View {
@@ -41,7 +41,7 @@ struct SignInView: View {
 
                 HStack {
                     Spacer()
-                    Button("Forgot password?") { resetRequest = ResetRequest(email: email) }
+                    Button("Forgot password?", action: resetPassword)
                         .buttonStyle(AuthTextButtonStyle())
                         .accessibilityIdentifier("auth-forgot-password")
                 }
@@ -79,9 +79,6 @@ struct SignInView: View {
         .authScreenBackground()
         .navigationBarTitleDisplayMode(.inline)
         .announces(errorMessage)
-        .sheet(item: $resetRequest) { request in
-            ForgotPasswordSheet(initialEmail: request.email)
-        }
     }
 
     private var switchLink: some View {
@@ -102,9 +99,11 @@ struct SignInView: View {
             .accessibilityIdentifier("auth-switch")
     }
 
-    private struct ResetRequest: Identifiable {
-        let id = UUID()
-        let email: String
+    private func resetPassword() {
+        focus = nil
+        router.passwordReset = PasswordResetModel(
+            entry: .signedOut(email: email), client: appContainer.passwordResetClient, session: sessionManager
+        )
     }
 
     private func submit() {

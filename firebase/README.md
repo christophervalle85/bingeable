@@ -38,10 +38,10 @@ firebase emulators:start --only auth,firestore
 Run the functions and Firestore rules tests against the local emulators from the repository root:
 
 ```bash
-firebase emulators:exec --project demo-bingeable --only auth,firestore "npm --prefix functions test && node --test firebase/library-rules.test.cjs && node --test firebase/profile-rules.test.cjs && node --test scripts/migrate-usernames.test.cjs"
+firebase emulators:exec --project demo-bingeable --only auth,firestore "npm --prefix functions test && node --test firebase/library-rules.test.cjs && node --test firebase/profile-rules.test.cjs && node --test firebase/password-reset-rules.test.cjs && node --test scripts/migrate-usernames.test.cjs"
 ```
 
-`profile-rules.test.cjs` covers the profile fields on `users/{uid}`, the photo at `users/{uid}/profile/photo` and username claims in `usernames/{name}`. `migrate-usernames.test.cjs` covers the username migration script. It needs the functions dependencies installed (`npm --prefix functions ci`).
+`profile-rules.test.cjs` covers the profile fields on `users/{uid}`, the photo at `users/{uid}/profile/photo` and username claims in `usernames/{name}`. `password-reset-rules.test.cjs` checks that clients can't read, list or write the password reset records or `config/passwordReset`. `migrate-usernames.test.cjs` covers the username migration script. It needs the functions dependencies installed (`npm --prefix functions ci`).
 
 ## Deploy rules/indexes
 
@@ -268,9 +268,58 @@ firebase deploy --only functions:searchCatalog --project bingeable-b8e5e
 
 `functions/show-detail-store.js` changed only to export the breaker helpers: the body of Show Detail's `tripBreaker` moved into `tripTMDBBreaker`, which also takes an optional `transaction` option that only Search passes. Show Detail's behavior is the same. Show Detail doesn't need a redeploy for the shared breaker to work, because both functions use the same Firestore document.
 
+## Password reset
+
+The app resets a password with an 8-digit code sent by email. `requestPasswordReset` queues an email job, `sendPasswordResetCode` sends the code, `verifyPasswordResetCode` exchanges it for a ticket, and `completePasswordReset` sets the new password and signs the account's sessions out.
+
+**The feature needs a mail transport, which doesn't exist yet.** `functions/index.js` passes `transport: null` to `createResetMailer` (`functions/reset-mail.js`), so the three endpoints answer 503 whatever the settings are. A transport is an async function that takes `{from, to, subject, text, html}` and rejects when the provider didn't accept the message.
+
+### Settings
+
+| Key | Where | Purpose |
+| --- | --- | --- |
+| `PASSWORD_RESET_HASH_KEY` | Secret Manager | Random value of at least 32 bytes, different in each project. Changing it ends the resets in progress and restarts the limits. |
+| `PASSWORD_RESET_FROM` | `functions/.env.<project-id>` | The From address, as a plain address without a display name. Required. |
+| `PASSWORD_RESET_RECIPIENTS` | `functions/.env.<project-id>` | Comma-separated addresses that may receive email. Empty means nobody. `*` means everyone and works only in `bingeable-prod`. |
+| `PASSWORD_RESET_DAILY_SENDS` | `functions/.env.<project-id>` | Emails a day. Keep it below the provider's quota. Every project except `bingeable-prod` has a low fixed maximum. |
+
+Reset requests are rate limited. Past a limit, `requestPasswordReset` answers 429 or 503 until older requests expire.
+
+The code reads these from the environment instead of declaring them as Firebase parameters, so the other functions still deploy where they aren't set. The CLI doesn't prompt for them or report a missing `.env` value.
+
+### The switch
+
+The Firestore document `config/passwordReset` turns the feature on with the boolean field `enabled: true`. A missing document or any other value means off: the endpoints answer 503, and queued emails are dropped. A change applies to the next request.
+
+### Turning it on
+
+Each deploy needs approval, development first, and production needs its own.
+
+1. Add the mail transport and pass it to `createResetMailer`. Bind the provider's key by adding its name to the `secrets` of all four functions, next to `PASSWORD_RESET_HASH_KEY`.
+2. Deploy the indexes: `firebase deploy --only firestore:indexes --project <project-id>`. This adds the TTL policies on `purgeAt` for `passwordResetChallenges`, `passwordResetJobs` and `passwordResetLimits`, and leaves the jobs' `email` and the limits' `at` out of the indexes. The rules don't change, because no rule matches these collections.
+3. Set both secrets before deploying, each with `firebase functions:secrets:set <NAME> --project <project-id>`: `PASSWORD_RESET_HASH_KEY` and the provider's key. `openssl rand -base64 48` prints a suitable hash key.
+4. Add the settings above to `functions/.env.<project-id>`.
+5. Deploy the four functions by name, from an interactive terminal:
+
+   ```bash
+   firebase deploy --only functions:requestPasswordReset,functions:verifyPasswordResetCode,functions:completePasswordReset,functions:sendPasswordResetCode --project <project-id>
+   ```
+
+   The first deploy of `sendPasswordResetCode` asks you to confirm that failed events are retried. Answer it there. Don't use `--force` to skip the question, because it also skips the confirmation before functions are deleted.
+
+6. Create `config/passwordReset` with `enabled` set to `true`.
+
+To turn it off, set `enabled` to `false`. No deploy is needed. A new hash key or `.env` value takes effect only after the four functions are deployed again.
+
+`sendPasswordResetCode` is a Firestore trigger, so every functions deploy also looks up the database's location, and the deploying account needs permission to read it.
+
+### Logs
+
+`Password reset outcomes` gives counts by outcome, at most once a minute per instance. `Password reset step failed` names the step and an error code. `Password reset emails reached the daily limit` means the sending cap was reached. `Password reset is misconfigured` names the settings to check: `PASSWORD_RESET_FROM`, or the hash key and daily send limit. It is logged once per instance, and the endpoints answer 503 until it is fixed. None of them contain addresses, codes or account IDs.
+
 ## Deploy Cloud Functions
 
-`functions/index.js` defines four functions, all in `us-central1`:
+`functions/index.js` defines eight functions, all in `us-central1`:
 
 | Function | What it does |
 | --- | --- |
@@ -278,6 +327,8 @@ firebase deploy --only functions:searchCatalog --project bingeable-b8e5e
 | `searchCatalog` | Public HTTPS endpoint behind the app's Search. |
 | `showDetail` | Public HTTPS endpoint behind Show Detail, so the app holds no TMDB key. |
 | `catalogBudgetShutoff` | Listens on the Pub/Sub topic `catalog-budget-alerts` and switches off both catalog endpoints when the month's cost reaches the budget threshold. |
+| `requestPasswordReset`, `verifyPasswordResetCode`, `completePasswordReset` | Public HTTPS endpoints for the app's password reset, described under Password reset. |
+| `sendPasswordResetCode` | Runs when a `passwordResetJobs` document is created and emails the code. |
 
 Deploy only the functions an approved release includes, by name, to one named project:
 
@@ -301,6 +352,8 @@ The Firebase CLI resolves every setting the code declares, even when you deploy 
 | `TMDB_LANGUAGE` | No (`en-US`) | Catalog language. |
 | `CATALOG_SYNC_LIMIT` | No (60) | Titles per run. It can only lower the project's cap (60 in development, 30 elsewhere), so the default leaves production at 30. |
 | `CATALOG_GENRE_INTAKE`, `DETAIL_CHANGE_INVALIDATION`, `CATALOG_FEED_MEASURE`, `CATALOG_SHOW_EVIDENCE` | No (false) | Development features. They take effect only in the development project. `CATALOG_FEED_MEASURE` turns on the change-feed measurement described under Catalog job. `CATALOG_SHOW_EVIDENCE` fences captions by each show's own last refresh, also described there; it needs both `syncCatalogScheduled` and `searchCatalog` deployed. |
+
+The password reset settings are listed under Password reset. They aren't needed to deploy the other functions.
 
 The TMDB key is a secret, not a dotenv setting. Set it with `firebase functions:secrets:set TMDB_API_KEY --project <project-id>`.
 

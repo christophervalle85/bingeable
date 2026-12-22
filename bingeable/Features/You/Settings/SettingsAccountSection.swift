@@ -7,17 +7,17 @@ struct SettingsAccountSection: View {
     let closeThen: (@escaping () -> Void) -> Void
     /// Removes Settings at once, for when the screen behind it is about to be replaced.
     let closeNow: () -> Void
+    /// Whether a reset just changed the password.
+    let passwordChanged: Bool
+    /// Opens the reset sheet for the account's own address.
+    let resetPassword: (_ email: String) -> Void
 
     @EnvironmentObject private var sessionManager: SessionManager
     @EnvironmentObject private var authRouter: AuthRouter
     @Environment(\.dynamicTypeSize) private var typeSize
 
-    @State private var isSendingReset = false
-    @State private var resetNote: PasswordResetNote?
-    /// Whole seconds until another reset email can be requested; nil when one can be.
-    @State private var resetWait: Int?
-    /// Counts reset requests, so the countdown starts again after each one.
-    @State private var resetRequests = 0
+    static let passwordChangedNote = "Password changed. You\u{2019}re still signed in."
+
     @State private var confirmingSignOut = false
     @State private var isSigningOut = false
 
@@ -58,50 +58,21 @@ struct SettingsAccountSection: View {
         .accessibilityIdentifier("settings-account-email")
     }
 
-    /// Emails a reset link to the account's own address. There is nothing to type, and the
-    /// row rests for `SessionManager.passwordResetCooldown` after each request.
+    /// Opens the reset sheet at the code step: the code goes to the account's own address, so
+    /// there is no email to type.
     private func resetRow(_ email: String) -> some View {
         VStack(spacing: 0) {
             Button {
-                sendReset(to: email)
+                resetPassword(email)
             } label: {
-                SettingsRow(
-                    title: "Reset password",
-                    icon: "key",
-                    accessory: .none,
-                    value: isSendingReset ? nil : resetWait.map { "Again in \($0) s" },
-                    spokenValue: resetWait.map { "Available again in \($0) \($0 == 1 ? "second" : "seconds")" },
-                    isBusy: isSendingReset
-                )
+                SettingsRow(title: "Reset password", icon: "key", accessory: .none)
             }
-            .disabled(isSendingReset || resetWait != nil)
-            .accessibilityHint(Text(verbatim: "Emails a reset link to \(email)."))
+            .accessibilityHint(Text(verbatim: "Emails a code to \(email)."))
             .accessibilityIdentifier("settings-reset-password")
-            if let resetNote {
-                SettingsRowNote(text: resetNote.text)
-                    .accessibilityIdentifier(resetNote == .sent ? "settings-reset-note" : "settings-reset-error")
+            if passwordChanged {
+                SettingsRowNote(text: Self.passwordChangedNote)
+                    .accessibilityIdentifier("settings-reset-note")
             }
-        }
-        // Counts down only while a cooldown is running, then stops.
-        .task(id: resetRequests) {
-            while !Task.isCancelled, let remaining = sessionManager.passwordResetCooldownRemaining {
-                resetWait = Int(remaining.components.seconds) + (remaining.components.attoseconds > 0 ? 1 : 0)
-                try? await Task.sleep(for: .seconds(1))
-            }
-            if !Task.isCancelled { resetWait = nil }
-        }
-    }
-
-    private func sendReset(to email: String) {
-        guard !isSendingReset, sessionManager.passwordResetCooldownRemaining == nil else { return }
-        isSendingReset = true
-        resetNote = nil
-        Task {
-            let note = await PasswordResetNote.send(to: email, using: sessionManager)
-            isSendingReset = false
-            resetNote = note
-            resetRequests += 1
-            AccessibilityNotification.Announcement(note.text).post()
         }
     }
 
@@ -144,29 +115,5 @@ struct SettingsAccountSection: View {
             SettingsRow(title: "Sign in", icon: "person.crop.circle", accessory: .none)
         }
         .accessibilityIdentifier("settings-sign-in")
-    }
-}
-
-/// What Reset password reports under its row after a tap.
-enum PasswordResetNote: Equatable {
-    case sent
-    case failed(String)
-
-    var text: String {
-        switch self {
-        case .sent: "A reset link is on its way to your email."
-        case let .failed(message): message
-        }
-    }
-
-    /// Requests a reset email for the account's own address. A failure is reported as it is:
-    /// the address is the signed-in user's, so there is nothing to keep vague.
-    static func send(to email: String, using sessionManager: SessionManager) async -> PasswordResetNote {
-        do {
-            try await sessionManager.sendPasswordReset(email: email)
-            return .sent
-        } catch {
-            return .failed(error.localizedDescription)
-        }
     }
 }
