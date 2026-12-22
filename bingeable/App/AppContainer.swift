@@ -29,6 +29,10 @@ final class AppContainer: ObservableObject {
     private let firebaseCatalogCredentials: FirebaseCatalogCredentialProvider?
     private var catalogPrewarm: Task<Void, Never>?
 
+#if DEBUG
+    let catalogLaunch: CatalogLaunch
+#endif
+
     init() {
         let sessionManager = SessionManager()
         self.sessionManager = sessionManager
@@ -36,20 +40,33 @@ final class AppContainer: ObservableObject {
         let useFixtureRepositoryForUITests = environment["UI_TEST_USE_FIXTURE_REPOSITORY"] == "1"
         let useLocalOnlySync = useFixtureRepositoryForUITests || AppConfiguration.isRunningInPreviewHost
 
+#if DEBUG
+        let launch = CatalogLaunch.current
+        catalogLaunch = launch
+        let discover = launch.discover
+        let search = launch.search
+        let detail = launch.detail
+        let localCredentials = launch.preferencesLocked
+#else
+        let discover = false
+        let search = false
+        let detail = false
+        let localCredentials = false
+#endif
         let provider = Self.makeCatalogCredentialProvider(
             session: sessionManager,
-            searchUsesCatalog: AppConfiguration.searchUsesCatalog,
-            showDetailUsesCatalog: AppConfiguration.showDetailUsesCatalog,
-            localOnly: useLocalOnlySync,
+            searchUsesCatalog: search,
+            showDetailUsesCatalog: detail,
+            localOnly: useLocalOnlySync || localCredentials,
             runningUnderXCTest: AppConfiguration.isRunningUnderXCTest
         )
         self.firebaseCatalogCredentials = provider as? FirebaseCatalogCredentialProvider
         let catalogCredentials = CatalogRequestCredentials(provider: provider)
         self.catalogCredentials = catalogCredentials
 
-        self.discoverCatalogRepository = AppConfiguration.discoverUsesFirestore ? FirestoreDiscoverCatalogRepository() : nil
-        self.discoverBrowseRepository = AppConfiguration.discoverUsesFirestore ? FirestoreDiscoverBrowseRepository() : nil
-        self.searchCatalogRepository = AppConfiguration.searchUsesCatalog
+        self.discoverCatalogRepository = discover ? FirestoreDiscoverCatalogRepository() : nil
+        self.discoverBrowseRepository = discover ? FirestoreDiscoverBrowseRepository() : nil
+        self.searchCatalogRepository = search
             ? SearchCatalogRepository(credentials: catalogCredentials)
             : nil
         // One provider for detail and providers, reading the Region choice at request time.
@@ -65,19 +82,27 @@ final class AppContainer: ObservableObject {
             )
             self.hasTMDBAPIKey = false
         } else {
-            let detailCache = ShowDetailCache()
-            let client = TMDBClient(apiKey: AppConfiguration.tmdbAPIKey)
+#if DEBUG
+            if let local = launch.localRepository() {
+                showRepository = local
+                hasTMDBAPIKey = false
+                return
+            }
+#endif
+            let apiKey = localCredentials ? nil : AppConfiguration.tmdbAPIKey
+            let detailCache = ShowDetailCache(inMemory: localCredentials)
+            let client = TMDBClient(apiKey: apiKey)
             self.showRepository = TMDBShowRepository(
                 client: client,
                 detailSource: Self.makeDetailSource(
-                    usesCatalog: AppConfiguration.showDetailUsesCatalog,
+                    usesCatalog: detail,
                     regionProvider: regionProvider,
                     credentials: catalogCredentials
                 ),
                 detailCache: detailCache,
                 regionProvider: regionProvider
             )
-            self.hasTMDBAPIKey = AppConfiguration.tmdbAPIKey?.isEmpty == false
+            self.hasTMDBAPIKey = apiKey?.isEmpty == false
         }
     }
 

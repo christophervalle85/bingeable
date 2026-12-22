@@ -16,7 +16,14 @@ struct MainTabView: View {
                 .tabItem { Label("Search", systemImage: "magnifyingglass") }
             root { LibraryView() }
                 .tabItem { Label("Library", systemImage: "bookmark") }
-            root { YouView() } trailing: { YouSignOutButton() }
+            root { YouView() } trailing: {
+                HStack(spacing: 4) {
+                    YouSettingsButton()
+                    YouSignOutButton()
+                }
+                // Lines the last glyph up with the content's 20 pt edge rather than the bar's 16.
+                .padding(.trailing, -8)
+            }
                 .tabItem { Label("You", systemImage: "person.crop.circle") }
         }
         .tint(WatchGuide.green)
@@ -46,7 +53,6 @@ struct MainTabView: View {
                             Spacer()
                             trailing()
                         }
-                        // Keeps the bar the height it had with the 44 pt Settings button.
                         .frame(minHeight: 44)
                         .padding(.horizontal, 16)
                         .padding(.vertical, 3)
