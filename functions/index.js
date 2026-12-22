@@ -22,6 +22,7 @@ const {createSearchHandler, createSearchReporter, createTMDBSearch} = require(".
 const {createTMDBLimiter} = require("./tmdb-limiter");
 const {createShowDetailStore} = require("./show-detail-store");
 const {createShowDetailHandler, createTMDBDetail} = require("./show-detail");
+const {createAccountDeletion} = require("./account-deletion");
 const {createPasswordReset} = require("./password-reset");
 const {createResetMailer} = require("./reset-mail");
 
@@ -325,6 +326,25 @@ exports.catalogBudgetShutoff = onMessagePublished({
   }
 });
 
+// ---- Accounts ----------------------------------------------------------------
+const adminAuth = () => require("firebase-admin/auth").getAuth();
+// Tokens are not accepted when an Auth emulator host is set, except inside the
+// Functions emulator.
+const acceptTokens = () => !process.env.FIREBASE_AUTH_EMULATOR_HOST || process.env.FUNCTIONS_EMULATOR === "true";
+
+// Deletes the caller's account and everything stored for it. It has its own
+// token check and limits, so it works whatever the catalog's caller checks and
+// kill switch say, and needs no settings.
+let deletionInstance;
+exports.deleteAccount = onRequest({
+  region: "us-central1", invoker: "public", timeoutSeconds: 120,
+  memory: "256MiB", maxInstances: 1, concurrency: 8,
+}, (req, res) => {
+  deletionInstance ??= createAccountDeletion({db: getFirestore(), auth: adminAuth, acceptTokens: acceptTokens(),
+    keyHealth: defaultKeyHealth().auth, log: logger});
+  return deletionInstance(req, res);
+});
+
 // ---- Password reset by emailed code -----------------------------------------
 // Separate from the catalog guard and its kill switch: `config/passwordReset`
 // must hold `enabled: true`, or the endpoints answer 503.
@@ -344,7 +364,7 @@ let resetInstance;
 function passwordReset() {
   resetInstance ??= createPasswordReset({
     db: getFirestore(),
-    auth: () => require("firebase-admin/auth").getAuth(),
+    auth: adminAuth,
     hashKey: process.env[RESET_HASH_KEY],
     // No email provider yet, so there is no mailer and every request gets 503.
     mailer: createResetMailer({from: process.env.PASSWORD_RESET_FROM, transport: null,
@@ -352,9 +372,7 @@ function passwordReset() {
     recipients: process.env.PASSWORD_RESET_RECIPIENTS,
     dailySends: process.env.PASSWORD_RESET_DAILY_SENDS,
     development: projectID !== PRODUCTION_PROJECT,
-    // Tokens are not accepted when an Auth emulator host is set, except inside
-    // the Functions emulator.
-    acceptTokens: !process.env.FIREBASE_AUTH_EMULATOR_HOST || process.env.FUNCTIONS_EMULATOR === "true",
+    acceptTokens: acceptTokens(),
     keyHealth: defaultKeyHealth().auth,
     log: logger,
   });

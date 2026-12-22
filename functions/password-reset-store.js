@@ -2,6 +2,7 @@
 
 const {createHmac, randomBytes, randomInt, timingSafeEqual} = require("node:crypto");
 const {wideNetwork} = require("./client-peer");
+const {isLiveMarker, markerRef} = require("./deletion-marker");
 const {withTransientRetry} = require("./firestore-retry");
 
 // Every document here is server-only: no rule matches these paths.
@@ -231,7 +232,7 @@ function createPasswordResetStore(db, {hashKey, dailySends, now = Date.now, retr
       if (caller.wait) return limited(caller.wait);
       const valid = isOpen(data) && data.verifiedAt !== null && same(ticketFor(ref, data), ticket) &&
         at < data.verifiedAt + TICKET_MS;
-      const deleting = valid && (await tx.get(db.collection("deletions").doc(data.uid))).exists;
+      const deleting = valid && isLiveMarker(await tx.get(markerRef(db, data.uid)), at);
       if (!valid || deleting) {
         caller.record();
         return {outcome: "start_again"};
@@ -292,7 +293,7 @@ function createPasswordResetStore(db, {hashKey, dailySends, now = Date.now, retr
         // A retry of this call, after a commit whose reply was lost, still sends.
         return data?.claimedBy === call ? {outcome: "send", expiresMinutes: minutesLeft(data, at)} : {outcome: "duplicate"};
       }
-      const deleting = user !== null && (await tx.get(db.collection("deletions").doc(user.uid))).exists;
+      const deleting = user !== null && isLiveMarker(await tx.get(markerRef(db, user.uid)), at);
       const finish = outcome => {
         tx.delete(jobRef(jobId));
         return {outcome};

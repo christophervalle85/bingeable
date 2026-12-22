@@ -41,7 +41,7 @@ Run the functions and Firestore rules tests against the local emulators from the
 firebase emulators:exec --project demo-bingeable --only auth,firestore "npm --prefix functions test && node --test firebase/library-rules.test.cjs && node --test firebase/profile-rules.test.cjs && node --test firebase/password-reset-rules.test.cjs && node --test scripts/migrate-usernames.test.cjs"
 ```
 
-`profile-rules.test.cjs` covers the profile fields on `users/{uid}`, the photo at `users/{uid}/profile/photo` and username claims in `usernames/{name}`. `password-reset-rules.test.cjs` checks that clients can't read, list or write the password reset records or `config/passwordReset`. `migrate-usernames.test.cjs` covers the username migration script. It needs the functions dependencies installed (`npm --prefix functions ci`).
+`profile-rules.test.cjs` covers the profile fields on `users/{uid}`, the photo at `users/{uid}/profile/photo`, username claims in `usernames/{name}` and the account deletion marker in `deletions/{uid}`. `password-reset-rules.test.cjs` checks that clients can't read, list or write the password reset records or `config/passwordReset`. `migrate-usernames.test.cjs` covers the username migration script. It needs the functions dependencies installed (`npm --prefix functions ci`).
 
 ## Deploy rules/indexes
 
@@ -268,6 +268,38 @@ firebase deploy --only functions:searchCatalog --project bingeable-b8e5e
 
 `functions/show-detail-store.js` changed only to export the breaker helpers: the body of Show Detail's `tripBreaker` moved into `tripTMDBBreaker`, which also takes an optional `transaction` option that only Search passes. Show Detail's behavior is the same. Show Detail doesn't need a redeploy for the shared breaker to work, because both functions use the same Firestore document.
 
+## Account deletion
+
+`deleteAccount` deletes the account that calls it. The app sends `POST` with the account's ID token in the `Authorization` header and the body `{"confirm":"delete-account"}`. The account comes only from the token, so the request can't name another one. Only email and password accounts can call it. It doesn't depend on `CALLER_CHECK_MODE`, the catalog kill switch or any password reset setting.
+
+The steps run in this order, and each one is safe to repeat:
+
+1. Write the marker `deletions/{uid}`, which holds `deletedAt` and `expiresAt`.
+2. Delete the account's `usernames` documents, which frees the name at once.
+3. Delete `users/{uid}/library` and `users/{uid}/profile`.
+4. Delete the password reset records tied to the account.
+5. Delete any username claimed since step 2, then `users/{uid}` and everything left under it.
+6. Delete the Auth user.
+
+If a step fails, the answer is `500 {"error":"incomplete"}`. Send the request again and it starts from step 1. The Auth user goes last, so the same person can still sign in to do that. If the account no longer exists, the deletion had finished and only its answer was lost. `503 {"error":"unavailable"}` means this request deleted nothing, though an earlier one may have.
+
+Until `expiresAt`, the rules refuse to create or change anything under `users/{uid}` or to claim a username for that account, so a device that is still signed in can't write data back. Reads, and deletes of shows or the photo document, are still allowed. A marker without `expiresAt` never expires. Password reset uses the same test (`functions/deletion-marker.js`). Clients can't read or write markers, and a TTL policy on `expiresAt` removes old ones.
+
+### Deploying it
+
+Each deploy needs approval, development first, and production needs its own. Deploy the rules and indexes before the function, because the function relies on the rules to block late writes. A rules deploy ships the whole file, so if the username rules aren't live in the project yet, follow the rollout order under Unique usernames first.
+
+```bash
+firebase deploy --only firestore:rules,firestore:indexes --project <project-id>
+firebase deploy --only functions:deleteAccount --project <project-id>
+```
+
+If password reset is deployed in the project, deploy its four functions again too, so that they read the marker the same way. The app version that offers account deletion comes last.
+
+### Logs
+
+`Account deletion finished` gives the number of usernames and reset records removed. `Account deletion step failed` is an error with the step and an error code. The step `verify` means the token couldn't be checked, so this request deleted nothing. `Account deletion outcomes` gives counts by outcome, at most once a minute per instance. None of them contain addresses, usernames or account IDs.
+
 ## Password reset
 
 The app resets a password with an 8-digit code sent by email. `requestPasswordReset` queues an email job, `sendPasswordResetCode` sends the code, `verifyPasswordResetCode` exchanges it for a ticket, and `completePasswordReset` sets the new password and signs the account's sessions out.
@@ -319,7 +351,7 @@ To turn it off, set `enabled` to `false`. No deploy is needed. A new hash key or
 
 ## Deploy Cloud Functions
 
-`functions/index.js` defines eight functions, all in `us-central1`:
+`functions/index.js` defines nine functions, all in `us-central1`:
 
 | Function | What it does |
 | --- | --- |
@@ -327,6 +359,7 @@ To turn it off, set `enabled` to `false`. No deploy is needed. A new hash key or
 | `searchCatalog` | Public HTTPS endpoint behind the app's Search. |
 | `showDetail` | Public HTTPS endpoint behind Show Detail, so the app holds no TMDB key. |
 | `catalogBudgetShutoff` | Listens on the Pub/Sub topic `catalog-budget-alerts` and switches off both catalog endpoints when the month's cost reaches the budget threshold. |
+| `deleteAccount` | Public HTTPS endpoint that deletes the calling account and its data, described under Account deletion. |
 | `requestPasswordReset`, `verifyPasswordResetCode`, `completePasswordReset` | Public HTTPS endpoints for the app's password reset, described under Password reset. |
 | `sendPasswordResetCode` | Runs when a `passwordResetJobs` document is created and emails the code. |
 
