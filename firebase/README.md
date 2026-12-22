@@ -281,9 +281,9 @@ The app resets a password with an 8-digit code sent by email. `requestPasswordRe
 | `PASSWORD_RESET_HASH_KEY` | Secret Manager | Random value of at least 32 bytes, different in each project. Changing it ends the resets in progress and restarts the limits. |
 | `PASSWORD_RESET_FROM` | `functions/.env.<project-id>` | The From address, as a plain address without a display name. Required. |
 | `PASSWORD_RESET_RECIPIENTS` | `functions/.env.<project-id>` | Comma-separated addresses that may receive email. Empty means nobody. `*` means everyone and works only in `bingeable-prod`. |
-| `PASSWORD_RESET_DAILY_SENDS` | `functions/.env.<project-id>` | Emails a day, 50 by default. Keep it below the provider's quota. Every project except `bingeable-prod` is held to 50. |
+| `PASSWORD_RESET_DAILY_SENDS` | `functions/.env.<project-id>` | Emails a day. Keep it below the provider's quota. Every project except `bingeable-prod` has a low fixed maximum. |
 
-Accepted reset requests stop at 80% of `PASSWORD_RESET_DAILY_SENDS`, and at most 500, in any 24 hours, and at 100 in any hour. After that `requestPasswordReset` answers 503 until older requests leave the window.
+Reset requests are rate limited. Past a limit, `requestPasswordReset` answers 429 or 503 until older requests expire.
 
 The code reads these from the environment instead of declaring them as Firebase parameters, so the other functions still deploy where they aren't set. The CLI doesn't prompt for them or report a missing `.env` value.
 
