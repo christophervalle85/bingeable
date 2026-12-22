@@ -37,6 +37,7 @@ struct bingeableApp: App {
     private let profileSyncController: ProfileSyncController
     private let profileScopeSubscription: AnyCancellable
     private let sessionRestoredSubscription: AnyCancellable
+    private let sessionCheckScheduler: SessionCheckScheduler
 
     init() {
         FirebaseBootstrap.configureIfAvailable()
@@ -132,6 +133,8 @@ struct bingeableApp: App {
             profileSyncController: profileSyncController
         )
 
+        sessionCheckScheduler = SessionCheckScheduler(session: appContainer.sessionManager)
+
         if let rawSeedCount = environment["UI_TEST_LIBRARY_SEED_COUNT"],
            let seedCount = Int(rawSeedCount),
            seedCount > 0 {
@@ -161,6 +164,7 @@ struct bingeableApp: App {
                         appContainer.prewarmCatalogCredentials()
                     }
                     libraryRefreshCoordinator.scenePhaseDidChange(phase)
+                    sessionCheckScheduler.scenePhaseDidChange(phase)
                 }
         }
         .modelContainer(modelContainer)

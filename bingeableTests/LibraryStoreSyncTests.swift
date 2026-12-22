@@ -618,6 +618,73 @@ struct LibraryStoreSyncTests {
         withExtendedLifetime(app) {}
     }
 
+    @Test("A session found to have ended leaves unsent changes as an ordinary sign-out does", arguments: [true, false])
+    @MainActor
+    func unsentChangesAfterTheSessionEnds(foundByCheck: Bool) async throws {
+        let auth = FakeAuthAdapter()
+        let session = SessionManager(
+            defaults: ProfileTestSupport.isolatedDefaults(), authAdapter: auth, isProtectedDataAvailable: { true }
+        )
+        try await session.signIn(email: "viewer@example.com", password: "old password")
+        #expect(await waitUntil { session.authState.libraryScopeIdentifier == "uid_viewer@example.com" })
+        let uid = session.authState.libraryScopeIdentifier
+        let container = try ModelContainer(
+            for: TrackedShowEntity.self, RecentSearchEntity.self,
+            configurations: ModelConfiguration(isStoredInMemoryOnly: true)
+        )
+        let library = MockLibrarySyncService()
+        library.offline = true
+        let profile = FakeProfileSyncService()
+        profile.writeError = URLError(.notConnectedToInternet)
+        let profileStore = ProfileTestSupport.makeStore()
+        let scope = ProfileScopeKey(accountUID: uid, email: "viewer@example.com")
+
+        // One show and one profile edit that never reach the account.
+        let editor = LibraryStore(context: container.mainContext)
+        editor.setActiveScope(uid)
+        editor.upsert(show: makeShow(id: 904, name: "Unsent"), shelf: .waiting)
+        let rows = { try container.mainContext.fetch(FetchDescriptor<TrackedShowEntity>()) }
+        let unsentState = try #require(rows().first).cloudSyncState
+        let app = bingeableApp(
+            modelContainer: container,
+            appContainer: AppContainer(
+                sessionManager: session, librarySyncService: library, profileSyncService: profile
+            ),
+            profileSettingsStore: profileStore
+        )
+        profileStore.toggleProvider(8, for: scope)
+        #expect(profileStore.storedSettings(for: scope)?.hasUnsyncedChanges == true)
+
+        if foundByCheck {
+            auth.emailAuthError = URLError(.notConnectedToInternet)
+            _ = try await session.finishPasswordReset(
+                PasswordResetSubmission(
+                    email: "viewer@example.com", challengeID: "ch-1", ticket: "t-1", newPassword: "new password"
+                ),
+                using: FakePasswordResetService()
+            )
+            auth.idTokenErrors = [URLError(.notConnectedToInternet), NSError(domain: "FIRAuthErrorDomain", code: 17021)]
+            await session.abandonPasswordReset()
+            #expect(session.authState.libraryScopeIdentifier == uid)
+            await session.recheckSessionIfNeeded()
+        } else {
+            try await session.signOut()
+        }
+        #expect(await waitUntil { session.authState == .signedOut })
+
+        #expect(profile.cancellations == 1)
+        let kept = profileStore.storedSettings(for: scope)
+        #expect(kept?.hasUnsyncedChanges == true)
+        #expect(kept?.subscribedProviderIDs == [8])
+        let row = try #require(rows().first)
+        #expect(try rows().count == 1)
+        #expect(row.scopeID == uid)
+        #expect(row.showID == 904)
+        #expect(row.cloudSyncState == unsentState)
+        #expect(library.snapshot().upsertCalls.isEmpty)
+        withExtendedLifetime(app) {}
+    }
+
     @Test("A renewed sign-in for a guest does nothing")
     @MainActor
     func reconnectIgnoresGuests() async throws {

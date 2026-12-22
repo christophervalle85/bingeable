@@ -513,7 +513,7 @@ private final class Fixture {
         defaults = ProfileTestSupport.isolatedDefaults()
         session = SessionManager(
             defaults: defaults, authAdapter: auth, isProtectedDataAvailable: { true },
-            heldSessionCheckTimeout: sessionCheckTimeout
+            sessionCheckTimeout: sessionCheckTimeout
         )
         session.$authState.dropFirst().sink { [weak self] in self?.published.append($0) }.store(in: &subscriptions)
         session.accountSessionRestored.sink { [weak self] in self?.restored.append($0) }.store(in: &subscriptions)

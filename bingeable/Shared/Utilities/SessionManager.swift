@@ -126,14 +126,37 @@ final class SessionManager: ObservableObject {
     /// The account that stays on screen while its password is being changed. Changing it ends
     /// every session, this one included, so until the new sign-in finishes Firebase's auth
     /// events are ignored and `authState` keeps showing this account.
-    private var heldAccount: AuthSessionUser?
+    private var heldAccount: AuthSessionUser? {
+        didSet { publishSessionCheckNeeded() }
+    }
     /// A reset waiting for `retryPasswordReset()`. Holds the new password, in memory only.
     private var unfinishedPasswordReset: PasswordResetAttempt?
     /// Set once a reset has, or may have, saved its new password: the server then ends the held
     /// account's session.
     private var heldSessionMayHaveEnded = false
-    /// How long leaving a reset waits to hear whether the held account's session ended.
-    private let heldSessionCheckTimeout: Duration
+    /// An account whose session a password reset may have ended, until Firebase says whether it
+    /// did. Kept across launches.
+    private var pendingSessionCheck: PendingSessionCheck? {
+        didSet {
+            guard pendingSessionCheck != oldValue else { return }
+            defaults.set(pendingSessionCheck?.stored, forKey: Keys.pendingSessionCheck)
+            publishSessionCheckNeeded()
+        }
+    }
+    /// Whether the server confirmed every save behind `pendingSessionCheck`. It ends the
+    /// account's sessions before it replies, so a later sign-in needs no check. In memory only:
+    /// after a relaunch this isn't known, and the check is kept.
+    private var isPendingSaveConfirmed = false
+    private let sessionCheckNeededSubject = CurrentValueSubject<Bool, Never>(false)
+    /// Whether `recheckSessionIfNeeded()` has something to do: false while a reset is open,
+    /// which does its own check on leaving. Sends the current value first, then each change.
+    var sessionCheckNeeded: AnyPublisher<Bool, Never> {
+        sessionCheckNeededSubject.eraseToAnyPublisher()
+    }
+    /// How long a session check waits for Firebase.
+    private let sessionCheckTimeout: Duration
+    /// Wall-clock time, which unlike `now` still means something after a relaunch.
+    private let date: @MainActor () -> Date
     private let accountSessionRestoredSubject = PassthroughSubject<String, Never>()
     /// The uid of an account a reset signed in again without `authState` changing. Firestore
     /// may have closed the account's listeners in between, so they need reattaching.
@@ -143,6 +166,10 @@ final class SessionManager: ObservableObject {
 
     static let initialAnonymousSignInBackoff: Duration = .seconds(60)
     static let maxAnonymousSignInBackoff: Duration = .seconds(300)
+    /// How long after a save a session has to pass its check to count as still open. The save
+    /// can run for 20 seconds on the server, and the SDK can answer a check with a refresh that
+    /// started up to 60 seconds before it. The rest is slack.
+    static let sessionCheckMargin: TimeInterval = 120
 
     private enum Keys {
         static let guestLocalEnabled = "session.guestLocal.enabled"
@@ -151,6 +178,25 @@ final class SessionManager: ObservableObject {
         /// first sees protected data available: before first unlock Firebase can't read
         /// the keychain and reports no user even though a real account is stored.
         static let realAccountSignedIn = "session.realAccount.signedIn"
+        static let pendingSessionCheck = "session.pendingCheck"
+    }
+
+    private struct PendingSessionCheck: Equatable {
+        let uid: String
+        /// The latest moment the save may have been on its way to the server.
+        let savedAt: Date
+
+        init(uid: String, savedAt: Date) {
+            self.uid = uid
+            self.savedAt = savedAt
+        }
+
+        init?(stored: [String: Any]?) {
+            guard let uid = stored?["uid"] as? String, let savedAt = stored?["savedAt"] as? Date else { return nil }
+            self.init(uid: uid, savedAt: savedAt)
+        }
+
+        var stored: [String: Any] { ["uid": uid, "savedAt": savedAt] }
     }
 
     init(
@@ -158,10 +204,12 @@ final class SessionManager: ObservableObject {
         authAdapter: (any FirebaseAuthAdapting)? = nil,
         isProtectedDataAvailable: @escaping @MainActor () -> Bool = SessionManager.deviceProtectedDataAvailable,
         now: @escaping @MainActor () -> ContinuousClock.Instant = { ContinuousClock.now },
-        heldSessionCheckTimeout: Duration = .seconds(5)
+        date: @escaping @MainActor () -> Date = { Date() },
+        sessionCheckTimeout: Duration = .seconds(5)
     ) {
         self.defaults = defaults
-        self.heldSessionCheckTimeout = heldSessionCheckTimeout
+        self.date = date
+        self.sessionCheckTimeout = sessionCheckTimeout
         self.isProtectedDataAvailable = isProtectedDataAvailable
         self.now = now
         if let authAdapter {
@@ -173,6 +221,8 @@ final class SessionManager: ObservableObject {
         }
         self.isGuestLocalEnabled = defaults.bool(forKey: Keys.guestLocalEnabled)
         self.authState = isGuestLocalEnabled ? .guestLocal : .signedOut
+        self.pendingSessionCheck = PendingSessionCheck(stored: defaults.dictionary(forKey: Keys.pendingSessionCheck))
+        publishSessionCheckNeeded()
         attachAuthListener()
         noteProtectedDataAvailability()
 #if canImport(UIKit)
@@ -195,7 +245,7 @@ final class SessionManager: ObservableObject {
         guard !hasSeenProtectedData, isProtectedDataAvailable() else { return }
         hasSeenProtectedData = true
         if authAdapter.currentUser() == nil {
-            setRealAccountMarker(false)
+            forgetRealAccount()
         }
     }
 
@@ -282,6 +332,12 @@ final class SessionManager: ObservableObject {
         defaults.set(value, forKey: Keys.realAccountSignedIn)
     }
 
+    /// The account is no longer signed in on this device, so nothing about it needs checking.
+    private func forgetRealAccount() {
+        setRealAccountMarker(false)
+        pendingSessionCheck = nil
+    }
+
     private var isAnonymousSignInBackingOff: Bool {
         guard let anonymousSignInBlockedUntil else { return false }
         return now() < anonymousSignInBlockedUntil
@@ -320,6 +376,7 @@ final class SessionManager: ObservableObject {
             } catch {
                 throw mapAuthError(error)
             }
+            dropSessionCheckAfterSignIn()
             markRealAccountIfCurrent()
         }
     }
@@ -338,6 +395,7 @@ final class SessionManager: ObservableObject {
             } catch {
                 throw mapAuthError(error)
             }
+            pendingSessionCheck = nil
             markRealAccountIfCurrent()
         }
     }
@@ -451,27 +509,15 @@ final class SessionManager: ObservableObject {
     /// Ends a reset the person left, forgets the new password and shows whatever account
     /// Firebase really has. Waits for a step already running. Does nothing when no reset is open.
     ///
-    /// If the new password was saved, or may have been, the account's token is refreshed first,
-    /// so a session the server ended is signed out now and not when the token next expires.
-    /// Offline, the account stays until Firebase finds out.
+    /// If the new password was saved, or may have been, the account's session is checked first,
+    /// so one the server ended is signed out now and not when the token next expires. Without a
+    /// final answer the account stays, and `sessionCheckNeeded` asks for another check.
     func abandonPasswordReset() async {
         try? await performSerializedAuthOperation { [self] in
             unfinishedPasswordReset = nil
-            if heldSessionMayHaveEnded { await signOutHeldAccountIfEnded() }
+            if heldSessionMayHaveEnded { await runPendingSessionCheck() }
             endPasswordReset()
         }
-    }
-
-    private func signOutHeldAccountIfEnded() async {
-        guard let heldAccount else { return }
-        do {
-            _ = try await CatalogTokenDeadline.value(within: heldSessionCheckTimeout) { [authAdapter] in
-                try await authAdapter.idToken(forceRefresh: true)
-            }
-        } catch where CatalogCredentialFailure.isStaleUser(error) {
-            // Firebase normally signs the user out itself before reporting this.
-            if authAdapter.currentUser()?.uid == heldAccount.uid { try? authAdapter.signOut() }
-        } catch {}
     }
 
     private struct PasswordResetAttempt {
@@ -489,6 +535,10 @@ final class SessionManager: ObservableObject {
         var stage: Stage
         /// The save got no reply because the device was offline.
         var wentOffline = false
+        /// Whether any save of this password got no reply, even if a later one did.
+        var hasUnansweredSave = false
+        /// The latest moment a save may have been on its way to the server.
+        var savedAt: Date?
     }
 
     /// Stops before anything changes when the connection is down. A session that already ended
@@ -506,38 +556,50 @@ final class SessionManager: ObservableObject {
     private func runPasswordReset(_ start: PasswordResetAttempt) async throws -> PasswordResetResult {
         var attempt = start
         if attempt.stage == .unconfirmed {
-            guard let error = await signInAfterReset(attempt) else { return completePasswordReset() }
+            guard let error = await signInAfterReset(attempt) else { return completePasswordReset(attempt) }
             guard error == .credentialsMismatch else { return keepForRetry(attempt, reason: error) }
             // The new password still doesn't work, so save it again. That alone doesn't show it
             // was never saved: the server may only just be finishing.
         }
 
         if attempt.stage != .saved {
+            let earlierCheck = pendingSessionCheck
+            let wasEarlierSaveConfirmed = earlierCheck == nil || isPendingSaveConfirmed
+            // Before sending, so the check survives the app being closed during the save.
+            notePasswordSave()
             do {
                 try await attempt.service.complete(
                     challengeID: attempt.submission.challengeID,
                     ticket: attempt.submission.ticket,
                     newPassword: attempt.submission.newPassword
                 )
+                notePasswordSave()
+                isPendingSaveConfirmed = wasEarlierSaveConfirmed && !attempt.hasUnansweredSave
+                attempt.savedAt = date()
                 attempt.stage = .saved
                 attempt.wentOffline = false
                 heldSessionMayHaveEnded = true
             } catch {
                 let failure = error as? PasswordResetError ?? .network
                 if !failure.leavesOutcomeUnknown {
+                    pendingSessionCheck = earlierCheck
+                    isPendingSaveConfirmed = wasEarlierSaveConfirmed
                     if attempt.stage == .unconfirmed, case .rateLimited = failure {
                         return keepForRetry(attempt, reason: .tooManyRequests)
                     }
                     stopRefusedPasswordReset()
                     throw failure
                 }
+                notePasswordSave()
+                attempt.hasUnansweredSave = true
+                attempt.savedAt = date()
                 attempt.stage = .unconfirmed
                 attempt.wentOffline = failure == .offline
                 heldSessionMayHaveEnded = true
             }
         }
 
-        guard let error = await signInAfterReset(attempt) else { return completePasswordReset() }
+        guard let error = await signInAfterReset(attempt) else { return completePasswordReset(attempt) }
         return keepForRetry(attempt, reason: error)
     }
 
@@ -557,8 +619,16 @@ final class SessionManager: ObservableObject {
         return .signInFailed(passwordChanged: attempt.stage == .saved, reason: reason)
     }
 
-    private func completePasswordReset() -> PasswordResetResult {
+    private func completePasswordReset(_ attempt: PasswordResetAttempt) -> PasswordResetResult {
         let previous = heldAccount
+        if attempt.hasUnansweredSave, let savedAt = attempt.savedAt, let current = authAdapter.currentUser() {
+            // The server may still be saving, and would end this new session too. Recorded here
+            // because a reset started while signed out had no account to record until now.
+            pendingSessionCheck = PendingSessionCheck(uid: current.uid, savedAt: savedAt)
+            isPendingSaveConfirmed = false
+        } else {
+            dropSessionCheckAfterSignIn()
+        }
         endPasswordReset()
         markRealAccountIfCurrent()
         guard let previous else {
@@ -586,9 +656,100 @@ final class SessionManager: ObservableObject {
         heldAccount = nil
         let current = authAdapter.currentUser()
         if current == nil || current?.isAnonymous == true {
-            setRealAccountMarker(false)
+            forgetRealAccount()
         }
         handleRemoteAuthStateChange(current)
+    }
+
+    // MARK: - Session check
+
+    /// Checks a session that a password reset may have ended and signs it out if it did. Does
+    /// nothing when `sessionCheckNeeded` is false. Offline, or with no answer in time, the
+    /// session stays and still needs checking, as it does after passing within
+    /// `sessionCheckMargin` of the save.
+    func recheckSessionIfNeeded() async {
+        guard sessionCheckNeededSubject.value else { return }
+        try? await performSerializedAuthOperation { [self] in
+            guard heldAccount == nil else { return }
+            await runPendingSessionCheck()
+        }
+    }
+
+    /// Runs inside the auth queue.
+    private func runPendingSessionCheck() async {
+        guard let check = pendingSessionCheck, let current = authAdapter.currentUser() else { return }
+        guard !current.isAnonymous, current.uid == check.uid else {
+            pendingSessionCheck = nil
+            return
+        }
+        let startedAt = date()
+        if startedAt < check.savedAt {
+            // The device clock was set back, so the time since the save isn't known. Count again.
+            pendingSessionCheck = PendingSessionCheck(uid: check.uid, savedAt: startedAt)
+        }
+        switch await verifyCurrentSession() {
+        case .open:
+            // Before the margin the server may still be saving, and would end the session next.
+            if startedAt >= check.savedAt.addingTimeInterval(Self.sessionCheckMargin) { pendingSessionCheck = nil }
+        case .ended:
+            pendingSessionCheck = nil
+        case .unknown:
+            break
+        }
+    }
+
+    private enum SessionStatus {
+        case open
+        /// The server no longer accepts it. The account has been signed out.
+        case ended
+        /// No answer: offline, too slow, or another failure.
+        case unknown
+    }
+
+    /// Asks Firebase whether the signed-in account's session is still accepted, and signs out
+    /// like `signOut()` if it isn't. Call it inside the auth queue, so no sign-in can finish
+    /// while it runs. A guest's or signed-out device's Firebase user is left alone.
+    private func verifyCurrentSession() async -> SessionStatus {
+        guard let user = authAdapter.currentUser(), !user.isAnonymous else { return .unknown }
+        do {
+            let answer = try await CatalogTokenDeadline.value(within: sessionCheckTimeout) { [authAdapter] in
+                try await authAdapter.idToken(forceRefresh: true)
+            }
+            guard let token = answer, token != nil else { return .unknown }
+            return .open
+        } catch where CatalogCredentialFailure.isStaleUser(error) {
+            // Firebase normally signs the user out itself before reporting this.
+            guard authAdapter.currentUser()?.uid == user.uid else { return .ended }
+            do {
+                try signOutRealAccount()
+                return .ended
+            } catch {
+                return .unknown
+            }
+        } catch {
+            return .unknown
+        }
+    }
+
+    /// After a sign-in, forgets the check unless a save may still be running on the server for
+    /// this same account: that would end the new session as well.
+    private func dropSessionCheckAfterSignIn() {
+        guard !isPendingSaveConfirmed, pendingSessionCheck?.uid == authAdapter.currentUser()?.uid else {
+            pendingSessionCheck = nil
+            return
+        }
+    }
+
+    /// Remembers that the held account's session has to be checked, counting from now.
+    private func notePasswordSave() {
+        guard let heldAccount else { return }
+        isPendingSaveConfirmed = false
+        pendingSessionCheck = PendingSessionCheck(uid: heldAccount.uid, savedAt: date())
+    }
+
+    private func publishSessionCheckNeeded() {
+        let needed = pendingSessionCheck != nil && heldAccount == nil
+        if needed != sessionCheckNeededSubject.value { sessionCheckNeededSubject.send(needed) }
     }
 
     // MARK: - Sign out
@@ -625,6 +786,7 @@ final class SessionManager: ObservableObject {
     /// queued sign-out never removes an anonymous catalog identity.
     private func signOutRealAccount() throws {
         guard let current = authAdapter.currentUser(), !current.isAnonymous else {
+            pendingSessionCheck = nil
             endPasswordReset()
             return
         }
@@ -634,7 +796,7 @@ final class SessionManager: ObservableObject {
         } catch {
             throw mapAuthError(error)
         }
-        setRealAccountMarker(false)
+        forgetRealAccount()
         endPasswordReset()
     }
 
@@ -725,7 +887,11 @@ final class SessionManager: ObservableObject {
             // deleted or disabled account), whatever the protected-data state. A nil at
             // launch, when no real user was seen, is handled by
             // noteProtectedDataAvailability() instead.
-            setRealAccountMarker(false)
+            forgetRealAccount()
+        }
+
+        if let user, let pendingSessionCheck, pendingSessionCheck.uid != user.uid {
+            self.pendingSessionCheck = nil
         }
 
         remoteUser = user
