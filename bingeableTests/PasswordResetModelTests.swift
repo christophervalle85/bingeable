@@ -392,6 +392,18 @@ struct PasswordResetModelTests {
         #expect(fixture.model.mismatchProblem != nil)
     }
 
+    @Test("A password with too many bytes says to try a shorter one, and isn't sent")
+    func tooManyBytes() async {
+        let fixture = await Fixture.atNewPassword()
+        let password = String(repeating: "👨‍👩‍👧‍👦", count: 41)
+        #expect(!fixture.enter(password, password))
+        #expect(fixture.model.passwordProblem == "That password is too long. Try a shorter one.")
+        let longer = String(repeating: "a", count: 65)
+        #expect(!fixture.enter(longer, longer))
+        #expect(fixture.model.passwordProblem == "Use 64 characters or fewer.")
+        #expect(!fixture.client.calls.contains { $0.hasPrefix("complete") })
+    }
+
     @Test("Saving signs in, once, and clears everything typed", arguments: [true, false])
     func saves(fromSettings: Bool) async {
         let fixture = await Fixture.atNewPassword(fromSettings: fromSettings)
@@ -632,6 +644,38 @@ struct PasswordResetSheetTests {
 
     @Test("However the sheet goes away, the reset and its hold on the account end", arguments: Exit.allCases)
     func everyExitEndsTheReset(exit: Exit) async throws {
+        try await withUnfinishedReset { fixture, screen in
+            switch exit {
+            case .sheetDismissed: screen.dismissesSheet = true
+            case .coverClosed: screen.showsCover = false
+            case .screenReplaced: screen.isReplaced = true
+            }
+            #expect(await ProfileTestSupport.waitUntil { !fixture.session.canRetryPasswordReset })
+            // SwiftUI can keep the closed reset a little longer, but with nothing left in it.
+            #expect(await ProfileTestSupport.waitUntil { screen.model.map(isEmptied) ?? true })
+            fixture.auth.setCurrentAndNotify(nil)
+            #expect(await ProfileTestSupport.waitUntil { fixture.session.authState == .signedOut })
+        }
+    }
+
+    @Test("Dismissing the sheet closes the reset even while something still refers to it")
+    func dismissalClosesTheReset() async throws {
+        try await withUnfinishedReset { fixture, screen in
+            // Kept past the checks, so the reset can't end by being released.
+            let model = try #require(screen.model)
+            screen.dismissesSheet = true
+            #expect(await ProfileTestSupport.waitUntil { isEmptied(model) })
+            #expect(await ProfileTestSupport.waitUntil { !fixture.session.canRetryPasswordReset })
+            withExtendedLifetime(model) {}
+        }
+    }
+
+    private func isEmptied(_ model: PasswordResetModel) -> Bool {
+        model.isClosed && model.newPassword.isEmpty && model.confirmation.isEmpty && !model.hasChallenge
+    }
+
+    /// Opens the sheet and takes it to a saved password whose sign-in failed, then runs `body`.
+    private func withUnfinishedReset(_ body: (Fixture, SheetScreen) async throws -> Void) async throws {
         let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
         let window = UIWindow(windowScene: scene)
         defer {
@@ -663,18 +707,7 @@ struct PasswordResetSheetTests {
         screen.model?.save()
         #expect(await ProfileTestSupport.waitUntil { fixture.session.canRetryPasswordReset })
 
-        switch exit {
-        case .sheetDismissed: screen.dismissesSheet = true
-        case .coverClosed: screen.showsCover = false
-        case .screenReplaced: screen.isReplaced = true
-        }
-        #expect(await ProfileTestSupport.waitUntil { !fixture.session.canRetryPasswordReset })
-        // SwiftUI can keep the closed reset a little longer, but with nothing left in it.
-        #expect(await ProfileTestSupport.waitUntil {
-            screen.model.map { $0.isClosed && $0.newPassword.isEmpty && $0.confirmation.isEmpty && !$0.hasChallenge } ?? true
-        })
-        fixture.auth.setCurrentAndNotify(nil)
-        #expect(await ProfileTestSupport.waitUntil { fixture.session.authState == .signedOut })
+        try await body(fixture, screen)
     }
 }
 

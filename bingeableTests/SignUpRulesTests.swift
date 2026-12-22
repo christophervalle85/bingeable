@@ -28,9 +28,10 @@ struct SignUpRuleTests {
         ("short", "sam@example.com", SignUpRules.PasswordProblem.tooShort),
         ("1234567", "sam@example.com", .tooShort),
         (String(repeating: "a", count: 65), "sam@example.com", .tooLong),
+        (String(repeating: "👨‍👩‍👧‍👦", count: 65), "sam@example.com", .tooLong),
         // 25 bytes each: 1,000 fit in the 1,024 allowed, 1,025 don't.
         (String(repeating: "👨‍👩‍👧‍👦", count: 40), "sam@example.com", nil),
-        (String(repeating: "👨‍👩‍👧‍👦", count: 41), "sam@example.com", .tooLong),
+        (String(repeating: "👨‍👩‍👧‍👦", count: 41), "sam@example.com", .tooManyBytes),
         ("password", "sam@example.com", .common),
         ("PASSWORD1", "sam@example.com", .common),
         ("qwerty123", "sam@example.com", .common),
@@ -41,6 +42,12 @@ struct SignUpRuleTests {
     ] as [(String, String, SignUpRules.PasswordProblem?)])
     func password(_ password: String, email: String, problem: SignUpRules.PasswordProblem?) {
         #expect(SignUpRules.passwordProblem(password, email: email) == problem)
+    }
+
+    @Test("The two length limits have their own messages")
+    func lengthMessages() {
+        #expect(SignUpRules.PasswordProblem.tooLong.message == "Use 64 characters or fewer.")
+        #expect(SignUpRules.PasswordProblem.tooManyBytes.message == "That password is too long. Try a shorter one.")
     }
 
     @Test("Passwords are never trimmed")

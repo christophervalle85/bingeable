@@ -43,6 +43,8 @@ nonisolated enum SignUpRules {
     enum PasswordProblem: Equatable, Sendable {
         case tooShort
         case tooLong
+        /// Few enough characters, but too many bytes for the server.
+        case tooManyBytes
         case common
         case containsEmailName
 
@@ -50,6 +52,7 @@ nonisolated enum SignUpRules {
             switch self {
             case .tooShort: "Use at least \(SignUpRules.minPasswordLength) characters."
             case .tooLong: "Use \(SignUpRules.maxPasswordLength) characters or fewer."
+            case .tooManyBytes: "That password is too long. Try a shorter one."
             case .common: "That password is too common. Try something less guessable."
             case .containsEmailName: "Don't use your email's name in your password."
             }
@@ -73,7 +76,8 @@ nonisolated enum SignUpRules {
     /// Any characters are allowed, spaces and emoji included. Nothing is trimmed.
     static func passwordProblem(_ password: String, email: String) -> PasswordProblem? {
         if password.count < minPasswordLength { return .tooShort }
-        if password.count > maxPasswordLength || password.utf8.count > maxPasswordBytes { return .tooLong }
+        if password.count > maxPasswordLength { return .tooLong }
+        if password.utf8.count > maxPasswordBytes { return .tooManyBytes }
         let lowered = password.lowercased()
         if commonPasswords.contains(lowered) { return .common }
         let name = normalizedEmail(email).lowercased().split(separator: "@", maxSplits: 1).first.map(String.init) ?? ""
