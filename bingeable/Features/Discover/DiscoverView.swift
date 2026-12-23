@@ -533,6 +533,8 @@ struct DiscoverView: View {
         } else {
             libraryStore.move(showID: original.id, to: original.shelf)
         }
+        // Still there if it couldn't be saved, to try again.
+        if libraryStore.failedChange != nil { pendingUndo = change }
     }
 
     private func undoBanner(for change: BookmarkChange) -> some View {

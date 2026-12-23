@@ -228,6 +228,104 @@ final class LibraryStorageUITests: WatchGuideUITestCase {
         capture("Delete account, device is full", app)
     }
 
+    // MARK: - A change that can't be saved
+
+    func testChangesThatCannotBeSavedAreToldAndDoNotHappen() {
+        launchAsGuest(storage: "earlier=2")
+        var app = launch(storage: "keep,cantSave=4,noSpace")
+        let notice = app.staticTexts["change-not-saved"]
+        func expect(_ message: String, line: UInt = #line) {
+            let isShown = notice.wait(for: \.label, toEqual: message + " Your iPhone may be full.", timeout: 5)
+            XCTAssertTrue(isShown, "Shows \(notice.exists ? notice.label : "nothing")", line: line)
+        }
+
+        save([94605], in: app)
+        expect("Couldn\u{2019}t save this show.")
+        XCTAssertEqual(app.buttons["discover-save-94605"].firstMatch.label, "Save to library")
+        capture("Not saved, Discover", app)
+        app.buttons["change-not-saved-dismiss"].tap()
+        XCTAssertTrue(notice.waitForNonExistence(timeout: 5))
+        save([94605], in: app)
+        expect("Couldn\u{2019}t save this show.")
+
+        openLibrary(app)
+        let row = app.buttons["library-row-9900000"]
+        XCTAssertTrue(row.waitForExistence(timeout: 5))
+        manageHarborNine("Move to Finished", in: app)
+        expect("Couldn\u{2019}t move this show.")
+        XCTAssertFalse(app.buttons["library-undo"].exists)
+        capture("Not moved, Library", app)
+        manageHarborNine("Remove from Library", in: app)
+        expect("Couldn\u{2019}t remove this show.")
+        XCTAssertTrue(row.exists)
+        XCTAssertFalse(app.buttons["library-undo"].exists)
+        capture("Not removed, Library", app)
+
+        // Saving works again.
+        manageHarborNine("Remove from Library", in: app)
+        XCTAssertTrue(app.buttons["library-undo"].waitForExistence(timeout: 5))
+        XCTAssertTrue(notice.waitForNonExistence(timeout: 5))
+        XCTAssertFalse(row.exists)
+        app = launch(storage: "keep")
+        openLibrary(app)
+        XCTAssertTrue(app.buttons["library-row-9900001"].waitForExistence(timeout: 5))
+        XCTAssertFalse(app.buttons["library-row-9900000"].exists)
+        XCTAssertFalse(app.buttons["library-row-94605"].exists)
+    }
+
+    func testAnAccountsShowsThatCannotBeSavedAreNotCalledAnEmptyLibrary() {
+        let app = launch(storage: "account,cantSave,noSpace", account: "profile")
+        openLibrary(app)
+        XCTAssertTrue(element("library-account-unavailable", in: app).waitForExistence(timeout: 8))
+        XCTAssertTrue(text("Your shows are in your account, but they can\u{2019}t be saved on this iPhone right now. It may be full.", in: app).exists)
+        XCTAssertFalse(element("library-empty-all", in: app).exists)
+        capture("Account's shows not saved, Library", app)
+    }
+
+    func testAnUndoThatCannotBeSavedCanBeTriedAgain() {
+        launchAsGuest(storage: "earlier=2")
+        let app = launch(storage: "keep,savesFirst=1,cantSave=1")
+        openLibrary(app)
+        let row = app.buttons["library-row-9900000"]
+        XCTAssertTrue(row.waitForExistence(timeout: 5))
+        manageHarborNine("Remove from Library", in: app)
+        let undo = app.buttons["library-undo"]
+        XCTAssertTrue(undo.waitForExistence(timeout: 5))
+        XCTAssertFalse(row.exists)
+        undo.tap()
+        XCTAssertTrue(app.staticTexts["change-not-saved"].waitForExistence(timeout: 5))
+        XCTAssertFalse(row.exists)
+        XCTAssertTrue(undo.exists)
+        capture("Undo not saved, Library", app)
+        undo.tap()
+        XCTAssertTrue(row.waitForExistence(timeout: 5))
+        XCTAssertTrue(undo.waitForNonExistence(timeout: 5))
+        XCTAssertFalse(app.staticTexts["change-not-saved"].exists)
+    }
+
+    func testAChangeThatCannotBeSavedOnShowDetail() {
+        launchAsGuest(storage: "earlier=1")
+        let app = launch(storage: "keep,cantSave")
+        openLibrary(app)
+        let row = app.buttons["library-row-9900000"]
+        XCTAssertTrue(row.waitForExistence(timeout: 5))
+        row.tap()
+        let shelf = app.buttons["detail-library-section"]
+        XCTAssertTrue(shelf.waitForExistence(timeout: 8))
+        let label = shelf.label
+        shelf.tap()
+        let notice = app.staticTexts["change-not-saved"]
+        XCTAssertTrue(notice.waitForExistence(timeout: 5))
+        XCTAssertEqual(notice.label, "Couldn\u{2019}t move this show. Try again.")
+        XCTAssertEqual(shelf.label, label)
+        XCTAssertFalse(app.staticTexts["Marked as finished."].exists)
+        capture("Not moved, Show Detail", app)
+        let back = app.navigationBars.buttons.firstMatch
+        XCTAssertTrue(back.isHittable)
+        XCTAssertGreaterThanOrEqual(notice.frame.minY, back.frame.maxY)
+        XCTAssertTrue(notice.waitForNonExistence(timeout: 12), "It leaves by itself.")
+    }
+
     // MARK: - Large text
 
     func testLargestTextReachesEveryChoice() {
@@ -253,6 +351,11 @@ final class LibraryStorageUITests: WatchGuideUITestCase {
         app = launch(storage: "keep", largeText: true)
         XCTAssertTrue(app.staticTexts["earlier-shows-back"].waitForExistence(timeout: 8))
         capture("Largest text, shows are back", app)
+
+        app = launch(storage: "keep,cantSave,noSpace", largeText: true)
+        save([94605], in: app)
+        XCTAssertTrue(app.staticTexts["change-not-saved"].waitForExistence(timeout: 5))
+        capture("Largest text, not saved", app)
     }
 
     // MARK: - Helpers
@@ -319,6 +422,14 @@ final class LibraryStorageUITests: WatchGuideUITestCase {
         let tab = app.tabBars.buttons["Library"]
         XCTAssertTrue(tab.wait(for: \.isHittable, toEqual: true, timeout: 10), line: line)
         tab.tap()
+    }
+
+    private func manageHarborNine(_ action: String, in app: XCUIApplication, line: UInt = #line) {
+        let manage = app.buttons["Manage Harbor Nine"].firstMatch
+        XCTAssertTrue(manage.wait(for: \.isHittable, toEqual: true, timeout: 5), line: line)
+        manage.tap()
+        XCTAssertTrue(app.buttons[action].wait(for: \.isHittable, toEqual: true, timeout: 5), line: line)
+        app.buttons[action].tap()
     }
 
     private func openDeleteSheet(_ app: XCUIApplication, line: UInt = #line) {

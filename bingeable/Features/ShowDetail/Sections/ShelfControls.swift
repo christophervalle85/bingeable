@@ -61,7 +61,7 @@ struct ShowDetailShelfControl: View {
                 } else {
                     libraryStore.move(showID: show.id, to: .waiting)
                 }
-                undo = nil
+                if libraryStore.failedChange == nil { undo = nil }
             case .markFinished:
                 changeShelf(to: .finished)
             }
@@ -88,12 +88,14 @@ struct ShowDetailShelfControl: View {
 
     private func changeShelf(to destination: LibraryShelf?) {
         guard let original = libraryStore.trackedShow(for: show.id) else { return }
-        undo = ShowDetailShelfChange(original: original, destination: destination, scope: libraryStore.activeScopeID)
         if let destination {
             libraryStore.move(showID: original.id, to: destination)
         } else {
             libraryStore.remove(showID: original.id)
         }
+        // Nothing to undo if it couldn't be saved.
+        guard libraryStore.shelf(for: original.id) == destination else { return }
+        undo = ShowDetailShelfChange(original: original, destination: destination, scope: libraryStore.activeScopeID)
     }
 }
 
@@ -118,7 +120,7 @@ struct ShowDetailUndoBar: View {
                 .font(.subheadline)
                 .frame(maxWidth: .infinity, alignment: .leading)
             Button("Undo") {
-                defer { undo = nil }
+                undo = nil
                 guard change.scope == libraryStore.activeScopeID,
                       libraryStore.shelf(for: change.original.id) == change.destination else { return }
                 if change.destination == nil {
@@ -126,6 +128,8 @@ struct ShowDetailUndoBar: View {
                 } else {
                     libraryStore.move(showID: change.original.id, to: change.original.shelf)
                 }
+                // Still there if it couldn't be saved, to try again.
+                if libraryStore.failedChange != nil { undo = change }
             }
             .font(.subheadline.bold())
             .frame(minWidth: 44, minHeight: 44)

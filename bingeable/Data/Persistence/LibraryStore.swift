@@ -31,14 +31,29 @@ final class LibraryStore: ObservableObject {
     @Published private(set) var activeScopeID: String = guestScopeID
 
     /// Set while the account's shows are being read into a library that starts without them (see
-    /// `use`), until they have been read.
-    enum AccountLoad {
+    /// `use`), until they have been read. Also set, for any library, while they can't be saved here.
+    enum AccountLoad: Equatable {
         case loading
         /// The account couldn't be reached. It is tried again.
         case unavailable
+        /// The account's shows were read, but saving them on this device failed.
+        case notSaved(isDeviceFull: Bool)
     }
 
     @Published private(set) var accountLoad: AccountLoad?
+
+    /// A change the person made that couldn't be saved on this device, and so didn't happen: not
+    /// here, and not in their account either.
+    struct FailedChange: Equatable, Identifiable {
+        enum Kind { case save, move, remove }
+
+        let id = UUID()
+        let kind: Kind
+        let isDeviceFull: Bool
+    }
+
+    /// The last one, until it is dismissed or another change is made.
+    @Published private(set) var failedChange: FailedChange?
 
     // Nil belongs to rows saved by older builds, before sync acknowledgements
     // were persisted. Preserve those rows on their first successful sync.
@@ -47,6 +62,8 @@ final class LibraryStore: ObservableObject {
     }
 
     private var storedItems: [TrackedShowEntity] = []
+    /// Whose shows `storedItems` are. Nil before any were read.
+    private var storedScopeID: String?
     /// Nil until storage opens.
     private var context: ModelContext?
     /// Whether to read the account's shows before sending any change to them.
@@ -54,6 +71,11 @@ final class LibraryStore: ObservableObject {
     private var accountLoadTimeout: Task<Void, Never>?
     private var accountLoadRetry: Task<Void, Never>?
     private let sleep: @Sendable (Duration) async throws -> Void
+    private let writer: LibraryWriter
+    /// Set when something from the account couldn't be saved here. Nothing is sent until saving
+    /// works again: every send would end the same way. The account is then read again, for what
+    /// was missed.
+    private var isSyncOnHold = false
     private var syncService: (any LibrarySyncServicing)?
     private var syncTask: Task<Void, Never>?
     private var bootstrapTask: Task<Void, Never>?
@@ -102,12 +124,13 @@ final class LibraryStore: ObservableObject {
     static let accountLoadRetryDelay: Duration = .seconds(30)
 
     init(
-        context: ModelContext?, readsAccountFirst: Bool = false,
+        context: ModelContext?, readsAccountFirst: Bool = false, writer: LibraryWriter? = nil,
         sleep: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
     ) {
         self.context = context
         self.readsAccountFirst = readsAccountFirst
         self.sleep = sleep
+        self.writer = writer ?? LibraryWriter()
         refresh()
     }
 
@@ -124,6 +147,8 @@ final class LibraryStore: ObservableObject {
     func use(_ context: ModelContext, readsAccountFirst: Bool) {
         self.context = context
         self.readsAccountFirst = readsAccountFirst
+        storedScopeID = nil
+        failedChange = nil
         refresh()
         restartSession()
     }
@@ -152,6 +177,7 @@ final class LibraryStore: ObservableObject {
         }
 
         activeScopeID = normalized
+        failedChange = nil
         refresh()
         restartSession()
     }
@@ -181,6 +207,8 @@ final class LibraryStore: ObservableObject {
     private func restartSession() {
         session = UUID()
         hasRestoredSession = false
+        isSyncOnHold = false
+        accountLoad = nil
         syncTask?.cancel()
         syncTask = nil
         observedWrite = nil
@@ -250,6 +278,8 @@ final class LibraryStore: ObservableObject {
 
     private func accountLoadDidStart() {
         guard readsAccountFirst, !hasRestoredSession else {
+            // What couldn't be saved is still missing until this read has worked.
+            if case .notSaved = accountLoad { return }
             accountLoad = nil
             return
         }
@@ -280,6 +310,7 @@ final class LibraryStore: ObservableObject {
     func refresh() {
         guard let context else {
             storedItems = []
+            storedScopeID = nil
             items = []
             return
         }
@@ -302,12 +333,17 @@ final class LibraryStore: ObservableObject {
         }
 
         do {
-            storedItems = try context.fetch(descriptor)
+            storedItems = try writer.fetch(context, descriptor)
+            storedScopeID = scopeID
             migrateLoadedItemsIfNeeded()
             items = storedItems.filter { $0.cloudSyncState != SyncState.pendingRemoval.rawValue }
         } catch {
-            NSLog("Unable to fetch tracked shows: \(error.localizedDescription)")
+            NSLog("Unable to fetch tracked shows: %@", LibraryWriter.describe(error))
+            // On a full device a failed save can be followed by failed reads. The shows are still
+            // there, and so are the rows read before.
+            guard storedScopeID != scopeID else { return }
             storedItems = []
+            storedScopeID = nil
             items = []
         }
     }
@@ -325,6 +361,12 @@ final class LibraryStore: ObservableObject {
     }
 
     func upsert(show: Show, shelf: LibraryShelf, addedAt: Date = .now) {
+        perform(.save) { context in
+            upsert(show: show, shelf: shelf, addedAt: addedAt, in: context)
+        }
+    }
+
+    private func upsert(show: Show, shelf: LibraryShelf, addedAt: Date, in context: ModelContext) {
         let scopeID = activeScopeID
 
         if let existing = storedItems.first(where: { $0.showID == show.id }) {
@@ -354,11 +396,8 @@ final class LibraryStore: ObservableObject {
                 addedAt: addedAt
             )
             if shouldSync(scopeID: scopeID) { entity.cloudSyncState = SyncState.pendingCreate.rawValue }
-            context?.insert(entity)
+            context.insert(entity)
         }
-
-        saveAndRefresh()
-        enqueueSync()
     }
 
     func remove(showID: Int) {
@@ -372,14 +411,14 @@ final class LibraryStore: ObservableObject {
         // the show already, and nobody asked to remove it there.
         let isUnread = readsAccountFirst && !hasRestoredSession
             && existing.cloudSyncState == SyncState.pendingCreate.rawValue
-        if shouldSync(scopeID: scopeID), !isUnread {
-            existing.cloudSyncState = SyncState.pendingRemoval.rawValue
-            existing.updatedAt = .now
-        } else {
-            context?.delete(existing)
+        perform(.remove) { context in
+            if shouldSync(scopeID: scopeID), !isUnread {
+                existing.cloudSyncState = SyncState.pendingRemoval.rawValue
+                existing.updatedAt = .now
+            } else {
+                context.delete(existing)
+            }
         }
-        saveAndRefresh()
-        enqueueSync()
     }
 
     func move(showID: Int, to shelf: LibraryShelf) {
@@ -389,22 +428,21 @@ final class LibraryStore: ObservableObject {
             return
         }
 
-        existing.shelf = shelf
-        existing.updatedAt = .now
-        if shouldSync(scopeID: scopeID) { markEdited(existing) }
-        saveAndRefresh()
-        enqueueSync()
+        perform(.move) { _ in
+            existing.shelf = shelf
+            existing.updatedAt = .now
+            if shouldSync(scopeID: scopeID) { markEdited(existing) }
+        }
+    }
+
+    func dismissFailedChange() {
+        failedChange = nil
     }
 
     func clearAll() {
-        let descriptor = FetchDescriptor<TrackedShowEntity>()
-        let allItems = (try? context?.fetch(descriptor)) ?? []
-
-        for item in allItems {
-            context?.delete(item)
+        write { context in
+            for item in try context.fetch(FetchDescriptor<TrackedShowEntity>()) { context.delete(item) }
         }
-
-        saveAndRefresh()
     }
 
     /// Deletes every row of one account, unsent edits included. Call it once the account is no
@@ -425,17 +463,12 @@ final class LibraryStore: ObservableObject {
     private func removeRows(ofAccount uid: String, where matches: (TrackedShowEntity) -> Bool) -> Bool {
         // Guest rows, and older rows saved without a scope, belong to no account.
         guard Self.normalizeScopeID(uid) != Self.guestScopeID else { return true }
-        guard let context else { return false }
-        do {
+        return write { context in
             let rows = try context.fetch(FetchDescriptor<TrackedShowEntity>(
                 predicate: #Predicate<TrackedShowEntity> { $0.scopeID == uid }
             ))
             for row in rows where matches(row) { context.delete(row) }
-        } catch {
-            NSLog("Unable to remove an account's library rows: %@", error.localizedDescription)
-            return false
-        }
-        return saveAndRefresh()
+        }.error == nil
     }
 
     /// Holds back writes for one scope while its account may be gone, and sends them when it is
@@ -457,18 +490,59 @@ final class LibraryStore: ObservableObject {
         )
     }
 
-    @discardableResult
-    private func saveAndRefresh() -> Bool {
-        var isSaved = true
-        do {
-            try context?.save()
-        } catch {
-            NSLog("Unable to save library changes: \(error.localizedDescription)")
-            isSaved = false
+    /// Makes a change the person asked for, and says so if it couldn't be saved.
+    private func perform(_ kind: FailedChange.Kind, _ change: (ModelContext) -> Void) {
+        failedChange = nil
+        switch write(change) {
+        case let .failed(error):
+            failedChange = FailedChange(kind: kind, isDeviceFull: writer.isForLackOfSpace(error))
+        case .saved where isSyncOnHold:
+            endSyncHold()
+        case .saved, .unchanged:
+            enqueueSync()
         }
+    }
 
+    private enum WriteResult {
+        case saved, unchanged
+        /// And undone.
+        case failed(Error)
+
+        var error: Error? {
+            if case let .failed(error) = self { error } else { nil }
+        }
+    }
+
+    /// Makes a change and saves it, or undoes it.
+    @discardableResult
+    private func write(_ change: (ModelContext) throws -> Void) -> WriteResult {
+        guard let context else { return .failed(CocoaError(.fileNoSuchFile)) }
+        // Without the rows that are there, a show would be added over its own row, and an unsent
+        // change to it lost.
+        if storedScopeID != activeScopeID { refresh() }
+        guard storedScopeID == activeScopeID else { return .failed(CocoaError(.fileReadUnknown)) }
+        var result = WriteResult.saved
+        do {
+            guard try writer.write(to: context, { try change(context) }) else { return .unchanged }
+        } catch {
+            NSLog("Unable to save library changes: %@", LibraryWriter.describe(error))
+            result = .failed(error)
+        }
         refresh()
-        return isSaved
+        return result
+    }
+
+    /// Tries sync again if it is waiting for saving to work, such as when the person may have made
+    /// space and come back.
+    func retryAfterFailedSave() {
+        if isSyncOnHold { endSyncHold() }
+    }
+
+    private func endSyncHold() {
+        isSyncOnHold = false
+        refresh()
+        stopReading()
+        startReader()
     }
 
     private func migrateLoadedItemsIfNeeded() {
@@ -492,11 +566,13 @@ final class LibraryStore: ObservableObject {
             return
         }
 
+        guard let context else { return }
         do {
-            try context?.save()
+            try writer.save(context)
             storedItems.sort { $0.updatedAt > $1.updatedAt }
         } catch {
-            NSLog("Unable to migrate scoped library items: \(error.localizedDescription)")
+            NSLog("Unable to migrate scoped library items: %@", LibraryWriter.describe(error))
+            context.rollback()
         }
     }
 
@@ -523,7 +599,7 @@ final class LibraryStore: ObservableObject {
     // and Firestore applies each mutation transactionally across devices.
     private func enqueueSync() {
         let scope = activeScopeID
-        guard shouldSync(scopeID: scope), scope != pausedScopeID, let syncService, bootstrapTask == nil,
+        guard shouldSync(scopeID: scope), scope != pausedScopeID, let syncService, bootstrapTask == nil, !isSyncOnHold,
               !readsAccountFirst || hasRestoredSession,
               storedItems.contains(where: needsWrite) else { return }
         let session = self.session
@@ -532,7 +608,7 @@ final class LibraryStore: ObservableObject {
             await previous?.value
             guard let self, self.session == session else { return }
             for item in self.storedItems where self.needsWrite(item) {
-                guard self.session == session, scope != self.pausedScopeID, !Task.isCancelled else { return }
+                guard self.session == session, scope != self.pausedScopeID, !self.isSyncOnHold, !Task.isCancelled else { return }
                 do {
                     try await self.flush(item, scope: scope, session: session, service: syncService)
                 } catch {
@@ -556,11 +632,27 @@ final class LibraryStore: ObservableObject {
             }
         }
         let isFirstRead = readsAccountFirst && !hasRestoredSession
-        hasRestoredSession = true
-        accountLoadDidFinish()
         if let write = observedWrite {
             observedWrite?.observe(byID[write.showID])
         }
+        switch write({ apply(remote: &byID, scope: scope, isFirstRead: isFirstRead, in: $0) }) {
+        case let .failed(error):
+            // Not read again from time to time: that waits for saving to work.
+            isSyncOnHold = true
+            accountLoadDidFinish()
+            accountLoad = .notSaved(isDeviceFull: writer.isForLackOfSpace(error))
+            return
+        case .saved:
+            isSyncOnHold = false
+        case .unchanged:
+            // Says nothing about whether saving works again.
+            break
+        }
+        hasRestoredSession = true
+        accountLoadDidFinish()
+    }
+
+    private func apply(remote byID: inout [Int: TrackedShow], scope: String, isFirstRead: Bool, in context: ModelContext) {
         for item in storedItems {
             let local = mapTrackedShow(from: item)
             let other = byID.removeValue(forKey: item.showID)?.preservingDates(of: local)
@@ -583,13 +675,12 @@ final class LibraryStore: ObservableObject {
                     applyRemoteTrackedShow(other, scopeID: scope)
                 }
             } else {
-                context?.delete(item)
+                context.delete(item)
             }
         }
         for other in byID.values {
             applyRemoteTrackedShow(other, scopeID: scope)
         }
-        if context?.hasChanges == true { saveAndRefresh() }
     }
 
     private func flush(
@@ -613,12 +704,14 @@ final class LibraryStore: ObservableObject {
               current.cloudSyncState == state, current.updatedAt == show.updatedAt else { return }
 
         let result = observedWrite.resolve(acknowledged, mutationDate: show.updatedAt)
-        if let result {
-            applyRemoteTrackedShow(result.preservingDates(of: show), scopeID: scope)
-        } else {
-            context?.delete(current)
+        let written = write { context in
+            if let result {
+                applyRemoteTrackedShow(result.preservingDates(of: show), scopeID: scope)
+            } else {
+                context.delete(current)
+            }
         }
-        saveAndRefresh()
+        if written.error != nil { isSyncOnHold = true }
     }
 
     private func applyRemoteTrackedShow(_ trackedShow: TrackedShow, scopeID: String) {

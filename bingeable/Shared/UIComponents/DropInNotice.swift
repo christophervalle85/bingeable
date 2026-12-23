@@ -4,6 +4,9 @@ import SwiftUI
 /// close button or a swipe up. Only time with the app open counts, so closing the app early shows
 /// it again. With VoiceOver or Switch Control on, it stays until it is closed, because hearing it
 /// and reaching its button take longer.
+///
+/// It would cover the Back button of a screen that has nothing else to leave it by, so such a
+/// screen uses `keepsBackButtonClear()`.
 struct DropInNotice: View {
     let text: String
     let identifier: String
@@ -64,5 +67,34 @@ struct DropInNotice: View {
                 guard let timeLeft, (try? await Task.sleep(for: timeLeft)) != nil else { return }
                 dismiss()
             }
+    }
+}
+
+/// Whether a screen on top now has a Back button that a `DropInNotice` should stay below.
+@Observable
+final class NoticePlacement {
+    fileprivate var screens = 0
+
+    static let barHeight: CGFloat = 48
+
+    /// Only an upright iPhone is so narrow that the message reaches the button.
+    func topPadding(isNarrow: Bool) -> CGFloat {
+        screens > 0 && isNarrow ? Self.barHeight : 0
+    }
+}
+
+extension View {
+    func keepsBackButtonClear() -> some View {
+        modifier(BackButtonClearance())
+    }
+}
+
+private struct BackButtonClearance: ViewModifier {
+    @Environment(NoticePlacement.self) private var placement: NoticePlacement?
+
+    func body(content: Content) -> some View {
+        content
+            .onAppear { placement?.screens += 1 }
+            .onDisappear { placement?.screens -= 1 }
     }
 }

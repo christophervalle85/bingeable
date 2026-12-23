@@ -566,6 +566,19 @@ struct LibraryStorageTests {
         #expect(device.defaults.object(forKey: "library.endedAccounts") == nil)
     }
 
+    @Test("If they can't be removed when the session ends, it is done at the next launch that can")
+    func sessionEndsWhenNothingCanBeSaved() throws {
+        let device = try Device()
+        try device.saveLibrary(guest: 1, account: "uid-a")
+        device.cantSave = true
+        #expect(device.delete("uid-a", from: device.launch(), reason: .sessionEnded))
+        #expect(try device.names(in: device.launchReadOnly()).count == 3, "It opens, although nothing can be removed.")
+
+        device.cantSave = false
+        #expect(try device.names(in: device.launch()) == ["Show 1"])
+        #expect(device.defaults.object(forKey: "library.endedAccounts") == nil)
+    }
+
     @Test("Signed in again after its session ended, an account keeps its shows")
     func signedInAgain() throws {
         let device = try Device()
@@ -782,6 +795,7 @@ private final class Device {
     var opensReadOnly: Set<String> = []
     var failsInMemory = false
     var failsToMove: String?
+    var cantSave = false
     var isFull = false
     var isUnlocked = true
     var isSignedIn = false
@@ -824,6 +838,12 @@ private final class Device {
         storage.isSignedIn = { [unowned self] in isSignedIn }
         storage.start()
         return storage
+    }
+
+    func launchReadOnly() -> LibraryStorage {
+        opensReadOnly = ["default.store"]
+        defer { opensReadOnly = [] }
+        return launch()
     }
 
     /// A closed library with a guest's shows, and two of an account's.
@@ -877,7 +897,11 @@ private final class Device {
     func delete(
         _ uid: String, from storage: LibraryStorage, reason: EndedAccount.Reason = .deleted, isRequestedHere: Bool = true
     ) -> Bool {
-        let store = LibraryStore(context: storage.container?.mainContext)
+        let writer = LibraryWriter(save: { [unowned self] in
+            if cantSave { throw CocoaError(.fileWriteUnknown) }
+            try $0.save()
+        })
+        let store = LibraryStore(context: storage.container?.mainContext, writer: writer)
         storage.didOpen = { store.use($0.mainContext, readsAccountFirst: false) }
         return LocalAccountData(
             libraryStorage: storage, libraryStore: store, profileSettingsStore: ProfileTestSupport.makeStore(),

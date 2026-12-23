@@ -145,6 +145,9 @@ struct LibraryView: View {
         switch libraryStore.accountLoad {
         case .loading:
             "Your saved shows are loading from your account."
+        case let .notSaved(isDeviceFull):
+            "Your shows are in your account, but they can\u{2019}t be saved on this \(UIDevice.current.model) right now."
+                + (isDeviceFull ? " It may be full." : "")
         case .unavailable, nil:
             "Your saved shows load from your account once Bingeable can reach it."
         }
@@ -286,6 +289,8 @@ struct LibraryView: View {
         } else {
             libraryStore.move(showID: original.id, to: original.shelf)
         }
+        // Still there if it couldn't be saved, to try again.
+        if libraryStore.failedChange != nil { pendingUndo = change }
     }
 
     private func undoBar(_ change: ShelfChange) -> some View {

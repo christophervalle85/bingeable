@@ -57,6 +57,11 @@ final class LibraryStorage: ObservableObject {
 
     var isWaitingForUnlock: Bool { place == nil && problem == nil }
 
+    /// Saves to the stores opened here.
+    var writer: LibraryWriter {
+        LibraryWriter(save: access.save, isDeviceFull: { [access] in access.isFull(access.directory) })
+    }
+
     private static let log = Logger(subsystem: "com.bingeable.library", category: "LibraryStorage")
 
     private enum Keys {
@@ -502,6 +507,8 @@ nonisolated struct LibraryFileAccess {
             configurations: ModelConfiguration(isStoredInMemoryOnly: true)
         )
     }
+    /// Saves a change made in the app.
+    var save: (ModelContext) throws -> Void = { try $0.save() }
     var isFull: (URL) -> Bool = Self.hasNoSpace(in:)
     var isProtectedDataAvailable: @MainActor () -> Bool = SessionManager.deviceProtectedDataAvailable
     var move: (URL, URL) throws -> Void = { try FileManager.default.moveItem(at: $0, to: $1) }

@@ -65,6 +65,17 @@ struct EarlierShowsCard: View {
     }
 }
 
+extension LibraryStore.FailedChange {
+    func message(deviceName: String) -> String {
+        let whatFailed = switch kind {
+        case .save: "Couldn\u{2019}t save this show."
+        case .move: "Couldn\u{2019}t move this show."
+        case .remove: "Couldn\u{2019}t remove this show."
+        }
+        return whatFailed + (isDeviceFull ? " Your \(deviceName) may be full." : " Try again.")
+    }
+}
+
 extension LibraryStorage.Recovery {
     /// Said once, when the library opens again for a guest.
     var message: String {

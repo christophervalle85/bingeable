@@ -66,9 +66,12 @@ struct bingeableApp: App {
         libraryStorage.start()
 
         let libraryStore = LibraryStore(
-            context: libraryStorage.container?.mainContext, readsAccountFirst: libraryStorage.place != .library
+            context: libraryStorage.container?.mainContext, readsAccountFirst: libraryStorage.place != .library,
+            writer: libraryStorage.writer
         )
-        let recentSearchStore = RecentSearchStore(context: libraryStorage.container?.mainContext)
+        let recentSearchStore = RecentSearchStore(
+            context: libraryStorage.container?.mainContext, writer: libraryStorage.writer
+        )
         libraryStorage.didOpen = { [weak libraryStorage] container in
             libraryStore.use(container.mainContext, readsAccountFirst: libraryStorage?.place != .library)
             recentSearchStore.use(container.mainContext)
@@ -226,6 +229,7 @@ struct bingeableApp: App {
         if phase == .active {
             appContainer.prewarmCatalogCredentials()
             libraryStorage.appDidBecomeActive()
+            libraryStore.retryAfterFailedSave()
             libraryStore.retryAccountLoad()
         }
         libraryRefreshCoordinator.scenePhaseDidChange(phase)

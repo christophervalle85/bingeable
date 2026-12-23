@@ -9,6 +9,8 @@ import SwiftData
 /// - `earlier=4`: how many of a guest's shows the library has
 /// - `newer=2`: how many shows were saved since, as if the person had already gone on without it
 /// - `cantKeep`: new shows can't be saved either
+/// - `cantSave`: changes to the library can't be saved. With a number, only that many times. With
+///   `noSpace`, because the device is full. With `savesFirst=1`, after that many that work
 /// - `cantMove`: files can't be moved, so starting fresh fails
 /// - `account`: the signed-in account has three shows. With `accountDown`, it can't be reached the
 ///   first time
@@ -57,6 +59,14 @@ struct LibraryStorageUITestScript {
             return try open(url)
         }
         access.isFull = { _ in isFull }
+        var failedSavesLeft = options["cantSave"].map { $0 ?? .max } ?? 0
+        var savesFirst = (options["savesFirst"] ?? nil) ?? 0
+        access.save = { [options] context in
+            savesFirst -= 1
+            guard savesFirst < 0, failedSavesLeft > 0 else { return try context.save() }
+            failedSavesLeft -= 1
+            throw CocoaError(options["noSpace"] != nil ? .fileWriteOutOfSpace : .fileWriteUnknown)
+        }
         if options["cantMove"] != nil {
             access.move = { _, _ in throw CocoaError(.fileWriteNoPermission) }
         }
