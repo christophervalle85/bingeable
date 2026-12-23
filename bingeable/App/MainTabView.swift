@@ -40,28 +40,30 @@ struct MainTabView: View {
         @ViewBuilder trailing: () -> Trailing
     ) -> some View {
         NavigationStack {
-            content()
-                .safeAreaInset(edge: .top, spacing: 0) {
-                    VStack(spacing: 0) {
-                        HStack(spacing: 8) {
-                            StampMark()
-                                .frame(width: 34, height: 34)
-                                .accessibilityHidden(true)
-                            Text("Bingeable").font(.title2.bold()).tracking(-1)
-                                .accessibilityAddTraits(.isHeader)
-                                .accessibilityIdentifier("app-wordmark")
-                            Spacer()
-                            trailing()
-                        }
-                        .frame(minHeight: 44)
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 3)
-                        Divider()
+            // Above the content, not over it as a safe area inset: there, accessibility lookups at the
+            // header find whatever has scrolled behind it.
+            VStack(spacing: 0) {
+                VStack(spacing: 0) {
+                    HStack(spacing: 8) {
+                        StampMark()
+                            .frame(width: 34, height: 34)
+                            .accessibilityHidden(true)
+                        Text("Bingeable").font(.title2.bold()).tracking(-1)
+                            .accessibilityAddTraits(.isHeader)
+                            .accessibilityIdentifier("app-wordmark")
+                        Spacer()
+                        trailing()
                     }
-                    .foregroundStyle(WatchGuide.ink)
-                    .background(WatchGuide.paper)
+                    .frame(minHeight: 44)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 3)
+                    Divider()
                 }
-                .toolbar(.hidden, for: .navigationBar)
+                .foregroundStyle(WatchGuide.ink)
+                .background(WatchGuide.paper)
+                content()
+            }
+            .toolbar(.hidden, for: .navigationBar)
         }
     }
 }
