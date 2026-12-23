@@ -16,16 +16,28 @@ final class AccountDeletionUITests: WatchGuideUITestCase {
         XCTAssertGreaterThanOrEqual(row.frame.height, 43.99)
         capture("Settings with Delete account", app)
         row.tap()
-        let question = app.alerts["Delete your account?"]
+        let question = app.staticTexts["delete-account-title"]
         XCTAssertTrue(question.waitForExistence(timeout: 5))
-        XCTAssertTrue(question.staticTexts[
+        XCTAssertEqual(question.label, "Delete your account?")
+        XCTAssertFalse(app.alerts.firstMatch.exists)
+        XCTAssertTrue(app.staticTexts[
             "This is permanent and happens right away. Your profile, photo, username and saved shows will be deleted."
         ].exists)
-        XCTAssertEqual(question.buttons.count, 2)
+        let keep = app.buttons["delete-account-cancel"]
+        XCTAssertEqual(keep.label, "Keep my account")
+        XCTAssertEqual(app.buttons["delete-account-confirm"].label, "Delete account")
+        XCTAssertTrue(keep.isHittable && app.buttons["delete-account-confirm"].isHittable)
         capture("Delete account question", app)
-        question.buttons["Close"].tap()
+        app.buttons["delete-account-cancel"].tap()
         XCTAssertTrue(question.waitForNonExistence(timeout: 5))
         XCTAssertTrue(row.isHittable)
+
+        // Swiping the sheet down keeps the account too.
+        row.tap()
+        XCTAssertTrue(keep.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        question.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+            .press(forDuration: 0.05, thenDragTo: app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.99)))
+        XCTAssertTrue(question.waitForNonExistence(timeout: 5))
         XCTAssertFalse(element("account-deletion-progress", in: app).exists)
         XCTAssertFalse(element("settings-delete-note", in: app).exists)
         XCTAssertTrue(element("settings-account-email", in: app).exists)
@@ -125,6 +137,16 @@ final class AccountDeletionUITests: WatchGuideUITestCase {
             capture("Not deleted: \(message.suffix(20))", app)
         }
         XCTAssertTrue(element("settings-account-email", in: app).exists)
+
+        // The next attempt would succeed, so an earlier yes must not count for this question.
+        deleteRow(app).tap()
+        let keep = app.buttons["delete-account-cancel"]
+        XCTAssertTrue(keep.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        keep.tap()
+        XCTAssertTrue(keep.waitForNonExistence(timeout: 5))
+        XCTAssertFalse(element("account-deletion-progress", in: app).waitForExistence(timeout: 2))
+        XCTAssertTrue(deleteRow(app).isEnabled)
+
         app.buttons["settings-done"].tap()
         XCTAssertTrue(app.buttons["you-sign-out"].wait(for: \.isHittable, toEqual: true, timeout: 5))
     }
@@ -191,20 +213,66 @@ final class AccountDeletionUITests: WatchGuideUITestCase {
         expectUnfinished(app)
     }
 
+    func testAGivenUpDeletionIsMentionedOnceThenTheMessageLeavesByItself() {
+        var app = launch("expired")
+        let notice = app.staticTexts["incomplete-deletion"]
+        XCTAssertTrue(notice.waitForExistence(timeout: 10))
+        XCTAssertFalse(notice.waitForNonExistence(timeout: 4), "Long enough to read.")
+        XCTAssertTrue(notice.waitForNonExistence(timeout: 10), "Nobody has to close it.")
+        XCTAssertTrue(app.staticTexts["app-wordmark"].isHittable)
+
+        app = launch("keepSession")
+        XCTAssertTrue(app.tabBars.buttons["You"].waitForExistence(timeout: 8))
+        XCTAssertFalse(app.staticTexts["incomplete-deletion"].waitForExistence(timeout: 2))
+    }
+
+    func testTheGivenUpMessageCanBeClosedOrSwipedAway() {
+        for isLarge in [false, true] {
+            var app = launch("expired,holdNotice", largeText: isLarge)
+            expectIncompleteNotice(app)
+            XCTAssertTrue(app.tabBars.buttons["You"].isHittable)
+            capture("Incomplete deletion notice\(isLarge ? ", large text" : "")", app)
+
+            app = launch("keepSession,holdNotice", largeText: isLarge)
+            expectIncompleteNotice(app, "Not seen for long enough yet.")
+            let notice = app.staticTexts["incomplete-deletion"]
+            if isLarge {
+                app.buttons["incomplete-deletion-dismiss"].tap()
+            } else {
+                notice.swipeUp()
+            }
+            XCTAssertTrue(notice.waitForNonExistence(timeout: 5))
+        }
+    }
+
+    func testAGivenUpDeletionIsMentionedOverChooseYourUsername() {
+        let app = launch("expired,noUsername,holdNotice")
+        expectIncompleteNotice(app, deleteAgain: "below")
+        // No keyboard yet: it would cover the button that "below" points to.
+        let link = app.buttons["choose-username-delete-account"]
+        XCTAssertTrue(link.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        XCTAssertFalse(app.keyboards.firstMatch.exists)
+        XCTAssertGreaterThan(link.frame.minY, app.staticTexts["incomplete-deletion"].frame.maxY)
+        capture("Incomplete deletion notice, username", app)
+        app.buttons["incomplete-deletion-dismiss"].tap()
+        XCTAssertTrue(app.staticTexts["incomplete-deletion"].waitForNonExistence(timeout: 5))
+    }
+
     // MARK: Choose your username
 
     func testAnAccountWithoutAUsernameCanBeDeleted() {
         let app = launch("noUsername,offline,slow")
         let link = app.buttons["choose-username-delete-account"]
-        XCTAssertTrue(link.waitForExistence(timeout: 8))
+        XCTAssertTrue(app.buttons["choose-username-sign-out"].waitForExistence(timeout: 8))
+        closeKeyboard(app)
+        XCTAssertTrue(link.wait(for: \.isHittable, toEqual: true, timeout: 5))
         XCTAssertEqual(link.label, "Delete account")
-        show(link, in: app)
         XCTAssertGreaterThanOrEqual(link.frame.height, 43.99)
         capture("Choose your username", app)
         link.tap()
-        let question = app.alerts["Delete your account?"]
+        let question = app.staticTexts["delete-account-title"]
         XCTAssertTrue(question.waitForExistence(timeout: 5))
-        question.buttons["Close"].tap()
+        app.buttons["delete-account-cancel"].tap()
         XCTAssertTrue(question.waitForNonExistence(timeout: 5))
         capture("Choose your username without the keyboard", app)
 
@@ -233,9 +301,13 @@ final class AccountDeletionUITests: WatchGuideUITestCase {
         show(deleteRow(app), in: app)
         capture("Large text Settings", app)
         deleteRow(app).tap()
-        let question = app.alerts["Delete your account?"]
+        let question = app.staticTexts["delete-account-title"]
         XCTAssertTrue(question.waitForExistence(timeout: 5))
         capture("Large text question", app)
+        app.swipeUp()
+        XCTAssertTrue(app.buttons["delete-account-cancel"].wait(for: \.isHittable, toEqual: true, timeout: 5))
+        XCTAssertTrue(app.frame.contains(app.buttons["delete-account-cancel"].frame))
+        capture("Large text question, end", app)
         confirm(app)
         let note = element("settings-delete-note", in: app)
         XCTAssertTrue(note.waitForExistence(timeout: 5))
@@ -280,7 +352,7 @@ final class AccountDeletionUITests: WatchGuideUITestCase {
                 "removed too. The last cached copies are cleared the next time you open the app."
             ))
             XCTAssertTrue(app.staticTexts.matching(NSPredicate(
-                format: "label CONTAINS 'For a day or so the servers keep the old account ID and the time it was deleted'"
+                format: "label CONTAINS 'servers keep the old account ID and the time it was deleted for about a day'"
             )).firstMatch.exists)
             if isLarge {
                 // Far down the page at this size.
@@ -329,6 +401,17 @@ final class AccountDeletionUITests: WatchGuideUITestCase {
 
     // MARK: Helpers
 
+    private func closeKeyboard(_ app: XCUIApplication, line: UInt = #line) {
+        // The simulator may slide it away while a test types; a tap in the field brings it back.
+        if app.keyboards.firstMatch.frame.minY > app.frame.maxY - 100 {
+            app.descendants(matching: .any).matching(NSPredicate(format: "hasKeyboardFocus == true")).firstMatch.tap()
+            XCTAssertTrue(app.keyboards.firstMatch.wait(for: \.isHittable, toEqual: true, timeout: 5), line: line)
+        }
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.97, dy: 0.45))
+            .press(forDuration: 0.05, thenDragTo: app.coordinate(withNormalizedOffset: CGVector(dx: 0.97, dy: 0.95)))
+        XCTAssertTrue(app.keyboards.firstMatch.waitForNonExistence(timeout: 5), line: line)
+    }
+
     /// `options` are those of the scripted deletion. Every launch but one with `keepSession`
     /// starts signed in, with nothing saved from earlier.
     private func launch(_ options: String, largeText: Bool = false) -> XCUIApplication {
@@ -363,8 +446,9 @@ final class AccountDeletionUITests: WatchGuideUITestCase {
     }
 
     private func confirm(_ app: XCUIApplication) {
-        let button = app.alerts["Delete your account?"].buttons["Delete anyway"]
-        XCTAssertTrue(button.waitForExistence(timeout: 5))
+        let button = app.buttons["delete-account-confirm"]
+        // A tap while the sheet is still sliding in is lost.
+        if !button.wait(for: \.isHittable, toEqual: true, timeout: 3) { show(button, in: app) }
         button.tap()
     }
 
@@ -376,6 +460,20 @@ final class AccountDeletionUITests: WatchGuideUITestCase {
         let notice = app.staticTexts["auth-account-deleted"]
         XCTAssertEqual(notice.exists, isShown, line: line)
         if isShown { XCTAssertEqual(notice.label, "This account was deleted.", line: line) }
+    }
+
+    private func expectIncompleteNotice(
+        _ app: XCUIApplication, _ message: String = "", deleteAgain: String = "in Settings", line: UInt = #line
+    ) {
+        let notice = app.staticTexts["incomplete-deletion"]
+        XCTAssertTrue(notice.waitForExistence(timeout: 10), message, line: line)
+        XCTAssertEqual(
+            notice.label,
+            "Your account wasn\u{2019}t fully deleted, and some of your data may be missing. You can delete it again \(deleteAgain).",
+            line: line
+        )
+        XCTAssertTrue(app.buttons["incomplete-deletion-dismiss"].isHittable, line: line)
+        XCTAssertFalse(app.staticTexts["unfinished-deletion-title"].exists, line: line)
     }
 
     private func expectUnfinished(_ app: XCUIApplication, line: UInt = #line) {

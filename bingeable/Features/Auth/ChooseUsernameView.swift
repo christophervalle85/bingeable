@@ -97,7 +97,10 @@ struct ChooseUsernameView: View {
                 AccessibilityNotification.Announcement(message).post()
             }
         }
-        .onAppear { focus = .username }
+        .onAppear {
+            // The keyboard would cover the Delete account button that this message points to.
+            if !sessionManager.showsIncompleteDeletionNotice { focus = .username }
+        }
         .onChange(of: usernameGate.hasServerCopy, initial: true) { _, confirmed in
             model.isAccountConfirmed = confirmed
         }

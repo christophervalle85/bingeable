@@ -103,6 +103,11 @@ final class SessionManager: ObservableObject {
         didSet { defaults.set(showsAccountDeletedNotice, forKey: Keys.accountDeletedNotice) }
     }
 
+    /// Whether to say that the signed-in account's deletion never finished: the app opened again
+    /// with what the account has left. Kept across launches and sign-outs until it has been on
+    /// screen (`dismissIncompleteDeletionNotice()`), or another account signs in.
+    @Published private(set) var showsIncompleteDeletionNotice = false
+
     var profileScopeIdentifier: String {
         switch authState {
         case let .signedIn(uid, email):
@@ -169,6 +174,10 @@ final class SessionManager: ObservableObject {
     /// before anything ran, or another account signs in. Kept across launches and sign-outs.
     private var deletionRequest: AccountRecord? {
         didSet { save(deletionRequest, replacing: oldValue, forKey: Keys.deletionRequest) }
+    }
+    /// An account whose unfinished deletion was given up, until the person has been told.
+    private var abandonedDeletion: AccountRecord? {
+        didSet { save(abandonedDeletion, replacing: oldValue, forKey: Keys.abandonedDeletion) }
     }
     /// An account whose document the server no longer has, which may mean it was deleted on
     /// another device. Kept across launches.
@@ -264,6 +273,7 @@ final class SessionManager: ObservableObject {
         static let realAccountSignedIn = "session.realAccount.signedIn"
         static let pendingSessionCheck = "session.pendingCheck"
         static let deletionRequest = "session.deletionRequested"
+        static let abandonedDeletion = "session.deletionAbandoned"
         static let missingDocument = "session.missingDocument"
         static let accountToRemove = "session.accountToRemove"
         static let accountDeletedNotice = "session.accountDeletedNotice"
@@ -888,6 +898,13 @@ final class SessionManager: ObservableObject {
         if showsAccountDeletedNotice { showsAccountDeletedNotice = false }
     }
 
+    /// The person has seen that the deletion never finished.
+    func dismissIncompleteDeletionNotice() {
+        abandonedDeletion = nil
+        // Nothing else is published while a new attempt runs.
+        if showsIncompleteDeletionNotice { showsIncompleteDeletionNotice = false }
+    }
+
     /// Shows that no real account is signed in any more, and says why if Firebase did it.
     private func realAccountDidEnd() {
         let ended = remoteUser
@@ -961,6 +978,7 @@ final class SessionManager: ObservableObject {
         func stored(_ key: String) -> AccountRecord? { AccountRecord(stored: defaults.dictionary(forKey: key)) }
         pendingSessionCheck = pendingSessionCheck ?? stored(Keys.pendingSessionCheck)
         deletionRequest = deletionRequest ?? stored(Keys.deletionRequest)
+        abandonedDeletion = abandonedDeletion ?? stored(Keys.abandonedDeletion)
         missingDocument = missingDocument ?? stored(Keys.missingDocument)
         accountToRemove = accountToRemove ?? EndedAccount(stored: defaults.dictionary(forKey: Keys.accountToRemove))
     }
@@ -974,6 +992,7 @@ final class SessionManager: ObservableObject {
     private func dropRecords(where matches: (AccountRecord) -> Bool) {
         if let record = pendingSessionCheck, matches(record) { pendingSessionCheck = nil }
         if let record = deletionRequest, matches(record) { deletionRequest = nil }
+        if let record = abandonedDeletion, matches(record) { abandonedDeletion = nil }
         if let record = missingDocument, matches(record) { missingDocument = nil }
     }
 
@@ -1001,6 +1020,8 @@ final class SessionManager: ObservableObject {
         guard heldAccount == nil else { return }
         let deletion: AccountDeletionState = isUnfinished ? .unfinished : isChecking ? .checking : .none
         if deletion != accountDeletion { accountDeletion = deletion }
+        let showsNotice = uid != nil && abandonedDeletion?.uid == uid && !isUnfinished
+        if showsNotice != showsIncompleteDeletionNotice { showsIncompleteDeletionNotice = showsNotice }
     }
 
     // MARK: - Session check
@@ -1050,6 +1071,8 @@ final class SessionManager: ObservableObject {
             // the screen it was started from.
             if deletionCount == 0, let request = deletionRequest,
                startedAt >= request.savedAt.addingTimeInterval(Self.deletionRequestLifetime) {
+                // First, so that closing the app in between can't lose the message.
+                abandonedDeletion = request
                 deletionRequest = nil
             }
         case .ended:

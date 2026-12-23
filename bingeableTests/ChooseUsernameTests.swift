@@ -277,6 +277,17 @@ struct AccountUsernameGateTests {
         #expect(LaunchGateView.screen(for: state, gate: .satisfied, deletion: .checking) == .app)
     }
 
+    @Test("The message about an unfinished deletion points to where the account can be deleted again")
+    func deleteAgainPlaces() {
+        #expect(LaunchGateView.Screen.app.deleteAgain == .inSettings)
+        #expect(LaunchGateView.Screen.chooseUsername(uid: "uid-sam", email: nil).deleteAgain == .below)
+        #expect(LaunchGateView.Screen.auth.deleteAgain == nil)
+        #expect(LaunchGateView.Screen.accountCheck(email: nil).deleteAgain == nil)
+        #expect(LaunchGateView.Screen.unfinishedDeletion(email: nil).deleteAgain == nil)
+        #expect(IncompleteDeletionBanner.text(.inSettings).hasSuffix("You can delete it again in Settings."))
+        #expect(IncompleteDeletionBanner.text(.below).hasSuffix("You can delete it again below."))
+    }
+
     @Test("A listener failure shows the screen in its offline state")
     func listenerFailure() {
         let gate = AccountUsernameGate(sleep: { _ in try await Task.sleep(for: .seconds(60)) })

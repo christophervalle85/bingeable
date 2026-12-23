@@ -9,6 +9,8 @@ import Foundation
 ///   the order given. After the last one, attempts succeed
 /// - `slow`: every reply takes 15 seconds
 /// - `noUsername`: the account hasn't chosen a username
+/// - `expired`: a deletion was left unfinished here more than two hours ago
+/// - `holdNotice`: the message about that stays for two minutes
 /// - `signedOut`: start without an account
 /// - `keepSession`: keep what the last launch saved about its session, as a real relaunch does
 struct AccountDeletionUITestScript {
@@ -29,6 +31,10 @@ struct AccountDeletionUITestScript {
         let suite = "ui-test-account-deletion"
         let defaults = UserDefaults(suiteName: suite) ?? .standard
         if !options.contains("keepSession") { defaults.removePersistentDomain(forName: suite) }
+        if options.contains("expired") {
+            let startedAt = Date(timeIntervalSinceNow: -SessionManager.deletionRequestLifetime - 60)
+            defaults.set(["uid": "ui-test", "savedAt": startedAt], forKey: "session.deletionRequested")
+        }
         return SessionManager(defaults: defaults, authAdapter: UITestAuthAdapter(
             startsSignedIn: !options.contains("signedOut"), failsFirstTokenRefresh: options.contains("offline")
         ))

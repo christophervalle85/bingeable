@@ -72,23 +72,11 @@ final class AccountDeletionModel {
 
 extension AccessibilityNotification.Announcement {
     /// Posts text that VoiceOver finishes even if the screen changes meanwhile, as it does when
-    /// an alert closes or another screen takes over.
+    /// a sheet closes or another screen takes over.
     static func post(important text: String) {
         var announcement = AttributedString(text)
         announcement.accessibilitySpeechAnnouncementPriority = .high
         Self(announcement).post()
-    }
-}
-
-extension View {
-    /// The question asked before an account is deleted, the same wherever it is offered.
-    func accountDeletionConfirmation(isPresented: Binding<Bool>, delete: @escaping () -> Void) -> some View {
-        alert(Text(verbatim: "Delete your account?"), isPresented: isPresented) {
-            Button("Close", role: .cancel) {}
-            Button("Delete anyway", role: .destructive, action: delete)
-        } message: {
-            Text(verbatim: "This is permanent and happens right away. Your profile, photo, username and saved shows will be deleted.")
-        }
     }
 }
 

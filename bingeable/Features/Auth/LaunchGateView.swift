@@ -5,10 +5,14 @@ struct LaunchGateView: View {
     @EnvironmentObject private var sessionManager: SessionManager
     @EnvironmentObject private var usernameGate: AccountUsernameGate
     @StateObject private var router = AuthRouter()
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
+        let screen = Self.screen(
+            for: sessionManager.authState, gate: usernameGate.status, deletion: sessionManager.accountDeletion
+        )
         Group {
-            switch Self.screen(for: sessionManager.authState, gate: usernameGate.status, deletion: sessionManager.accountDeletion) {
+            switch screen {
             case .app:
                 MainTabView()
             case .auth:
@@ -23,6 +27,18 @@ struct LaunchGateView: View {
             }
         }
         .environmentObject(router)
+        .overlay(alignment: .top) {
+            let deleteAgain = sessionManager.showsIncompleteDeletionNotice ? screen.deleteAgain : nil
+            ZStack {
+                if let deleteAgain {
+                    IncompleteDeletionBanner(deleteAgain: deleteAgain) {
+                        sessionManager.dismissIncompleteDeletionNotice()
+                    }
+                    .transition(reduceMotion ? .opacity : .move(edge: .top).combined(with: .opacity))
+                }
+            }
+            .animation(.easeOut(duration: 0.25), value: deleteAgain != nil)
+        }
         // Here, not on Sign in, which is replaced as soon as the new sign-in works.
         .passwordResetSheet($router.passwordReset)
     }
@@ -34,6 +50,16 @@ struct LaunchGateView: View {
         case chooseUsername(uid: String, email: String?)
         /// "Deletion didn't finish", with Try again and Sign out.
         case unfinishedDeletion(email: String?)
+
+        /// What the message about an unfinished deletion points to here. Nil where it isn't shown,
+        /// such as while the app is still finding out what the account has left.
+        var deleteAgain: IncompleteDeletionBanner.DeleteAgain? {
+            switch self {
+            case .app: .inSettings
+            case .chooseUsername: .below
+            case .auth, .accountCheck, .unfinishedDeletion: nil
+            }
+        }
     }
 
     /// A signed-in account can't reach the app until it has a username. An account being deleted
@@ -140,8 +166,13 @@ private struct WelcomeView: View {
                 VStack(alignment: .leading, spacing: 0) {
                     wordmark
                     if sessionManager.showsAccountDeletedNotice {
-                        accountDeletedNotice
-                            .padding(.top, 20)
+                        // Stays until it is dismissed, or someone signs in or goes on as a guest.
+                        DismissibleNotice(text: Self.accountDeletedText, identifier: "auth-account-deleted") {
+                            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) {
+                                sessionManager.dismissAccountDeletedNotice()
+                            }
+                        }
+                        .padding(.top, 20)
                     }
                     WelcomePosterFan(width: min(proxy.size.width - 48, 460))
                         .padding(.top, 28)
@@ -167,39 +198,6 @@ private struct WelcomeView: View {
     }
 
     private static let accountDeletedText = "This account was deleted."
-
-    /// Stays until it is dismissed, or someone signs in or goes on as a guest.
-    private var accountDeletedNotice: some View {
-        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
-        return HStack(spacing: 4) {
-            Text(verbatim: Self.accountDeletedText)
-                .font(.subheadline.weight(.medium))
-                .fixedSize(horizontal: false, vertical: true)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.vertical, 12)
-                .accessibilityIdentifier("auth-account-deleted")
-            Button {
-                withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) {
-                    sessionManager.dismissAccountDeletedNotice()
-                }
-            } label: {
-                Image(systemName: "xmark")
-                    .font(.subheadline.weight(.semibold))
-                    // Bigger than this it no longer fits its 44 pt button.
-                    .dynamicTypeSize(...DynamicTypeSize.accessibility1)
-                    .foregroundStyle(WatchGuide.muted)
-                    .frame(width: 44, height: 44)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel(Text(verbatim: "Dismiss"))
-            .accessibilityIdentifier("auth-account-deleted-dismiss")
-        }
-        .padding(.leading, 14)
-        .padding(.trailing, 4)
-        .background(Color.white.opacity(0.5), in: shape)
-        .overlay { shape.strokeBorder(AuthStyle.hairline) }
-    }
 
     /// The same stamp and wordmark as the app's header.
     private var wordmark: some View {

@@ -10,6 +10,7 @@ private let email = "viewer@example.com"
 private let uid = "uid_viewer@example.com"
 private let account = SessionManager.AuthState.signedIn(uid: uid, email: email)
 private let requestKey = "session.deletionRequested"
+private let abandonedKey = "session.deletionAbandoned"
 private let missingKey = "session.missingDocument"
 private let resetKey = "session.pendingCheck"
 private let removalKey = "session.accountToRemove"
@@ -462,6 +463,95 @@ struct AccountDeletionTests {
         device.app.scenePhaseDidChange(.active)
         #expect(await ProfileTestSupport.waitUntil { device.screen == .chooseUsername(uid: uid, email: email) })
         #expect(device.record(requestKey) == nil)
+    }
+
+    @Test("Given up, the app says once that the deletion never finished", arguments: [true, false])
+    func givenUpNotice(hadUsername: Bool) async throws {
+        let first = try await Device.signedIn()
+        first.service.errors = [.unconfirmed]
+        try? await first.delete()
+        if !hadUsername { first.profile.send(.server(nil)) }
+        #expect(!first.session.showsIncompleteDeletionNotice, "Deletion didn't finish already says so.")
+
+        first.clock.advance(SessionManager.deletionRequestLifetime)
+        await first.session.recheckSessionIfNeeded()
+        #expect(first.session.showsIncompleteDeletionNotice)
+        #expect(first.screen == (hadUsername ? .app : .chooseUsername(uid: uid, email: email)))
+
+        let device = try first.relaunch()
+        #expect(device.session.showsIncompleteDeletionNotice, "Kept until it is dismissed.")
+        device.session.dismissIncompleteDeletionNotice()
+        #expect(!device.session.showsIncompleteDeletionNotice)
+        #expect(device.record(abandonedKey) == nil)
+        #expect(try !device.relaunch().session.showsIncompleteDeletionNotice)
+    }
+
+    @Test("Only the account it is about sees that notice, and another account ends it")
+    func givenUpNoticeBelongsToItsAccount() async throws {
+        let device = try await Device.signedIn()
+        device.service.errors = [.unconfirmed]
+        try? await device.delete()
+        device.clock.advance(SessionManager.deletionRequestLifetime)
+        await device.session.recheckSessionIfNeeded()
+
+        try await device.session.signOut()
+        await settle()
+        #expect(!device.session.showsIncompleteDeletionNotice)
+        device.session.continueAsGuest()
+        #expect(!device.session.showsIncompleteDeletionNotice)
+        device.session.exitGuestLocal()
+        try await device.session.signIn(email: email, password: "password")
+        await settle()
+        #expect(device.session.showsIncompleteDeletionNotice)
+
+        try await device.session.signOut()
+        try await device.session.signIn(email: "other@example.com", password: "password")
+        await settle()
+        #expect(!device.session.showsIncompleteDeletionNotice)
+        #expect(device.record(abandonedKey) == nil)
+    }
+
+    @Test("Deleting again after giving up hides the notice, and finishing ends it")
+    func givenUpNoticeAndNewAttempt() async throws {
+        let device = try await Device.signedIn()
+        device.service.errors = [.unconfirmed, .rateLimited(retryAfter: 5), .incomplete]
+        try? await device.delete()
+        device.clock.advance(SessionManager.deletionRequestLifetime)
+        await device.session.recheckSessionIfNeeded()
+
+        try? await device.delete()
+        #expect(device.session.showsIncompleteDeletionNotice, "Refused: still true.")
+        try? await device.delete()
+        #expect(device.session.accountDeletion == .unfinished)
+        #expect(!device.session.showsIncompleteDeletionNotice)
+        try await device.delete()
+        #expect(!device.session.showsIncompleteDeletionNotice)
+        #expect(device.record(abandonedKey) == nil)
+    }
+
+    @Test("The notice can be dismissed while a new attempt runs, and stays away if that is refused")
+    func givenUpNoticeDismissedDuringAttempt() async throws {
+        let device = try await Device.signedIn()
+        device.service.errors = [.unconfirmed, .rateLimited(retryAfter: 5)]
+        try? await device.delete()
+        device.clock.advance(SessionManager.deletionRequestLifetime)
+        await device.session.recheckSessionIfNeeded()
+        #expect(device.session.showsIncompleteDeletionNotice)
+
+        device.service.onDelete = {
+            device.session.dismissIncompleteDeletionNotice()
+            #expect(!device.session.showsIncompleteDeletionNotice)
+        }
+        try? await device.delete()
+        #expect(!device.session.showsIncompleteDeletionNotice)
+        #expect(device.record(abandonedKey) == nil)
+    }
+
+    @Test("The message leaves by itself only while the app is open and no assistive navigation is on")
+    func givenUpNoticeTime() {
+        #expect(IncompleteDeletionBanner.timeLeft(isAppActive: true, usesAssistiveNavigation: false) == .seconds(8))
+        #expect(IncompleteDeletionBanner.timeLeft(isAppActive: false, usesAssistiveNavigation: false) == nil)
+        #expect(IncompleteDeletionBanner.timeLeft(isAppActive: true, usesAssistiveNavigation: true) == nil)
     }
 
     @Test("If the clock was set back, the two hours start again")

@@ -9,9 +9,9 @@ enum AuthStyle {
     static let error = StampMark.color
 }
 
-/// Full-width pill. Primary is filled ink; secondary is outlined.
+/// Full-width pill. Primary is filled ink; secondary is outlined; destructive is filled rust.
 struct AuthPillButtonStyle: ButtonStyle {
-    enum Kind { case primary, secondary }
+    enum Kind { case primary, secondary, destructive }
 
     let kind: Kind
     /// Keeps the filled look while the action runs, so a spinner doesn't read as disabled.
@@ -42,12 +42,16 @@ struct AuthPillButtonStyle: ButtonStyle {
 
     private func foreground(looksDisabled: Bool) -> Color {
         if looksDisabled { return WatchGuide.muted }
-        return kind == .primary ? WatchGuide.paper : WatchGuide.ink
+        return kind == .secondary ? WatchGuide.ink : WatchGuide.paper
     }
 
     private func background(looksDisabled: Bool) -> Color {
         if looksDisabled { return WatchGuide.ink.opacity(0.06) }
-        return kind == .primary ? WatchGuide.ink : Color.white.opacity(0.5)
+        return switch kind {
+        case .primary: WatchGuide.ink
+        case .secondary: Color.white.opacity(0.5)
+        case .destructive: AuthStyle.error
+        }
     }
 }
 
@@ -153,6 +157,42 @@ struct AuthMessage: View {
         .foregroundStyle(isError ? AuthStyle.error : WatchGuide.ink)
         .frame(maxWidth: .infinity, alignment: .leading)
         .accessibilityElement(children: .combine)
+    }
+}
+
+/// A message with a close button.
+struct DismissibleNotice: View {
+    let text: String
+    /// Also names the close button, with "-dismiss" added.
+    let identifier: String
+    let dismiss: () -> Void
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+        HStack(spacing: 4) {
+            Text(verbatim: text)
+                .font(.subheadline.weight(.medium))
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.vertical, 12)
+                .accessibilityIdentifier(identifier)
+            Button(action: dismiss) {
+                Image(systemName: "xmark")
+                    .font(.subheadline.weight(.semibold))
+                    // Bigger than this it no longer fits its 44 pt button.
+                    .dynamicTypeSize(...DynamicTypeSize.accessibility1)
+                    .foregroundStyle(WatchGuide.muted)
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(Text(verbatim: "Dismiss"))
+            .accessibilityIdentifier("\(identifier)-dismiss")
+        }
+        .padding(.leading, 14)
+        .padding(.trailing, 4)
+        .background(Color.white.opacity(0.5), in: shape)
+        .overlay { shape.strokeBorder(AuthStyle.hairline) }
     }
 }
 
