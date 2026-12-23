@@ -2,6 +2,7 @@
 
 const {randomUUID} = require("node:crypto");
 const {CONTROL} = require("./catalog-store");
+const {DETAIL_LIMITS, validateDetailLimits} = require("./catalog-projects");
 
 const SECOND = 1000;
 const MINUTE = 60 * SECOND;
@@ -12,40 +13,31 @@ const FAILURE_BACKOFF = 5 * SECOND;
 const BREAKER_MS = 10 * MINUTE;
 const PURGE_AFTER = 7 * DAY;
 
-// Misses only. Cache hits never touch these counters.
-const LIMITS = Object.freeze({peerPerMinute: 60, installPerHour: 60, perHour: 1000, perDay: 3000, perSecond: 5});
-
-// New-install pool (spec Layer 3). Misses from new installs (ID token
-// auth_time under 24 h old) may use at most NEW_INSTALL_SHARE of each hourly
-// and daily window, rounded down. Everyone else (established installs, and
-// callers without a verified uid, which only exist outside enforce mode) is
-// limited only by the window total, so they may also use whatever part of the
-// new-install share is unused. Freshly minted accounts can therefore never
-// take more than 25% of the upstream budget established users rely on.
+// Limits count misses only; cache hits never touch these counters. The values
+// are per project, in catalog-projects.js.
+//
+// Pools. A new install's misses (ID token auth_time under 24 h old) and an
+// unverified caller's (no verified uid, which only happens outside enforce
+// mode) may each use at most their own share of the hourly and daily totals,
+// rounded down. Established installs have no share of their own: they may use
+// whatever the other two leave. So neither fresh accounts nor callers with no
+// account can use up what established users rely on.
 // The `hour` and `day` documents count every miss (the true upstream totals);
-// `hour-new` and `day-new` count the new-install subset of the same window.
-// The per-second burst limit is a TMDB rate guard, not a budget, and has no
-// new-install share.
-const NEW_INSTALL_SHARE = 0.25;
-const NEW_INSTALL_LIMITS = Object.freeze({hour: Math.floor(LIMITS.perHour * NEW_INSTALL_SHARE),
-  day: Math.floor(LIMITS.perDay * NEW_INSTALL_SHARE)});
-const POOLS = new Set(["new", "established"]);
+// `hour-new`, `day-new`, `hour-unverified` and `day-unverified` count one
+// pool's part of the same window. The per-second burst limit is a TMDB rate
+// guard, not a budget, and has no shares.
+const POOLS = new Set(["new", "established", "unverified"]);
+const POOL_REASONS = {new: {hour: "newInstallHour", day: "newInstallDay"},
+  unverified: {hour: "unverifiedHour", day: "unverifiedDay"}};
 const BUCKET = /^[a-f0-9]{3}$/;
-
-// The catalog worker uses the same TMDB key. In production it does work only
-// in its 12:00 UTC slot, which this window covers. In development it also runs
-// at 00:00, 06:00 and 18:00 UTC with no window here; that is accepted for
-// development.
-const WINDOW_START = (11 * 60 + 55) * MINUTE;
-const WINDOW_END = (12 * 60 + 15) * MINUTE;
 
 const CACHE = "catalogDetailCache";
 const BUDGETS = "catalogDetailBudgets";
 // One document per cached finished show, keyed by show ID. The catalog job
 // records `changedAt` on it from TMDB's changes feed.
 const SHOWS_INDEX = "catalogDetailShows";
-// The job's feed coverage changes at most once per catalog run (every 6 hours
-// in development, daily elsewhere); re-read it every 10 minutes.
+// The job's feed coverage changes at most once per catalog run; re-read it
+// every 10 minutes.
 const COVERAGE_CACHE_MS = 10 * MINUTE;
 const coverageCache = new WeakMap();
 
@@ -65,17 +57,18 @@ function parseCoverage(control) {
   return Number.isFinite(from) && Number.isFinite(through) && from < through ? {from, through} : null;
 }
 
-/** Milliseconds until the worker window closes, or 0 outside it. */
-function workerWindowWait(now) {
-  const offset = ((now % DAY) + DAY) % DAY;
-  return offset >= WINDOW_START && offset < WINDOW_END ? WINDOW_END - offset : 0;
-}
+// A budget document holds one counter, except a network's, which holds its
+// minute and its hour (the same field names as Search's network documents).
+const COUNTER = Object.freeze({window: "window", count: "count"});
+const HOUR_COUNTER = Object.freeze({window: "hourWindow", count: "hourCount"});
 
-function counterForWindow(snapshot, now, duration) {
-  const previous = snapshot.data();
+// `fields` names where the window and its count are stored in the document.
+function counterForWindow(data, now, duration, fields = COUNTER) {
   const window = Math.floor(now / duration);
   // As in search-store.js: never move a counter's window backwards (clock skew).
-  if (previous && previous.window >= window && Number.isSafeInteger(previous.count)) return previous;
+  if (data && data[fields.window] >= window && Number.isSafeInteger(data[fields.count])) {
+    return {window: data[fields.window], count: data[fields.count]};
+  }
   return {window, count: 0};
 }
 
@@ -86,9 +79,16 @@ const untilNextWindow = (now, duration) => (Math.floor(now / duration) + 1) * du
  * Each entry holds either a projected `payload` or `notFound: true`, plus
  * `fetchedAt`, `expiresAt` and `purgeAt`. A lease (`token`, `leaseUntil`) is
  * layered on top without erasing the previous payload, so a failed refresh can
- * still serve it as stale.
+ * still serve it as stale. `limits` is checked by validateDetailLimits and
+ * defaults to the closed project's.
  */
-function createShowDetailStore(db) {
+function createShowDetailStore(db, {limits = DETAIL_LIMITS} = {}) {
+  const limit = validateDetailLimits(limits);
+  const poolTotals = {
+    new: {hour: Math.floor(limit.perHour * limit.newInstallShare), day: Math.floor(limit.perDay * limit.newInstallShare)},
+    unverified: {hour: Math.floor(limit.perHour * limit.unverifiedShare),
+      day: Math.floor(limit.perDay * limit.unverifiedShare)},
+  };
   const cacheRef = key => db.collection(CACHE).doc(key);
   const budgetRef = name => db.collection(BUDGETS).doc(name);
   const indexRef = showID => db.collection(SHOWS_INDEX).doc(String(showID));
@@ -117,10 +117,11 @@ function createShowDetailStore(db) {
      * alongside a miss (unless another caller leases them), never on their
      * own and at no extra cost. With `showID`, the show's change index
      * document is read in the same transaction and passed to `fresh`.
-     * `peerBucket` is the caller's network bucket (3 hex). `installBucket`
-     * (3 hex, or null/undefined without a verified uid) adds a per-install
-     * hourly miss cap. `pool` is "new" for a new install's miss and
-     * "established" (the default) otherwise; see NEW_INSTALL_SHARE.
+     * `peerBucket` is the caller's network bucket (3 hex), with a minute and
+     * an hourly miss cap. `installBucket` (3 hex, or null without a verified
+     * uid) adds a per-install hourly miss cap. `pool` is "new" or
+     * "established" for a verified caller and "unverified" (the default
+     * without an install bucket) otherwise; see POOLS.
      * Returns one of:
      * - `{state: "hit", entries, index}` when every key is fresh;
      * - `{state: "wait"}` when another caller holds a lease on any key;
@@ -130,13 +131,16 @@ function createShowDetailStore(db) {
      * - `{state: "owner", token, owned, entries, index}` for an admitted miss.
      * `entries` maps each key to its stored document, or undefined.
      */
-    async claim({requests, companions = [], showID, peerBucket, installBucket = null, pool = "established", now}) {
+    async claim({requests, companions = [], showID, peerBucket, installBucket = null,
+      pool = installBucket === null ? "unverified" : "established", now}) {
       if (!Array.isArray(requests) || !requests.length) throw new Error("Nothing to claim");
       if (typeof peerBucket !== "string" || !BUCKET.test(peerBucket)) throw new Error("Invalid peer bucket");
       if (installBucket !== null && (typeof installBucket !== "string" || !BUCKET.test(installBucket))) {
         throw new Error("Invalid install bucket");
       }
       if (!POOLS.has(pool)) throw new Error("Invalid pool");
+      // Only a verified caller has an install; an unverified one has none.
+      if ((pool === "unverified") !== (installBucket === null)) throw new Error("Invalid pool for this caller");
       if (!Array.isArray(companions)) throw new Error("Invalid companions");
       if (showID !== undefined && !validShowID(showID)) throw new Error("Invalid show ID");
       const keys = [...new Set([...requests.map(request => request.key), ...companions])];
@@ -154,47 +158,35 @@ function createShowDetailStore(db) {
         if (needed.some(request => entries.get(request.key)?.retryAt > now)) return {state: "unavailable", entries, index};
 
         const refusals = [];
-        const windowWait = workerWindowWait(now);
-        if (windowWait) refusals.push({reason: "window", retryAfterMs: windowWait});
         const peerRef = budgetRef("peer-" + peerBucket);
         const installRef = installBucket === null ? null : budgetRef("install-" + installBucket);
-        const names = ["second", "hour", "day", "hour-new", "day-new", "breaker"];
-        const [peerSnapshot, secondSnapshot, hourSnapshot, daySnapshot, hourNewSnapshot, dayNewSnapshot,
-          breakerSnapshot, installSnapshot] =
-          await tx.getAll(peerRef, ...names.map(budgetRef), ...(installRef ? [installRef] : []));
-        const breakerUntil = breakerSnapshot.data()?.retryAt;
-        if (breakerUntil > now) refusals.push({reason: "breaker", retryAfterMs: breakerUntil - now});
+        const poolRefs = pool === "established" ? [] : ["hour-" + pool, "day-" + pool].map(budgetRef);
+        const [breaker, peer, second, hour, day, ...rest] = (await tx.getAll(budgetRef("breaker"), peerRef,
+          ...["second", "hour", "day"].map(budgetRef), ...poolRefs,
+          ...(installRef ? [installRef] : []))).map(snapshot => snapshot.data());
+        if (breaker?.retryAt > now) refusals.push({reason: "breaker", retryAfterMs: breaker.retryAt - now});
         const counters = [
-          {ref: peerRef, reason: "peer", duration: MINUTE, limit: LIMITS.peerPerMinute, snapshot: peerSnapshot},
-          ...(installRef ? [{ref: installRef, reason: "install", duration: HOUR, limit: LIMITS.installPerHour,
-            snapshot: installSnapshot}] : []),
-          {ref: budgetRef("second"), reason: "burst", duration: SECOND, limit: LIMITS.perSecond, snapshot: secondSnapshot},
-          {ref: budgetRef("hour"), reason: "hour", duration: HOUR, limit: LIMITS.perHour, snapshot: hourSnapshot},
-          {ref: budgetRef("day"), reason: "day", duration: DAY, limit: LIMITS.perDay, snapshot: daySnapshot},
-        ].map(counter => ({...counter, value: counterForWindow(counter.snapshot, now, counter.duration)}));
+          {ref: peerRef, reason: "peer", duration: MINUTE, limit: limit.peerPerMinute, data: peer},
+          {ref: peerRef, reason: "peerHour", duration: HOUR, limit: limit.peerPerHour, data: peer, fields: HOUR_COUNTER},
+          ...(installRef ? [{ref: installRef, reason: "install", duration: HOUR, limit: limit.installPerHour,
+            data: rest[poolRefs.length]}] : []),
+          {ref: budgetRef("second"), reason: "burst", duration: SECOND, limit: limit.perSecond, data: second},
+          {ref: budgetRef("hour"), reason: "hour", duration: HOUR, limit: limit.perHour, data: hour},
+          {ref: budgetRef("day"), reason: "day", duration: DAY, limit: limit.perDay, data: day},
+        ].map(counter => ({...counter, value: counterForWindow(counter.data, now, counter.duration, counter.fields)}));
+        // The caller's pool, counted in the same windows as the totals.
+        poolRefs.forEach((ref, i) => {
+          const period = i === 0 ? "hour" : "day";
+          const {duration, value: total} = counters.find(counter => counter.reason === period);
+          const value = counterForWindow(rest[i], now, duration);
+          // A pool counter from another window than its total counts as empty.
+          const used = value.window === total.window ? Math.min(value.count, total.count) : 0;
+          counters.push({ref, reason: POOL_REASONS[pool][period], duration, limit: poolTotals[pool][period],
+            value: {window: total.window, count: used}});
+        });
         for (const counter of counters) {
           if (counter.value.count >= counter.limit) {
             refusals.push({reason: counter.reason, retryAfterMs: untilNextWindow(now, counter.duration)});
-          }
-        }
-        // The new-install share, counted in the same windows as the totals.
-        const poolCounters = [
-          {ref: budgetRef("hour-new"), window: "hour", duration: HOUR, snapshot: hourNewSnapshot,
-            total: counters.find(counter => counter.reason === "hour").value},
-          {ref: budgetRef("day-new"), window: "day", duration: DAY, snapshot: dayNewSnapshot,
-            total: counters.find(counter => counter.reason === "day").value},
-        ].map(counter => {
-          const value = counterForWindow(counter.snapshot, now, counter.duration);
-          // A subset counter from another window than its total counts as empty.
-          const fresh = value.window === counter.total.window ? Math.min(value.count, counter.total.count) : 0;
-          return {...counter, value: {window: counter.total.window, count: fresh}};
-        });
-        if (pool === "new") {
-          for (const counter of poolCounters) {
-            if (counter.value.count >= NEW_INSTALL_LIMITS[counter.window]) {
-              refusals.push({reason: counter.window === "hour" ? "newInstallHour" : "newInstallDay",
-                retryAfterMs: untilNextWindow(now, counter.duration)});
-            }
           }
         }
         // A refused miss writes nothing. Report the refusal that clears last.
@@ -209,10 +201,14 @@ function createShowDetailStore(db) {
         for (const key of companions) {
           if (!owned.includes(key) && !(entries.get(key)?.leaseUntil > now)) owned.push(key);
         }
-        for (const counter of counters) tx.set(counter.ref, {window: counter.value.window, count: counter.value.count + 1});
-        if (pool === "new") {
-          for (const counter of poolCounters) tx.set(counter.ref, {window: counter.value.window, count: counter.value.count + 1});
+        // One write per document: a network's two counters share one.
+        const updates = new Map();
+        for (const {ref, value, fields = COUNTER} of counters) {
+          const update = updates.get(ref.path) ?? {ref, data: {}};
+          Object.assign(update.data, {[fields.window]: value.window, [fields.count]: value.count + 1});
+          updates.set(ref.path, update);
         }
+        for (const {ref, data} of updates.values()) tx.set(ref, data);
         for (const key of owned) {
           const ref = cacheRef(key);
           if (entries.get(key)) tx.update(ref, {token, leaseUntil: now + LEASE_MS});
@@ -298,7 +294,7 @@ function createShowDetailStore(db) {
 // One document, `catalogDetailBudgets/breaker` = {retryAt: epoch ms}, that
 // Show Detail checks inside its claim and Catalog Search reads before a miss.
 // While `retryAt > now`, misses don't call TMDB. Either function trips it
-// when TMDB answers 429.
+// when TMDB answers 429, and so does the catalog job, which doesn't read it.
 
 const breakerRef = db => db.collection(BUDGETS).doc("breaker");
 
@@ -312,8 +308,8 @@ async function readTMDBBreaker(db) {
  * Opens the breaker until `now + durationMs` (10 minutes by default). An
  * already longer opening is never shortened. `transaction` is passed to
  * runTransaction as its options: Search passes {maxAttempts: 1}, so its own
- * retry loop is the only one; Show Detail passes none and keeps the SDK
- * default.
+ * retry loop is the only one; Show Detail and the catalog job pass none and
+ * keep the SDK default.
  */
 function tripTMDBBreaker(db, {now, durationMs = BREAKER_MS, transaction}) {
   if (!Number.isFinite(now) || !Number.isSafeInteger(durationMs) || durationMs < 1) {
@@ -328,6 +324,5 @@ function tripTMDBBreaker(db, {now, durationMs = BREAKER_MS, transaction}) {
   return transaction ? db.runTransaction(write, transaction) : db.runTransaction(write);
 }
 
-module.exports = {createShowDetailStore, readTMDBBreaker, tripTMDBBreaker, workerWindowWait, SHOWS_INDEX, COVERAGE_CACHE_MS, LIMITS, NEW_INSTALL_LIMITS,
-  NEW_INSTALL_SHARE, LEASE_MS, FAILURE_BACKOFF, BREAKER_MS, PURGE_AFTER,
-  CACHE, BUDGETS};
+module.exports = {createShowDetailStore, readTMDBBreaker, tripTMDBBreaker, SHOWS_INDEX, COVERAGE_CACHE_MS,
+  LEASE_MS, FAILURE_BACKOFF, BREAKER_MS, PURGE_AFTER, CACHE, BUDGETS};

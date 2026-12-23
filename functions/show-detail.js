@@ -840,8 +840,8 @@ const JOIN_WINDOW_MS = 15_000;
 /**
  * HTTPS handler. `log.info({kind, cache, status})` runs once per request the
  * guard let through (refusals are counted by the guard's aggregated stats);
- * `log.refused({kind, reason})` when a limit, the breaker or the worker window
- * refuses a miss; `log.storeFailure({kind, operation})` when a best-effort
+ * `log.refused({kind, reason})` when a limit or the breaker refuses a
+ * miss; `log.storeFailure({kind, operation})` when a best-effort
  * store write or read fails. None of them receive IDs, bodies, peers,
  * addresses or errors. The one exception is `log.creditsFallback({showID})`,
  * each time a show's detail with credits is over the byte cap and is fetched
@@ -888,9 +888,9 @@ function createShowDetailHandler({store, tmdb, guard, cache = null, now = Date.n
     ctx.peerBucket = hash(peer?.network ?? "unknown-peer").slice(0, 3);
     const verified = typeof decision.installKey === "string";
     ctx.installBucket = verified ? hash("install:" + decision.installKey).slice(0, 3) : null;
-    // Callers without a verified uid (monitor mode) aren't installs: they stay
-    // in the established pool, as every caller was before.
-    ctx.pool = verified && decision.newInstall === true ? "new" : "established";
+    // A caller without a verified uid (monitor mode) has its own pool,
+    // whatever its token claims.
+    ctx.pool = !verified ? "unverified" : decision.newInstall === true ? "new" : "established";
     ctx.deadline = now() + REQUEST_BUDGET_MS;
     const body = input.kind === "detail" ? await serveDetail(ctx, input) : await serveSeasons(ctx, input);
     if (cache && isCacheable(input.kind, 200, body)) cache.set(key, body, jsonBytes(body), now());

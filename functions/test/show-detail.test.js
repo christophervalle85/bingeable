@@ -10,7 +10,6 @@ const {
   createShowDetailHandler, createTMDBDetail, parseRequest, projectDetail, projectSeason, detailKey, seasonKey,
   providersKey, isFinished, checkedAtFor, UpstreamError, limits, timing,
 } = require("../show-detail");
-const {workerWindowWait} = require("../show-detail-store");
 
 const KEY = "tmdb-secret-key-0123456789";
 const instant = Date.parse("2026-12-05T08:00:00Z");
@@ -949,14 +948,6 @@ test("a TMDB 429 trips the circuit breaker", async () => {
   assert.equal(store.trips, 1);
 });
 
-test("the worker window covers 11:55 to 12:15 UTC", () => {
-  const at = time => Date.parse("2026-12-05T" + time + "Z");
-  assert.equal(workerWindowWait(at("11:54:59.999")), 0);
-  assert.equal(workerWindowWait(at("11:55:00")), 20 * 60000);
-  assert.equal(workerWindowWait(at("12:14:59")), 1000);
-  assert.equal(workerWindowWait(at("12:15:00")), 0);
-});
-
 // ---- Transport: caps, redirects and the key --------------------------------
 
 function streamResponse(status, bytes, headers = {}) {
@@ -1174,7 +1165,7 @@ test("a refused providers refresh keeps the fresh detail's checkedAt", async () 
   await call(handler, detailBody());
   // Day 8: the finished detail is fresh and vouched; only providers (7 days) are due.
   clock.now = instant + 8 * DAY;
-  store.limited = {reason: "window", retryAfterMs: 60000};
+  store.limited = {reason: "peerHour", retryAfterMs: 60000};
   const refused = await call(handler, detailBody());
   assert.equal(refused.code, 200);
   assert.equal(refused.body.stale, true);
@@ -1459,20 +1450,22 @@ test("the seasons claim fails closed after a detail hit", async () => {
 });
 
 test("a refused seasons miss returns 429 with Retry-After and spends no TMDB call", async () => {
-  const store = seasonGate(memoryStore(), () => ({state: "limited", reason: "window", retryAfterMs: 20 * 60000}));
+  const store = seasonGate(memoryStore(), () => ({state: "limited", reason: "peerHour", retryAfterMs: 20 * 60000}));
   const {handler, tmdb, logs} = harness({store});
   const response = await call(handler, seasonsBody([1]));
   assert.equal(response.code, 429);
   assert.equal(response.headers["Retry-After"], "1200");
   assert.deepEqual(response.body, {error: "Show detail limit reached"});
-  assert.deepEqual(logs.refused, [{kind: "seasons", reason: "window"}]);
+  assert.deepEqual(logs.refused, [{kind: "seasons", reason: "peerHour"}]);
   assert.equal(tmdb.calls.seasons.length, 0);
   assert.equal(tmdb.calls.detail.length, 1);
 });
 
 test("every refusal reason maps to 429 and rounds Retry-After up to at least one second", async () => {
   for (const [reason, retryAfterMs, header] of [["peer", 1, "1"], ["burst", 999, "1"], ["hour", 1000, "1"],
-    ["day", 86_400_000, "86400"], ["breaker", 600_000, "600"], ["window", 1001, "2"]]) {
+    ["day", 86_400_000, "86400"], ["breaker", 600_000, "600"], ["peerHour", 1001, "2"],
+    ["install", 1000, "1"], ["newInstallHour", 1000, "1"], ["newInstallDay", 1000, "1"],
+    ["unverifiedHour", 1000, "1"], ["unverifiedDay", 1000, "1"]]) {
     const {handler, tmdb, logs} = harness({store: memoryStore({limited: {reason, retryAfterMs}})});
     const response = await call(handler, detailBody());
     assert.equal(response.code, 429, reason);
@@ -1654,14 +1647,8 @@ test("the exported limits match the approved spec values", () => {
     FINISHED_PURGE: 178 * 24 * HOUR, FINISHED_PROVIDERS_TTL: 7 * 24 * HOUR, NOT_FOUND_TTL: HOUR});
 });
 
-test("the store's limits, lease, breaker and purge windows match the approved spec values", () => {
+test("the store's lease, breaker and purge windows match the approved spec values", () => {
   const store = require("../show-detail-store");
-  assert.deepEqual({...store.LIMITS}, {peerPerMinute: 60, installPerHour: 60, perHour: 1000, perDay: 3000, perSecond: 5});
-  assert.equal(Object.isFrozen(store.LIMITS), true);
-  // New installs may use 25% of each hourly and daily budget; everyone else
-  // is limited only by the totals above.
-  assert.equal(store.NEW_INSTALL_SHARE, 0.25);
-  assert.deepEqual({...store.NEW_INSTALL_LIMITS}, {hour: 250, day: 750});
   assert.equal(store.BREAKER_MS, 10 * 60000);
   assert.equal(store.PURGE_AFTER, 7 * 24 * HOUR);
   assert.equal(store.LEASE_MS, 15000);
@@ -2797,8 +2784,8 @@ test("the claim carries the guard's peer, the install bucket and the pool", asyn
   assert.deepEqual(claims.map(c => [c.peerBucket, c.installBucket, c.pool]), [
     [sha("198.51.100.20").slice(0, 3), sha("install:" + installKey).slice(0, 3), "new"],
     [sha("203.0.113.7").slice(0, 3), sha("install:" + installKey).slice(0, 3), "established"],
-    [sha("203.0.113.7").slice(0, 3), null, "established"],
-    [sha("203.0.113.7").slice(0, 3), null, "established"],
+    [sha("203.0.113.7").slice(0, 3), null, "unverified"],
+    [sha("203.0.113.7").slice(0, 3), null, "unverified"],
   ]);
 });
 
