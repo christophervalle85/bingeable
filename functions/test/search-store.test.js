@@ -176,17 +176,18 @@ test("AC17: a claim whose commit went through before DEADLINE_EXCEEDED is the ow
 
 const CLOSED = () => coded(3, "3 INVALID_ARGUMENT: Transaction is invalid or closed");
 
-test("AC17: a verified caller's ambiguous commit counts its install, network and shard once", async () => {
+test("AC17: a verified caller's ambiguous commit counts its install, network, /48 and shard once", async () => {
   for (const pool of ["established", "new"]) {
     const db = fakeFirestore();
     const store = createSearchStore(db, noRetryWait);
-    const query = {...request("ambiguous " + pool, start, "net-" + pool), installBucket: "b0b", pool};
+    const query = {...request("ambiguous " + pool, start, "net-" + pool), wideBucket: "b48", installBucket: "b0b", pool};
     db.inject(onceAt("after", coded(4, "DEADLINE_EXCEEDED")));
     const claim = await store.claim(query);
     assert.equal(claim.state, "owner", pool);
     assert.equal(db.transactions, 2, pool);
     assert.equal(db.docs.get("catalogSearchCache/" + query.key).token, claim.token, pool);
     assert.deepEqual(db.docs.get("catalogSearchBudgets/install-b0b"), {window: Math.floor(start / HOUR), count: 1}, pool);
+    assert.deepEqual(db.docs.get("catalogSearchBudgets/wide-b48"), {window: Math.floor(start / HOUR), count: 1}, pool);
     const network = db.docs.get("catalogSearchBudgets/client-" + query.clientKey.slice(0, 3));
     assert.equal(network.count, 1, pool);
     assert.equal(network.hourCount, 1, pool);
@@ -864,6 +865,96 @@ test("AC12: one network is refused at its hourly cap while the global count is s
   assert.equal((await store.claim(net("next hour", 996, start + HOUR))).state, "owner");
 });
 
+for (const [name, profile, cap] of [["production", "bingeable-prod", 135], ["development", "bingeable-b8e5e", 360]]) {
+  test(name + ": IPv6 networks inside one /48 stop at " + cap + " searches an hour together, whatever shard they land on", async () => {
+    const db = fakeFirestore();
+    const {searchLimits: limits} = projectSettings(profile);
+    let turn = 0;
+    // Each claim starts on the next shard.
+    const store = createSearchStore(db, {...noRetryWait, limits, random: () => (turn++ % limits.shards) / limits.shards});
+    // Six networks and many installs, so no other limit is reached.
+    const caller = (key, i, now, wideBucket = "a48") =>
+      ({...request(key, now, "net " + i % 6), wideBucket, installBucket: bucketOf(i)});
+    for (let i = 0; i < cap; i++) {
+      assert.equal((await store.claim(caller("w" + i, i, start + Math.floor(i / 40) * 60000))).state, "owner", "miss " + i);
+    }
+    const wide = "catalogSearchBudgets/wide-a48";
+    assert.deepEqual(db.docs.get(wide), {window: Math.floor(start / HOUR), count: cap});
+    assert.ok(shardDocs(db).length === limits.shards && shardSum(db, "hourCount") === cap);
+    const at = start + 20 * 60000;
+    const before = structuredClone([...db.docs]);
+    const transactions = db.transactions;
+    for (let i = 0; i < limits.shards; i++) {
+      assert.deepEqual(await store.claim({...caller("over" + i, 900 + i, at), clientKey: hash("unseen " + i)}),
+        {state: "limited", reason: "wideHour"});
+    }
+    // One shard tried per refusal, and nothing counted anywhere.
+    assert.equal(db.transactions - transactions, limits.shards);
+    assert.deepEqual([...db.docs], before);
+    // The refusal is this /48's alone, and ends with the hour.
+    assert.equal((await store.claim(caller("other", 1, at, "b48"))).state, "owner");
+    assert.equal((await store.claim({...request("four", at, "ipv4"), installBucket: bucketOf(2)})).state, "owner");
+    assert.equal((await store.claim(caller("next", 3, start + HOUR))).state, "owner");
+    assert.deepEqual(db.docs.get(wide), {window: Math.floor(start / HOUR) + 1, count: 1});
+  });
+}
+
+test("one IPv6 network still stops at its own hourly limit, without using up its /48's count", async () => {
+  const db = fakeFirestore();
+  const {searchLimits: limits} = projectSettings("bingeable-prod");
+  const store = createSearchStore(db, {...noRetryWait, limits});
+  const hourWindow = Math.floor(start / HOUR);
+  const caller = (key, client) => ({...request(key, start, client), wideBucket: "c48", installBucket: bucketOf(1)});
+  db.docs.set("catalogSearchBudgets/client-" + hash("home").slice(0, 3), {hourWindow, hourCount: limits.networkPerHour - 1});
+  db.docs.set("catalogSearchBudgets/wide-c48", {window: hourWindow, count: limits.networkPerHour - 1});
+  assert.equal((await store.claim(caller("last", "home"))).state, "owner");
+  for (const key of ["over", "over again"]) {
+    assert.deepEqual(await store.claim(caller(key, "home")), {state: "limited", reason: "networkHour"});
+  }
+  assert.equal(db.docs.get("catalogSearchBudgets/wide-c48").count, limits.networkPerHour);
+  assert.equal((await store.claim(caller("neighbour", "next door"))).state, "owner");
+});
+
+test("the /48 limit counts new, established and unverified searches alike, and costs one read and one write", async () => {
+  const {searchLimits: limits} = projectSettings("bingeable-prod");
+  const window = Math.floor(start / HOUR);
+  for (const caller of [unverified, newInstall, established]) {
+    const claim = (key, wideBucket) => {
+      const base = caller === unverified ? caller(key, start) : caller(key, 7, start);
+      return {...base, ...(wideBucket ? {wideBucket} : {})};
+    };
+    const cost = async wideBucket => {
+      const db = fakeFirestore();
+      if (wideBucket) db.docs.set("catalogSearchBudgets/wide-d48", {window, count: 5});
+      const documents = db.docs.size;
+      const store = createSearchStore(db, {...noRetryWait, limits});
+      assert.equal((await store.claim(claim("cost", wideBucket))).state, "owner");
+      if (wideBucket) assert.deepEqual(db.docs.get("catalogSearchBudgets/wide-d48"), {window, count: 6});
+      else assert.ok(![...db.docs.keys()].some(path => path.includes("/wide-")));
+      return [db.reads, db.docs.size - documents];
+    };
+    const [reads, created] = await cost();
+    // The /48's document existed already, so no other document is created.
+    assert.deepEqual(await cost("d48"), [reads + 1, created]);
+    const db = fakeFirestore();
+    db.docs.set("catalogSearchBudgets/wide-d49", {window, count: limits.widePerHour});
+    const store = createSearchStore(db, {...noRetryWait, limits});
+    assert.deepEqual(await store.claim(claim("full", "d49")), {state: "limited", reason: "wideHour"});
+    assert.equal(db.docs.size, 1);
+  }
+});
+
+test("a full shard counts nothing against the /48, and the claim on the next one counts it once", async () => {
+  const db = fakeFirestore();
+  const {searchLimits: limits} = projectSettings("bingeable-prod");
+  const store = createSearchStore(db, {...noRetryWait, limits, random: () => 0});
+  const window = Math.floor(start / HOUR);
+  db.docs.set("catalogSearchBudgets/upstream-shard-0", {hourWindow: window, hourCount: limits.upstreamPerHour});
+  assert.equal((await store.claim({...established("moved on", 1, start), wideBucket: "e48"})).state, "owner");
+  assert.equal(db.transactions, 2);
+  assert.deepEqual(db.docs.get("catalogSearchBudgets/wide-e48"), {window, count: 1});
+});
+
 test("the store validates its limits and refuses anything above the ceiling", () => {
   const db = fakeFirestore();
   const production = projectSettings("bingeable-prod").searchLimits;
@@ -876,6 +967,7 @@ test("the store validates its limits and refuses anything above the ceiling", ()
     [{...production, unverifiedShare: 0.26}, /above the ceiling/],
     [{...DEV_SEARCH_LIMITS, upstreamPerHour: 601}, /above the ceiling/],
     [{...DEV_SEARCH_LIMITS, networkPerMinute: 21}, /above the ceiling/],
+    [{...DEV_SEARCH_LIMITS, widePerHour: 361}, /above the ceiling/],
     [{...DEV_SEARCH_LIMITS, newInstallShare: 0.51}, /above the ceiling/],
     [{...DEV_SEARCH_LIMITS, tmdbPerSecond: 3}, /above the ceiling/],
     [{...DEV_SEARCH_LIMITS, installPerHour: 0}, /positive integer/],
@@ -912,6 +1004,9 @@ test("pools must match the caller: unverified has no install bucket, the others 
   await assert.rejects(store.claim({...established("x", 1, start), pool: "unverified"}), /pool/);
   await assert.rejects(store.claim({...established("x", 1, start), pool: "vip"}), /pool/);
   await assert.rejects(store.claim({...unverified("x", start), clientKey: "not hex"}), /client key/);
+  for (const wideBucket of ["ABC", "abcd", "", 7, "2001:db8:1::/48"]) {
+    await assert.rejects(store.claim({...unverified("x", start), wideBucket}), /wide bucket/);
+  }
   for (const installBucket of ["ABC", "abcd", "", 7]) {
     await assert.rejects(store.claim({...unverified("x", start), installBucket}), /install bucket/);
   }

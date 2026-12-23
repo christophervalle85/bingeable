@@ -3,7 +3,7 @@
 const {createHash} = require("node:crypto");
 const {setTimeout: sleepFor} = require("node:timers/promises");
 const {makeCard} = require("./discover-page");
-const {clientPeer} = require("./client-peer");
+const {clientPeer, wideNetwork} = require("./client-peer");
 const {cacheKey, isCacheable, jsonBytes} = require("./memory-cache");
 const {MESSAGES} = require("./request-guard");
 
@@ -117,7 +117,7 @@ const MINUTE = 60 * SECOND;
 const HOUR = 60 * MINUTE;
 const DAY = 24 * HOUR;
 // Seconds a refused caller is asked to wait, by tier (spec section 4.3.4).
-const HOURLY_REASONS = new Set(["networkHour", "install", "upstream", "newInstall", "unverified"]);
+const HOURLY_REASONS = new Set(["networkHour", "wideHour", "install", "upstream", "newInstall", "unverified"]);
 const untilBoundary = (now, duration) => Math.ceil((duration - (((now % duration) + duration) % duration)) / SECOND);
 
 /**
@@ -254,11 +254,14 @@ function createSearchHandler({store, searchTMDB, guard, cache = null, now = Date
     }
     const key = hash(JSON.stringify([input.query.toLocaleLowerCase(input.language).normalize("NFC"), input.language, input.page]));
     // Only the X-Forwarded-For entry Google's front end appends is trusted;
-    // see client-peer.js. The guard already worked it out.
+    // see client-peer.js. The guard already worked it out. An IPv6 caller is
+    // also limited by the /48 around its /64.
     const peer = decision.peer ?? clientPeer(req);
+    const wide = wideNetwork(peer?.network);
     const verified = typeof decision.installKey === "string";
     const admission = {
       clientKey: hash(peer?.network ?? "unknown-peer"),
+      wideBucket: wide ? hash(wide).slice(0, 3) : null,
       installBucket: verified ? hash("install:" + decision.installKey).slice(0, 3) : null,
       // A caller without a verified uid (monitor mode) has its own pool,
       // whatever its token claims.
@@ -350,8 +353,8 @@ function createSearchHandler({store, searchTMDB, guard, cache = null, now = Date
   };
 }
 
-const REASONS = new Set(["network", "networkHour", "install", "upstream", "upstreamDay", "newInstall", "unverified",
-  "tmdbRate", "breaker"]);
+const REASONS = new Set(["network", "networkHour", "wideHour", "install", "upstream", "upstreamDay", "newInstall",
+  "unverified", "tmdbRate", "breaker"]);
 const SOURCES = new Set(["forwarded", "socket", "unknown"]);
 // X-Forwarded-For entry counts above this are reported together, so a caller
 // can't grow the report by sending long headers.

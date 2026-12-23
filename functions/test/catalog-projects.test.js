@@ -24,7 +24,7 @@ test("the development column: every feature by switch, up to 950 shows", () => {
     rankedAdmissionLimit: 950, searchAdmissionLimit: 950,
     showEvidence: SWITCH, continueVisible: SWITCH, genreIntake: SWITCH, detailChangeInvalidation: SWITCH,
     feedMeasure: SWITCH, verificationCampaign: SWITCH,
-    searchLimits: {networkPerMinute: 20, networkPerHour: 120, installPerHour: 60, upstreamPerHour: 600,
+    searchLimits: {networkPerMinute: 20, networkPerHour: 120, widePerHour: 360, installPerHour: 60, upstreamPerHour: 600,
       upstreamPerDay: 5000, newInstallShare: 0.25, unverifiedShare: 0.25, shards: 10, tmdbPerSecond: 2.5,
       tmdbInFlight: 2, breakerMs: 600000},
     detailLimits: {peerPerMinute: 60, peerPerHour: 300, widePerHour: 900, installPerHour: 60, perHour: 1500, perDay: 10000,
@@ -39,7 +39,7 @@ test("the production column: fixed values only, and Search and genre intake add 
     rankedAdmissionLimit: 950, searchAdmissionLimit: 0,
     showEvidence: true, continueVisible: true, genreIntake: false, detailChangeInvalidation: true,
     feedMeasure: false, verificationCampaign: false,
-    searchLimits: {networkPerMinute: 10, networkPerHour: 45, installPerHour: 30, upstreamPerHour: 600,
+    searchLimits: {networkPerMinute: 10, networkPerHour: 45, widePerHour: 135, installPerHour: 30, upstreamPerHour: 600,
       upstreamPerDay: 5000, newInstallShare: 0.5, unverifiedShare: 0.25, shards: 10, tmdbPerSecond: 1,
       tmdbInFlight: 2, breakerMs: 600000},
     detailLimits: {peerPerMinute: 60, peerPerHour: 300, widePerHour: 900, installPerHour: 60, perHour: 1500, perDay: 10000,
@@ -54,7 +54,7 @@ test("any other project ID, empty or misspelled ones included, gets the closed c
     rankedAdmissionLimit: 0, searchAdmissionLimit: 0,
     showEvidence: false, continueVisible: false, genreIntake: false, detailChangeInvalidation: false,
     feedMeasure: false, verificationCampaign: false,
-    searchLimits: {networkPerMinute: 10, networkPerHour: 45, installPerHour: 30, upstreamPerHour: 300,
+    searchLimits: {networkPerMinute: 10, networkPerHour: 45, widePerHour: 135, installPerHour: 30, upstreamPerHour: 300,
       upstreamPerDay: 3000, newInstallShare: 0.25, unverifiedShare: 0.25, shards: 10, tmdbPerSecond: 1,
       tmdbInFlight: 2, breakerMs: 600000},
     detailLimits: {peerPerMinute: 60, peerPerHour: 300, widePerHour: 600, installPerHour: 60, perHour: 1000, perDay: 3000,
@@ -112,7 +112,7 @@ test("a switch is read only where the table says so, and a missing setting throw
 
 test("the ceilings are the approved maximums", () => {
   assert.deepEqual({...RUN_CEILING}, {titles: 60, requests: 200, admissions: 950});
-  assert.deepEqual({...SEARCH_CEILING}, {networkPerMinute: 20, networkPerHour: 120, installPerHour: 60,
+  assert.deepEqual({...SEARCH_CEILING}, {networkPerMinute: 20, networkPerHour: 120, widePerHour: 360, installPerHour: 60,
     upstreamPerHour: 600, upstreamPerDay: 5000, newInstallShare: 0.5, unverifiedShare: 0.25, tmdbPerSecond: 2.5,
     tmdbInFlight: 2});
   assert.deepEqual({...DETAIL_CEILING}, {peerPerMinute: 60, peerPerHour: 300, widePerHour: 900, installPerHour: 60, perHour: 1500,

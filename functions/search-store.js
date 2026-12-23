@@ -131,7 +131,7 @@ function createSearchStore(db, {admissionThreshold, limits = SEARCH_LIMITS, rand
   // One claim transaction against one shard. Returns a claim result, or
   // `{state: "shardFull", reason}` when only this shard refuses (commits
   // nothing, so the caller can try the next).
-  async function claimOnShard(tx, {ref, token, clientKey, installBucket, pool, now, shard}) {
+  async function claimOnShard(tx, {ref, token, clientKey, wideBucket, installBucket, pool, now, shard}) {
     // `now` is this attempt's time (see claim), so a retry that runs late
     // checks windows and writes its lease against the time it commits.
     const entry = (await tx.get(ref)).data();
@@ -139,20 +139,23 @@ function createSearchStore(db, {admissionThreshold, limits = SEARCH_LIMITS, rand
     const settled = servable(entry, now);
     if (settled) return settled;
 
-    // 4,096 fixed network and install buckets bound the stored counters.
+    // 4,096 fixed network, /48 and install buckets bound the stored counters.
     // Callers sharing a bucket share its allowance.
     const clientRef = budgetRef("client-" + clientKey.slice(0, 3));
+    const wideRef = wideBucket === null ? null : budgetRef("wide-" + wideBucket);
     const installRef = installBucket === null ? null : budgetRef("install-" + installBucket);
     const shardRef = budgetRef("upstream-shard-" + shard);
-    const [clientSnapshot, shardSnapshot, installSnapshot] =
-      await tx.getAll(clientRef, shardRef, ...(installRef ? [installRef] : []));
+    const [clientSnapshot, shardSnapshot, ...callerSnapshots] = await tx.getAll(clientRef, shardRef,
+      ...(installRef ? [installRef] : []), ...(wideRef ? [wideRef] : []));
     const clientData = clientSnapshot.data();
     const minute = windowed(clientData, "window", ["count"], now, MINUTE);
     const networkHour = windowed(clientData, "hourWindow", ["hourCount"], now, HOUR);
-    const install = installRef ? windowed(installSnapshot.data(), "window", ["count"], now, HOUR) : null;
+    const install = installRef ? windowed(callerSnapshots[0].data(), "window", ["count"], now, HOUR) : null;
+    const wide = wideRef ? windowed(callerSnapshots.at(-1).data(), "window", ["count"], now, HOUR) : null;
     // The caller's own limits: no other shard would change these answers.
     if (minute.counts.count >= limit.networkPerMinute) return {state: "limited", reason: "network"};
     if (networkHour.counts.hourCount >= limit.networkPerHour) return {state: "limited", reason: "networkHour"};
+    if (wide && wide.counts.count >= limit.widePerHour) return {state: "limited", reason: "wideHour"};
     if (install && install.counts.count >= limit.installPerHour) return {state: "limited", reason: "install"};
 
     const shardData = shardSnapshot.data();
@@ -168,6 +171,7 @@ function createSearchStore(db, {admissionThreshold, limits = SEARCH_LIMITS, rand
 
     tx.set(clientRef, {window: minute.window, count: minute.counts.count + 1,
       hourWindow: networkHour.window, hourCount: networkHour.counts.hourCount + 1});
+    if (wideRef) tx.set(wideRef, {window: wide.window, count: wide.counts.count + 1});
     if (installRef) tx.set(installRef, {window: install.window, count: install.counts.count + 1});
     const next = {hourWindow: hour.window, ...hour.counts, dayWindow: day.window, ...day.counts};
     next.hourCount += 1;
@@ -208,10 +212,12 @@ function createSearchStore(db, {admissionThreshold, limits = SEARCH_LIMITS, rand
   return {
     /**
      * `clientKey` is a hex hash of the caller's network; its first 3 hex pick
-     * the network bucket (per-minute and per-hour caps). `installBucket` (3
-     * hex) is set only for a verified caller and adds the per-install hourly
-     * cap. `pool` is "new" or "established" for a verified caller and
-     * "unverified" (the default without an install bucket) otherwise.
+     * the network bucket (per-minute and per-hour caps). `wideBucket` (3 hex,
+     * or null for IPv4) is the wider IPv6 network around it, with an hourly
+     * cap of its own. `installBucket` (3 hex) is set only for a verified
+     * caller and adds the per-install hourly cap. `pool` is "new" or
+     * "established" for a verified caller and "unverified" (the default
+     * without an install bucket) otherwise.
      *
      * The global budget is split over `limits.shards` documents, each capped
      * at its exact share of the hour and day totals and of each pool's share.
@@ -221,8 +227,12 @@ function createSearchStore(db, {admissionThreshold, limits = SEARCH_LIMITS, rand
      * refused with reason "breaker". Returns hit, wait, unavailable, owner or
      * `{state: "limited", reason}`.
      */
-    async claim({key, clientKey, installBucket = null, pool = installBucket === null ? "unverified" : "established", now}) {
+    async claim({key, clientKey, wideBucket = null, installBucket = null,
+      pool = installBucket === null ? "unverified" : "established", now}) {
       if (typeof clientKey !== "string" || clientKey.length < 3 || !HEX.test(clientKey)) throw new Error("Invalid client key");
+      if (wideBucket !== null && (typeof wideBucket !== "string" || !BUCKET.test(wideBucket))) {
+        throw new Error("Invalid wide bucket");
+      }
       if (installBucket !== null && (typeof installBucket !== "string" || !BUCKET.test(installBucket))) {
         throw new Error("Invalid install bucket");
       }
@@ -257,8 +267,8 @@ function createSearchStore(db, {admissionThreshold, limits = SEARCH_LIMITS, rand
       let refusal;
       for (let probe = 0; probe < Math.min(MAX_PROBES, shards); probe++) {
         const shard = (first + probe) % shards;
-        const result = await timed(() => db.runTransaction(tx => claimOnShard(tx, {ref, token, clientKey, installBucket,
-          pool, shard, now: now + Math.max(0, clock() - startedAt)}), TRANSACTION));
+        const result = await timed(() => db.runTransaction(tx => claimOnShard(tx, {ref, token, clientKey, wideBucket,
+          installBucket, pool, shard, now: now + Math.max(0, clock() - startedAt)}), TRANSACTION));
         if (result.state !== "shardFull") return result;
         refusal = result.reason;
       }

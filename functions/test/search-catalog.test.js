@@ -609,8 +609,24 @@ function refusingHandler({reason, at, random, limiter = false}) {
   return {handler, refused, store};
 }
 
+test("an IPv6 caller's search carries its /48 as well as its /64, and an IPv4 caller's has no /48", async () => {
+  const {createHash} = require("node:crypto");
+  const sha = value => createHash("sha256").update(value).digest("hex");
+  const store = memoryStore();
+  const handler = createSearchHandler({store, guard: allowAll, now: () => instant, searchTMDB: async () => response([])});
+  const addresses = ["2001:db8:1:2::1", "2001:db8:1:3::1", "2001:db8:9:2::1", "198.51.100.20", "::ffff:198.51.100.20"];
+  for (const [i, address] of addresses.entries()) {
+    await request(handler, {query: "q" + i}, {headers: {"content-type": "application/json", "x-forwarded-for": address}});
+  }
+  assert.deepEqual(store.claims.map(c => [c.clientKey, c.wideBucket]), [
+    [sha("2001:db8:1:2::/64"), sha("2001:db8:1::/48").slice(0, 3)],
+    [sha("2001:db8:1:3::/64"), sha("2001:db8:1::/48").slice(0, 3)],
+    [sha("2001:db8:9:2::/64"), sha("2001:db8:9::/48").slice(0, 3)],
+    [sha("198.51.100.20"), null], [sha("198.51.100.20"), null]]);
+});
+
 test("AC18: every refusal is a 429 with the same body and a Retry-After in its tier's jitter range", async () => {
-  const hourly = ["networkHour", "install", "upstream", "newInstall", "unverified"];
+  const hourly = ["networkHour", "wideHour", "install", "upstream", "newInstall", "unverified"];
   // Offsets into the hour and day, and random draws from both ends.
   const moments = [instant + 1, instant + 59_999, instant + 30 * 60_000 + 12_345, instant + 23 * 3_600_000 + 59 * 60_000];
   const draws = [0, 0.37, 0.999999];
@@ -652,7 +668,7 @@ test("AC18: a draw that lands on the exact seconds to the boundary is moved off 
   const at = Date.UTC(2026, 11, 4, 10, 58, 0);
   const onBoundary = () => 60 / 241 + 1e-9;
   assert.equal(SECONDS_TO(at, 3_600_000), 120);
-  for (const reason of ["upstream", "install", "networkHour", "newInstall", "unverified"]) {
+  for (const reason of ["upstream", "install", "networkHour", "wideHour", "newInstall", "unverified"]) {
     assert.equal(retryAfterFor(reason, at, onBoundary), 121, reason);
   }
   // At the top of the range it moves down instead.
@@ -726,6 +742,7 @@ test("AC24: the Search reporter logs counts at most once a minute, with only the
   reporter.refused({reason: "upstream"});
   reporter.refused({reason: "upstream"});
   reporter.refused({reason: "network"});
+  reporter.refused({reason: "wideHour"});
   reporter.refused({reason: "a query someone typed"});
   reporter.retried({code: 10});
   reporter.failed({code: 14});
@@ -742,6 +759,7 @@ test("AC24: the Search reporter logs counts at most once a minute, with only the
   assert.deepEqual(lines.map(l => [l.level, l.message, l.fields]), [
     ["warn", "Search budget refused", {reason: "upstream", count: 2}],
     ["warn", "Search budget refused", {reason: "network", count: 1}],
+    ["warn", "Search budget refused", {reason: "wideHour", count: 1}],
     ["warn", "Search budget refused", {reason: "unknown", count: 1}],
     ["info", "Search store retried", {code: 10, count: 1}],
     ["warn", "Search store failed", {code: 14, count: 1}],
@@ -758,10 +776,10 @@ test("AC24: the Search reporter logs counts at most once a minute, with only the
   reporter.refused({reason: "breaker"});
   t += 30_000;
   reporter.flush();
-  assert.equal(lines.length, 9);
+  assert.equal(lines.length, 10);
   t += 30_000;
   reporter.flush();
-  assert.deepEqual(lines.slice(9).map(l => l.fields), [{reason: "breaker", count: 1}]);
+  assert.deepEqual(lines.slice(10).map(l => l.fields), [{reason: "breaker", count: 1}]);
   assert.throws(() => createSearchReporter({log: {}}), TypeError);
 });
 
