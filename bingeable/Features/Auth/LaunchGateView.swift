@@ -222,7 +222,7 @@ private struct WelcomeView: View {
                         }
                         .padding(.top, 20)
                     }
-                    WelcomePosterFan(width: min(proxy.size.width - 48, 460))
+                    WelcomeArtwork(width: min(proxy.size.width - 48, 460))
                         .padding(.top, 28)
                     headline
                         .padding(.top, 30)
@@ -307,48 +307,5 @@ private struct WelcomeView: View {
             .buttonStyle(.plain)
             .accessibilityIdentifier("auth-guest")
         }
-    }
-}
-
-/// Three sample posters fanned like cards on a table.
-private struct WelcomePosterFan: View {
-    let width: CGFloat
-
-    private struct Card {
-        let asset: String
-        let angle: Double
-        let offset: CGFloat
-    }
-
-    private let cards = [
-        Card(asset: "sample-house-of-the-dragon", angle: -9, offset: -0.30),
-        Card(asset: "sample-arcane", angle: 8, offset: 0.30),
-        Card(asset: "sample-breaking-bad", angle: 0, offset: 0)
-    ]
-
-    private var posterWidth: CGFloat { min(width * 0.48, 210) }
-    private var posterHeight: CGFloat { posterWidth * 1.5 }
-
-    var body: some View {
-        ZStack {
-            ForEach(cards.indices, id: \.self) { index in
-                poster(cards[index], isFront: index == cards.count - 1)
-            }
-        }
-        .frame(width: width, height: posterHeight + 56)
-        .accessibilityHidden(true)
-    }
-
-    private func poster(_ card: Card, isFront: Bool) -> some View {
-        let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
-        return Image(card.asset)
-            .resizable()
-            .scaledToFill()
-            .frame(width: posterWidth, height: posterHeight)
-            .clipShape(shape)
-            .overlay { shape.strokeBorder(.white.opacity(0.5), lineWidth: 1) }
-            .shadow(color: WatchGuide.ink.opacity(isFront ? 0.28 : 0.18), radius: isFront ? 16 : 10, y: 8)
-            .rotationEffect(.degrees(card.angle))
-            .offset(x: width * card.offset * 0.62, y: isFront ? -6 : 10)
     }
 }
