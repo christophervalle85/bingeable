@@ -549,9 +549,9 @@ struct AccountDeletionTests {
 
     @Test("The message leaves by itself only while the app is open and no assistive navigation is on")
     func givenUpNoticeTime() {
-        #expect(IncompleteDeletionBanner.timeLeft(isAppActive: true, usesAssistiveNavigation: false) == .seconds(8))
-        #expect(IncompleteDeletionBanner.timeLeft(isAppActive: false, usesAssistiveNavigation: false) == nil)
-        #expect(IncompleteDeletionBanner.timeLeft(isAppActive: true, usesAssistiveNavigation: true) == nil)
+        #expect(DropInNotice.timeLeft(isAppActive: true, usesAssistiveNavigation: false) == .seconds(8))
+        #expect(DropInNotice.timeLeft(isAppActive: false, usesAssistiveNavigation: false) == nil)
+        #expect(DropInNotice.timeLeft(isAppActive: true, usesAssistiveNavigation: true) == nil)
     }
 
     @Test("If the clock was set back, the two hours start again")
