@@ -125,6 +125,7 @@ final class LibraryRecoveryUITests: WatchGuideUITestCase {
         let signIn = leaveAccount(app)
         // The sign-in outlives the app, so the next test would start in this account.
         addTeardownBlock { @MainActor [self] in
+            XCUIApplication().terminate()
             try device.removeLibrary()
             leaveAccount(launch(device))
         }
@@ -165,7 +166,10 @@ final class LibraryRecoveryUITests: WatchGuideUITestCase {
             app.tabBars.buttons["You"].tap()
             let leave = app.buttons["you-sign-in"]
             if leave.waitForExistence(timeout: 4) {
+                // A guest gets the sign-in form, which is one step further.
                 leave.tap()
+                XCTAssertTrue(app.textFields["auth-email"].waitForExistence(timeout: 6))
+                back(app)
             } else {
                 app.buttons["you-sign-out"].tap()
                 let confirm = app.buttons["you-confirm-sign-out"].firstMatch
