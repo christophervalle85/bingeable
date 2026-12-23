@@ -12,11 +12,14 @@ struct EndedAccount: Equatable {
     let uid: String
     let email: String?
     let reason: Reason
+    /// Deleted from this device, so the person was told what goes with it.
+    var wasRequestedHere = false
 }
 
 /// Removes what this device keeps for one account. Guest data and other accounts' data stay.
 @MainActor
 struct LocalAccountData {
+    let libraryStorage: LibraryStorage
     let libraryStore: LibraryStore
     let profileSettingsStore: ProfileSettingsStore
     let readinessStore: any LibraryReadinessPersisting
@@ -29,17 +32,23 @@ struct LocalAccountData {
         switch account.reason {
         case .deleted:
             // Unsent edits go too: there is no account left to send them to.
+            libraryStorage.accountWasDeleted(uid: account.uid, wasRequestedHere: account.wasRequestedHere)
             let areRowsGone = libraryStore.removeAllRows(ofAccount: account.uid)
+            if areRowsGone { libraryStorage.accountRowsWereRemoved(uid: account.uid) }
             profileSettingsStore.removeDeviceCopy(
                 for: ProfileScopeKey(accountUID: account.uid, email: account.email), ownedBy: account.uid
             )
             readinessStore.remove(scopeID: account.uid)
             showDetailSnapshots.removeAll()
             FirestoreCacheReset.request(in: defaults)
-            return areRowsGone
+            // With nothing open, storage removes them as soon as something is.
+            return areRowsGone || libraryStorage.place == nil
         case .sessionEnded:
             // The profile copy was handled when profile sync stopped, as on any sign-out.
-            libraryStore.removeConfirmedRows(ofAccount: account.uid)
+            libraryStorage.accountSessionEnded(uid: account.uid)
+            if libraryStore.removeConfirmedRows(ofAccount: account.uid) {
+                libraryStorage.endedSessionRowsWereRemoved(uid: account.uid)
+            }
             return true
         }
     }

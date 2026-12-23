@@ -13,12 +13,21 @@ protocol RecentSearchPersisting: AnyObject {
 final class RecentSearchStore: ObservableObject, RecentSearchPersisting {
     @Published private(set) var items: [RecentSearchEntity] = []
 
-    private let context: ModelContext
+    nonisolated static let defaultMaxEntries = 8
+
+    /// Nil until storage opens.
+    private var context: ModelContext?
     private let maxEntries: Int
 
-    init(context: ModelContext, maxEntries: Int = 8) {
+    init(context: ModelContext?, maxEntries: Int = RecentSearchStore.defaultMaxEntries) {
         self.context = context
         self.maxEntries = maxEntries
+        refresh()
+    }
+
+    /// Goes on with another store.
+    func use(_ context: ModelContext) {
+        self.context = context
         refresh()
     }
 
@@ -28,7 +37,7 @@ final class RecentSearchStore: ObservableObject, RecentSearchPersisting {
         )
 
         do {
-            items = try context.fetch(descriptor)
+            items = try context?.fetch(descriptor) ?? []
         } catch {
             NSLog("Unable to fetch recent searches: \(error.localizedDescription)")
             items = []
@@ -46,7 +55,7 @@ final class RecentSearchStore: ObservableObject, RecentSearchPersisting {
             existing.overview = show.overview
             existing.updatedAt = .now
         } else {
-            context.insert(
+            context?.insert(
                 RecentSearchEntity(
                     showID: show.id,
                     name: show.name,
@@ -62,7 +71,7 @@ final class RecentSearchStore: ObservableObject, RecentSearchPersisting {
 
     func clearAll() {
         for item in items {
-            context.delete(item)
+            context?.delete(item)
         }
         saveAndRefresh()
     }
@@ -73,7 +82,7 @@ final class RecentSearchStore: ObservableObject, RecentSearchPersisting {
         }
 
         for overflowItem in items.dropFirst(maxEntries) {
-            context.delete(overflowItem)
+            context?.delete(overflowItem)
         }
 
         saveAndRefresh()
@@ -81,7 +90,7 @@ final class RecentSearchStore: ObservableObject, RecentSearchPersisting {
 
     private func saveAndRefresh() {
         do {
-            try context.save()
+            try context?.save()
         } catch {
             NSLog("Unable to save recent searches: \(error.localizedDescription)")
         }

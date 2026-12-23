@@ -2,6 +2,7 @@ import SwiftUI
 
 struct LibraryView: View {
     @EnvironmentObject private var libraryStore: LibraryStore
+    @EnvironmentObject private var storage: LibraryStorage
     /// App-level: `LibraryRefreshCoordinator` keeps it current even while the Library is closed.
     @EnvironmentObject private var viewModel: LibraryViewModel
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
@@ -13,6 +14,7 @@ struct LibraryView: View {
     @State private var isFinishedExpanded = false
     @State private var isVisible = false
     @State private var visibilityID = UUID()
+    @State private var isSeeingChoices = false
 
     private struct ShelfChange {
         let original: TrackedShow
@@ -29,6 +31,10 @@ struct LibraryView: View {
             VStack(alignment: .leading, spacing: 22) {
                 header
 
+                if isMissingEarlierShows {
+                    EarlierShowsCard(isKept: storage.place == .newerShows) { isSeeingChoices = true }
+                }
+
                 if let error = viewModel.hydrationErrorMessage {
                     Label(error, systemImage: "info.circle")
                         .font(.footnote)
@@ -36,7 +42,11 @@ struct LibraryView: View {
                         .accessibilityIdentifier("library-hydration-banner")
                 }
 
-                if !viewModel.hasQueueSections {
+                if libraryStore.isMissingAccountShows {
+                    accountLoadState
+                } else if !viewModel.hasQueueSections, !(isMissingEarlierShows && trackedShows.isEmpty) {
+                    // With only the earlier shows missing, the card above says so, and "empty"
+                    // would contradict it.
                     emptyState
                 }
 
@@ -85,6 +95,17 @@ struct LibraryView: View {
         .onChange(of: libraryStore.activeScopeID) {
             pendingUndo = nil
         }
+        .fullScreenCover(isPresented: $isSeeingChoices) {
+            StorageProblemView { isSeeingChoices = false }
+        }
+        .onChange(of: storage.problem) {
+            if storage.problem == nil { isSeeingChoices = false }
+        }
+    }
+
+    /// Only a guest's: an account's shows are read again from the account.
+    private var isMissingEarlierShows: Bool {
+        storage.problem != nil && libraryStore.activeScopeID == LibraryStore.guestScopeID
     }
 
     private var queueSections: [LibraryViewModel.GuideSection] {
@@ -100,6 +121,33 @@ struct LibraryView: View {
             .font(.system(size: headingSize, design: .serif))
             .tracking(-1.8)
             .accessibilityAddTraits(.isHeader)
+    }
+
+    /// Until an account's shows have been read into a library that started without them.
+    private var accountLoadState: some View {
+        let isLoading = libraryStore.accountLoad == .loading
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 10) {
+                if isLoading { ProgressView().tint(WatchGuide.muted).accessibilityHidden(true) }
+                Text(verbatim: isLoading ? "Getting your library" : "Your library hasn\u{2019}t loaded yet")
+                    .font(.system(.title3, design: .serif))
+                    .accessibilityAddTraits(.isHeader)
+            }
+            Text(verbatim: accountLoadExplanation)
+                .font(.subheadline)
+                .foregroundStyle(WatchGuide.muted)
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier(isLoading ? "library-account-loading" : "library-account-unavailable")
+    }
+
+    private var accountLoadExplanation: String {
+        switch libraryStore.accountLoad {
+        case .loading:
+            "Your saved shows are loading from your account."
+        case .unavailable, nil:
+            "Your saved shows load from your account once Bingeable can reach it."
+        }
     }
 
     private var emptyState: some View {

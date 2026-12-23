@@ -30,14 +30,30 @@ final class LibraryStore: ObservableObject {
     @Published private(set) var items: [TrackedShowEntity] = []
     @Published private(set) var activeScopeID: String = guestScopeID
 
+    /// Set while the account's shows are being read into a library that starts without them (see
+    /// `use`), until they have been read.
+    enum AccountLoad {
+        case loading
+        /// The account couldn't be reached. It is tried again.
+        case unavailable
+    }
+
+    @Published private(set) var accountLoad: AccountLoad?
+
     // Nil belongs to rows saved by older builds, before sync acknowledgements
     // were persisted. Preserve those rows on their first successful sync.
-    private enum SyncState: String {
+    enum SyncState: String {
         case confirmed, pendingCreate, pendingEdit, pendingRemoval
     }
 
     private var storedItems: [TrackedShowEntity] = []
-    private let context: ModelContext
+    /// Nil until storage opens.
+    private var context: ModelContext?
+    /// Whether to read the account's shows before sending any change to them.
+    private var readsAccountFirst: Bool
+    private var accountLoadTimeout: Task<Void, Never>?
+    private var accountLoadRetry: Task<Void, Never>?
+    private let sleep: @Sendable (Duration) async throws -> Void
     private var syncService: (any LibrarySyncServicing)?
     private var syncTask: Task<Void, Never>?
     private var bootstrapTask: Task<Void, Never>?
@@ -81,14 +97,47 @@ final class LibraryStore: ObservableObject {
 
     private var observedWrite: ObservedWrite?
 
-    init(context: ModelContext) {
+    /// How long the account may take to answer before the Library says it hasn't loaded.
+    static let accountLoadLimit: Duration = .seconds(10)
+    static let accountLoadRetryDelay: Duration = .seconds(30)
+
+    init(
+        context: ModelContext?, readsAccountFirst: Bool = false,
+        sleep: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
+    ) {
         self.context = context
+        self.readsAccountFirst = readsAccountFirst
+        self.sleep = sleep
         refresh()
     }
 
     deinit {
         syncTask?.cancel()
         bootstrapTask?.cancel()
+        accountLoadTimeout?.cancel()
+        accountLoadRetry?.cancel()
+    }
+
+    /// Goes on with another store. With `readsAccountFirst`, that store may lack shows the account
+    /// has: nothing is sent before they have been read, and a show saved before that keeps the
+    /// shelf it has in the account.
+    func use(_ context: ModelContext, readsAccountFirst: Bool) {
+        self.context = context
+        self.readsAccountFirst = readsAccountFirst
+        refresh()
+        restartSession()
+    }
+
+    /// Whether the account's shows are still missing here.
+    var isMissingAccountShows: Bool {
+        accountLoad != nil && !storedItems.contains { $0.cloudSyncState == SyncState.confirmed.rawValue }
+    }
+
+    /// Reads the account's shows again after they couldn't be loaded.
+    func retryAccountLoad() {
+        guard accountLoad == .unavailable else { return }
+        stopReading()
+        startReader()
     }
 
     func configure(syncService: any LibrarySyncServicing) {
@@ -145,12 +194,18 @@ final class LibraryStore: ObservableObject {
         observation = nil
         bootstrapTask?.cancel()
         bootstrapTask = nil
+        accountLoadTimeout?.cancel()
+        accountLoadRetry?.cancel()
     }
 
     private func startReader() {
         let scope = activeScopeID
-        guard shouldSync(scopeID: scope), let syncService else { return }
+        guard context != nil, shouldSync(scopeID: scope), let syncService else {
+            accountLoad = nil
+            return
+        }
         let reader = self.reader
+        accountLoadDidStart()
         if visibleSources.isEmpty {
             // A window may leave before its first confirmed snapshot, with a
             // write already in flight. Start the fallback read after that write.
@@ -163,8 +218,9 @@ final class LibraryStore: ObservableObject {
                     guard let self, self.reader == reader else { return }
                     self.reconcile(remote: rows, scope: scope)
                 } catch {
-                    guard self?.reader == reader else { return }
+                    guard let self, self.reader == reader else { return }
                     NSLog("Unable to fetch the cloud library: %@", error.localizedDescription)
+                    self.accountLoadDidFail()
                 }
                 self?.bootstrapTask = nil
                 self?.enqueueSync()
@@ -182,15 +238,51 @@ final class LibraryStore: ObservableObject {
                     self.enqueueSync()
                 case let .failure(error):
                     NSLog("Unable to observe the cloud library: %@", error.localizedDescription)
+                    self.accountLoadDidFail()
                 }
             }
         } catch {
             NSLog("Unable to attach the cloud library listener: %@", error.localizedDescription)
+            accountLoadDidFail()
         }
         enqueueSync()
     }
 
+    private func accountLoadDidStart() {
+        guard readsAccountFirst, !hasRestoredSession else {
+            accountLoad = nil
+            return
+        }
+        accountLoad = .loading
+        accountLoadTimeout = Task { [weak self, sleep] in
+            guard (try? await sleep(Self.accountLoadLimit)) != nil, !Task.isCancelled else { return }
+            self?.accountLoadDidFail()
+        }
+    }
+
+    /// An open Library keeps listening by itself. Otherwise the account is read again from time to time.
+    private func accountLoadDidFail() {
+        guard accountLoad == .loading else { return }
+        accountLoadTimeout?.cancel()
+        accountLoad = .unavailable
+        accountLoadRetry = Task { [weak self, sleep] in
+            guard (try? await sleep(Self.accountLoadRetryDelay)) != nil, !Task.isCancelled else { return }
+            self?.retryAccountLoad()
+        }
+    }
+
+    private func accountLoadDidFinish() {
+        accountLoadTimeout?.cancel()
+        accountLoadRetry?.cancel()
+        accountLoad = nil
+    }
+
     func refresh() {
+        guard let context else {
+            storedItems = []
+            items = []
+            return
+        }
         let scopeID = activeScopeID
         let descriptor: FetchDescriptor<TrackedShowEntity>
         if scopeID == Self.guestScopeID {
@@ -262,7 +354,7 @@ final class LibraryStore: ObservableObject {
                 addedAt: addedAt
             )
             if shouldSync(scopeID: scopeID) { entity.cloudSyncState = SyncState.pendingCreate.rawValue }
-            context.insert(entity)
+            context?.insert(entity)
         }
 
         saveAndRefresh()
@@ -276,11 +368,15 @@ final class LibraryStore: ObservableObject {
             return
         }
 
-        if shouldSync(scopeID: scopeID) {
+        // A save made before the account's shows were read is undone here only: the account may have
+        // the show already, and nobody asked to remove it there.
+        let isUnread = readsAccountFirst && !hasRestoredSession
+            && existing.cloudSyncState == SyncState.pendingCreate.rawValue
+        if shouldSync(scopeID: scopeID), !isUnread {
             existing.cloudSyncState = SyncState.pendingRemoval.rawValue
             existing.updatedAt = .now
         } else {
-            context.delete(existing)
+            context?.delete(existing)
         }
         saveAndRefresh()
         enqueueSync()
@@ -302,10 +398,10 @@ final class LibraryStore: ObservableObject {
 
     func clearAll() {
         let descriptor = FetchDescriptor<TrackedShowEntity>()
-        let allItems = (try? context.fetch(descriptor)) ?? []
+        let allItems = (try? context?.fetch(descriptor)) ?? []
 
         for item in allItems {
-            context.delete(item)
+            context?.delete(item)
         }
 
         saveAndRefresh()
@@ -318,8 +414,10 @@ final class LibraryStore: ObservableObject {
         removeRows(ofAccount: uid) { _ in true }
     }
 
-    /// Deletes the rows the account's cloud library already has. Unsent edits stay.
-    func removeConfirmedRows(ofAccount uid: String) {
+    /// Deletes the rows the account's cloud library already has. Unsent edits stay. Returns whether
+    /// it worked.
+    @discardableResult
+    func removeConfirmedRows(ofAccount uid: String) -> Bool {
         removeRows(ofAccount: uid) { $0.cloudSyncState == SyncState.confirmed.rawValue }
     }
 
@@ -327,6 +425,7 @@ final class LibraryStore: ObservableObject {
     private func removeRows(ofAccount uid: String, where matches: (TrackedShowEntity) -> Bool) -> Bool {
         // Guest rows, and older rows saved without a scope, belong to no account.
         guard Self.normalizeScopeID(uid) != Self.guestScopeID else { return true }
+        guard let context else { return false }
         do {
             let rows = try context.fetch(FetchDescriptor<TrackedShowEntity>(
                 predicate: #Predicate<TrackedShowEntity> { $0.scopeID == uid }
@@ -362,7 +461,7 @@ final class LibraryStore: ObservableObject {
     private func saveAndRefresh() -> Bool {
         var isSaved = true
         do {
-            try context.save()
+            try context?.save()
         } catch {
             NSLog("Unable to save library changes: \(error.localizedDescription)")
             isSaved = false
@@ -394,14 +493,14 @@ final class LibraryStore: ObservableObject {
         }
 
         do {
-            try context.save()
+            try context?.save()
             storedItems.sort { $0.updatedAt > $1.updatedAt }
         } catch {
             NSLog("Unable to migrate scoped library items: \(error.localizedDescription)")
         }
     }
 
-    private static func normalizeScopeID(_ scopeID: String) -> String {
+    static func normalizeScopeID(_ scopeID: String) -> String {
         let trimmed = scopeID.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty || trimmed == "signed_out" {
             return guestScopeID
@@ -425,6 +524,7 @@ final class LibraryStore: ObservableObject {
     private func enqueueSync() {
         let scope = activeScopeID
         guard shouldSync(scopeID: scope), scope != pausedScopeID, let syncService, bootstrapTask == nil,
+              !readsAccountFirst || hasRestoredSession,
               storedItems.contains(where: needsWrite) else { return }
         let session = self.session
         let previous = syncTask
@@ -455,7 +555,9 @@ final class LibraryStore: ObservableObject {
                 return
             }
         }
+        let isFirstRead = readsAccountFirst && !hasRestoredSession
         hasRestoredSession = true
+        accountLoadDidFinish()
         if let write = observedWrite {
             observedWrite?.observe(byID[write.showID])
         }
@@ -471,19 +573,23 @@ final class LibraryStore: ObservableObject {
                 }
                 item.cloudSyncState = SyncState.confirmed.rawValue
             }
+            if isFirstRead, other != nil, item.cloudSyncState == SyncState.pendingCreate.rawValue {
+                // Saved again only because it hadn't loaded yet. The account's copy counts.
+                item.cloudSyncState = SyncState.confirmed.rawValue
+            }
             guard item.cloudSyncState == SyncState.confirmed.rawValue else { continue }
             if let other {
                 if local != other {
                     applyRemoteTrackedShow(other, scopeID: scope)
                 }
             } else {
-                context.delete(item)
+                context?.delete(item)
             }
         }
         for other in byID.values {
             applyRemoteTrackedShow(other, scopeID: scope)
         }
-        if context.hasChanges { saveAndRefresh() }
+        if context?.hasChanges == true { saveAndRefresh() }
     }
 
     private func flush(
@@ -510,7 +616,7 @@ final class LibraryStore: ObservableObject {
         if let result {
             applyRemoteTrackedShow(result.preservingDates(of: show), scopeID: scope)
         } else {
-            context.delete(current)
+            context?.delete(current)
         }
         saveAndRefresh()
     }
@@ -538,7 +644,7 @@ final class LibraryStore: ObservableObject {
                 updatedAt: trackedShow.updatedAt
             )
             entity.cloudSyncState = SyncState.confirmed.rawValue
-            context.insert(entity)
+            context?.insert(entity)
         }
     }
 }

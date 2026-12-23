@@ -4,6 +4,7 @@ import SwiftUI
 struct LaunchGateView: View {
     @EnvironmentObject private var sessionManager: SessionManager
     @EnvironmentObject private var usernameGate: AccountUsernameGate
+    @EnvironmentObject private var storage: LibraryStorage
     @StateObject private var router = AuthRouter()
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -31,15 +32,19 @@ struct LaunchGateView: View {
         .environmentObject(router)
         .overlay(alignment: .top) {
             let deleteAgain = sessionManager.showsIncompleteDeletionNotice ? screen.deleteAgain : nil
+            let recovery = sessionManager.authState == .guestLocal ? storage.recovery : nil
             ZStack {
                 if let deleteAgain {
                     IncompleteDeletionBanner(deleteAgain: deleteAgain) {
                         sessionManager.dismissIncompleteDeletionNotice()
                     }
                     .transition(reduceMotion ? .opacity : .move(edge: .top).combined(with: .opacity))
+                } else if let recovery {
+                    DropInNotice(text: recovery.message, identifier: "earlier-shows-back", dismiss: storage.dismissRecovery)
+                        .transition(reduceMotion ? .opacity : .move(edge: .top).combined(with: .opacity))
                 }
             }
-            .animation(.easeOut(duration: 0.25), value: deleteAgain != nil)
+            .animation(.easeOut(duration: 0.25), value: deleteAgain != nil || recovery != nil)
         }
         // Here, not on Sign in, which is replaced as soon as the new sign-in works.
         .passwordResetSheet($router.passwordReset)

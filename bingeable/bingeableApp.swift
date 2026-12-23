@@ -23,6 +23,7 @@ struct bingeableApp: App {
     @UIApplicationDelegateAdaptor(FirebaseAppDelegate.self) private var firebaseAppDelegate
 #endif
     @StateObject private var appContainer: AppContainer
+    @StateObject private var libraryStorage: LibraryStorage
     @StateObject private var libraryStore: LibraryStore
     @StateObject private var recentSearchStore: RecentSearchStore
     @StateObject private var profileSettingsStore: ProfileSettingsStore
@@ -30,7 +31,6 @@ struct bingeableApp: App {
     @StateObject private var libraryViewModel: LibraryViewModel
     @Environment(\.scenePhase) private var scenePhase
 
-    private let modelContainer: ModelContainer
     private let libraryScopeSubscription: AnyCancellable
     private let libraryRefreshCoordinator: LibraryRefreshCoordinator
     /// Held for the app's lifetime; the subscription below feeds it every auth state.
@@ -39,25 +39,40 @@ struct bingeableApp: App {
     private let sessionRestoredSubscription: AnyCancellable
     private let sessionCheckScheduler: SessionCheckScheduler
     private let accountDeletionSubscriptions: [AnyCancellable]
+    private let storageSubscriptions: [AnyCancellable]
 
     init() {
         FirebaseBootstrap.configureIfAvailable()
         ArtworkPipeline.install()
 
-        self.init(modelContainer: Self.makeModelContainer(), appContainer: AppContainer())
+#if DEBUG
+        let storage = LibraryStorageUITestScript.current?.makeStorage() ?? LibraryStorage()
+#else
+        let storage = LibraryStorage()
+#endif
+        self.init(libraryStorage: storage, appContainer: AppContainer())
     }
 
     /// Everything launch connects. Tests pass storage and services of their own.
     init(
-        modelContainer container: ModelContainer,
+        libraryStorage: LibraryStorage,
         appContainer: AppContainer,
         profileSettingsStore injectedSettingsStore: ProfileSettingsStore? = nil,
         defaults: UserDefaults = .standard
     ) {
-        self.modelContainer = container
+        libraryStorage.isSignedIn = { [weak session = appContainer.sessionManager] in
+            if case .signedIn = session?.authState { true } else { false }
+        }
+        libraryStorage.start()
 
-        let libraryStore = LibraryStore(context: container.mainContext)
-        let recentSearchStore = RecentSearchStore(context: container.mainContext)
+        let libraryStore = LibraryStore(
+            context: libraryStorage.container?.mainContext, readsAccountFirst: libraryStorage.place != .library
+        )
+        let recentSearchStore = RecentSearchStore(context: libraryStorage.container?.mainContext)
+        libraryStorage.didOpen = { [weak libraryStorage] container in
+            libraryStore.use(container.mainContext, readsAccountFirst: libraryStorage?.place != .library)
+            recentSearchStore.use(container.mainContext)
+        }
         let profileSettingsStore = injectedSettingsStore ?? ProfileSettingsStore()
         let regionSettings = RegionSettings()
         let environment = ProcessInfo.processInfo.environment
@@ -96,6 +111,7 @@ struct bingeableApp: App {
             .map(\.libraryScopeIdentifier)
             .removeDuplicates()
             .sink { scopeID in
+                libraryStorage.accountDidSignIn(uid: scopeID)
                 libraryStore.setActiveScope(scopeID)
                 artworkScopeObserver.scopeDidChange(to: scopeID)
                 libraryRefreshCoordinator.scopeDidChange(to: libraryStore.activeScopeID)
@@ -140,12 +156,13 @@ struct bingeableApp: App {
         )
 
         let localData = LocalAccountData(
-            libraryStore: libraryStore, profileSettingsStore: profileSettingsStore,
+            libraryStorage: libraryStorage, libraryStore: libraryStore, profileSettingsStore: profileSettingsStore,
             readinessStore: readinessStore, showDetailSnapshots: appContainer.showDetailSnapshots, defaults: defaults
         )
         accountDeletionSubscriptions = [
             libraryPause,
             appContainer.sessionManager.pausedSyncUID.sink { _ in profileSyncController.syncPauseDidChange() },
+            appContainer.sessionManager.deletionWithdrawn.sink { libraryStorage.withdrawAccountDeletion() },
             appContainer.sessionManager.accountEnded.sink { [weak session = appContainer.sessionManager] ended in
                 if localData.accountDidEnd(ended), ended.reason == .deleted {
                     session?.deletedAccountDataWasRemoved(uid: ended.uid)
@@ -157,12 +174,29 @@ struct bingeableApp: App {
 
         sessionCheckScheduler = SessionCheckScheduler(session: appContainer.sessionManager)
 
+        let connection = Task { [weak libraryStore] in
+            for await isOnline in SessionCheckScheduler.networkPath() where isOnline {
+                libraryStore?.retryAccountLoad()
+            }
+        }
+        storageSubscriptions = [
+            AnyCancellable(connection.cancel),
+            NotificationCenter.default.publisher(for: UIApplication.protectedDataDidBecomeAvailableNotification)
+                .receive(on: DispatchQueue.main)
+                .sink { _ in
+                    MainActor.assumeIsolated {
+                        libraryStorage.appDidBecomeActive()
+                    }
+                }
+        ]
+
         if let rawSeedCount = environment["UI_TEST_LIBRARY_SEED_COUNT"],
            let seedCount = Int(rawSeedCount),
            seedCount > 0 {
             Self.seedLibraryForUITests(count: seedCount, store: libraryStore)
         }
         _appContainer = StateObject(wrappedValue: appContainer)
+        _libraryStorage = StateObject(wrappedValue: libraryStorage)
         _libraryStore = StateObject(wrappedValue: libraryStore)
         _recentSearchStore = StateObject(wrappedValue: recentSearchStore)
         _profileSettingsStore = StateObject(wrappedValue: profileSettingsStore)
@@ -176,6 +210,7 @@ struct bingeableApp: App {
                 .environmentObject(appContainer)
                 .environmentObject(appContainer.sessionManager)
                 .environmentObject(appContainer.usernameGate)
+                .environmentObject(libraryStorage)
                 .environmentObject(libraryStore)
                 .environmentObject(recentSearchStore)
                 .environmentObject(profileSettingsStore)
@@ -185,12 +220,13 @@ struct bingeableApp: App {
                     scenePhaseDidChange(phase)
                 }
         }
-        .modelContainer(modelContainer)
     }
 
     func scenePhaseDidChange(_ phase: ScenePhase) {
         if phase == .active {
             appContainer.prewarmCatalogCredentials()
+            libraryStorage.appDidBecomeActive()
+            libraryStore.retryAccountLoad()
         }
         libraryRefreshCoordinator.scenePhaseDidChange(phase)
         sessionCheckScheduler.scenePhaseDidChange(phase)
@@ -214,21 +250,6 @@ struct bingeableApp: App {
         case let .signedIn(uid, email): ProfileScopeKey(accountUID: uid, email: email)
         case .guestLocal: .guest
         case .signedOut: nil
-        }
-    }
-
-    private static func makeModelContainer() -> ModelContainer {
-        do {
-            return try ModelContainer(for: TrackedShowEntity.self, RecentSearchEntity.self)
-        } catch {
-            // If migration fails, keep the app launchable by falling back to an in-memory store.
-            NSLog("Failed to open persistent ModelContainer: \(error.localizedDescription)")
-            let fallback = ModelConfiguration(isStoredInMemoryOnly: true)
-            return try! ModelContainer(
-                for: TrackedShowEntity.self,
-                RecentSearchEntity.self,
-                configurations: fallback
-            )
         }
     }
 
