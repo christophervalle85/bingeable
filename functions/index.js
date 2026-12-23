@@ -21,7 +21,7 @@ const {runHealth, thrownRunHealth} = require("./run-health");
 const {createSearchStore} = require("./search-store");
 const {createSearchHandler, createSearchReporter, createTMDBSearch} = require("./search-catalog");
 const {createTMDBLimiter} = require("./tmdb-limiter");
-const {createShowDetailStore} = require("./show-detail-store");
+const {createShowDetailStore, tripTMDBBreaker} = require("./show-detail-store");
 const {createShowDetailHandler, createTMDBDetail} = require("./show-detail");
 const {createAccountDeletion} = require("./account-deletion");
 const {createPasswordReset} = require("./password-reset");
@@ -73,6 +73,17 @@ logger.info("Search limits", {profile: settings.profile, shards: searchLimits.sh
 // Search and the job must agree on this one: they share one caption fence.
 const useShowEvidence = () => settingValue(settings.showEvidence, () => showEvidence.value());
 
+// TMDB told the job to slow down. Search and Show Detail use the same key, so
+// open the pause they already obey. Best effort: the run carries on without it.
+async function pauseTMDBMisses() {
+  try {
+    await tripTMDBBreaker(getFirestore(), {now: Date.now()});
+    logger.warn("Catalog job opened the shared TMDB pause");
+  } catch (error) {
+    logger.error("Catalog job could not open the shared TMDB pause", {code: error?.code ?? "none"});
+  }
+}
+
 // Every 6 hours. The settings table says which of the four slots do any work.
 exports.syncCatalogScheduled = onSchedule({
   schedule: "0 */6 * * *",
@@ -92,7 +103,8 @@ exports.syncCatalogScheduled = onSchedule({
     return;
   }
   const store = createFirestoreCatalogStore(getFirestore());
-  const createSource = budget => createCatalogSource({apiKey: tmdbKey.value(), language: language.value(), ...budget});
+  const createSource = budget => createCatalogSource({apiKey: tmdbKey.value(), language: language.value(),
+    onThrottled: pauseTMDBMisses, ...budget});
   const campaign = settingValue(settings.verificationCampaign, () => verificationCampaign.value());
   if (campaign) {
     const result = await runDiscoverVerification({projectID, campaign, store, createSource});

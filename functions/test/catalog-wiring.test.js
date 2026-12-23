@@ -27,7 +27,8 @@ const ENV = {
 };
 
 // A fake Admin Firestore holding documents by path. Only what index.js's
-// protection path uses: doc().get() and runTransaction with get/set(merge).
+// protection path and the shared TMDB pause use: doc().get() and
+// runTransaction with get/set(merge).
 function fakeFirestore() {
   const docs = new Map();
   const writes = [];
@@ -35,7 +36,10 @@ function fakeFirestore() {
   const db = {
     docs, writes, reads: 0,
     doc: docPath => ({path: docPath, get: async () => { db.reads += 1; return snapshot(docPath); }}),
-    collection: name => { throw new Error("unexpected collection " + name); },
+    collection: name => {
+      if (name !== "catalogDetailBudgets") throw new Error("unexpected collection " + name);
+      return {doc: id => db.doc(name + "/" + id)};
+    },
     runTransaction: async fn => fn({
       get: async ref => snapshot(ref.path),
       set: (ref, data, options) => {
@@ -480,10 +484,37 @@ test("AC2: development with CATALOG_SYNC_LIMIT=500 runs 60 shows and 200 request
 test("AC2: a run TMDB throttles is logged with tmdbThrottled true and the request it made", async t => {
   for (const [project, caps] of [["bingeable-b8e5e", {titleLimit: 60, requestLimit: 200}],
     ["bingeable-prod", {titleLimit: 60, requestLimit: 200}]]) {
+    const before = Date.now();
     const run = await scheduledRun(t, {GCLOUD_PROJECT: project, CATALOG_SYNC_LIMIT: "500"}, 12, {throttle: true});
     assertRun(run, {...caps, throttled: true, requests: 1}, project + " throttled");
     assert.equal(run.catalog.created[0].remainingRequests, 0, project);
+    // The pause Search and Show Detail obey is open for 10 minutes.
+    assert.deepEqual(run.db.writes.map(write => write.path), ["catalogDetailBudgets/breaker"], project);
+    const {retryAt} = run.db.docs.get("catalogDetailBudgets/breaker");
+    assert.ok(retryAt >= before + 600000 && retryAt <= Date.now() + 600000, project);
+    assert.ok(run.logs.some(log => log.message === "Catalog job opened the shared TMDB pause"), project);
   }
+});
+
+test("a run TMDB doesn't throttle leaves the shared pause alone", async t => {
+  const run = await scheduledRun(t, {GCLOUD_PROJECT: "bingeable-prod"});
+  assert.equal(run.error, null);
+  assert.deepEqual(run.db.writes, []);
+});
+
+test("a pause that can't be opened is logged with a code only, and the run still finishes", async t => {
+  const detailStore = require("../show-detail-store");
+  const loaded = loadIndex({env: {GCLOUD_PROJECT: "bingeable-prod", FIREBASE_CONFIG: undefined}, recordCatalog: {throttle: true},
+    extraStubs: {"./show-detail-store": {...detailStore, tripTMDBBreaker: async () => {
+      throw Object.assign(new Error("secret detail"), {code: 14});
+    }}}});
+  t.after(loaded.restore);
+  await loaded.exported.syncCatalogScheduled.run(slotEvent(12));
+  loaded.restore();
+  const failure = loaded.logs.find(log => log.message === "Catalog job could not open the shared TMDB pause");
+  assert.deepEqual([failure?.severity, failure?.fields], ["error", {code: 14}]);
+  assert.equal(JSON.stringify(loaded.logs).includes("secret detail"), false);
+  assert.equal(runLog(loaded.logs)?.fields.tmdbThrottled, true);
 });
 
 // ---- Run health decides the log severity --------------------------------------

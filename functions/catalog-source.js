@@ -1,6 +1,6 @@
-// All TMDB traffic for one scheduled run passes through this budget. The
-// default is production's per-run budget; a caller may ask for up to
-// MAX_REQUESTS (development's cap, from catalogRunCaps).
+// All TMDB traffic for one scheduled run passes through this budget: the
+// default, and the most a caller may ask for. Each project's number is in
+// catalog-projects.js.
 const DEFAULT_REQUESTS = 100;
 const MAX_REQUESTS = 200;
 // Show and season bodies are read as a stream and capped by decompressed
@@ -186,8 +186,10 @@ function classifyChanges(data) {
     ...(completeScope ? {affectedSeasons: [...affected].sort((a, b) => a - b)} : {})};
 }
 
+// `onThrottled` is called once, when TMDB first answers 429. It is awaited, and
+// must not throw.
 function createCatalogSource({apiKey, language = "en-US", fetchImpl = globalThis.fetch,
-  requestLimit = DEFAULT_REQUESTS, beforeRequest, afterRequest}) {
+  requestLimit = DEFAULT_REQUESTS, beforeRequest, afterRequest, onThrottled}) {
   if (!apiKey || typeof apiKey !== "string") throw new Error("TMDB_API_KEY is missing");
   if (!Number.isInteger(requestLimit) || requestLimit < 0 || requestLimit > MAX_REQUESTS) {
     throw new Error("Invalid catalog request budget");
@@ -214,7 +216,10 @@ function createCatalogSource({apiKey, language = "en-US", fetchImpl = globalThis
     } finally {
       if (afterRequest) await afterRequest();
     }
-    if (response.status === 429) throttled = true;
+    if (response.status === 429 && !throttled) {
+      throttled = true;
+      if (onThrottled) await onThrottled();
+    }
     if (!response.ok) {
       await cancelBody(response.body);
       const error = new Error(`TMDB returned HTTP ${response.status}`);
@@ -329,5 +334,5 @@ function createCatalogSource({apiKey, language = "en-US", fetchImpl = globalThis
   };
 }
 
-module.exports = {createCatalogSource, DEFAULT_REQUESTS, MAX_REQUESTS, SEASON_TIMEOUT_MS, SEASON_BATCH_TIMEOUT_MS, SEASON_BATCH_MAX_BYTES,
+module.exports = {createCatalogSource, MAX_REQUESTS, SEASON_TIMEOUT_MS, SEASON_BATCH_TIMEOUT_MS, SEASON_BATCH_MAX_BYTES,
   SEASON_BATCH_MAX_SEASONS, RESPONSE_MAX_BYTES, CHANGE_LIST_MAX_BYTES};
