@@ -210,7 +210,7 @@ private final class DeviceData {
             show: LocalAccountDataTests.show(1), episodesBySeason: [:], lastRefreshAt: nil, watchAvailability: nil
         ))
         data = LocalAccountData(
-            libraryStore: library, profileSettingsStore: profiles, readinessStore: readiness,
+            libraryStorage: LibraryStorage(open: container, defaults: defaults), libraryStore: library, profileSettingsStore: profiles, readinessStore: readiness,
             showDetailSnapshots: snapshots, defaults: defaults
         )
     }

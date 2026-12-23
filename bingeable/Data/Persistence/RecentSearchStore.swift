@@ -13,12 +13,26 @@ protocol RecentSearchPersisting: AnyObject {
 final class RecentSearchStore: ObservableObject, RecentSearchPersisting {
     @Published private(set) var items: [RecentSearchEntity] = []
 
-    private let context: ModelContext
-    private let maxEntries: Int
+    nonisolated static let defaultMaxEntries = 8
 
-    init(context: ModelContext, maxEntries: Int = 8) {
+    /// Nil until storage opens.
+    private var context: ModelContext?
+    private let maxEntries: Int
+    private let writer: LibraryWriter
+
+    init(
+        context: ModelContext?, maxEntries: Int = RecentSearchStore.defaultMaxEntries, writer: LibraryWriter? = nil
+    ) {
         self.context = context
         self.maxEntries = maxEntries
+        self.writer = writer ?? LibraryWriter()
+        refresh()
+    }
+
+    /// Goes on with another store.
+    func use(_ context: ModelContext) {
+        self.context = context
+        items = []
         refresh()
     }
 
@@ -28,10 +42,10 @@ final class RecentSearchStore: ObservableObject, RecentSearchPersisting {
         )
 
         do {
-            items = try context.fetch(descriptor)
+            items = try context?.fetch(descriptor) ?? []
         } catch {
-            NSLog("Unable to fetch recent searches: \(error.localizedDescription)")
-            items = []
+            // What was read before still stands.
+            NSLog("Unable to fetch recent searches: %@", LibraryWriter.describe(error))
         }
     }
 
@@ -40,31 +54,30 @@ final class RecentSearchStore: ObservableObject, RecentSearchPersisting {
     }
 
     func record(show: Show) {
-        if let existing = items.first(where: { $0.showID == show.id }) {
-            existing.name = show.name
-            existing.posterPath = show.posterPath
-            existing.overview = show.overview
-            existing.updatedAt = .now
-        } else {
-            context.insert(
-                RecentSearchEntity(
-                    showID: show.id,
-                    name: show.name,
-                    posterPath: show.posterPath,
-                    overview: show.overview
+        write { context in
+            if let existing = items.first(where: { $0.showID == show.id }) {
+                existing.name = show.name
+                existing.posterPath = show.posterPath
+                existing.overview = show.overview
+                existing.updatedAt = .now
+            } else {
+                context.insert(
+                    RecentSearchEntity(
+                        showID: show.id,
+                        name: show.name,
+                        posterPath: show.posterPath,
+                        overview: show.overview
+                    )
                 )
-            )
+            }
         }
-
-        saveAndRefresh()
         pruneOverflowIfNeeded()
     }
 
     func clearAll() {
-        for item in items {
-            context.delete(item)
+        write { context in
+            for item in items { context.delete(item) }
         }
-        saveAndRefresh()
     }
 
     private func pruneOverflowIfNeeded() {
@@ -72,18 +85,18 @@ final class RecentSearchStore: ObservableObject, RecentSearchPersisting {
             return
         }
 
-        for overflowItem in items.dropFirst(maxEntries) {
-            context.delete(overflowItem)
+        write { context in
+            for overflowItem in items.dropFirst(maxEntries) { context.delete(overflowItem) }
         }
-
-        saveAndRefresh()
     }
 
-    private func saveAndRefresh() {
+    /// Recent searches are a convenience, so a failure is only logged.
+    private func write(_ change: (ModelContext) -> Void) {
+        guard let context else { return }
         do {
-            try context.save()
+            try writer.write(to: context) { change(context) }
         } catch {
-            NSLog("Unable to save recent searches: \(error.localizedDescription)")
+            NSLog("Unable to save recent searches: %@", LibraryWriter.describe(error))
         }
 
         refresh()

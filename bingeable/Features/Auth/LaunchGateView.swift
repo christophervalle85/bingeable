@@ -4,8 +4,13 @@ import SwiftUI
 struct LaunchGateView: View {
     @EnvironmentObject private var sessionManager: SessionManager
     @EnvironmentObject private var usernameGate: AccountUsernameGate
+    @EnvironmentObject private var storage: LibraryStorage
+    @EnvironmentObject private var libraryStore: LibraryStore
     @StateObject private var router = AuthRouter()
+    @State private var noticePlacement = NoticePlacement()
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
 
     var body: some View {
         let screen = Self.screen(
@@ -29,17 +34,35 @@ struct LaunchGateView: View {
             }
         }
         .environmentObject(router)
+        .environment(noticePlacement)
         .overlay(alignment: .top) {
             let deleteAgain = sessionManager.showsIncompleteDeletionNotice ? screen.deleteAgain : nil
+            let recovery = sessionManager.authState == .guestLocal ? storage.recovery : nil
+            let failedChange = screen == .app ? libraryStore.failedChange : nil
             ZStack {
-                if let deleteAgain {
+                // First, because it answers what the person has just done.
+                if let failedChange {
+                    DropInNotice(
+                        text: failedChange.message(deviceName: UIDevice.current.model), identifier: "change-not-saved",
+                        dismiss: libraryStore.dismissFailedChange
+                    )
+                    // Each failure is its own message, also right after the same one.
+                    .id(failedChange.id)
+                    .transition(reduceMotion ? .opacity : .move(edge: .top).combined(with: .opacity))
+                } else if let deleteAgain {
                     IncompleteDeletionBanner(deleteAgain: deleteAgain) {
                         sessionManager.dismissIncompleteDeletionNotice()
                     }
                     .transition(reduceMotion ? .opacity : .move(edge: .top).combined(with: .opacity))
+                } else if let recovery {
+                    DropInNotice(text: recovery.message, identifier: "earlier-shows-back", dismiss: storage.dismissRecovery)
+                        .transition(reduceMotion ? .opacity : .move(edge: .top).combined(with: .opacity))
                 }
             }
-            .animation(.easeOut(duration: 0.25), value: deleteAgain != nil)
+            .padding(.top, noticePlacement.topPadding(isNarrow: horizontalSizeClass == .compact && verticalSizeClass == .regular))
+            .animation(.easeOut(duration: 0.25), value: deleteAgain != nil || recovery != nil)
+            // A second failure drops in again, or the tap would seem to have done nothing.
+            .animation(.easeOut(duration: 0.25), value: failedChange?.id)
         }
         // Here, not on Sign in, which is replaced as soon as the new sign-in works.
         .passwordResetSheet($router.passwordReset)

@@ -210,11 +210,16 @@ final class SessionManager: ObservableObject {
     /// The account this app itself is signing out, until its auth event arrives.
     private var signedOutUID: String?
     private let accountEndedSubject = PassthroughSubject<EndedAccount, Never>()
+    private let deletionWithdrawnSubject = PassthroughSubject<Void, Never>()
     /// An account that is no longer signed in because it was deleted or Firebase ended its
     /// session, sent after `authState` changes. The same account is sent again, as `.deleted`,
     /// if that answer arrives later.
     var accountEnded: AnyPublisher<EndedAccount, Never> {
         accountEndedSubject.eraseToAnyPublisher()
+    }
+    /// A deletion that was asked for here changed nothing, or was given up: the account stays.
+    var deletionWithdrawn: AnyPublisher<Void, Never> {
+        deletionWithdrawnSubject.eraseToAnyPublisher()
     }
 
     enum SessionCheckNeed: Equatable {
@@ -430,8 +435,12 @@ final class SessionManager: ObservableObject {
 
     /// Firebase, or the deletion itself, says the account no longer exists.
     private func noteDeleted(_ account: AuthSessionUser) {
+        let isBeingDeletedHere = deletionCount > 0 && heldAccount?.uid == account.uid
+        let wasNoted = accountToRemove?.uid == account.uid && accountToRemove?.wasRequestedHere == true
         deletedUID = account.uid
-        accountToRemove = EndedAccount(account, reason: .deleted)
+        var ended = EndedAccount(account, reason: .deleted)
+        ended.wasRequestedHere = isBeingDeletedHere || deletionRequest?.uid == account.uid || wasNoted
+        accountToRemove = ended
         // Firebase can sign the account out before its answer gets here.
         if let endedAccount, endedAccount.uid == account.uid { accountWasDeleted(endedAccount) }
     }
@@ -819,7 +828,11 @@ final class SessionManager: ObservableObject {
     /// Runs to the end even if the calling task is cancelled.
     func deleteAccount(using service: any AccountDeleting) async throws {
         deletionCount += 1
-        defer { deletionCount -= 1 }
+        let uid = remoteUser?.uid
+        defer {
+            deletionCount -= 1
+            if deletionRequest == nil, deletedUID != uid { deletionWithdrawnSubject.send() }
+        }
         try await performSerializedAuthOperation { [self] in
             endPasswordReset()
             guard let account = remoteUser, authAdapter.currentUser()?.uid == account.uid else {
@@ -931,7 +944,8 @@ final class SessionManager: ObservableObject {
     private func accountWasDeleted(_ account: AuthSessionUser) {
         endedAccount = nil
         // First, so that something is left to pick up again if this is cut short.
-        accountEndedSubject.send(EndedAccount(account, reason: .deleted))
+        let ended = accountToRemove.flatMap { $0.uid == account.uid ? $0 : nil }
+        accountEndedSubject.send(ended ?? EndedAccount(account, reason: .deleted))
         dropRecords { $0.uid == account.uid }
         if authState == .signedOut { showsAccountDeletedNotice = true }
     }
@@ -1074,6 +1088,7 @@ final class SessionManager: ObservableObject {
                 // First, so that closing the app in between can't lose the message.
                 abandonedDeletion = request
                 deletionRequest = nil
+                deletionWithdrawnSubject.send()
             }
         case .ended:
             // A save that may still be running would end the next session as well.
@@ -1375,12 +1390,16 @@ private extension EndedAccount {
     /// Only deleted accounts are stored.
     init?(stored: [String: Any]?) {
         guard let uid = stored?["uid"] as? String else { return nil }
-        self.init(uid: uid, email: stored?["email"] as? String, reason: .deleted)
+        self.init(
+            uid: uid, email: stored?["email"] as? String, reason: .deleted,
+            wasRequestedHere: stored?["requestedHere"] as? Bool == true
+        )
     }
 
     var stored: [String: Any] {
-        var fields = ["uid": uid]
+        var fields: [String: Any] = ["uid": uid]
         fields["email"] = email
+        if wasRequestedHere { fields["requestedHere"] = true }
         return fields
     }
 }

@@ -12,6 +12,8 @@ private struct AccountDeletionConfirmation: ViewModifier {
     @Binding var isPresented: Bool
     let delete: () -> Void
 
+    @EnvironmentObject private var storage: LibraryStorage
+    @EnvironmentObject private var sessionManager: SessionManager
     @State private var isConfirmed = false
 
     func body(content: Content) -> some View {
@@ -24,7 +26,10 @@ private struct AccountDeletionConfirmation: ViewModifier {
             isConfirmed = false
             delete()
         } content: {
-            DeleteAccountSheet {
+            DeleteAccountSheet(effects: storage.deletionEffects) {
+                if case let .signedIn(uid, _) = sessionManager.authState {
+                    storage.confirmAccountDeletion(uid: uid)
+                }
                 isConfirmed = true
                 isPresented = false
             } cancel: {
@@ -34,53 +39,41 @@ private struct AccountDeletionConfirmation: ViewModifier {
     }
 }
 
-/// A paper sheet as tall as its text. Swiping it down keeps the account, like its second button.
+/// Swiping the sheet down keeps the account, like its second button.
 private struct DeleteAccountSheet: View {
+    let effects: [LibraryStorage.DeletionEffect]
     let confirm: () -> Void
     let cancel: () -> Void
 
-    @State private var height: CGFloat = 0
-
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 0) {
-                Text(verbatim: "Delete your account?")
-                    .font(.system(.title, design: .serif))
-                    .tracking(-0.8)
-                    .accessibilityAddTraits(.isHeader)
-                    .accessibilityIdentifier("delete-account-title")
-                Text(verbatim: "This is permanent and happens right away. Your profile, photo, username and saved shows will be deleted.")
-                    .font(.body)
-                    .foregroundStyle(WatchGuide.muted)
-                    .padding(.top, 8)
-                VStack(spacing: 12) {
-                    Button(role: .destructive, action: confirm) {
-                        Text(verbatim: "Delete account")
-                    }
-                    .buttonStyle(AuthPillButtonStyle(kind: .destructive))
-                    .accessibilityIdentifier("delete-account-confirm")
-                    Button(action: cancel) {
-                        Text(verbatim: "Keep my account")
-                    }
-                    .buttonStyle(AuthPillButtonStyle(kind: .secondary))
-                    .accessibilityIdentifier("delete-account-cancel")
-                }
-                .padding(.top, 24)
+        PaperQuestionSheet(
+            title: "Delete your account?",
+            paragraphs: [
+                "This is permanent and happens right away. Your profile, photo, username and saved shows will be deleted."
+            ] + effects.map(\.explanation),
+            identifier: "delete-account"
+        ) {
+            Button(role: .destructive, action: confirm) {
+                Text(verbatim: "Delete account")
             }
-            .fixedSize(horizontal: false, vertical: true)
-            .frame(maxWidth: 460, alignment: .leading)
-            .padding(.horizontal, 24)
-            .padding(.top, 32)
-            .padding(.bottom, 16)
-            .frame(maxWidth: .infinity)
-            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height = $0 }
+            .buttonStyle(AuthPillButtonStyle(kind: .destructive))
+            .accessibilityIdentifier("delete-account-confirm")
+            Button(action: cancel) {
+                Text(verbatim: "Keep my account")
+            }
+            .buttonStyle(AuthPillButtonStyle(kind: .secondary))
+            .accessibilityIdentifier("delete-account-cancel")
         }
-        .scrollBounceBehavior(.basedOnSize)
-        .foregroundStyle(WatchGuide.ink)
-        .tint(WatchGuide.green)
-        .preferredColorScheme(.light)
-        .presentationBackground(WatchGuide.paper)
-        .presentationDetents([height > 0 ? .height(height) : .medium])
-        .presentationDragIndicator(.visible)
+    }
+}
+
+extension LibraryStorage.DeletionEffect {
+    var explanation: String {
+        switch self {
+        case .deletesUnopenedLibrary:
+            "This also deletes an older library on this device that Bingeable couldn\u{2019}t open. It may include shows you saved before you had an account."
+        case .waitsForSpace:
+            "This device is too full to open the shows saved on it. Once it has space, your account\u{2019}s shows are deleted from it too."
+        }
     }
 }

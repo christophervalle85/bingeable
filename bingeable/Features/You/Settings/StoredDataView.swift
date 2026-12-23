@@ -32,11 +32,13 @@ struct StoredDataView: View {
                     "A copy of your profile and photo, when you\u{2019}re signed in",
                     "Show details and artwork you\u{2019}ve already loaded, so pages open faster"
                 ])
+                paragraph("If your saved shows ever can\u{2019}t be opened and you choose Start fresh, the old ones stay in a file on this device that Bingeable no longer opens. That file is deleted when you delete the app, or when an account that\u{2019}s signed in on this device is deleted, here or on another device.")
                 paragraph("As a guest, your saved shows and choices stay on this device. The app still gets an anonymous ID, with no name or email attached, so it can ask Bingeable\u{2019}s servers for show information.")
 
                 heading("If you delete your account")
                 paragraph("You can delete your account in Settings, under Account. That removes your account and everything listed under \u{201C}With your account\u{201D} from Bingeable\u{2019}s servers, right away and for good. Bingeable\u{2019}s servers keep the old account ID and the time it was deleted for about a day. This stops a device that\u{2019}s still signed in from saving to the deleted account.")
                 paragraph("On this device, the account\u{2019}s saved shows, profile and photo are removed too. The last cached copies are cleared the next time you open the app. The shows you recently opened from Search stay on the device until you clear them in Search, and so does your region.")
+                paragraph("If this device has a library that Bingeable couldn\u{2019}t open, deleting your account deletes that too, along with any shows in it from before you had an account. The app tells you before you delete. If the device was only too full to open it, or you deleted the account on another device, the library stays, and the account\u{2019}s shows are removed as soon as it opens.")
                 paragraph("If a deletion stops partway, the app says \u{201C}Deletion didn\u{2019}t finish\u{201D} and lets you try again. If it still hasn\u{2019}t finished two hours after your last try, your account opens again once you\u{2019}re online, with whatever is left, and a short message says so. You can then delete it again in Settings.")
 
                 heading("When you look something up")

@@ -597,7 +597,7 @@ struct LibraryStoreSyncTests {
         )
 
         let app = bingeableApp(
-            modelContainer: container,
+            libraryStorage: LibraryStorage(open: container),
             appContainer: AppContainer(
                 sessionManager: session, librarySyncService: library, profileSyncService: profile
             ),
@@ -646,7 +646,7 @@ struct LibraryStoreSyncTests {
         let rows = { try container.mainContext.fetch(FetchDescriptor<TrackedShowEntity>()) }
         let unsentState = try #require(rows().first).cloudSyncState
         let app = bingeableApp(
-            modelContainer: container,
+            libraryStorage: LibraryStorage(open: container),
             appContainer: AppContainer(
                 sessionManager: session, librarySyncService: library, profileSyncService: profile
             ),

@@ -15,6 +15,8 @@ private let missingKey = "session.missingDocument"
 private let resetKey = "session.pendingCheck"
 private let removalKey = "session.accountToRemove"
 
+/// The answer about a library that won't open.
+private let consentKey = "library.confirmedRemoval"
 private func authError(_ code: Int) -> NSError { NSError(domain: "FIRAuthErrorDomain", code: code) }
 private let userNotFound = authError(17011)
 private let offlineError = NSError(
@@ -85,14 +87,14 @@ struct AccountDeletionTests {
         await settle()
         // Nothing confirms the removal, as when it fails.
         try await session.deleteAccount(using: FakeAccountDeletionService())
-        #expect(defaults.dictionary(forKey: removalKey) as? [String: String] == ["uid": uid, "email": email])
+        #expect(defaults.dictionary(forKey: removalKey) as NSDictionary? == ["uid": uid, "email": email, "requestedHere": true])
 
         for isRemoved in [false, true] {
             let next = SessionManager(defaults: defaults, authAdapter: auth, isProtectedDataAvailable: { true })
             var ended: [EndedAccount] = []
             let watch = next.accountEnded.sink { ended.append($0) }
             next.resumeRemovingDeletedAccountData()
-            #expect(ended == [EndedAccount(uid: uid, email: email, reason: .deleted)])
+            #expect(ended == [EndedAccount(uid: uid, email: email, reason: .deleted, wasRequestedHere: true)])
             if isRemoved { next.deletedAccountDataWasRemoved(uid: uid) }
             watch.cancel()
         }
@@ -218,8 +220,10 @@ struct AccountDeletionTests {
     func offline() async throws {
         let device = try await Device.signedIn()
         device.auth.idTokenErrors = [offlineError]
+        device.defaults.set(uid, forKey: consentKey)
         await #expect(throws: AccountDeletionError.offline) { try await device.delete() }
         #expect(device.service.tokens.isEmpty)
+        #expect(device.defaults.string(forKey: consentKey) == nil)
         #expect(device.record(requestKey) == nil)
         #expect(device.session.authState == account)
         #expect(device.session.accountDeletion == .none)
@@ -232,9 +236,11 @@ struct AccountDeletionTests {
     func refused(error: AccountDeletionError) async throws {
         let device = try await Device.signedIn()
         device.service.errors = [error]
+        device.defaults.set(uid, forKey: consentKey)
         await #expect(throws: error) { try await device.delete() }
         await settle()
         #expect(device.record(requestKey) == nil)
+        #expect(device.defaults.string(forKey: consentKey) == nil)
         #expect(device.session.authState == account)
         #expect(device.session.accountDeletion == .none)
         try device.expectUnsentEdits()
@@ -299,8 +305,10 @@ struct AccountDeletionTests {
     func unfinished(error: AccountDeletionError) async throws {
         let device = try await Device.signedIn()
         device.service.errors = [error]
+        device.defaults.set(uid, forKey: consentKey)
         await #expect(throws: error) { try await device.delete() }
         await settle()
+        #expect(device.defaults.string(forKey: consentKey) == uid, "It may still get through.")
         #expect(device.session.authState == account)
         #expect(device.session.accountDeletion == .unfinished)
         #expect(device.record(requestKey) != nil)
@@ -323,6 +331,7 @@ struct AccountDeletionTests {
     func unfinishedSurvives() async throws {
         let first = try await Device.signedIn()
         first.service.errors = [.incomplete]
+        first.defaults.set(uid, forKey: consentKey)
         try? await first.delete()
 
         let device = try first.relaunch()
@@ -346,6 +355,54 @@ struct AccountDeletionTests {
         await settle()
         #expect(device.record(requestKey) == nil)
         #expect(device.session.accountDeletion == .none)
+    }
+
+    enum Request: CaseIterable { case now, earlier, elsewhere }
+
+    @Test("Only a deletion asked for on this device counts as such", arguments: Request.allCases)
+    func requestedHere(request: Request) async throws {
+        var device = try await Device.signedIn()
+        if request == .earlier {
+            // Sent, and then the app was closed before the answer.
+            device.defaults.set(["uid": uid, "savedAt": device.clock.date], forKey: requestKey)
+            device = try device.relaunch()
+        }
+        var ended: [EndedAccount] = []
+        let watch = device.session.accountEnded.sink { ended.append($0) }
+        defer { watch.cancel() }
+        device.auth.idTokenErrors = [userNotFound]
+        switch request {
+        case .now:
+            // It was deleted somewhere else just before.
+            try await device.delete()
+        case .earlier:
+            await device.session.recheckSessionIfNeeded()
+        case .elsewhere:
+            device.app.scenePhaseDidChange(.active)
+            device.profile.send(.server(nil))
+        }
+        #expect(await ProfileTestSupport.waitUntil { ended.contains { $0.reason == .deleted } })
+        #expect(ended.last?.wasRequestedHere == (request != .elsewhere))
+    }
+
+    @Test("Signing in again after a session ended lets the account's shows stay")
+    func signedInAgain() async throws {
+        let device = try await Device.signedIn()
+        try await device.session.signOut()
+        await settle()
+        device.defaults.set([uid, "uid-other"], forKey: "library.endedAccounts")
+        try await device.session.signIn(email: email, password: "password")
+        await settle()
+        #expect(device.defaults.stringArray(forKey: "library.endedAccounts") == ["uid-other"])
+    }
+
+    @Test("A refusal that also ends the session takes the answer about the library back")
+    func refusedAndSignedOut() async throws {
+        let device = try await Device.signedIn()
+        device.defaults.set(uid, forKey: consentKey)
+        device.auth.idTokenErrors = [authError(17021)]
+        await #expect(throws: AccountDeletionError.unauthorized) { try await device.delete() }
+        #expect(device.defaults.string(forKey: consentKey) == nil)
     }
 
     @Test("A guest identity doesn't clear an unfinished deletion")
@@ -380,6 +437,7 @@ struct AccountDeletionTests {
     func forgottenRequest(byActivation: Bool) async throws {
         let first = try await Device.signedIn()
         first.defaults.set(["uid": uid, "savedAt": first.clock.date], forKey: requestKey)
+        first.defaults.set(uid, forKey: consentKey)
         let device = try first.relaunch()
         #expect(device.screen == .unfinishedDeletion(email: email))
 
@@ -387,6 +445,7 @@ struct AccountDeletionTests {
         await device.session.recheckSessionIfNeeded()
         #expect(device.screen == .unfinishedDeletion(email: email))
         #expect(device.record(requestKey) != nil)
+        #expect(device.defaults.string(forKey: consentKey) == uid)
 
         device.clock.advance(1)
         let requests = device.auth.idTokenRequests.count
@@ -409,6 +468,7 @@ struct AccountDeletionTests {
             #expect(await ProfileTestSupport.waitUntil { device.session.accountDeletion == .none })
         }
         #expect(device.record(requestKey) == nil)
+        #expect(device.defaults.string(forKey: consentKey) == nil)
         #expect(device.session.authState == account)
         #expect(device.screen == .app)
         try device.expectUnsentEdits()
@@ -549,9 +609,9 @@ struct AccountDeletionTests {
 
     @Test("The message leaves by itself only while the app is open and no assistive navigation is on")
     func givenUpNoticeTime() {
-        #expect(IncompleteDeletionBanner.timeLeft(isAppActive: true, usesAssistiveNavigation: false) == .seconds(8))
-        #expect(IncompleteDeletionBanner.timeLeft(isAppActive: false, usesAssistiveNavigation: false) == nil)
-        #expect(IncompleteDeletionBanner.timeLeft(isAppActive: true, usesAssistiveNavigation: true) == nil)
+        #expect(DropInNotice.timeLeft(isAppActive: true, usesAssistiveNavigation: false) == .seconds(8))
+        #expect(DropInNotice.timeLeft(isAppActive: false, usesAssistiveNavigation: false) == nil)
+        #expect(DropInNotice.timeLeft(isAppActive: true, usesAssistiveNavigation: true) == nil)
     }
 
     @Test("If the clock was set back, the two hours start again")
@@ -1151,7 +1211,7 @@ private final class Device {
         }
         appContainer = AppContainer(sessionManager: session, librarySyncService: library, profileSyncService: profile)
         app = bingeableApp(
-            modelContainer: container, appContainer: appContainer,
+            libraryStorage: LibraryStorage(open: container, defaults: defaults), appContainer: appContainer,
             profileSettingsStore: profileStore, defaults: defaults
         )
     }

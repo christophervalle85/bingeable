@@ -4,7 +4,7 @@ import Combine
 
 struct ContentView: View {
     var body: some View {
-        LaunchGateView()
+        LibraryStorageGate()
     }
 }
 
@@ -15,7 +15,7 @@ struct ContentView: View {
 @MainActor
 private final class PreviewDependencies: ObservableObject {
     let appContainer: AppContainer
-    let modelContainer: ModelContainer
+    let libraryStorage: LibraryStorage
     let libraryStore: LibraryStore
     let recentSearchStore: RecentSearchStore
     let profileSettingsStore: ProfileSettingsStore
@@ -26,11 +26,12 @@ private final class PreviewDependencies: ObservableObject {
         self.appContainer = AppContainer()
 
         let config = ModelConfiguration(isStoredInMemoryOnly: true)
-        self.modelContainer = try! ModelContainer(
+        let modelContainer = try! ModelContainer(
             for: TrackedShowEntity.self,
             RecentSearchEntity.self,
             configurations: config
         )
+        self.libraryStorage = LibraryStorage(open: modelContainer)
         self.libraryStore = LibraryStore(context: modelContainer.mainContext)
         self.recentSearchStore = RecentSearchStore(context: modelContainer.mainContext)
         self.profileSettingsStore = ProfileSettingsStore()
@@ -45,11 +46,11 @@ private struct ContentPreviewRoot: View {
             .environmentObject(deps.appContainer)
             .environmentObject(deps.appContainer.sessionManager)
             .environmentObject(deps.appContainer.usernameGate)
+            .environmentObject(deps.libraryStorage)
             .environmentObject(deps.libraryStore)
             .environmentObject(deps.recentSearchStore)
             .environmentObject(deps.profileSettingsStore)
             .environmentObject(deps.regionSettings)
             .environmentObject(deps.libraryViewModel)
-            .modelContainer(deps.modelContainer)
     }
 }

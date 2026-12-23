@@ -87,6 +87,9 @@ final class AppContainer: ObservableObject {
             : nil
         // One provider for detail and providers, reading the Region choice at request time.
         let regionProvider = StoredRegionProvider()
+#if DEBUG
+        let librarySyncService = librarySyncService ?? LibraryStorageUITestScript.current?.makeSyncService()
+#endif
         self.librarySyncService = librarySyncService
             ?? (useLocalOnlySync ? NoopLibrarySyncService() : FirestoreLibrarySyncService())
 #if DEBUG

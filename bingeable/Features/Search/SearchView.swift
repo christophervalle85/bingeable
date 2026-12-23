@@ -275,6 +275,8 @@ struct SearchView: View {
         } else {
             libraryStore.remove(showID: change.showID)
         }
+        // Still there if it couldn't be saved, to try again.
+        if libraryStore.failedChange != nil { pendingUndo = change }
     }
 
     private func undoBanner(for change: BookmarkChange) -> some View {
