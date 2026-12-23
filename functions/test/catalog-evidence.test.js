@@ -319,7 +319,7 @@ test("a storage failure in the sweep or the on-screen lane costs that step only;
   const write = await run(store => {
     const apply = store.apply.bind(store);
     store.apply = async (token, writes) => {
-      if (writes.some(([path, fields]) => path === CONTROL && fields.scheduleSweep)) throw new Error("write refused");
+      if (writes.some(([path, fields]) => path === CONTROL && fields.scheduleSweep)) throw new Error("write denied");
       return apply(token, writes);
     };
   });
@@ -346,7 +346,7 @@ test("a storage failure in the sweep or the on-screen lane costs that step only;
   assert.deepEqual([lane.report.published, lane.report.discoverPage, lane.report.browseCatalog.status],
     [2, "published", "published"]);
   for (const text of [sweep, write, lane].map(result => JSON.stringify(result.report))) {
-    assert.ok(!text.includes("storage is down") && !text.includes("secret") && !text.includes("refused"), text);
+    assert.ok(!text.includes("storage is down") && !text.includes("secret") && !text.includes("denied"), text);
   }
 });
 

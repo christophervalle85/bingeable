@@ -24,7 +24,7 @@ const {refreshErrorCode, INVALID_CODES, TRANSPORT_CODES, REFRESH_PHASES, MAX_REF
   require("../refresh-errors");
 const {classifyRefreshError} = require("../discover-verification");
 const {createCatalogSource} = require("../catalog-source");
-const {runCatalogJob} = require("../catalog-job");
+const {runCatalogJob} = require("./catalog-job-fixture.cjs");
 const {CONTROL, workPath, createMemoryCatalogStore} = require("../catalog-store");
 
 const coded = code => Object.assign(new Error("coded"), {code});

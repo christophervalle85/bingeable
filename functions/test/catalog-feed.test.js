@@ -24,7 +24,7 @@ after(() => {
 
 const {createFeedMeasure, measureReport, finishFeedMeasure, mergeMeasure, mergeSettled, shadowPlan, validatedTotal,
   checkPage, REJECT_REASONS, SHADOW_MAX_PAGES} = require("../catalog-feed");
-const {runCatalogJob} = require("../catalog-job");
+const {runCatalogJob} = require("./catalog-job-fixture.cjs");
 const {CONTROL, createMemoryCatalogStore} = require("../catalog-store");
 const {DISCOVER_PATH} = require("../discover-page");
 const {BROWSE_MANIFEST_PATH} = require("../discover-browse");

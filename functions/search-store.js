@@ -79,16 +79,16 @@ function servable(entry, now) {
 }
 
 /**
- * A null `admissionThreshold` (production) admits as before. With a threshold,
- * Search shares the catalog size limit with the scheduled worker.
+ * `admissionThreshold` is required: the catalog size at which Search stops
+ * adding the shows it finds. 0 means Search never adds one.
  * Transient Firestore errors are retried (firestore-retry.js); `sleep`,
  * `onRetry` and `retryBudget` are passed through to withTransientRetry, and
  * `onFailure({code})` is called when an operation fails for good.
  */
-function createSearchStore(db, {admissionThreshold = null, limits = SEARCH_LIMITS, random = Math.random, sleep, onRetry,
+function createSearchStore(db, {admissionThreshold, limits = SEARCH_LIMITS, random = Math.random, sleep, onRetry,
   onFailure, retryBudget, contentionBudgetMs, clock = Date.now, showEvidence = false} = {}) {
-  if (admissionThreshold !== null && !(Number.isSafeInteger(admissionThreshold) && admissionThreshold >= 0)) {
-    throw new Error("Search admissionThreshold must be null or a non-negative integer");
+  if (!(Number.isSafeInteger(admissionThreshold) && admissionThreshold >= 0)) {
+    throw new Error("Search admissionThreshold must be a non-negative integer");
   }
   if (typeof showEvidence !== "boolean") throw new Error("Search showEvidence must be a boolean");
   const limit = validateSearchLimits(limits);
@@ -131,7 +131,7 @@ function createSearchStore(db, {admissionThreshold = null, limits = SEARCH_LIMIT
   // One claim transaction against one shard. Returns a claim result, or
   // `{state: "shardFull", reason}` when only this shard refuses (commits
   // nothing, so the caller can try the next).
-  async function claimOnShard(tx, {ref, token, clientKey, installBucket, pool, now, shard}) {
+  async function claimOnShard(tx, {ref, token, clientKey, wideBucket, installBucket, pool, now, shard}) {
     // `now` is this attempt's time (see claim), so a retry that runs late
     // checks windows and writes its lease against the time it commits.
     const entry = (await tx.get(ref)).data();
@@ -139,20 +139,23 @@ function createSearchStore(db, {admissionThreshold = null, limits = SEARCH_LIMIT
     const settled = servable(entry, now);
     if (settled) return settled;
 
-    // 4,096 fixed network and install buckets bound the stored counters.
+    // 4,096 fixed network, /48 and install buckets bound the stored counters.
     // Callers sharing a bucket share its allowance.
     const clientRef = budgetRef("client-" + clientKey.slice(0, 3));
+    const wideRef = wideBucket === null ? null : budgetRef("wide-" + wideBucket);
     const installRef = installBucket === null ? null : budgetRef("install-" + installBucket);
     const shardRef = budgetRef("upstream-shard-" + shard);
-    const [clientSnapshot, shardSnapshot, installSnapshot] =
-      await tx.getAll(clientRef, shardRef, ...(installRef ? [installRef] : []));
+    const [clientSnapshot, shardSnapshot, ...callerSnapshots] = await tx.getAll(clientRef, shardRef,
+      ...(installRef ? [installRef] : []), ...(wideRef ? [wideRef] : []));
     const clientData = clientSnapshot.data();
     const minute = windowed(clientData, "window", ["count"], now, MINUTE);
     const networkHour = windowed(clientData, "hourWindow", ["hourCount"], now, HOUR);
-    const install = installRef ? windowed(installSnapshot.data(), "window", ["count"], now, HOUR) : null;
+    const install = installRef ? windowed(callerSnapshots[0].data(), "window", ["count"], now, HOUR) : null;
+    const wide = wideRef ? windowed(callerSnapshots.at(-1).data(), "window", ["count"], now, HOUR) : null;
     // The caller's own limits: no other shard would change these answers.
     if (minute.counts.count >= limit.networkPerMinute) return {state: "limited", reason: "network"};
     if (networkHour.counts.hourCount >= limit.networkPerHour) return {state: "limited", reason: "networkHour"};
+    if (wide && wide.counts.count >= limit.widePerHour) return {state: "limited", reason: "wideHour"};
     if (install && install.counts.count >= limit.installPerHour) return {state: "limited", reason: "install"};
 
     const shardData = shardSnapshot.data();
@@ -168,6 +171,7 @@ function createSearchStore(db, {admissionThreshold = null, limits = SEARCH_LIMIT
 
     tx.set(clientRef, {window: minute.window, count: minute.counts.count + 1,
       hourWindow: networkHour.window, hourCount: networkHour.counts.hourCount + 1});
+    if (wideRef) tx.set(wideRef, {window: wide.window, count: wide.counts.count + 1});
     if (installRef) tx.set(installRef, {window: install.window, count: install.counts.count + 1});
     const next = {hourWindow: hour.window, ...hour.counts, dayWindow: day.window, ...day.counts};
     next.hourCount += 1;
@@ -208,10 +212,12 @@ function createSearchStore(db, {admissionThreshold = null, limits = SEARCH_LIMIT
   return {
     /**
      * `clientKey` is a hex hash of the caller's network; its first 3 hex pick
-     * the network bucket (per-minute and per-hour caps). `installBucket` (3
-     * hex) is set only for a verified caller and adds the per-install hourly
-     * cap. `pool` is "new" or "established" for a verified caller and
-     * "unverified" (the default without an install bucket) otherwise.
+     * the network bucket (per-minute and per-hour caps). `wideBucket` (3 hex,
+     * or null for IPv4) is the wider IPv6 network around it, with an hourly
+     * cap of its own. `installBucket` (3 hex) is set only for a verified
+     * caller and adds the per-install hourly cap. `pool` is "new" or
+     * "established" for a verified caller and "unverified" (the default
+     * without an install bucket) otherwise.
      *
      * The global budget is split over `limits.shards` documents, each capped
      * at its exact share of the hour and day totals and of each pool's share.
@@ -221,8 +227,12 @@ function createSearchStore(db, {admissionThreshold = null, limits = SEARCH_LIMIT
      * refused with reason "breaker". Returns hit, wait, unavailable, owner or
      * `{state: "limited", reason}`.
      */
-    async claim({key, clientKey, installBucket = null, pool = installBucket === null ? "unverified" : "established", now}) {
+    async claim({key, clientKey, wideBucket = null, installBucket = null,
+      pool = installBucket === null ? "unverified" : "established", now}) {
       if (typeof clientKey !== "string" || clientKey.length < 3 || !HEX.test(clientKey)) throw new Error("Invalid client key");
+      if (wideBucket !== null && (typeof wideBucket !== "string" || !BUCKET.test(wideBucket))) {
+        throw new Error("Invalid wide bucket");
+      }
       if (installBucket !== null && (typeof installBucket !== "string" || !BUCKET.test(installBucket))) {
         throw new Error("Invalid install bucket");
       }
@@ -257,8 +267,8 @@ function createSearchStore(db, {admissionThreshold = null, limits = SEARCH_LIMIT
       let refusal;
       for (let probe = 0; probe < Math.min(MAX_PROBES, shards); probe++) {
         const shard = (first + probe) % shards;
-        const result = await timed(() => db.runTransaction(tx => claimOnShard(tx, {ref, token, clientKey, installBucket,
-          pool, shard, now: now + Math.max(0, clock() - startedAt)}), TRANSACTION));
+        const result = await timed(() => db.runTransaction(tx => claimOnShard(tx, {ref, token, clientKey, wideBucket,
+          installBucket, pool, shard, now: now + Math.max(0, clock() - startedAt)}), TRANSACTION));
         if (result.state !== "shardFull") return result;
         refusal = result.reason;
       }
@@ -321,6 +331,8 @@ function createSearchStore(db, {admissionThreshold = null, limits = SEARCH_LIMIT
     async admitMissing(ids, now) {
       const candidates = [...new Set(ids)].slice(0, 4);
       if (!candidates.length) return {status: "none", admitted: 0, refused: 0};
+      // Search adds no shows in this project: no read, no write.
+      if (admissionThreshold === 0) return {status: "disabled", admitted: 0, refused: candidates.length};
       const budget = budgetRef("newTitles");
       // Safe to retry: a retry after a commit finds the work records it made
       // and admits nothing more.
@@ -328,37 +340,29 @@ function createSearchStore(db, {admissionThreshold = null, limits = SEARCH_LIMIT
         const counter = counterForWindow(await tx.get(budget), now, 6 * HOUR);
         const remaining = 12 - counter.count;
         if (remaining <= 0) return {status: "budget_exhausted", admitted: 0, refused: 0};
-        let additions;
-        let refused = 0;
-        if (admissionThreshold === null) {
-          const snapshots = await tx.getAll(...candidates.map(id => db.doc(workPath(id))));
-          additions = snapshots.filter(snapshot => !snapshot.exists).slice(0, remaining).map(snapshot => snapshot.ref);
-        } else {
-          const refs = [...candidates.map(id => db.doc(workPath(id))), ...candidates.map(id => db.doc(showPath(id)))];
-          const snapshots = await tx.getAll(...refs);
-          const existing = candidates.filter((_, i) => snapshots[i].exists || snapshots[candidates.length + i].exists);
-          const unknown = candidates.filter(id => !existing.includes(id));
-          if (!unknown.length) return {status: "none", admitted: 0, refused: 0};
-          let workCount;
-          let showCount;
-          try {
-            // Sequential, so no aggregate read is still in flight at commit.
-            workCount = (await tx.get(db.collection(WORK).count())).data().count;
-            showCount = (await tx.get(db.collection(SHOWS).count())).data().count;
-            if (![workCount, showCount].every(count => Number.isSafeInteger(count) && count >= 0)) {
-              throw new Error("Invalid catalog count");
-            }
-          } catch {
-            return {status: "count_failed", admitted: 0, refused: unknown.length};
+        const refs = [...candidates.map(id => db.doc(workPath(id))), ...candidates.map(id => db.doc(showPath(id)))];
+        const snapshots = await tx.getAll(...refs);
+        const existing = candidates.filter((_, i) => snapshots[i].exists || snapshots[candidates.length + i].exists);
+        const unknown = candidates.filter(id => !existing.includes(id));
+        if (!unknown.length) return {status: "none", admitted: 0, refused: 0};
+        let workCount;
+        let showCount;
+        try {
+          // Sequential, so no aggregate read is still in flight at commit.
+          workCount = (await tx.get(db.collection(WORK).count())).data().count;
+          showCount = (await tx.get(db.collection(SHOWS).count())).data().count;
+          if (![workCount, showCount].every(count => Number.isSafeInteger(count) && count >= 0)) {
+            throw new Error("Invalid catalog count");
           }
-          const allowed = allowedAdmissions({ids: unknown, existing, workCount, showCount,
-            threshold: admissionThreshold}).slice(0, remaining);
-          refused = unknown.length - allowed.length;
-          if (!allowed.length) return {status: "catalog_full", admitted: 0, refused, workCount, showCount};
-          additions = snapshots.slice(0, candidates.length)
-              .filter((_, i) => allowed.includes(candidates[i])).map(snapshot => snapshot.ref);
+        } catch {
+          return {status: "count_failed", admitted: 0, refused: unknown.length};
         }
-        if (!additions.length) return {status: "none", admitted: 0, refused};
+        const allowed = allowedAdmissions({ids: unknown, existing, workCount, showCount,
+          threshold: admissionThreshold}).slice(0, remaining);
+        const refused = unknown.length - allowed.length;
+        if (!allowed.length) return {status: "catalog_full", admitted: 0, refused, workCount, showCount};
+        const additions = snapshots.slice(0, candidates.length)
+            .filter((_, i) => allowed.includes(candidates[i])).map(snapshot => snapshot.ref);
         for (const ref of additions) tx.create(ref, {dueAt: new Date(now).toISOString()});
         tx.set(budget, {window: counter.window, count: counter.count + additions.length});
         return {status: "admitted", admitted: additions.length, refused};

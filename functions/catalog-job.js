@@ -6,7 +6,6 @@ const {mapShowDocument, mapSeasonDocument} = require("./catalog-metadata");
 const {inspectSeasonInventory} = require("./season-inventory");
 const {nextCatalogCheck, nextEvidenceCheck, evidenceDue, freshUntil, seasonCopyStale, HINT_SPACING} = require("./catalog-schedule");
 const {CONTROL, showPath, workPath, evidencePath} = require("./catalog-store");
-const {DEV_PROJECT} = require("./catalog-projects");
 const {SEASON_TIMEOUT_MS, SEASON_BATCH_TIMEOUT_MS, SEASON_BATCH_MAX_SEASONS} = require("./catalog-source");
 const {INTAKE_GENRES, INTAKE_THRESHOLD, INTAKE_MAX_ADMISSIONS, INTAKE_TIME_RESERVE_MS, INTAKE_LATE_TOLERANCE_MS,
   SHORTFALL_REASONS, normalizeGenreCursor, nextGenreCursor, intakeHeadroom, backlogCauses} = require("./genre-intake");
@@ -17,8 +16,8 @@ const {MAX_VISIBLE_IDS} = require("./discover-browse");
 
 const HOUR = 3600000;
 const DAY = 24 * HOUR;
-// Shows refreshed per run. The default is production's cap; a caller may ask
-// for up to MAX_TITLES (development's cap, from catalogRunCaps).
+// Shows refreshed per run: the default, and the most a caller may ask for.
+// Each project's number is in catalog-projects.js.
 const DEFAULT_TITLES = 30;
 const MAX_TITLES = 60;
 const MAX_FEED_PAGES = 12;
@@ -39,11 +38,12 @@ const EPISODES_PER_CHUNK = 250;
 const LEGACY_SCAN_SIZE = 100;
 // Concurrent queue-entry reads when queueing IDs.
 const WORK_READ_CHUNK = 30;
-// The job is scheduled every 6 hours. Outside development only the 12:00 UTC
-// slot runs, so production keeps one run a day.
+// The job is scheduled every 6 hours. A project that runs less often uses the
+// 12:00 UTC slot, and 00:00 as well for two runs a day.
 const SLOT_HOURS = 6;
 const DAILY_SLOT_HOUR = 12;
-// ---- Per-show evidence (CATALOG_SHOW_EVIDENCE, development only) ----
+const RUNS_PER_DAY = [1, 2, 4];
+// ---- Per-show evidence (showEvidence) ----
 // A finished day's change list is read from this long after the day ends.
 const HINT_SETTLE_MS = 6 * HOUR;
 // The hint reader never goes further back than this many finished days.
@@ -617,18 +617,18 @@ async function seedLegacy(ctx, control) {
   await ctx.store.apply(ctx.token, [[CONTROL, {scanAfter: ids.at(-1) ?? null, scanDone: ids.length < LEGACY_SCAN_SIZE}]]);
 }
 
-// Whether a scheduled invocation may run. Development runs every slot. Any
-// other project, including one whose ID could not be resolved, runs only the
-// 12:00 UTC slot. The slot comes from the event's scheduleTime, else from
-// `now`; either is rounded down to its 6-hour slot, so a late start still
-// belongs to the slot it was scheduled for.
-function scheduledRunAllowed({projectID, scheduleTime, now = new Date()}) {
-  if (projectID === DEV_PROJECT) return {run: true, slotHour: null};
+// Whether a scheduled invocation may run, for a project that does
+// `runsPerDay` (1, 2 or 4) of the four daily slots. The slot comes from the
+// event's scheduleTime, else from `now`; either is rounded down to its 6-hour
+// slot, so a late start still belongs to the slot it was scheduled for.
+function scheduledRunAllowed({runsPerDay, scheduleTime, now = new Date()}) {
+  if (!RUNS_PER_DAY.includes(runsPerDay)) throw new Error("Catalog runsPerDay must be 1, 2 or 4");
+  if (runsPerDay === 24 / SLOT_HOURS) return {run: true, slotHour: null};
   const scheduled = typeof scheduleTime === "string" ? Date.parse(scheduleTime) : NaN;
   const at = Number.isFinite(scheduled) ? scheduled : new Date(now).getTime();
   if (!Number.isFinite(at)) return {run: false, slotHour: null};
   const slotHour = Math.floor(new Date(at).getUTCHours() / SLOT_HOURS) * SLOT_HOURS;
-  return {run: slotHour === DAILY_SLOT_HOUR, slotHour};
+  return {run: (slotHour - DAILY_SLOT_HOUR) % (24 / runsPerDay) === 0, slotHour};
 }
 
 function evidenceCovers(generation, cutoff) {
@@ -1124,7 +1124,7 @@ async function finishRefresh(ctx, {w, progress, stage, detail, numbers, cutoff, 
   }
 }
 
-// With a threshold, ranking admissions share the catalog size limit. A count
+// Ranking admissions stop at the catalog size limit; 0 admits nothing. A count
 // failure admits nothing and is reported, but never hides the new ranking.
 async function admitRanked(ctx, ids, threshold) {
   const {admitted, refused, skippedReason, workCount, showCount} =
@@ -1207,14 +1207,15 @@ function browseHeadroom(result, at) {
 }
 
 async function runCatalogJob({store, source, now = new Date(), titleLimit = DEFAULT_TITLES, publishBrowse = false,
-  admissionThreshold = null, genreIntake = false, detailChangeInvalidation = false, feedMeasure = false,
+  admissionThreshold, genreIntake = false, detailChangeInvalidation = false, feedMeasure = false,
   showEvidence = false, continueVisible = false}) {
   const time = new Date(now).toISOString();
   if (!Number.isSafeInteger(titleLimit) || titleLimit < 1 || titleLimit > MAX_TITLES) {
     throw new Error(`Catalog titleLimit must be between 1 and ${MAX_TITLES}`);
   }
-  if (admissionThreshold !== null && !(Number.isSafeInteger(admissionThreshold) && admissionThreshold >= 0)) {
-    throw new Error("Catalog admissionThreshold must be null or a non-negative integer");
+  // Required: a missing limit must never mean an unlimited catalog.
+  if (!(Number.isSafeInteger(admissionThreshold) && admissionThreshold >= 0)) {
+    throw new Error("Catalog admissionThreshold must be a non-negative integer");
   }
   if (typeof genreIntake !== "boolean") throw new Error("Catalog genreIntake must be a boolean");
   if (typeof detailChangeInvalidation !== "boolean") throw new Error("Catalog detailChangeInvalidation must be a boolean");
@@ -1283,15 +1284,12 @@ async function runCatalogJob({store, source, now = new Date(), titleLimit = DEFA
       try {
         const {ids, complete, metadata} = source.discoverRanking ? await source.discoverRanking() :
           {ids: await source.discover(), complete: true};
-        if (admissionThreshold === null) await enqueueNew(ctx, ids);
-        else {
-          // Under the size limit, an admission failure never hides the new
-          // ranking. A lost lease still surfaces at the next lease-checked write.
-          try { await admitRanked(ctx, ids, admissionThreshold); }
-          catch {
-            stats.admissions = {admitted: 0, refused: 0, skippedReason: "admit_failed", workCount: null, showCount: null};
-            stats.errors.push("Ranking admissions failed");
-          }
+        // An admission failure never hides the new ranking. A lost lease
+        // still surfaces at the next lease-checked write.
+        try { await admitRanked(ctx, ids, admissionThreshold); }
+        catch {
+          stats.admissions = {admitted: 0, refused: 0, skippedReason: "admit_failed", workCount: null, showCount: null};
+          stats.errors.push("Ranking admissions failed");
         }
         if (complete) {
           ranking = ids;
@@ -1457,4 +1455,4 @@ async function runCatalogJob({store, source, now = new Date(), titleLimit = DEFA
 }
 
 module.exports = {runCatalogJob, refreshTitle, nextDetailCoverage, detailChangedAt, planSeasonBatches,
-  scheduledRunAllowed, DEFAULT_TITLES, MAX_TITLES, MAX_SEASON_BATCHES_PER_TURN, MAX_SEASON_CALLS_PER_TURN, MAX_EPISODES_PER_BATCH, LEGACY_SCAN_SIZE};
+  scheduledRunAllowed, MAX_TITLES, MAX_SEASON_BATCHES_PER_TURN, MAX_SEASON_CALLS_PER_TURN, MAX_EPISODES_PER_BATCH, LEGACY_SCAN_SIZE};

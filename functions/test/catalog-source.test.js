@@ -398,6 +398,29 @@ test("throttled is false until TMDB answers 429, then true, and can't be set fro
   assert.equal(source.throttled, true);
 });
 
+test("two requests throttled at once call onThrottled once", async () => {
+  const events = [];
+  let arrived = 0;
+  let release;
+  const both = new Promise(resolve => { release = resolve; });
+  const source = createCatalogSource({
+    apiKey: "test-key",
+    onThrottled: async () => { events.push("pause"); },
+    // Neither answer comes back until both requests are out.
+    fetchImpl: async () => {
+      if (++arrived === 2) release();
+      await both;
+      return new Response("{}", {status: 429});
+    },
+  });
+  const failed = () => events.push("failed");
+  await Promise.all([source.discoverGenre(18, 1).catch(failed), source.discoverGenre(9648, 1).catch(failed)]);
+  assert.equal(arrived, 2);
+  assert.deepEqual(events.filter(event => event === "pause"), ["pause"]);
+  assert.equal(events.filter(event => event === "failed").length, 2);
+  assert.equal(source.throttled, true);
+});
+
 test("an HTTP error other than 429 doesn't mark the source throttled", async () => {
   const {source} = recordedSource([{statusCode: 503}, {statusCode: 404}]);
   await assert.rejects(source.discoverGenre(18, 1), error => error.status === 503);

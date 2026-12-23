@@ -6,7 +6,7 @@
 
 const assert = require("node:assert/strict");
 const {createCatalogSource} = require("../catalog-source");
-const {runCatalogJob} = require("../catalog-job");
+const {runCatalogJob} = require("./catalog-job-fixture.cjs");
 const {CONTROL, showPath, workPath} = require("../catalog-store");
 
 const HOUR = 3600000;

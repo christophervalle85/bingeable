@@ -61,7 +61,7 @@ function nextCatalogCheck({show, readiness, now, unconfirmedChecks = 0, finaleCh
   return idle;
 }
 
-// ---- Per-show evidence (CATALOG_SHOW_EVIDENCE, development only) ------------
+// ---- Per-show evidence (showEvidence) ----------------------------------------
 //
 // A show's own last refresh, not the change list, says how long its caption
 // may be shown and when it is refreshed next. Everything here reads the stored

@@ -22,7 +22,7 @@ after(() => {
 });
 
 const {runCatalogJob, refreshTitle, planSeasonBatches, MAX_SEASON_BATCHES_PER_TURN, MAX_SEASON_CALLS_PER_TURN,
-  MAX_EPISODES_PER_BATCH} = require("../catalog-job");
+  MAX_EPISODES_PER_BATCH} = require("./catalog-job-fixture.cjs");
 const {createCatalogSource, SEASON_BATCH_MAX_SEASONS} = require("../catalog-source");
 const {CONTROL, workPath, showPath, createMemoryCatalogStore} = require("../catalog-store");
 const {classifyRefreshError} = require("../discover-verification");

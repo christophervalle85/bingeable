@@ -27,7 +27,8 @@ const ENV = {
 };
 
 // A fake Admin Firestore holding documents by path. Only what index.js's
-// protection path uses: doc().get() and runTransaction with get/set(merge).
+// protection path and the shared TMDB pause use: doc().get() and
+// runTransaction with get/set(merge).
 function fakeFirestore() {
   const docs = new Map();
   const writes = [];
@@ -35,7 +36,10 @@ function fakeFirestore() {
   const db = {
     docs, writes, reads: 0,
     doc: docPath => ({path: docPath, get: async () => { db.reads += 1; return snapshot(docPath); }}),
-    collection: name => { throw new Error("unexpected collection " + name); },
+    collection: name => {
+      if (name !== "catalogDetailBudgets") throw new Error("unexpected collection " + name);
+      return {doc: id => db.doc(name + "/" + id)};
+    },
     runTransaction: async fn => fn({
       get: async ref => snapshot(ref.path),
       set: (ref, data, options) => {
@@ -389,14 +393,13 @@ test("a misconfigured budget handler logs one error and acknowledges every messa
   }
 });
 
-// ---- Scheduled catalog run: every 6 hours, only 12:00 UTC outside development ----
+// ---- Scheduled catalog run: every 6 hours, only 12:00 UTC in an unknown project ----
 
 const slotEvent = hour => ({scheduleTime: `2026-12-07T${String(hour).padStart(2, "0")}:00:00Z`, jobName: "catalog"});
 const tmdbFetches = fetches => fetches.filter(url => url.startsWith("https://api.themoviedb.org/"));
 
-test("outside development, the 00:00, 06:00 and 18:00 runs return before any Firestore or TMDB access", async t => {
-  // A production project, and an unresolved project ID, behave the same.
-  for (const project of [{GCLOUD_PROJECT: "bingeable-prod"}, {GCLOUD_PROJECT: undefined, FIREBASE_CONFIG: undefined}]) {
+test("in an unknown project, the 00:00, 06:00 and 18:00 runs return before any Firestore or TMDB access", async t => {
+  for (const project of [{GCLOUD_PROJECT: "bingeable-prod2"}, {GCLOUD_PROJECT: undefined, FIREBASE_CONFIG: undefined}]) {
     // With a valid limit, a run that got past the gate would reach Firestore.
     const env = {...project, CATALOG_SYNC_LIMIT: "30"};
     const {exported, db, logs, fetches, restore} = loadIndex({env});
@@ -407,14 +410,14 @@ test("outside development, the 00:00, 06:00 and 18:00 runs return before any Fir
     assert.equal(db.reads, 0, JSON.stringify(env));
     assert.deepEqual(db.writes, [], JSON.stringify(env));
     assert.deepEqual(tmdbFetches(fetches), [], JSON.stringify(env));
-    const skipped = logs.filter(log => log.message === "Catalog run skipped outside the daily slot");
+    const skipped = logs.filter(log => log.message === "Catalog run skipped outside this project's slots");
     assert.deepEqual(skipped.map(log => log.fields), [{slotHour: 0}, {slotHour: 6}, {slotHour: 18}]);
     restore();
   }
 });
 
-test("the 12:00 UTC run proceeds outside development, and development proceeds at every slot", async t => {
-  const runs = [["bingeable-prod", 12], [undefined, 12], ["bingeable-b8e5e", 6], ["bingeable-b8e5e", 18]];
+test("development and production run at every slot, and an unknown project at 12:00 UTC", async t => {
+  const runs = [[undefined, 12], ...[0, 6, 12, 18].flatMap(hour => [["bingeable-prod", hour], ["bingeable-b8e5e", hour]])];
   for (const [project, hour] of runs) {
     // Params are not loaded from .env files here, so the run's limit is set directly.
     const {exported, db, logs, fetches, restore} = loadIndex({env: {GCLOUD_PROJECT: project, FIREBASE_CONFIG: undefined,
@@ -425,7 +428,7 @@ test("the 12:00 UTC run proceeds outside development, and development proceeds a
     await exported.syncCatalogScheduled.run(slotEvent(hour)).catch(() => {});
     assert.ok(db.writes.length > 0, project + " " + hour);
     assert.ok(tmdbFetches(fetches).length > 0, project + " " + hour);
-    assert.ok(!logs.some(log => log.message === "Catalog run skipped outside the daily slot"), project + " " + hour);
+    assert.ok(!logs.some(log => log.message === "Catalog run skipped outside this project's slots"), project + " " + hour);
     restore();
   }
 });
@@ -480,11 +483,38 @@ test("AC2: development with CATALOG_SYNC_LIMIT=500 runs 60 shows and 200 request
 
 test("AC2: a run TMDB throttles is logged with tmdbThrottled true and the request it made", async t => {
   for (const [project, caps] of [["bingeable-b8e5e", {titleLimit: 60, requestLimit: 200}],
-    ["bingeable-prod", {titleLimit: 30, requestLimit: 100}]]) {
+    ["bingeable-prod", {titleLimit: 60, requestLimit: 200}]]) {
+    const before = Date.now();
     const run = await scheduledRun(t, {GCLOUD_PROJECT: project, CATALOG_SYNC_LIMIT: "500"}, 12, {throttle: true});
     assertRun(run, {...caps, throttled: true, requests: 1}, project + " throttled");
     assert.equal(run.catalog.created[0].remainingRequests, 0, project);
+    // The pause Search and Show Detail obey is open for 10 minutes.
+    assert.deepEqual(run.db.writes.map(write => write.path), ["catalogDetailBudgets/breaker"], project);
+    const {retryAt} = run.db.docs.get("catalogDetailBudgets/breaker");
+    assert.ok(retryAt >= before + 600000 && retryAt <= Date.now() + 600000, project);
+    assert.ok(run.logs.some(log => log.message === "Catalog job opened the shared TMDB pause"), project);
   }
+});
+
+test("a run TMDB doesn't throttle leaves the shared pause alone", async t => {
+  const run = await scheduledRun(t, {GCLOUD_PROJECT: "bingeable-prod"});
+  assert.equal(run.error, null);
+  assert.deepEqual(run.db.writes, []);
+});
+
+test("a pause that can't be opened is logged with a code only, and the run still finishes", async t => {
+  const detailStore = require("../show-detail-store");
+  const loaded = loadIndex({env: {GCLOUD_PROJECT: "bingeable-prod", FIREBASE_CONFIG: undefined}, recordCatalog: {throttle: true},
+    extraStubs: {"./show-detail-store": {...detailStore, tripTMDBBreaker: async () => {
+      throw Object.assign(new Error("secret detail"), {code: 14});
+    }}}});
+  t.after(loaded.restore);
+  await loaded.exported.syncCatalogScheduled.run(slotEvent(12));
+  loaded.restore();
+  const failure = loaded.logs.find(log => log.message === "Catalog job could not open the shared TMDB pause");
+  assert.deepEqual([failure?.severity, failure?.fields], ["error", {code: 14}]);
+  assert.equal(JSON.stringify(loaded.logs).includes("secret detail"), false);
+  assert.equal(runLog(loaded.logs)?.fields.tmdbThrottled, true);
 });
 
 // ---- Run health decides the log severity --------------------------------------
@@ -531,16 +561,85 @@ test("AC2: development with CATALOG_SYNC_LIMIT=30 runs 30 shows with 200 request
   assertRun(run, {titleLimit: 30, requestLimit: 200}, "dev 30");
 });
 
-test("AC2: production at 12:00 with CATALOG_SYNC_LIMIT=500 keeps 30 shows and 100 requests", async t => {
-  const run = await scheduledRun(t, {GCLOUD_PROJECT: "bingeable-prod", CATALOG_SYNC_LIMIT: "500"});
-  assertRun(run, {titleLimit: 30, requestLimit: 100}, "prod");
+test("production runs 60 shows and 200 requests whatever CATALOG_SYNC_LIMIT says", async t => {
+  for (const limit of ["500", "30", "0", undefined]) {
+    const run = await scheduledRun(t, {GCLOUD_PROJECT: "bingeable-prod", CATALOG_SYNC_LIMIT: limit}, 18);
+    assertRun(run, {titleLimit: 60, requestLimit: 200}, "prod " + limit);
+  }
+});
+
+// Every development switch, as the shared settings file could set them.
+const DEV_SWITCHES = ["CATALOG_GENRE_INTAKE", "DETAIL_CHANGE_INVALIDATION", "CATALOG_FEED_MEASURE", "CATALOG_SHOW_EVIDENCE",
+  "CATALOG_CONTINUE_VISIBLE"];
+const switches = value => Object.fromEntries(DEV_SWITCHES.map(name => [name, value]));
+
+test("development switches change nothing in production or an unknown project", async t => {
+  const production = {titleLimit: 60, publishBrowse: true, admissionThreshold: 950, genreIntake: false,
+    detailChangeInvalidation: true, feedMeasure: false, showEvidence: true, continueVisible: true};
+  const closed = {titleLimit: 30, publishBrowse: false, admissionThreshold: 0, genreIntake: false,
+    detailChangeInvalidation: false, feedMeasure: false, showEvidence: false, continueVisible: false};
+  const realSearchStore = require("../search-store");
+  const realDetailStore = require("../show-detail-store");
+  const {projectSettings} = require("../catalog-projects");
+  for (const [project, expected, searchAdds] of [["bingeable-prod", production, 0], ["bingeable-prod2", closed, 0],
+    [undefined, closed, 0]]) {
+    for (const env of [switches("true"), switches("false"), switches(undefined),
+      {...switches("true"), DISCOVER_VERIFICATION_CAMPAIGN: "discover-20261204-18-v1", CATALOG_SYNC_LIMIT: "1"}]) {
+      const label = project + " " + JSON.stringify(env);
+      const run = await scheduledRun(t, {GCLOUD_PROJECT: project, ...env});
+      assert.equal(run.error, null, label);
+      assert.equal(run.catalog.jobs.length, 1, label);
+      const {source, now, ...options} = run.catalog.jobs[0];
+      assert.deepEqual(options, expected, label);
+
+      // The stores behind Search and Show Detail, built on the first request.
+      const stores = {};
+      const {exported, restore} = loadIndex({env: {GCLOUD_PROJECT: project, FIREBASE_CONFIG: undefined,
+        CALLER_CHECK_MODE: "monitor", ...env}, extraStubs: {
+        "./search-store": {...realSearchStore, createSearchStore: (db, given) => {
+          stores.search = given;
+          return realSearchStore.createSearchStore(db, given);
+        }},
+        "./show-detail-store": {...realDetailStore, createShowDetailStore: (db, given) => {
+          stores.detail = given;
+          return realDetailStore.createShowDetailStore(db, given);
+        }}}});
+      t.after(restore);
+      await call(exported.searchCatalog, search);
+      await call(exported.showDetail, detail);
+      restore();
+      assert.equal(stores.search.admissionThreshold, searchAdds, label);
+      assert.equal(stores.search.showEvidence, expected.showEvidence, label);
+      assert.equal(stores.search.limits, projectSettings(project).searchLimits, label);
+      assert.equal(stores.detail.limits, projectSettings(project).detailLimits, label);
+    }
+  }
+});
+
+test("development still follows each switch", async t => {
+  for (const value of [true, false]) {
+    const run = await scheduledRun(t, {GCLOUD_PROJECT: "bingeable-b8e5e", CATALOG_SYNC_LIMIT: "500", ...switches(String(value))});
+    const {source, now, ...options} = run.catalog.jobs[0];
+    assert.deepEqual(options, {titleLimit: 60, publishBrowse: true, admissionThreshold: 950, genreIntake: value,
+      detailChangeInvalidation: value, feedMeasure: value, showEvidence: value, continueVisible: value});
+  }
+});
+
+test("a full catalog is logged with its counts and how many shows were refused", async t => {
+  const admissions = {admitted: 0, refused: 3, skippedReason: "catalog_full", workCount: 950, showCount: 948};
+  const run = await scheduledRun(t, {GCLOUD_PROJECT: "bingeable-prod"}, 12, {report: {...RECORDED_REPORT, admissions}});
+  assert.deepEqual(runLog(run.logs).fields.admissions, admissions);
+  const warning = run.logs.find(log => log.message === "Catalog is nearing its size limit");
+  assert.deepEqual([warning?.severity, warning?.fields],
+    ["warn", {workCount: 950, showCount: 948, refused: 3, admissionThreshold: 950}]);
 });
 
 test("AC2: an unresolved project at 12:00 keeps 30 shows and 100 requests", async t => {
   for (const env of [{GCLOUD_PROJECT: undefined}, {GCLOUD_PROJECT: undefined, FIREBASE_CONFIG: "/path/to/config.json"}]) {
     const run = await scheduledRun(t, {...env, CATALOG_SYNC_LIMIT: "500"});
     assertRun(run, {titleLimit: 30, requestLimit: 100}, JSON.stringify(env));
-    assert.ok(run.logs.some(log => log.message === "Project ID unresolved; catalog size limit is off"));
+    const warning = run.logs.find(log => log.message === "Project has no catalog settings; using the closed ones");
+    assert.deepEqual([warning?.severity, warning?.fields], ["warn", {projectResolved: false}]);
   }
 });
 
@@ -582,12 +681,11 @@ test("CATALOG_FEED_MEASURE reaches the job only in development, and defaults to 
   assert.equal(param?.options?.default, false);
 });
 
-test("CATALOG_SHOW_EVIDENCE reaches the job and the search store only in development, and defaults to false", async t => {
+test("CATALOG_SHOW_EVIDENCE reaches the job and the search store alike in development, and defaults to false", async t => {
   const runs = [
     ["bingeable-b8e5e", "true", 18, true],
     ["bingeable-b8e5e", "false", 18, false],
     ["bingeable-b8e5e", undefined, 18, false],
-    ["bingeable-prod", "true", 12, false],
     [undefined, "true", 12, false],
   ];
   const realSearchStore = require("../search-store");
@@ -618,13 +716,12 @@ test("CATALOG_SHOW_EVIDENCE reaches the job and the search store only in develop
   assert.equal(param?.options?.default, false);
 });
 
-test("visible continuation requires development, per-show evidence and an explicit opt-in", async t => {
+test("in development, visible continuation requires per-show evidence and an explicit opt-in", async t => {
   for (const [project, evidence, enabled, expected] of [
     ["bingeable-b8e5e", "true", "true", true],
     ["bingeable-b8e5e", "true", undefined, false],
     ["bingeable-b8e5e", "true", "false", false],
     ["bingeable-b8e5e", "false", "true", false],
-    ["bingeable-prod", "true", "true", false],
     [undefined, "true", "true", false],
   ]) {
     const run = await scheduledRun(t, {GCLOUD_PROJECT: project, CATALOG_SYNC_LIMIT: "30", CATALOG_SHOW_EVIDENCE: evidence,
@@ -640,7 +737,7 @@ test("the catalog job refuses a showEvidence that is not a boolean", async () =>
   const {runCatalogJob} = require("../catalog-job");
   for (const showEvidence of ["true", 1, null]) {
     await assert.rejects(runCatalogJob({store: {acquire: async () => assert.fail("no lease is taken")}, source: {},
-      showEvidence}), /showEvidence must be a boolean/);
+      admissionThreshold: 950, showEvidence}), /showEvidence must be a boolean/);
   }
 });
 
@@ -653,8 +750,8 @@ test("CATALOG_SYNC_LIMIT defaults to 60 at deploy, the development show cap", t 
 
 test("AC13: the startup log names the search limits profile and the shard count", () => {
   for (const [env, profile] of [[{GCLOUD_PROJECT: "bingeable-b8e5e"}, "development"],
-    [{GCLOUD_PROJECT: "bingeable-prod"}, "production"], [{GCLOUD_PROJECT: "demo-bingeable"}, "production"],
-    [{GCLOUD_PROJECT: undefined}, "production"]]) {
+    [{GCLOUD_PROJECT: "bingeable-prod"}, "production"], [{GCLOUD_PROJECT: "demo-bingeable"}, "closed"],
+    [{GCLOUD_PROJECT: undefined}, "closed"]]) {
     const {logs, restore} = loadIndex({env});
     restore();
     const lines = logs.filter(l => l.message === "Search limits");

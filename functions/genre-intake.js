@@ -1,6 +1,6 @@
 "use strict";
 
-// Development-only intake of new titles from TMDB's TV discovery, one genre
+// Optional intake of new titles from TMDB's TV discovery, one genre
 // per run. Everything here is pure; the job does the reads and writes.
 
 // Fixed order. News, Reality, Soap and Talk are left out: their popular titles
