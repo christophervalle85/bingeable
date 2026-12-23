@@ -668,6 +668,218 @@ struct LibraryStorageTests {
         #expect(device.accountsToRemove == nil)
     }
 
+    // MARK: - Newer shows that no longer open when an account was deleted
+
+    @Test("Started after the deletion, they are kept, also at later launches, and the removal is finished")
+    func newerShowsStartedAfterDeletion() throws {
+        let device = try Device()
+        try device.saveLibrary(guest: 1, account: "uid-a")
+        device.failsToOpen = ["default.store"]
+        #expect(device.delete("uid-a", from: device.launch(), isRequestedHere: false))
+        let storage = device.launch()
+        #expect(storage.continueWithoutLibrary())
+        try device.add(id: 9, "Low Tide", to: storage)
+        // Still in use at a later launch, which hears of the same deletion again.
+        let later = device.launch()
+        #expect(later.place == .newerShows)
+        #expect(device.delete("uid-a", from: later, isRequestedHere: false))
+        try Data("not a database".utf8).write(to: device.newerShows)
+
+        device.failsToOpen = ["newer-shows.store"]
+        let opened = device.launch()
+        #expect(opened.place == .library)
+        #expect(opened.recovery == .init(newerShows: 0, lostNewerShows: true))
+        #expect(try device.names(in: opened) == ["Show 1"])
+        #expect(try device.asideFiles() == ["newer-shows.store": Data("not a database".utf8)])
+        #expect(device.accountsToRemove == nil, "Keeping the file doesn't hold up the removal.")
+        #expect(device.startedAfterDeletions == nil)
+
+        for _ in 0..<2 {
+            #expect(device.launch().place == .library)
+            #expect(try device.asideFiles().count == 1)
+        }
+
+        let last = device.launch()
+        #expect(last.deletionEffects == [.deletesUnopenedLibrary], "The question asked before the next deletion says it goes.")
+        #expect(device.delete("uid-b", from: last))
+        #expect(!device.exists("Earlier libraries"))
+        #expect(device.accountsToRemove == nil)
+    }
+
+    enum Doubt: CaseIterable {
+        case startedBefore, anotherAccountDeletedSince, restoredFromBackup, changesLeftFromAnEarlierFile
+        case accountStillInUse, accountInUseAgain, accountInUseBeforeUnlock
+    }
+
+    @Test("Unless it is certain that they were started after it, they are deleted", arguments: Doubt.allCases)
+    func newerShowsInDoubt(doubt: Doubt) throws {
+        let device = try Device()
+        try device.saveLibrary(guest: 1, account: "uid-a")
+        device.failsToOpen = ["default.store"]
+        var storage = device.launch()
+        if doubt == .startedBefore { #expect(storage.continueWithoutLibrary()) }
+        #expect(device.delete("uid-a", from: storage, isRequestedHere: false))
+        storage = device.launch()
+        if doubt == .changesLeftFromAnEarlierFile {
+            try Data("uid-a".utf8).write(to: URL(fileURLWithPath: device.newerShows.path + "-wal"))
+        }
+        if doubt == .accountStillInUse { storage.accountDidSignIn(uid: "uid-a") }
+        #expect(storage.continueWithoutLibrary())
+        try device.add(id: 9, "Low Tide", to: storage)
+        switch doubt {
+        case .anotherAccountDeletedSince:
+            #expect(device.delete("uid-b", from: storage, isRequestedHere: false))
+        case .restoredFromBackup:
+            let copy = device.directory.appendingPathComponent("copy")
+            try FileManager.default.copyItem(at: device.newerShows, to: copy)
+            try FileManager.default.removeItem(at: device.newerShows)
+            try FileManager.default.moveItem(at: copy, to: device.newerShows)
+        case .accountInUseAgain:
+            storage.accountDidSignIn(uid: "uid-a")
+        case .accountInUseBeforeUnlock:
+            // Saved settings can't be read yet, so nothing says that the account was deleted.
+            let settings = ["library.accountsToRemove", "library.startedAfterDeletions"].map { ($0, device.defaults.object(forKey: $0)) }
+            settings.forEach { device.defaults.removeObject(forKey: $0.0) }
+            device.isUnlocked = false
+            let locked = device.launch()
+            #expect(locked.isWaitingForUnlock)
+            locked.accountDidSignIn(uid: "uid-a")
+            settings.forEach { device.defaults.set($0.1, forKey: $0.0) }
+            device.isUnlocked = true
+            locked.appDidBecomeActive()
+            #expect(locked.place == .newerShows)
+        case .startedBefore, .changesLeftFromAnEarlierFile, .accountStillInUse:
+            break
+        }
+
+        device.failsToOpen = ["newer-shows.store"]
+        let opened = device.launch()
+        #expect(opened.place == .library)
+        #expect(opened.recovery == .init(newerShows: 0, lostNewerShows: true))
+        #expect(!device.exists("Earlier libraries"))
+        #expect(!device.exists("newer-shows.store"))
+        #expect(!device.exists("trash"))
+        #expect(device.accountsToRemove == nil)
+    }
+
+    @Test("Told of the same deletion again after finishing it, the app keeps what it kept")
+    func deletionToldAgain() throws {
+        let device = try Device()
+        try device.saveLibrary(guest: 1, account: "uid-a")
+        device.failsToOpen = ["default.store"]
+        #expect(device.delete("uid-a", from: device.launch(), isRequestedHere: false))
+        #expect(device.launch().continueWithoutLibrary())
+
+        device.failsToOpen = ["newer-shows.store"]
+        let opened = device.launch()
+        #expect(device.accountsToRemove == nil)
+        #expect(device.delete("uid-a", from: opened, isRequestedHere: false))
+        #expect(try device.asideFiles().count == 1)
+        #expect(device.accountsToRemove == nil)
+
+        opened.accountDidSignIn(uid: "uid-a")
+        #expect(device.delete("uid-a", from: opened, isRequestedHere: false))
+        #expect(!device.exists("Earlier libraries"), "In use again since, so this is a new deletion.")
+
+        // Its removal is finished again, but it is still in use, so the next time is new too.
+        let folder = device.directory.appendingPathComponent("Earlier libraries/later")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try Data("damaged".utf8).write(to: folder.appendingPathComponent("default.store"))
+        #expect(device.delete("uid-a", from: opened, isRequestedHere: false))
+        #expect(!device.exists("Earlier libraries"))
+    }
+
+    @Test("A new file isn't trusted while an earlier one's latest changes may still be put beside it", arguments: [true, false])
+    func changesLeftByACutOffMove(canPutBack: Bool) throws {
+        let device = try Device()
+        try device.saveLibrary(guest: 1, account: "uid-a")
+        device.failsToOpen = ["default.store"]
+        #expect(device.launch().continueWithoutLibrary())
+        #expect(device.delete("uid-a", from: device.launch(), isRequestedHere: false))
+        try Data("damaged".utf8).write(to: device.newerShows)
+        let storage = device.launch()
+        #expect(storage.place == nil)
+        // What a move that was cut off, and couldn't be undone, leaves.
+        let folder = device.directory.appendingPathComponent("Earlier libraries/2026-01-01")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        for suffix in ["-wal", "-shm"] { try? FileManager.default.removeItem(atPath: device.newerShows.path + suffix) }
+        try Data("uid-a".utf8).write(to: folder.appendingPathComponent("newer-shows.store-wal"))
+
+        if canPutBack {
+            #expect(storage.continueWithoutLibrary())
+            #expect(!FileManager.default.fileExists(atPath: folder.path), "It went with the file it belongs to.")
+            #expect(device.startedAfterDeletions?.count == 1)
+        } else {
+            try FileManager.default.removeItem(at: device.newerShows)
+            #expect(storage.continueWithoutLibrary())
+            #expect(device.startedAfterDeletions == nil)
+        }
+    }
+
+    @Test("One set-aside library that can't be deleted yet doesn't keep the others, and goes later")
+    func deletionOfOneFails() throws {
+        let device = try Device()
+        try device.saveLibrary(guest: 1)
+        let parent = device.directory.appendingPathComponent("Earlier libraries")
+        for name in ["1", "2", "3"] {
+            let folder = parent.appendingPathComponent(name)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            try Data(name.utf8).write(to: folder.appendingPathComponent("default.store"))
+        }
+        let storage = device.launch()
+        device.failsToMove = "1"
+        _ = device.delete("uid-a", from: storage)
+        #expect(try device.asideContents() == [Data("1".utf8)])
+        #expect(!device.exists("trash"))
+        #expect(device.accountsToRemove == ["uid-a"])
+
+        device.failsToMove = nil
+        let later = device.launch()
+        #expect(!device.exists("Earlier libraries"))
+        #expect(device.accountsToRemove == nil)
+        #expect(later.deletionEffects.isEmpty)
+        try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
+        #expect(later.deletionEffects.isEmpty, "An empty folder is nothing to warn about.")
+    }
+
+    @Test("Each file is judged by itself while the library stays closed", arguments: [true, false])
+    func severalNewerFiles(startsFresh: Bool) throws {
+        let device = try Device()
+        try device.saveLibrary(guest: 1, account: "uid-a")
+        device.failsToOpen = ["default.store"]
+        #expect(device.launch().continueWithoutLibrary())
+        #expect(device.delete("uid-a", from: device.launch(), isRequestedHere: false))
+        // Two of them go bad, one after the other. Only the first was there before the deletion.
+        for name in ["first", "second"] {
+            try Data(name.utf8).write(to: device.newerShows)
+            device.failsToOpen = ["default.store", "newer-shows.store"]
+            let storage = device.launch()
+            #expect(storage.place == nil)
+            device.failsToOpen = ["default.store"]
+            // It is moved aside, and a new file is started.
+            device.failsNextOpen = "newer-shows.store"
+            #expect(storage.continueWithoutLibrary())
+        }
+        try device.add(id: 9, "Low Tide", to: device.launch())
+        #expect(try device.asideContents().contains(Data("second".utf8)))
+        #expect(device.accountsToRemove == ["uid-a"], "The library may still have its shows.")
+
+        if startsFresh {
+            let storage = device.launch()
+            device.failsToOpen = []
+            device.failsNextOpen = nil
+            try Data("damaged".utf8).write(to: device.library)
+            #expect(storage.startFresh())
+        } else {
+            device.failsToOpen = []
+        }
+        let opened = device.launch()
+        #expect(opened.place == .library)
+        #expect(try device.names(in: opened) == (startsFresh ? ["Low Tide"] : ["Low Tide", "Show 1"]))
+        #expect(try device.asideContents() == [Data("second".utf8)])
+        #expect(device.accountsToRemove == nil)
+    }
+
     // MARK: - Diagnosis
 
     @Test("SQLite's answer tells a damaged file from one in an unknown format, and changes nothing")
@@ -792,6 +1004,7 @@ private final class Device {
         .appendingPathComponent("LibraryStorageTests-\(UUID().uuidString)", isDirectory: true)
     let defaults = ProfileTestSupport.isolatedDefaults()
     var failsToOpen: Set<String> = []
+    var failsNextOpen: String?
     var opensReadOnly: Set<String> = []
     var failsInMemory = false
     var failsToMove: String?
@@ -803,6 +1016,7 @@ private final class Device {
     var library: URL { directory.appendingPathComponent("default.store") }
     var newerShows: URL { directory.appendingPathComponent("newer-shows.store") }
     var accountsToRemove: [String]? { defaults.stringArray(forKey: "library.accountsToRemove") }
+    var startedAfterDeletions: [Int]? { defaults.array(forKey: "library.startedAfterDeletions") as? [Int] }
 
     init() throws {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -815,6 +1029,10 @@ private final class Device {
         let open = access.open
         access.open = { [unowned self] url in
             guard !failsToOpen.contains(url.lastPathComponent) else { throw CocoaError(.fileReadUnknown) }
+            if url.lastPathComponent == failsNextOpen {
+                failsNextOpen = nil
+                throw CocoaError(.fileReadUnknown)
+            }
             guard !opensReadOnly.contains(url.lastPathComponent) else {
                 return try ModelContainer(
                     for: TrackedShowEntity.self, RecentSearchEntity.self,
@@ -937,6 +1155,15 @@ private final class Device {
             }
         }
         return files
+    }
+
+    /// The main file of every library that was moved aside.
+    func asideContents() throws -> [Data] {
+        let parent = directory.appendingPathComponent("Earlier libraries")
+        return try FileManager.default.contentsOfDirectory(at: parent, includingPropertiesForKeys: nil).flatMap { folder in
+            try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
+                .filter { $0.pathExtension == "store" }.map { try Data(contentsOf: $0) }
+        }
     }
 
     static func show(_ id: Int, _ name: String) -> Show {

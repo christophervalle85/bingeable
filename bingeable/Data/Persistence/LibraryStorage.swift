@@ -69,6 +69,7 @@ final class LibraryStorage: ObservableObject {
         static let accountsToRemove = "library.accountsToRemove"
         static let confirmedRemoval = "library.confirmedRemoval"
         static let endedAccounts = "library.endedAccounts"
+        static let startedAfterDeletions = "library.startedAfterDeletions"
     }
 
     private let access: LibraryFileAccess
@@ -76,7 +77,8 @@ final class LibraryStorage: ObservableObject {
     private var directory: URL { access.directory }
     private var libraryURL: URL { directory.appendingPathComponent("default.store") }
     private var newerShowsURL: URL { directory.appendingPathComponent("newer-shows.store") }
-    /// Files that "Start fresh" moved out of the way. Only deleting an account deletes them.
+    /// Files that "Start fresh" moved out of the way, and newer shows that wouldn't open. Only
+    /// deleting an account deletes them.
     private var earlierLibrariesURL: URL { directory.appendingPathComponent("Earlier libraries", isDirectory: true) }
 
     init(access: LibraryFileAccess = LibraryFileAccess(), defaults: UserDefaults = .standard) {
@@ -127,6 +129,8 @@ final class LibraryStorage: ObservableObject {
         if open(newerShowsURL, as: .newerShows) { return true }
         // One left from before that has gone bad too. It may hold shows, so it is kept.
         guard exists(newerShowsURL), !access.isFull(directory),
+              // First, or what an earlier move left behind would no longer be told apart from it.
+              (try? putBackInterruptedMoves()) != nil,
               (try? moveAside(newerShowsURL)) != nil else { return false }
         return open(newerShowsURL, as: .newerShows)
     }
@@ -258,6 +262,8 @@ final class LibraryStorage: ObservableObject {
 
     @discardableResult
     private func open(_ url: URL, as place: Place) -> Bool {
+        // Changes that a cut-off move left behind may still be put beside it.
+        let isNew = !Self.files(of: url).contains(where: exists) && interruptedMoves().isEmpty
         do {
             let container = try access.open(url)
             _ = try ModelContext(container).fetch(FetchDescriptor<TrackedShowEntity>())
@@ -267,6 +273,7 @@ final class LibraryStorage: ObservableObject {
                 // The file opens, so it is used. These rows are left out when the library gets the rest.
                 note(error, opening: "shows to remove")
             }
+            noteInUse(url, isNew: isNew)
             use(container, at: place)
             return true
         } catch {
@@ -294,9 +301,13 @@ final class LibraryStorage: ObservableObject {
 
     var deletionEffects: [DeletionEffect] {
         var effects: [DeletionEffect] = []
-        if problem == .unreadable || exists(earlierLibrariesURL) { effects.append(.deletesUnopenedLibrary) }
+        if problem == .unreadable || hasEarlierLibraries { effects.append(.deletesUnopenedLibrary) }
         if problem == .full { effects.append(.waitsForSpace) }
         return effects
+    }
+
+    private var hasEarlierLibraries: Bool {
+        exists(earlierLibrariesURL) && (try? FileManager.default.contentsOfDirectory(atPath: earlierLibrariesURL.path))?.isEmpty != true
     }
 
     /// Deleted accounts that may still have shows in a library that isn't open. They are removed
@@ -304,6 +315,31 @@ final class LibraryStorage: ObservableObject {
     private var accountsToRemove: [String] {
         get { defaults.stringArray(forKey: Keys.accountsToRemove) ?? [] }
         set { defaults.set(newValue.isEmpty ? nil : newValue, forKey: Keys.accountsToRemove) }
+    }
+
+    /// The file numbers of stores that were started after every account in `accountsToRemove` was
+    /// deleted, so they can't have those accounts' shows even if they no longer open. A file keeps
+    /// its number when it is moved, whatever the clock says, and a copy, such as one restored from
+    /// a backup, gets another. Anything not listed counts as uncertain.
+    private var startedAfterDeletions: [Int] {
+        get { defaults.array(forKey: Keys.startedAfterDeletions) as? [Int] ?? [] }
+        set { defaults.set(newValue.isEmpty ? nil : newValue, forKey: Keys.startedAfterDeletions) }
+    }
+
+    /// The account in use, or the guest's scope.
+    private var activeUID: String?
+
+    /// Accounts whose removal was finished since the app was opened.
+    private var removedAccounts: Set<String> = []
+
+    private func noteInUse(_ url: URL, isNew: Bool) {
+        let removed = accountsToRemove
+        if let activeUID, removed.contains(activeUID) {
+            // A deleted account that is somehow still in use can save shows to any file.
+            startedAfterDeletions = []
+        } else if isNew, !removed.isEmpty, let number = Self.fileNumber(of: url) {
+            startedAfterDeletions.append(number)
+        }
     }
 
     /// Accounts whose session ended while they may still have shows here that the account has too.
@@ -331,7 +367,14 @@ final class LibraryStorage: ObservableObject {
         // An answer left from an earlier try doesn't cover a deletion made somewhere else, and an
         // open library only loses the account's shows.
         if !wasRequestedHere || place == .library { withdrawAccountDeletion() }
-        if !accountsToRemove.contains(uid) { accountsToRemove.append(uid) }
+        // Told again, after everything of it was removed. Nothing here was used by it since.
+        guard !removedAccounts.contains(uid) else { return }
+        if !accountsToRemove.contains(uid) {
+            // Every file so far was started before this deletion. First, so that being cut off
+            // here can't leave one listed.
+            startedAfterDeletions = []
+            accountsToRemove.append(uid)
+        }
         do {
             // Unless one is part of the library, left by a move that was cut off.
             try putBackInterruptedMoves()
@@ -381,14 +424,20 @@ final class LibraryStorage: ObservableObject {
 
     /// If its session had ended, its shows may stay after all.
     func accountDidSignIn(uid: String) {
+        activeUID = uid
+        removedAccounts.remove(uid)
+        // As in `noteInUse`.
+        if accountsToRemove.contains(uid) { startedAfterDeletions = [] }
         if endedAccounts.contains(uid) { endedAccounts.removeAll { $0 == uid } }
     }
 
     /// The account's shows are gone from the store in use. It is done with once that is the
-    /// library and there is no other file.
+    /// library and no other file may have them.
     func accountRowsWereRemoved(uid: String) {
-        guard place == .library, !exists(newerShowsURL), !exists(earlierLibrariesURL) else { return }
+        guard place == .library, !exists(newerShowsURL), (try? earlierLibrariesToDelete().isEmpty) == true else { return }
         accountsToRemove.removeAll { $0 == uid }
+        if uid != activeUID { removedAccounts.insert(uid) }
+        if accountsToRemove.isEmpty { startedAfterDeletions = [] }
     }
 
     // MARK: - Files
@@ -401,6 +450,10 @@ final class LibraryStorage: ObservableObject {
 
     private func exists(_ url: URL) -> Bool {
         FileManager.default.fileExists(atPath: url.path)
+    }
+
+    private static func fileNumber(of url: URL) -> Int? {
+        (try? FileManager.default.attributesOfItem(atPath: url.path))?[.systemFileNumber] as? Int
     }
 
     @discardableResult
@@ -437,21 +490,46 @@ final class LibraryStorage: ObservableObject {
     /// rest, which can hold the latest changes, belongs beside it. Throws if it can't be put back,
     /// because the library would then open without those changes.
     private func putBackInterruptedMoves() throws {
+        for folder in interruptedMoves() { try moveBack(from: folder) }
+    }
+
+    private func interruptedMoves() -> [URL] {
         let folders = try? FileManager.default.contentsOfDirectory(at: earlierLibrariesURL, includingPropertiesForKeys: nil)
-        for folder in folders ?? [] {
-            guard let files = try? FileManager.default.contentsOfDirectory(atPath: folder.path),
-                  !files.contains(where: { $0.hasSuffix(".store") }) else { continue }
-            try moveBack(from: folder)
+        return (folders ?? []).filter { folder in
+            let files = try? FileManager.default.contentsOfDirectory(atPath: folder.path)
+            return files?.contains { $0.hasSuffix(".store") } == false
         }
     }
 
-    /// Leaves out of Application Support in one step, so that a deletion that is cut off can't be
-    /// taken for an interrupted move.
+    /// Those that may have a deleted account's shows: all but the ones known to be started later.
+    private func earlierLibrariesToDelete() throws -> [URL] {
+        guard exists(earlierLibrariesURL) else { return [] }
+        let isStartedLater = Set(startedAfterDeletions).contains
+        return try FileManager.default.contentsOfDirectory(at: earlierLibrariesURL, includingPropertiesForKeys: nil).filter { folder in
+            let files = try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
+            guard let store = files?.first(where: { $0.pathExtension == "store" }) else { return true }
+            return Self.fileNumber(of: store).map(isStartedLater) != true
+        }
+    }
+
+    /// Each leaves Application Support in one step, so that a deletion that is cut off can't be
+    /// taken for an interrupted move. One that can't be deleted doesn't keep the others.
     private func deleteEarlierLibraries() throws {
         guard exists(earlierLibrariesURL) else { return }
+        defer { emptyTrash() }
         try FileManager.default.createDirectory(at: access.trash, withIntermediateDirectories: true)
-        try FileManager.default.moveItem(at: earlierLibrariesURL, to: access.trash.appendingPathComponent(UUID().uuidString))
-        emptyTrash()
+        var failure: Error?
+        for folder in try earlierLibrariesToDelete() {
+            do {
+                try access.move(folder, access.trash.appendingPathComponent(UUID().uuidString))
+            } catch {
+                failure = failure ?? error
+            }
+        }
+        if let failure { throw failure }
+        if try FileManager.default.contentsOfDirectory(atPath: earlierLibrariesURL.path).isEmpty {
+            try FileManager.default.removeItem(at: earlierLibrariesURL)
+        }
     }
 
     /// Also at each launch, for a deletion that was cut off.
