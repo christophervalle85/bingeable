@@ -24,7 +24,7 @@ const RUN_CEILING = Object.freeze({titles: 60, requests: 200, admissions: 950});
 const SEARCH_CEILING = Object.freeze({networkPerMinute: 20, networkPerHour: 120, installPerHour: 60,
   upstreamPerHour: 600, upstreamPerDay: 5000, newInstallShare: 0.5, unverifiedShare: 0.25,
   tmdbPerSecond: 2.5, tmdbInFlight: 2});
-const DETAIL_CEILING = Object.freeze({peerPerMinute: 60, peerPerHour: 300, installPerHour: 60,
+const DETAIL_CEILING = Object.freeze({peerPerMinute: 60, peerPerHour: 300, widePerHour: 900, installPerHour: 60,
   perHour: 1500, perDay: 10000, perSecond: 5, newInstallShare: 0.5, unverifiedShare: 0.25});
 const MAX_SHARDS = 50;
 // A shorter breaker is looser, so it has a floor as well as a maximum.
@@ -44,10 +44,12 @@ const DEV_SEARCH_LIMITS = Object.freeze({...SEARCH_LIMITS, networkPerMinute: 20,
 const PRODUCTION_SEARCH_LIMITS = Object.freeze({...SEARCH_LIMITS, upstreamPerHour: 600, upstreamPerDay: 5000,
   newInstallShare: 0.5});
 
-// Show Detail. Development runs production's limits.
-const DETAIL_LIMITS = Object.freeze({peerPerMinute: 60, peerPerHour: 300, installPerHour: 60,
+// Show Detail. Development runs production's limits. `peer` is a caller's
+// network (an IPv4 address or an IPv6 /64); `wide` is the /48 around an IPv6 one.
+const DETAIL_LIMITS = Object.freeze({peerPerMinute: 60, peerPerHour: 300, widePerHour: 600, installPerHour: 60,
   perHour: 1000, perDay: 3000, perSecond: 5, newInstallShare: 0.25, unverifiedShare: 0.25});
-const OPEN_DETAIL_LIMITS = Object.freeze({...DETAIL_LIMITS, perHour: 1500, perDay: 10000, newInstallShare: 0.5});
+const OPEN_DETAIL_LIMITS = Object.freeze({...DETAIL_LIMITS, widePerHour: 900, perHour: 1500, perDay: 10000,
+  newInstallShare: 0.5});
 
 // ---- The table ---------------------------------------------------------------
 //
@@ -159,7 +161,8 @@ const frozen = limits => (Object.isFrozen(limits) ? limits : Object.freeze({...l
 const SHARES = ["newInstallShare", "unverifiedShare"];
 const SEARCH_COUNTS = ["networkPerMinute", "networkPerHour", "installPerHour", "upstreamPerHour", "upstreamPerDay",
   "tmdbInFlight"];
-const DETAIL_COUNTS = ["peerPerMinute", "peerPerHour", "installPerHour", "perHour", "perDay", "perSecond"];
+const DETAIL_COUNTS = ["peerPerMinute", "peerPerHour", "widePerHour", "installPerHour", "perHour", "perDay",
+  "perSecond"];
 
 /**
  * Checks a search limits object and returns it frozen. `shards` is 1-50 and

@@ -623,8 +623,8 @@ test("Show Detail install buckets and the new-install pool against the local Fir
   const HOUR = 3600000;
   const DAY = 24 * HOUR;
   const count = async (budgets, name) => (await budgets.doc(name).get()).data()?.count;
-  const claim = (name, now, {peerBucket = "abc", installBucket = null, pool} = {}) =>
-    ({requests: [{key: hash(name), fresh: always}], peerBucket, installBucket, now, ...(pool ? {pool} : {})});
+  const claim = (name, now, {peerBucket = "abc", wideBucket, installBucket = null, pool} = {}) =>
+    ({requests: [{key: hash(name), fresh: always}], peerBucket, wideBucket, installBucket, now, ...(pool ? {pool} : {})});
 
   const established = {installBucket: "e5e", pool: "established"};
   const spread = i => Math.floor(i / LIMITS.perSecond) * 1000;
@@ -764,6 +764,67 @@ test("Show Detail install buckets and the new-install pool against the local Fir
       hourWindow: Math.floor(now / HOUR), hourCount: 1});
   });
 
+  await t.test("IPv6 networks inside one /48 stop at 900 misses an hour together, and another /48 still gets answers", async () => {
+    const {store, budgets} = fresh();
+    const now = start + 10 * HOUR;
+    const wide = {...established, wideBucket: "a48"};
+    // 900 misses at 60 a minute: 225 from each of four networks, a new install
+    // every 10 misses, so no other limit is reached.
+    for (let i = 0; i < LIMITS.widePerHour; i++) {
+      const at = now + Math.floor(i / 60) * MINUTE + spread(i % 60);
+      const caller = {pool: "established", wideBucket: "a48", peerBucket: "b0" + (i % 4),
+        installBucket: Math.floor(i / 10).toString(16).padStart(3, "0")};
+      assert.equal((await store.claim(claim("wide-" + i, at, caller))).state, "owner", "miss " + i);
+    }
+    const at = now + 15 * MINUTE;
+    const read = async () => Object.fromEntries((await budgets.get()).docs.map(doc => [doc.id, doc.data()]));
+    const before = await read();
+    assert.deepEqual(before["wide-a48"], {window: Math.floor(now / HOUR), count: 900});
+    // Refused for a network the hour hasn't seen yet, and nothing is counted.
+    const over = await store.claim(claim("wide-over", at, {...wide, peerBucket: "b09"}));
+    assert.deepEqual(refusalOf(over), {state: "limited", reason: "wideHour", retryAfterMs: HOUR - 15 * MINUTE});
+    assert.deepEqual(await read(), before);
+    assert.equal((await store.claim(claim("wide-other", at, {...wide, peerBucket: "b10", wideBucket: "b48"}))).state, "owner");
+    assert.equal((await store.claim(claim("wide-ipv4", at, {...established, peerBucket: "b11"}))).state, "owner");
+    assert.equal((await store.claim(claim("wide-next", now + HOUR, {...wide, peerBucket: "b09"}))).state, "owner");
+    assert.deepEqual((await budgets.doc("wide-a48").get()).data(), {window: Math.floor(now / HOUR) + 1, count: 1});
+  });
+
+  await t.test("one IPv6 network still stops at 300, without using up its /48's count", async () => {
+    const {store, budgets} = fresh();
+    const now = start + 11 * HOUR;
+    const hourWindow = Math.floor(now / HOUR);
+    await budgets.doc("peer-c01").set({window: 0, count: 0, hourWindow, hourCount: LIMITS.peerPerHour - 1});
+    await budgets.doc("wide-c48").set({window: hourWindow, count: LIMITS.peerPerHour - 1});
+    const caller = {...established, wideBucket: "c48", peerBucket: "c01"};
+    assert.equal((await store.claim(claim("six-300", now, caller))).state, "owner");
+    for (const name of ["six-301", "six-302"]) assert.equal((await store.claim(claim(name, now, caller))).reason, "peerHour");
+    assert.equal((await budgets.doc("wide-c48").get()).data().count, LIMITS.peerPerHour);
+    assert.equal((await store.claim(claim("six-neighbour", now, {...caller, peerBucket: "c02"}))).state, "owner");
+  });
+
+  await t.test("the /48 limit counts new, established and unverified callers alike", async () => {
+    const {store, budgets} = fresh();
+    const now = start + 13 * HOUR;
+    const window = Math.floor(now / HOUR);
+    const callers = [{}, {installBucket: "d0d", pool: "new"}, established];
+    await budgets.doc("wide-d48").set({window, count: 5});
+    await budgets.doc("wide-d49").set({window, count: LIMITS.widePerHour});
+    for (const [i, caller] of callers.entries()) {
+      assert.equal((await store.claim(claim("mix-" + i, now, {...caller, wideBucket: "d48"}))).state, "owner", "caller " + i);
+      assert.deepEqual((await budgets.doc("wide-d48").get()).data(), {window, count: 6 + i});
+      assert.equal((await store.claim(claim("mix-over-" + i, now, {...caller, wideBucket: "d49"}))).reason, "wideHour");
+    }
+    assert.deepEqual((await budgets.doc("wide-d49").get()).data(), {window, count: LIMITS.widePerHour});
+  });
+
+  await t.test("a caller without a wider network reads and writes no wide counter", async () => {
+    const {store, budgets} = fresh();
+    const now = start + 12 * HOUR;
+    assert.equal((await store.claim(claim("four", now, established))).state, "owner");
+    assert.deepEqual((await budgets.get()).docs.map(doc => doc.id).filter(id => id.startsWith("wide-")), []);
+  });
+
   await t.test("the store applies the limits it was given", async () => {
     const {db} = fresh();
     const store = createShowDetailStore(db, {limits: {...LIMITS, peerPerHour: 2}});
@@ -786,6 +847,9 @@ test("Show Detail install buckets and the new-install pool against the local Fir
     const {store} = fresh();
     for (const installBucket of ["ABC", "abcd", "", 12, "../"]) {
       await assert.rejects(store.claim(claim("bad", start, {installBucket})), /install bucket/);
+    }
+    for (const wideBucket of ["ABC", "abcd", "", 12, "2001:db8:1::/48"]) {
+      await assert.rejects(store.claim(claim("bad", start, {wideBucket})), /wide bucket/);
     }
     await assert.rejects(store.claim(claim("bad", start, {pool: "vip"})), /pool/);
     // Only a verified caller has an install bucket.

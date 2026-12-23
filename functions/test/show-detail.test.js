@@ -1134,6 +1134,27 @@ test("the peer bucket comes from the last X-Forwarded-For entry, hashed into 4,0
   for (const bucket of buckets) assert.match(bucket, /^[0-9a-f]{3}$/);
 });
 
+test("an IPv6 caller's claim carries its /48 as well as its /64, and an IPv4 caller's has no /48", async () => {
+  const {createHash} = require("node:crypto");
+  const expected = network => createHash("sha256").update(network).digest("hex").slice(0, 3);
+  const store = memoryStore();
+  const wide = [];
+  const claim = store.claim.bind(store);
+  store.claim = async input => { wide.push([input.peerBucket, input.wideBucket]); return claim(input); };
+  const handler = createShowDetailHandler({guard: allowAll, store, tmdb: fakeTMDB(), now: () => instant, sleep: async () => {}});
+  const addresses = ["2001:db8:1:2::1", "2001:db8:1:3::1", "2001:db8:9:2::1", "198.51.100.20", "::ffff:198.51.100.20"];
+  for (const [i, address] of addresses.entries()) {
+    await call(handler, detailBody({showID: i + 1}),
+      {headers: {"content-type": "application/json", "x-forwarded-for": address}, socket: {remoteAddress: "169.254.1.1"}});
+  }
+  await call(handler, detailBody({showID: 9}), {socket: undefined});
+  assert.deepEqual(wide, [
+    [expected("2001:db8:1:2::/64"), expected("2001:db8:1::/48")],
+    [expected("2001:db8:1:3::/64"), expected("2001:db8:1::/48")],
+    [expected("2001:db8:9:2::/64"), expected("2001:db8:9::/48")],
+    [expected("198.51.100.20"), null], [expected("198.51.100.20"), null], [expected("unknown-peer"), null]]);
+});
+
 test("a refused detail miss serves a stale copy inside its stale window, else 429", async () => {
   const clock = {now: instant};
   const {handler, store, tmdb, logs} = harness({clock});
@@ -1463,7 +1484,7 @@ test("a refused seasons miss returns 429 with Retry-After and spends no TMDB cal
 
 test("every refusal reason maps to 429 and rounds Retry-After up to at least one second", async () => {
   for (const [reason, retryAfterMs, header] of [["peer", 1, "1"], ["burst", 999, "1"], ["hour", 1000, "1"],
-    ["day", 86_400_000, "86400"], ["breaker", 600_000, "600"], ["peerHour", 1001, "2"],
+    ["day", 86_400_000, "86400"], ["breaker", 600_000, "600"], ["peerHour", 1001, "2"], ["wideHour", 1000, "1"],
     ["install", 1000, "1"], ["newInstallHour", 1000, "1"], ["newInstallDay", 1000, "1"],
     ["unverifiedHour", 1000, "1"], ["unverifiedDay", 1000, "1"]]) {
     const {handler, tmdb, logs} = harness({store: memoryStore({limited: {reason, retryAfterMs}})});

@@ -118,10 +118,12 @@ function createShowDetailStore(db, {limits = DETAIL_LIMITS} = {}) {
      * own and at no extra cost. With `showID`, the show's change index
      * document is read in the same transaction and passed to `fresh`.
      * `peerBucket` is the caller's network bucket (3 hex), with a minute and
-     * an hourly miss cap. `installBucket` (3 hex, or null without a verified
-     * uid) adds a per-install hourly miss cap. `pool` is "new" or
-     * "established" for a verified caller and "unverified" (the default
-     * without an install bucket) otherwise; see POOLS.
+     * an hourly miss cap. `wideBucket` (3 hex, or null for IPv4) is the wider
+     * IPv6 network around it, with an hourly cap of its own. `installBucket`
+     * (3 hex, or null without a verified uid) adds a per-install hourly miss
+     * cap. `pool` is "new" or "established" for a verified caller and
+     * "unverified" (the default without an install bucket) otherwise; see
+     * POOLS.
      * Returns one of:
      * - `{state: "hit", entries, index}` when every key is fresh;
      * - `{state: "wait"}` when another caller holds a lease on any key;
@@ -131,10 +133,13 @@ function createShowDetailStore(db, {limits = DETAIL_LIMITS} = {}) {
      * - `{state: "owner", token, owned, entries, index}` for an admitted miss.
      * `entries` maps each key to its stored document, or undefined.
      */
-    async claim({requests, companions = [], showID, peerBucket, installBucket = null,
+    async claim({requests, companions = [], showID, peerBucket, wideBucket = null, installBucket = null,
       pool = installBucket === null ? "unverified" : "established", now}) {
       if (!Array.isArray(requests) || !requests.length) throw new Error("Nothing to claim");
       if (typeof peerBucket !== "string" || !BUCKET.test(peerBucket)) throw new Error("Invalid peer bucket");
+      if (wideBucket !== null && (typeof wideBucket !== "string" || !BUCKET.test(wideBucket))) {
+        throw new Error("Invalid wide bucket");
+      }
       if (installBucket !== null && (typeof installBucket !== "string" || !BUCKET.test(installBucket))) {
         throw new Error("Invalid install bucket");
       }
@@ -159,15 +164,17 @@ function createShowDetailStore(db, {limits = DETAIL_LIMITS} = {}) {
 
         const refusals = [];
         const peerRef = budgetRef("peer-" + peerBucket);
+        const wideRef = wideBucket === null ? null : budgetRef("wide-" + wideBucket);
         const installRef = installBucket === null ? null : budgetRef("install-" + installBucket);
         const poolRefs = pool === "established" ? [] : ["hour-" + pool, "day-" + pool].map(budgetRef);
         const [breaker, peer, second, hour, day, ...rest] = (await tx.getAll(budgetRef("breaker"), peerRef,
           ...["second", "hour", "day"].map(budgetRef), ...poolRefs,
-          ...(installRef ? [installRef] : []))).map(snapshot => snapshot.data());
+          ...(installRef ? [installRef] : []), ...(wideRef ? [wideRef] : []))).map(snapshot => snapshot.data());
         if (breaker?.retryAt > now) refusals.push({reason: "breaker", retryAfterMs: breaker.retryAt - now});
         const counters = [
           {ref: peerRef, reason: "peer", duration: MINUTE, limit: limit.peerPerMinute, data: peer},
           {ref: peerRef, reason: "peerHour", duration: HOUR, limit: limit.peerPerHour, data: peer, fields: HOUR_COUNTER},
+          ...(wideRef ? [{ref: wideRef, reason: "wideHour", duration: HOUR, limit: limit.widePerHour, data: rest.at(-1)}] : []),
           ...(installRef ? [{ref: installRef, reason: "install", duration: HOUR, limit: limit.installPerHour,
             data: rest[poolRefs.length]}] : []),
           {ref: budgetRef("second"), reason: "burst", duration: SECOND, limit: limit.perSecond, data: second},

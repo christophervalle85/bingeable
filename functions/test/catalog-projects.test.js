@@ -27,7 +27,7 @@ test("the development column: every feature by switch, up to 950 shows", () => {
     searchLimits: {networkPerMinute: 20, networkPerHour: 120, installPerHour: 60, upstreamPerHour: 600,
       upstreamPerDay: 5000, newInstallShare: 0.25, unverifiedShare: 0.25, shards: 10, tmdbPerSecond: 2.5,
       tmdbInFlight: 2, breakerMs: 600000},
-    detailLimits: {peerPerMinute: 60, peerPerHour: 300, installPerHour: 60, perHour: 1500, perDay: 10000,
+    detailLimits: {peerPerMinute: 60, peerPerHour: 300, widePerHour: 900, installPerHour: 60, perHour: 1500, perDay: 10000,
       perSecond: 5, newInstallShare: 0.5, unverifiedShare: 0.25},
   });
 });
@@ -42,7 +42,7 @@ test("the production column: fixed values only, and Search and genre intake add 
     searchLimits: {networkPerMinute: 10, networkPerHour: 45, installPerHour: 30, upstreamPerHour: 600,
       upstreamPerDay: 5000, newInstallShare: 0.5, unverifiedShare: 0.25, shards: 10, tmdbPerSecond: 1,
       tmdbInFlight: 2, breakerMs: 600000},
-    detailLimits: {peerPerMinute: 60, peerPerHour: 300, installPerHour: 60, perHour: 1500, perDay: 10000,
+    detailLimits: {peerPerMinute: 60, peerPerHour: 300, widePerHour: 900, installPerHour: 60, perHour: 1500, perDay: 10000,
       perSecond: 5, newInstallShare: 0.5, unverifiedShare: 0.25},
   });
   assert.ok(!Object.values(PROD).includes(SWITCH), "no production value may come from a deploy setting");
@@ -57,7 +57,7 @@ test("any other project ID, empty or misspelled ones included, gets the closed c
     searchLimits: {networkPerMinute: 10, networkPerHour: 45, installPerHour: 30, upstreamPerHour: 300,
       upstreamPerDay: 3000, newInstallShare: 0.25, unverifiedShare: 0.25, shards: 10, tmdbPerSecond: 1,
       tmdbInFlight: 2, breakerMs: 600000},
-    detailLimits: {peerPerMinute: 60, peerPerHour: 300, installPerHour: 60, perHour: 1000, perDay: 3000,
+    detailLimits: {peerPerMinute: 60, peerPerHour: 300, widePerHour: 600, installPerHour: 60, perHour: 1000, perDay: 3000,
       perSecond: 5, newInstallShare: 0.25, unverifiedShare: 0.25},
   };
   for (const projectID of UNKNOWN) assert.deepEqual({...projectSettings(projectID)}, closed, String(projectID));
@@ -93,6 +93,7 @@ test("a column with a value out of range throws", () => {
     [{verificationCampaign: true}, /verificationCampaign/],
     [{searchLimits: {...PROD.searchLimits, upstreamPerHour: 601}}, /above the ceiling/],
     [{detailLimits: {...PROD.detailLimits, perHour: 1501}}, /above the ceiling/],
+    [{detailLimits: {...PROD.detailLimits, widePerHour: 901}}, /above the ceiling/],
   ]) {
     assert.throws(() => validateProjectSettings({...PROD, ...change}), pattern, JSON.stringify(change));
   }
@@ -114,7 +115,7 @@ test("the ceilings are the approved maximums", () => {
   assert.deepEqual({...SEARCH_CEILING}, {networkPerMinute: 20, networkPerHour: 120, installPerHour: 60,
     upstreamPerHour: 600, upstreamPerDay: 5000, newInstallShare: 0.5, unverifiedShare: 0.25, tmdbPerSecond: 2.5,
     tmdbInFlight: 2});
-  assert.deepEqual({...DETAIL_CEILING}, {peerPerMinute: 60, peerPerHour: 300, installPerHour: 60, perHour: 1500,
+  assert.deepEqual({...DETAIL_CEILING}, {peerPerMinute: 60, peerPerHour: 300, widePerHour: 900, installPerHour: 60, perHour: 1500,
     perDay: 10000, perSecond: 5, newInstallShare: 0.5, unverifiedShare: 0.25});
   // The job and the source accept no more than the same ceiling, and the
   // catalog size stays under what Discover can publish.

@@ -3,7 +3,7 @@
 const {createHash} = require("node:crypto");
 const {setTimeout: sleepFor} = require("node:timers/promises");
 const {lifecycleOf} = require("./catalog-readiness");
-const {clientPeer} = require("./client-peer");
+const {clientPeer, wideNetwork} = require("./client-peer");
 const {cacheKey, isCacheable, jsonBytes} = require("./memory-cache");
 const {MESSAGES} = require("./request-guard");
 
@@ -545,7 +545,7 @@ async function loadEntries(ctx, {requests, companions = [], fetchTimeoutMs}, fet
     let claim;
     try {
       claim = await store.claim({requests, companions, showID: ctx.showID, peerBucket: ctx.peerBucket,
-        installBucket: ctx.installBucket, pool: ctx.pool, now: now()});
+        wideBucket: ctx.wideBucket, installBucket: ctx.installBucket, pool: ctx.pool, now: now()});
     } catch {
       // Fail closed: without a working admission check, TMDB is not called.
       throw new ShowDetailError(503, UNAVAILABLE);
@@ -882,10 +882,12 @@ function createShowDetailHandler({store, tmdb, guard, cache = null, now = Date.n
       throw new ShowDetailError(capacity?.status ?? 429, capacity?.body?.error ?? LIMITED, capacity?.retryAfterSeconds);
     }
     // Only the X-Forwarded-For entry Google's front end appends is trusted;
-    // see client-peer.js. IPv6 callers are limited by their /64. The guard
-    // already worked it out.
+    // see client-peer.js. IPv6 callers are limited by their /64 and by the
+    // /48 around it. The guard already worked out the network.
     const peer = decision.peer ?? clientPeer(req);
     ctx.peerBucket = hash(peer?.network ?? "unknown-peer").slice(0, 3);
+    const wide = wideNetwork(peer?.network);
+    ctx.wideBucket = wide ? hash(wide).slice(0, 3) : null;
     const verified = typeof decision.installKey === "string";
     ctx.installBucket = verified ? hash("install:" + decision.installKey).slice(0, 3) : null;
     // A caller without a verified uid (monitor mode) has its own pool,
