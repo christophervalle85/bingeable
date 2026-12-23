@@ -4,107 +4,106 @@ import SwiftUI
 /// any launch where the account still has none. Sign out and Delete account are always offered,
 /// so nobody is stuck.
 struct ChooseUsernameView: View {
-    @State private var model: ChooseUsernameModel
+    @Bindable var model: ChooseUsernameModel
     let email: String?
+    /// "Set up your profile" is on top, or still sliding away.
+    let isCovered: Bool
+    /// Goes on to "Set up your profile" if the name is free.
+    let next: () async -> Void
 
     @EnvironmentObject private var sessionManager: SessionManager
     @EnvironmentObject private var usernameGate: AccountUsernameGate
     @EnvironmentObject private var appContainer: AppContainer
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    private enum Field: Hashable { case username, name }
-
-    @FocusState private var focus: Field?
+    @FocusState private var isFocused: Bool
     @State private var isSigningOut = false
+    @State private var signOutMessage: String?
     @State private var confirmingDeletion = false
     @State private var deletion = AccountDeletionModel()
 
-    init(model: ChooseUsernameModel, email: String?) {
-        _model = State(initialValue: model)
-        self.email = email
-    }
-
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 0) {
-                AuthHeader(
-                    title: "Choose your username",
-                    subtitle: "It's how your account is known in Bingeable. You can't change it later."
-                )
-                .padding(.bottom, 28)
-
-                usernameField
-                    .padding(.bottom, 20)
-
-                nameField
-
-                if let message = model.claimMessage {
-                    AuthMessage(text: message)
-                        .accessibilityIdentifier("choose-username-error")
-                        .padding(.top, 16)
-                }
-
-                if !model.isAccountConfirmed {
-                    connectionNotice
-                        .padding(.top, 16)
-                }
-
-                if model.isOffline {
-                    Button("Try again") { model.retry() }
-                        .buttonStyle(AuthTextButtonStyle())
-                        .accessibilityIdentifier("choose-username-retry")
-                }
-
-                Button {
-                    focus = nil
-                    Task { await model.claim() }
-                } label: {
-                    HStack(spacing: 10) {
-                        if model.isClaiming {
-                            ProgressView().tint(WatchGuide.paper)
-                        }
-                        Text(verbatim: model.isClaiming ? "Saving" : "Continue")
-                    }
-                }
-                .buttonStyle(AuthPillButtonStyle(kind: .primary, isBusy: model.isClaiming))
-                .disabled(!model.canContinue)
-                .accessibilityIdentifier("choose-username-continue")
-                .padding(.top, 24)
-
-                AuthSignOutArea(
-                    email: email, identifier: "choose-username-sign-out",
-                    isDisabled: model.isClaiming, isSigningOut: $isSigningOut
-                )
-                .padding(.top, 20)
-
-                deleteAccountArea
+        AuthActionPage(identifier: "choose-username", closeKeyboard: { isFocused = false }) {
+            form
+                .disabled(deletion.isDeleting)
+        } actions: { isTight in
+            VStack(spacing: 12) {
+                continueButton
+                if !isTight { accountArea }
             }
-            .disabled(deletion.isDeleting)
-            .frame(maxWidth: 460, alignment: .leading)
-            .padding(.horizontal, 24)
-            .padding(.top, 24)
-            .padding(.bottom, 24)
-            .frame(maxWidth: .infinity)
         }
-        .scrollDismissesKeyboard(.interactively)
-        .authScreenBackground()
-        .tint(WatchGuide.green)
-        .preferredColorScheme(.light)
-        .announces(model.claimMessage)
+        .accountDeletionConfirmation(isPresented: $confirmingDeletion) {
+            Task { await deletion.delete(using: appContainer.accountDeletionClient, session: sessionManager) }
+        }
+        .announces(signOutMessage)
         .onChange(of: model.check) { _, check in
             // Read results aloud; the typing itself is already heard.
-            if check != .checking, let message = check.message {
+            guard check != .checking, let message = check.message else { return }
+            if check == .taken {
+                // This may also be why "Set up your profile" just closed.
+                AccessibilityNotification.Announcement.post(important: message)
+            } else {
                 AccessibilityNotification.Announcement(message).post()
             }
         }
-        .onAppear {
-            // The keyboard would cover the Delete account button that this message points to.
-            if !sessionManager.showsIncompleteDeletionNotice { focus = .username }
+        .onChange(of: isCovered, initial: true) {
+            // Opened while the page is still sliding back in, the keyboard would cover Continue.
+            // It would also cover the Delete account button that the message points to.
+            if !isCovered, !sessionManager.showsIncompleteDeletionNotice { isFocused = true }
         }
         .onChange(of: usernameGate.hasServerCopy, initial: true) { _, confirmed in
             model.isAccountConfirmed = confirmed
         }
-        .accessibilityIdentifier("choose-username")
+    }
+
+    private var form: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            AuthSignOutButton(
+                identifier: "choose-username-sign-out", isDisabled: model.isConfirming,
+                isSigningOut: $isSigningOut, message: $signOutMessage
+            )
+            .frame(maxWidth: .infinity, alignment: .trailing)
+            if let signOutMessage {
+                AuthMessage(text: signOutMessage)
+                    .accessibilityIdentifier("choose-username-sign-out-error")
+                    .padding(.bottom, 12)
+            }
+
+            AuthHeader(title: "Choose your username")
+                .padding(.bottom, 22)
+                // A tap on it closes the keyboard too.
+                .allowsHitTesting(false)
+
+            usernameField
+
+            if !model.isAccountConfirmed {
+                connectionNotice
+                    .padding(.top, 16)
+            }
+
+            if model.isOffline {
+                Button("Try again") { model.recheck() }
+                    .buttonStyle(AuthTextButtonStyle())
+                    .accessibilityIdentifier("choose-username-retry")
+            }
+        }
+    }
+
+    private var continueButton: some View {
+        Button {
+            isFocused = false
+            Task { await next() }
+        } label: {
+            HStack(spacing: 10) {
+                if model.isConfirming {
+                    ProgressView().tint(WatchGuide.paper)
+                }
+                Text(verbatim: model.isConfirming ? "Checking" : "Continue")
+            }
+        }
+        .buttonStyle(AuthPillButtonStyle(kind: .primary, isBusy: model.isConfirming))
+        .disabled(!model.canContinue || deletion.isDeleting || isSigningOut)
+        .accessibilityIdentifier("choose-username-continue")
     }
 
     /// Shown until the server has answered for this account: Continue stays off meanwhile.
@@ -125,10 +124,13 @@ struct ChooseUsernameView: View {
 
     private var usernameField: some View {
         VStack(alignment: .leading, spacing: 6) {
-            AuthField(label: "Username") {
-                HStack(spacing: 2) {
+            AuthField(
+                label: "Username", note: "You can\u{2019}t change this later.", noteSymbol: "lock.fill",
+                isFocused: isFocused
+            ) {
+                HStack(spacing: 0) {
                     Text(verbatim: "@")
-                        .foregroundStyle(WatchGuide.muted)
+                        .foregroundStyle(model.username.isEmpty ? WatchGuide.muted : WatchGuide.ink)
                         .accessibilityHidden(true)
                     TextField(
                         "Username",
@@ -141,14 +143,18 @@ struct ChooseUsernameView: View {
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
                     .keyboardType(.asciiCapable)
-                    .submitLabel(.next)
-                    .focused($focus, equals: .username)
-                    .onSubmit { focus = .name }
+                    .submitLabel(.done)
+                    .focused($isFocused)
                     .onChange(of: model.username) { model.usernameDidChange() }
+                    .accessibilityLabel(Text(verbatim: "Username"))
+                    // The page opens in this field, past the note above it.
+                    .accessibilityHint(Text(verbatim: "You can\u{2019}t change this later."))
                     .accessibilityIdentifier("choose-username-field")
                 }
             } accessory: {
                 statusIcon
+                    // Larger, it would run over the edge of the field.
+                    .dynamicTypeSize(...DynamicTypeSize.accessibility1)
                     .frame(width: 44, height: 44)
             }
             statusLine
@@ -168,7 +174,8 @@ struct ChooseUsernameView: View {
                 .transition(reduceMotion ? .opacity : .scale.combined(with: .opacity))
                 .accessibilityHidden(true)
         case .taken, .invalid:
-            Image(systemName: "xmark.circle.fill")
+            // Not a cross, which clears the field on the next page.
+            Image(systemName: "exclamationmark.circle.fill")
                 .foregroundStyle(AuthStyle.error)
                 .accessibilityHidden(true)
         case .idle, .offline, .failed:
@@ -202,47 +209,21 @@ struct ChooseUsernameView: View {
         }
     }
 
-    // MARK: Display name
-
-    private var nameField: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            AuthField(label: "What should we call you?") {
-                TextField(
-                    "What should we call you?",
-                    text: $model.displayName,
-                    prompt: Text(verbatim: "Your name (optional)").foregroundStyle(WatchGuide.muted)
-                )
-                .textContentType(.name)
-                .submitLabel(.done)
-                .focused($focus, equals: .name)
-                .accessibilityIdentifier("choose-username-name")
-            }
-            if let problem = model.displayNameProblem {
-                AuthMessage(text: problem.message)
-                    .accessibilityIdentifier("choose-username-name-error")
-            } else {
-                Text(verbatim: "Shown on your profile. You can change it any time.")
-                    .font(.footnote)
-                    .foregroundStyle(WatchGuide.muted)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-        }
-    }
-
     // MARK: Leaving
 
-    private var deleteAccountArea: some View {
+    private var accountArea: some View {
         VStack(spacing: 2) {
+            if let email { AuthSignedInAs(email: email) }
             if deletion.isDeleting {
                 AccountDeletionProgress(isTakingLong: deletion.isTakingLong)
                     .padding(.vertical, 12)
             } else {
                 Button("Delete account") {
-                    focus = nil
+                    isFocused = false
                     confirmingDeletion = true
                 }
                 .buttonStyle(AuthLinkButtonStyle(color: WatchGuide.muted, weight: .regular))
-                .disabled(isSigningOut || model.isClaiming)
+                .disabled(isSigningOut || model.isConfirming)
                 .accessibilityIdentifier("choose-username-delete-account")
             }
             if let message = deletion.message {
@@ -251,9 +232,6 @@ struct ChooseUsernameView: View {
             }
         }
         .frame(maxWidth: .infinity)
-        .accountDeletionConfirmation(isPresented: $confirmingDeletion) {
-            Task { await deletion.delete(using: appContainer.accountDeletionClient, session: sessionManager) }
-        }
     }
 }
 

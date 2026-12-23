@@ -488,11 +488,9 @@ final class YouViewUITests: WatchGuideUITestCase {
     }
 
     // MARK: Signed in
-    //
-    // These need an account already signed in on the simulator; local runs have none, so they skip.
 
-    func testEditBadgeOpensThePanelAndCancelClosesIt() throws {
-        let app = try openYouSignedIn()
+    func testEditBadgeOpensThePanelAndCancelClosesIt() {
+        let app = openYouSignedIn()
         let avatar = app.buttons["you-edit-avatar"]
         XCTAssertTrue(avatar.waitForExistence(timeout: 5))
         XCTAssertEqual(avatar.label, "Edit profile")
@@ -516,20 +514,18 @@ final class YouViewUITests: WatchGuideUITestCase {
         XCTAssertTrue(identity(in: app).exists)
     }
 
-    func testPanelShowsTheUsernameLockedAndHasNoSignOut() throws {
-        let app = try openYouSignedIn()
+    func testPanelShowsTheUsernameAndHasNoSignOut() {
+        let app = openYouSignedIn()
         app.buttons["you-edit-avatar"].tap()
         XCTAssertTrue(app.staticTexts["edit-profile-title"].waitForExistence(timeout: 5))
-        let locked = app.descendants(matching: .any).matching(identifier: "edit-profile-username-locked").firstMatch
-        XCTAssertTrue(locked.exists)
-        XCTAssertTrue(locked.label.hasPrefix("Username, @"))
+        XCTAssertEqual(app.staticTexts["edit-profile-username"].label, "Username, @sam_99")
         XCTAssertFalse(app.textFields["edit-profile-username"].exists)
         XCTAssertFalse(app.buttons["edit-profile-sign-out"].exists, "Sign out lives on the You tab.")
         capture("Edit profile username", app)
     }
 
-    func testSignedInHeaderSignOutAsksFirst() throws {
-        let app = try openYouSignedIn()
+    func testSignedInHeaderSignOutAsksFirst() {
+        let app = openYouSignedIn()
         let signOut = app.buttons["you-sign-out"]
         XCTAssertTrue(signOut.waitForExistence(timeout: 5))
         XCTAssertEqual(signOut.label, "Sign out")
@@ -547,8 +543,8 @@ final class YouViewUITests: WatchGuideUITestCase {
         capture("You tab header sign out", app)
     }
 
-    func testSignedInSettingsShowsEmailResetAndSignOutAndAsksBeforeSigningOut() throws {
-        let app = try openYouSignedIn()
+    func testSignedInSettingsShowsEmailResetAndSignOutAndAsksBeforeSigningOut() {
+        let app = openYouSignedIn()
         openSettings(in: app)
         let email = element("settings-account-email", in: app)
         XCTAssertTrue(email.exists)
@@ -571,8 +567,8 @@ final class YouViewUITests: WatchGuideUITestCase {
         XCTAssertTrue(app.staticTexts["Sign out of Bingeable?"].exists)
     }
 
-    func testSwipingBackClosesThePageAndAsksFirstWithAnEdit() throws {
-        let app = try openYouSignedIn()
+    func testSwipingBackClosesThePageAndAsksFirstWithAnEdit() {
+        let app = openYouSignedIn()
         let avatar = app.buttons["you-edit-avatar"]
         avatar.tap()
         let panel = editPanel(in: app)
@@ -586,29 +582,29 @@ final class YouViewUITests: WatchGuideUITestCase {
         name.tap()
         name.typeText("x")
         XCTAssertTrue(app.buttons["edit-profile-save"].isEnabled)
-        // Leave the field first: the swipe doesn't start while typing.
-        app.staticTexts["edit-profile-title"].tap()
+        // Leave the field first, with a tap beside the picture: the swipe doesn't start while typing.
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.08, dy: 0.25)).tap()
+        XCTAssertTrue(app.keyboards.firstMatch.waitForNonExistence(timeout: 5))
         swipeBack(app)
-        let discard = app.buttons["edit-profile-discard"]
+        let discard = app.buttons["edit-profile-discard"].firstMatch
         XCTAssertTrue(discard.waitForExistence(timeout: 5))
         discard.tap()
         XCTAssertTrue(panel.waitForNonExistence(timeout: 5))
     }
 
-    func testEditPageShowsPhotoAndUsernameThenNameBioAndGenres() throws {
-        let app = try openYouSignedIn()
+    func testEditPageShowsPhotoAndUsernameThenNameBioAndGenres() {
+        let app = openYouSignedIn()
         app.buttons["you-edit-avatar"].tap()
         let photo = app.buttons["edit-profile-choose-photo"]
         XCTAssertTrue(photo.waitForExistence(timeout: 5))
-        XCTAssertFalse(element("edit-profile-preview", in: app).exists, "The photo hero replaces the preview card.")
-        XCTAssertFalse(app.buttons["edit-profile-avatar"].exists, "VoiceOver stops once, on Change photo.")
-        let locked = element("edit-profile-username-locked", in: app)
+        XCTAssertFalse(app.buttons["edit-profile-avatar"].exists, "VoiceOver stops once, on Add photo.")
+        let username = element("edit-profile-username", in: app)
         let name = app.textFields["edit-profile-name"]
         let bio = app.textViews["edit-profile-bio"].exists ? app.textViews["edit-profile-bio"] : app.textFields["edit-profile-bio"]
         XCTAssertTrue(bio.exists)
         XCTAssertEqual(photo.frame.midX, app.frame.midX, accuracy: 2, "The photo actions are centred.")
-        XCTAssertLessThan(photo.frame.maxY, locked.frame.minY)
-        XCTAssertLessThan(locked.frame.maxY, name.frame.minY)
+        XCTAssertLessThan(username.frame.maxY, photo.frame.maxY)
+        XCTAssertLessThan(photo.frame.maxY, name.frame.minY)
         XCTAssertLessThan(name.frame.maxY, bio.frame.minY)
         capture("Edit profile top", app)
 
@@ -617,18 +613,15 @@ final class YouViewUITests: WatchGuideUITestCase {
         XCTAssertTrue(editPanel(in: app).waitForNonExistence(timeout: 5))
     }
 
-    func testBioCounterAppearsNearTheLimitAndAnOverlongBioCantBeSaved() throws {
-        let app = try openYouSignedIn()
+    func testBioCounterAppearsOnceTypingStartsAndAnOverlongBioCantBeSaved() {
+        let app = openYouSignedIn()
         app.buttons["you-edit-avatar"].tap()
         XCTAssertTrue(app.buttons["edit-profile-choose-photo"].waitForExistence(timeout: 5))
-        let clear = app.buttons["edit-profile-bio-clear"]
-        if clear.exists && clear.isHittable { clear.tap() }
         let bio = element("edit-profile-bio", in: app)
         show(bio, in: app)
         bio.tap()
-        bio.typeText(String(repeating: "a", count: 119))
-        XCTAssertFalse(element("edit-profile-bio-count", in: app).exists, "No counter until 120.")
-        bio.typeText("a")
+        XCTAssertFalse(element("edit-profile-bio-count", in: app).exists)
+        bio.typeText(String(repeating: "a", count: 120))
         let counter = element("edit-profile-bio-count", in: app)
         XCTAssertTrue(counter.waitForExistence(timeout: 3))
         XCTAssertEqual(counter.label, "120 of 150 characters")
@@ -642,8 +635,8 @@ final class YouViewUITests: WatchGuideUITestCase {
         discardEdits(in: app)
     }
 
-    func testGenresSitUnderServicesStopAtFiveAndPickedOnesComeFirst() throws {
-        let app = try openYouSignedIn()
+    func testGenresSitUnderServicesStopAtFiveAndPickedOnesComeFirst() {
+        let app = openYouSignedIn()
         let ids = [10759, 16, 35, 80, 99, 18, 10751, 9648, 10764, 10765, 10768, 37]
         // Start from no picks, and put the account's own picks back at the end.
         // Picked chips are listed first, in pick order, so their positions give that order.
@@ -767,19 +760,16 @@ final class YouViewUITests: WatchGuideUITestCase {
         start.press(forDuration: 0.05, thenDragTo: end)
     }
 
-    /// The You tab for an account already signed in on this simulator, or a skip.
-    private func openYouSignedIn() throws -> XCUIApplication {
+    /// The You tab for a pretend account with the username `sam_99` and a display name.
+    private func openYouSignedIn() -> XCUIApplication {
         XCUIDevice.shared.orientation = .portrait
         let app = XCUIApplication()
         app.launchEnvironment["UI_TEST_USE_FIXTURE_REPOSITORY"] = "1"
+        app.launchEnvironment["UI_TEST_ACCOUNT_DELETION"] = "profile"
         app.launch()
-        guard app.tabBars.buttons["You"].waitForExistence(timeout: 8) else {
-            throw XCTSkip("Needs an account signed in on this simulator.")
-        }
+        XCTAssertTrue(app.tabBars.buttons["You"].waitForExistence(timeout: 8))
         openYou(app)
-        guard !app.buttons["you-sign-in"].exists else {
-            throw XCTSkip("Needs an account signed in on this simulator.")
-        }
+        XCTAssertFalse(app.buttons["you-sign-in"].exists)
         return app
     }
 

@@ -9,7 +9,8 @@ struct LaunchGateView: View {
 
     var body: some View {
         let screen = Self.screen(
-            for: sessionManager.authState, gate: usernameGate.status, deletion: sessionManager.accountDeletion
+            for: sessionManager.authState, gate: usernameGate.status,
+            isSettingUpProfile: usernameGate.isSettingUpProfile, deletion: sessionManager.accountDeletion
         )
         Group {
             switch screen {
@@ -21,8 +22,9 @@ struct LaunchGateView: View {
                 AccountCheckView(email: email)
             case let .unfinishedDeletion(email):
                 UnfinishedDeletionView(email: email)
-            case let .chooseUsername(uid, email):
-                ChooseUsernameGateScreen(uid: uid, email: email)
+            case let .chooseUsername(uid, email), let .setUpProfile(uid, email):
+                // One view for both, so that going back keeps what was typed.
+                SignUpGateScreen(uid: uid, email: email)
                     .id(uid)
             }
         }
@@ -48,6 +50,7 @@ struct LaunchGateView: View {
         case auth
         case accountCheck(email: String?)
         case chooseUsername(uid: String, email: String?)
+        case setUpProfile(uid: String, email: String?)
         /// "Deletion didn't finish", with Try again and Sign out.
         case unfinishedDeletion(email: String?)
 
@@ -57,15 +60,17 @@ struct LaunchGateView: View {
             switch self {
             case .app: .inSettings
             case .chooseUsername: .below
-            case .auth, .accountCheck, .unfinishedDeletion: nil
+            case .auth, .accountCheck, .setUpProfile, .unfinishedDeletion: nil
             }
         }
     }
 
-    /// A signed-in account can't reach the app until it has a username. An account being deleted
+    /// A signed-in account can't reach the app until it has a username. Once it has picked one, it
+    /// is offered the rest of its profile, and both are saved together. An account being deleted
     /// is never asked for one, nor is one that may have been deleted on another device.
     static func screen(
         for state: SessionManager.AuthState, gate: AccountUsernameGate.Status,
+        isSettingUpProfile: Bool = false,
         deletion: SessionManager.AccountDeletionState = .none
     ) -> Screen {
         switch state {
@@ -77,17 +82,19 @@ struct LaunchGateView: View {
             return .unfinishedDeletion(email: email)
         case let .signedIn(uid, email):
             switch gate {
+            case .satisfied where isSettingUpProfile: return .setUpProfile(uid: uid, email: email)
             case .notRequired, .satisfied: return .app
             case .checking: return .accountCheck(email: email)
             case .required where deletion == .checking: return .accountCheck(email: email)
+            case .required where isSettingUpProfile: return .setUpProfile(uid: uid, email: email)
             case .required: return .chooseUsername(uid: uid, email: email)
             }
         }
     }
 }
 
-/// Builds the model for "Choose your username" from the app's services.
-private struct ChooseUsernameGateScreen: View {
+/// Builds the model for sign-up from the app's services.
+private struct SignUpGateScreen: View {
     let uid: String
     let email: String?
 
@@ -95,16 +102,57 @@ private struct ChooseUsernameGateScreen: View {
     @EnvironmentObject private var profileSettingsStore: ProfileSettingsStore
 
     var body: some View {
-        ChooseUsernameView(
-            model: ChooseUsernameModel(
-                uid: uid,
-                scope: ProfileScopeKey(accountUID: uid, email: email),
-                service: appContainer.usernameService,
-                store: profileSettingsStore,
-                gate: appContainer.usernameGate
-            ),
-            email: email
+        let gate = appContainer.usernameGate
+        let username = ChooseUsernameModel(
+            uid: uid,
+            scope: ProfileScopeKey(accountUID: uid, email: email),
+            service: appContainer.usernameService,
+            store: profileSettingsStore,
+            gate: gate
         )
+        SignUpFlowView(model: SignUpModel(username: username, store: profileSettingsStore, gate: gate), email: email)
+    }
+}
+
+/// "Choose your username" with "Set up your profile" on top of it, so Back works as on Sign in.
+private struct SignUpFlowView: View {
+    @State private var model: SignUpModel
+    let email: String?
+
+    @EnvironmentObject private var usernameGate: AccountUsernameGate
+    @State private var isProfileOnScreen = false
+
+    init(model: SignUpModel, email: String?) {
+        _model = State(initialValue: model)
+        self.email = email
+    }
+
+    var body: some View {
+        NavigationStack {
+            ChooseUsernameView(
+                model: model.username, email: email, isCovered: isProfileOnScreen, next: model.continueToProfile
+            )
+            .toolbar(.hidden, for: .navigationBar)
+            .navigationDestination(isPresented: isSettingUpProfile) {
+                if let profile = model.profile {
+                    SetUpProfileView(signUp: model, model: profile)
+                        .onAppear { isProfileOnScreen = true }
+                        .onDisappear { isProfileOnScreen = false }
+                }
+            }
+        }
+        .tint(WatchGuide.green)
+        .preferredColorScheme(.light)
+        .onAppear { model.start() }
+        .onChange(of: usernameGate.status) { model.accountChanged() }
+    }
+
+    private var isSettingUpProfile: Binding<Bool> {
+        Binding {
+            usernameGate.isSettingUpProfile && model.profile != nil
+        } set: { isPresented in
+            if !isPresented { model.goBack() }
+        }
     }
 }
 

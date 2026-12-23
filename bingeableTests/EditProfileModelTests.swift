@@ -83,7 +83,7 @@ struct EditProfileModelTests {
         #expect(model.pendingPhoto != .unchanged, "Cancel is ignored while saving.")
     }
 
-    @Test("The username is shown locked and an edit never changes it")
+    @Test("The username is only shown, and an edit never changes it")
     func usernameIsLocked() async throws {
         let store = ProfileTestSupport.makeStore()
         seedAccountCopy(store)
@@ -150,6 +150,138 @@ struct EditProfileModelTests {
         #expect(model.canSave)
         #expect(await model.save(currentScope: { self.scope }) == .saved)
         #expect(store.storedSettings(for: scope)?.displayName == "")
+    }
+
+    @Test("Without a name, the box starts with the username, which isn't an edit and isn't saved")
+    func usernameFillsInTheName() async {
+        let store = ProfileTestSupport.makeStore()
+        seedAccountCopy(store, name: "")
+        let model = EditProfileModel(store: store, scope: scope)
+        #expect(model.displayName == "sam_99")
+        #expect(!model.hasChanges)
+        #expect(model.isReady)
+        model.displayName = ""
+        #expect(!model.hasChanges, "Emptying it means the same")
+        model.cancel()
+        #expect(model.displayName == "sam_99")
+        model.bio = "Crime dramas"
+        #expect(await model.save(currentScope: { self.scope }) == .saved)
+        #expect(store.storedSettings(for: scope)?.displayName == "")
+        #expect(store.storedSettings(for: scope)?.profileBio == "Crime dramas")
+    }
+
+    @Test("Going back to the username removes a saved name")
+    func usernameAsTheNameSavesNone() async {
+        let store = ProfileTestSupport.makeStore()
+        seedAccountCopy(store)
+        let model = EditProfileModel(store: store, scope: scope)
+        #expect(model.displayName == "Sam")
+        model.displayName = " sam_99 "
+        #expect(model.canSave)
+        #expect(await model.save(currentScope: { self.scope }) == .saved)
+        #expect(store.storedSettings(for: scope)?.displayName == "")
+    }
+
+    @Test("A saved name that is the username isn't an edit")
+    func savedNameThatIsTheUsername() {
+        let store = ProfileTestSupport.makeStore()
+        seedAccountCopy(store, name: "sam_99")
+        #expect(!EditProfileModel(store: store, scope: scope).hasChanges)
+    }
+
+    @Test("Nothing can be saved while a picked photo is read, and one that can't be read says so")
+    func loadingAPhoto() async {
+        let store = ProfileTestSupport.makeStore()
+        seedAccountCopy(store)
+        let model = EditProfileModel(store: store, scope: scope)
+        await model.loadPhoto {
+            #expect(model.isLoadingPhoto)
+            #expect(!model.isReady)
+            return nil
+        }
+        #expect(model.isReady)
+        #expect(!model.hasPhoto)
+        #expect(model.photoErrorMessage == "This photo can\u{2019}t be loaded. Try another one.")
+
+        await model.loadPhoto { ProfileTestSupport.image(width: 64, height: 64) }
+        #expect(model.hasPhoto)
+        #expect(model.photoErrorMessage == nil)
+        #expect(model.canSave)
+    }
+
+    @Test("Only the photo picked last is used, whichever finishes first")
+    func overlappingPhotoLoads() async {
+        let store = ProfileTestSupport.makeStore()
+        seedAccountCopy(store)
+        let model = EditProfileModel(store: store, scope: scope)
+        let slow = AsyncStream<Data>.makeStream()
+        let first = ProfileTestSupport.image(width: 64, height: 64)
+        let second = ProfileTestSupport.image(width: 32, height: 32)
+        let slowLoad = Task { await model.loadPhoto { await slow.stream.first { _ in true } } }
+        #expect(await ProfileTestSupport.waitUntil { model.isLoadingPhoto })
+        await model.loadPhoto { second }
+        #expect(model.pendingPhotoData == second)
+        #expect(model.isReady)
+        slow.continuation.yield(first)
+        await slowLoad.value
+        #expect(model.pendingPhotoData == second)
+    }
+
+    @Test("Giving up on a photo that is loading keeps the one from before")
+    func cancelledPhotoLoad() async {
+        let store = ProfileTestSupport.makeStore()
+        seedAccountCopy(store)
+        let model = EditProfileModel(store: store, scope: scope)
+        let earlier = ProfileTestSupport.image(width: 32, height: 32)
+        model.choosePhoto(earlier)
+        let slow = AsyncStream<Data>.makeStream()
+        let load = Task { await model.loadPhoto { await slow.stream.first { _ in true } } }
+        #expect(await ProfileTestSupport.waitUntil { model.isLoadingPhoto })
+        model.cancelPhotoLoad()
+        #expect(model.isReady)
+        slow.continuation.yield(ProfileTestSupport.image(width: 64, height: 64))
+        await load.value
+        #expect(model.pendingPhotoData == earlier)
+    }
+
+    @Test("The account's photo shows even if it arrives while the screen is open")
+    func latePhoto() async throws {
+        let store = ProfileTestSupport.makeStore()
+        seedAccountCopy(store)
+        let model = EditProfileModel(store: store, scope: scope)
+        #expect(!model.hasPhoto)
+        let name = try await store.photoStore.storePickedPhoto(ProfileTestSupport.image(width: 64, height: 64), for: scope)
+        var newer = try #require(store.storedSettings(for: scope))
+        newer.photoFileName = name
+        store.applySynced(newer, scope: scope)
+        #expect(model.hasPhoto)
+        #expect(!model.hasChanges)
+        model.removePhoto()
+        #expect(await model.save(currentScope: { self.scope }) == .saved)
+        #expect(store.storedSettings(for: scope)?.photoFileName == nil)
+    }
+
+    @Test("Saving only a bio keeps a name the account got while the page was open", arguments: ["", "Sam"])
+    func bioOnlySaveKeepsNewerName(name: String) async throws {
+        let store = ProfileTestSupport.makeStore()
+        seedAccountCopy(store, name: name)
+        let model = EditProfileModel(store: store, scope: scope)
+        var newer = try #require(store.storedSettings(for: scope))
+        newer.displayName = "Chris"
+        store.applySynced(newer, scope: scope)
+        model.bio = "Crime dramas"
+        #expect(await model.save(currentScope: { self.scope }) == .saved)
+        #expect(store.storedSettings(for: scope)?.displayName == "Chris")
+        #expect(store.storedSettings(for: scope)?.profileBio == "Crime dramas")
+    }
+
+    @Test("An older name that tidying would change isn't an edit while it's left alone")
+    func untouchedOlderName() {
+        let store = ProfileTestSupport.makeStore()
+        seedAccountCopy(store, name: "Sam  @ home")
+        let model = EditProfileModel(store: store, scope: scope)
+        #expect(!model.hasChanges)
+        #expect(model.isReady)
     }
 
     @Test("If the account changes while the sheet is open, nothing is saved")
@@ -224,11 +356,11 @@ struct EditProfileModelTests {
         #expect(model.isBioOverLimit)
 
         model.bio = String(repeating: "a", count: 119)
-        #expect(!model.isBioCounterShown)
-        model.bio = String(repeating: "a", count: 120)
         #expect(model.isBioCounterShown)
         #expect(!model.isBioOverLimit)
         #expect(model.canSave)
+        model.bio = " "
+        #expect(!model.isBioCounterShown)
     }
 
     @Test("The account's bio, left as it is, isn't an edit even if tidying would change it")

@@ -1,11 +1,9 @@
-import PhotosUI
 import SwiftUI
 
 extension EditProfileModel: Identifiable {}
 
-/// Photo, name and bio for a signed-in account: the picture large at the top with the
-/// username locked under it, then open fields. Favorite genres are picked on the You tab. It covers
-/// the whole screen, sliding in from the leading edge (a fade with Reduce Motion).
+/// Photo, name and bio for a signed-in account (see `ProfileForm`). Favorite genres are picked on
+/// the You tab. It covers the whole screen, sliding in from the leading edge (a fade with Reduce Motion).
 ///
 /// Nothing is saved until Save. Cancel discards the draft. Swiping the page back toward the
 /// leading edge, or the VoiceOver escape gesture, asks first when there are unsaved edits.
@@ -22,8 +20,6 @@ struct EditProfilePanel: View {
     @Environment(\.displayScale) private var displayScale
     @AccessibilityFocusState private var isTitleFocused: Bool
 
-    private enum Field: Hashable { case name, bio }
-
     /// A drag of the page toward the leading edge. Resets on its own when the drag ends or
     /// the system cancels it.
     private struct PageDrag {
@@ -36,14 +32,8 @@ struct EditProfilePanel: View {
     @State private var isClosing = false
     @GestureState(resetTransaction: Transaction(animation: .spring(duration: 0.32, bounce: 0)))
     private var drag = PageDrag()
-    @FocusState private var focusedField: Field?
+    @FocusState private var focusedField: ProfileForm.Field?
     @State private var confirmingDiscard = false
-
-    @State private var pickedPhoto: PhotosPickerItem?
-    @State private var isLoadingPhoto = false
-    @State private var photoLoadFailed = false
-
-    private static let heroAvatarSize: CGFloat = 104
 
     private var currentScope: ProfileScopeKey {
         ProfileScopeKey(identifier: sessionManager.profileScopeIdentifier)
@@ -75,11 +65,6 @@ struct EditProfilePanel: View {
         .onAppear(perform: animateIn)
         .onChange(of: currentScope) {
             if model.shouldClose(currentScope: currentScope) { animateOut() }
-        }
-        .onChange(of: pickedPhoto) {
-            guard let item = pickedPhoto else { return }
-            pickedPhoto = nil
-            Task { await loadPickedPhoto(item) }
         }
         .confirmationDialog(
             Text(verbatim: "Discard your changes?"),
@@ -114,15 +99,9 @@ struct EditProfilePanel: View {
                             .font(.system(.largeTitle, design: .serif))
                             .padding(.bottom, 24)
                     }
-                    hero
-                        .frame(maxWidth: .infinity)
-                        .padding(.bottom, 30)
-                    VStack(alignment: .leading, spacing: 26) {
-                        nameField
-                        bioField
-                    }
+                    ProfileForm(model: model, showsUsername: true, focus: $focusedField)
                 }
-                .frame(maxWidth: 520, alignment: .leading)
+                .frame(maxWidth: 460, alignment: .leading)
                 .padding(.horizontal, 24)
                 .padding(.top, 26)
                 .padding(.bottom, 40)
@@ -137,6 +116,8 @@ struct EditProfilePanel: View {
             .scrollDismissesKeyboard(.interactively)
         }
         .foregroundStyle(WatchGuide.ink)
+        // Without its own element, the identifier would replace those of the buttons in it.
+        .accessibilityElement(children: .contain)
         .accessibilityIdentifier("edit-profile-panel")
     }
 
@@ -178,7 +159,7 @@ struct EditProfilePanel: View {
                     .padding(.horizontal, 96)
             }
         }
-        .padding(.horizontal, 20)
+        .padding(.horizontal, 24)
         .padding(.vertical, 6)
     }
 
@@ -191,12 +172,12 @@ struct EditProfilePanel: View {
                 .frame(minWidth: 44, minHeight: 44, alignment: .trailing)
                 .accessibilityLabel(Text(verbatim: "Saving"))
         } else {
-            let canSave = model.canSave && !isLoadingPhoto
+            let canSave = model.canSave
             Button(action: saveTapped) {
                 Text(verbatim: "Save")
                     .fontWeight(canSave ? .bold : .regular)
-                    // The page's ink would otherwise hide the disabled state.
-                    .foregroundStyle(canSave ? WatchGuide.ink : WatchGuide.muted.opacity(0.55))
+                    // Being disabled fades it further.
+                    .foregroundStyle(canSave ? WatchGuide.ink : WatchGuide.muted)
                     .frame(minWidth: 44, minHeight: 44, alignment: .trailing)
                     .contentShape(Rectangle())
             }
@@ -205,224 +186,6 @@ struct EditProfilePanel: View {
             .animation(.easeOut(duration: 0.15), value: canSave)
             .accessibilityIdentifier("edit-profile-save")
         }
-    }
-
-    // MARK: Photo and username
-
-    /// The picture, large and centred, with the photo actions and the locked username under it.
-    private var hero: some View {
-        VStack(spacing: 4) {
-            avatarPicker
-            photoActions
-                .padding(.top, 6)
-            if !model.username.isEmpty {
-                lockedUsername
-            }
-        }
-    }
-
-    /// Tapping the picture opens the photo library, like Change photo.
-    private var avatarPicker: some View {
-        PhotosPicker(selection: $pickedPhoto, matching: .images, photoLibrary: .shared()) {
-            ProfileAvatar(source: avatarSource, size: Self.heroAvatarSize)
-                .overlay {
-                    if isLoadingPhoto {
-                        ProgressView()
-                            .frame(width: Self.heroAvatarSize, height: Self.heroAvatarSize)
-                            .background(WatchGuide.paper.opacity(0.6), in: Circle())
-                    }
-                }
-                .overlay(alignment: .bottomTrailing) {
-                    Image(systemName: "camera.fill")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(WatchGuide.paper)
-                        .frame(width: 30, height: 30)
-                        .background(WatchGuide.ink, in: Circle())
-                        .padding(2.5)
-                        .background(WatchGuide.paper, in: Circle())
-                        .offset(x: 2, y: 2)
-                }
-                .contentShape(Circle())
-        }
-        .buttonStyle(.plain)
-        // Change photo, just below, opens the same picker; VoiceOver stops there once.
-        .accessibilityHidden(true)
-        .accessibilityIdentifier("edit-profile-avatar")
-    }
-
-    private var photoActions: some View {
-        // Read on the main actor; the picker's label closure isn't isolated to it.
-        let photoButtonTitle = model.hasPhoto ? "Change photo" : "Add photo"
-        return VStack(spacing: 2) {
-            HStack(spacing: 2) {
-                PhotosPicker(selection: $pickedPhoto, matching: .images, photoLibrary: .shared()) {
-                    Text(verbatim: photoButtonTitle)
-                        .foregroundStyle(WatchGuide.green)
-                        .frame(minHeight: 44)
-                        .padding(.horizontal, 8)
-                        .contentShape(Rectangle())
-                }
-                .accessibilityIdentifier("edit-profile-choose-photo")
-
-                if model.hasPhoto {
-                    Text(verbatim: "·")
-                        .foregroundStyle(WatchGuide.muted)
-                        .accessibilityHidden(true)
-                    Button {
-                        photoLoadFailed = false
-                        model.removePhoto()
-                    } label: {
-                        Text(verbatim: "Remove")
-                            .foregroundStyle(WatchGuide.muted)
-                            .frame(minHeight: 44)
-                            .padding(.horizontal, 8)
-                            .contentShape(Rectangle())
-                    }
-                    .accessibilityIdentifier("edit-profile-remove-photo")
-                }
-            }
-            .font(.subheadline.weight(.semibold))
-            .buttonStyle(.plain)
-
-            if let message = model.photoErrorMessage
-                ?? (photoLoadFailed ? "This photo can't be loaded. Try another one." : nil) {
-                fieldNote(message, isError: true)
-                    .multilineTextAlignment(.center)
-            }
-        }
-    }
-
-    /// The set username, shown once the account's copy has it, with a lock: it can't be edited.
-    private var lockedUsername: some View {
-        HStack(spacing: 5) {
-            Text(verbatim: "@\(model.username)")
-            Image(systemName: "lock.fill")
-                .imageScale(.small)
-        }
-        .font(.subheadline)
-        .foregroundStyle(WatchGuide.muted)
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(Text(verbatim: "Username, @\(model.username)"))
-        .accessibilityHint(Text(verbatim: "Usernames can't be changed."))
-        .accessibilityIdentifier("edit-profile-username-locked")
-    }
-
-    // MARK: Fields
-
-    /// A label over open text on paper, with a rule under it that darkens while the field is focused.
-    private func lineField<Content: View, Trailing: View>(
-        _ label: String,
-        isFocused: Bool,
-        @ViewBuilder field: () -> Content,
-        @ViewBuilder trailing: () -> Trailing
-    ) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            HStack(alignment: .firstTextBaseline) {
-                Text(verbatim: label)
-                    .font(.footnote.weight(.semibold))
-                    .foregroundStyle(WatchGuide.muted)
-                    .accessibilityHidden(true)
-                Spacer(minLength: 8)
-                trailing()
-            }
-            field()
-            Rectangle()
-                .fill(isFocused ? WatchGuide.ink : WatchGuide.ink.opacity(0.24))
-                .frame(height: isFocused ? 1.5 : 1)
-                .animation(.easeOut(duration: 0.15), value: isFocused)
-        }
-    }
-
-    private var nameField: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            lineField("Name", isFocused: focusedField == .name) {
-                HStack(spacing: 0) {
-                    TextField("Name", text: $model.displayName, prompt: Text(verbatim: "Your name").foregroundStyle(WatchGuide.muted.opacity(0.7)))
-                        .font(.system(.title2, design: .serif))
-                        .textContentType(.name)
-                        .submitLabel(.done)
-                        .focused($focusedField, equals: .name)
-                        .frame(minHeight: 44)
-                        .accessibilityIdentifier("edit-profile-name")
-                    clearButton(label: "Clear name", identifier: "edit-profile-name-clear", isShown: !model.displayName.isEmpty) {
-                        model.displayName = ""
-                    }
-                }
-            } trailing: {
-                EmptyView()
-            }
-            if let error = model.displayNameError {
-                fieldNote(error, isError: true)
-                    .accessibilityIdentifier("edit-profile-name-error")
-            }
-        }
-    }
-
-    private var bioField: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            lineField("Bio", isFocused: focusedField == .bio) {
-                HStack(alignment: .top, spacing: 0) {
-                    // Return adds a line break; the field grows from 2 lines to 5, then scrolls.
-                    TextField(
-                        "Bio",
-                        text: $model.bio,
-                        prompt: Text(verbatim: "What you watch, what you love").foregroundStyle(WatchGuide.muted.opacity(0.7)),
-                        axis: .vertical
-                    )
-                    .lineLimit(2...5)
-                    .padding(.vertical, 10)
-                    .focused($focusedField, equals: .bio)
-                    .accessibilityIdentifier("edit-profile-bio")
-                    clearButton(label: "Clear bio", identifier: "edit-profile-bio-clear", isShown: !model.bio.isEmpty) {
-                        model.bio = ""
-                    }
-                }
-            } trailing: {
-                if model.isBioCounterShown {
-                    Text(verbatim: "\(model.bioLength)/\(ProfileBio.maxLength)")
-                        .font(.footnote.monospacedDigit())
-                        .foregroundStyle(model.isBioOverLimit ? StampMark.color : WatchGuide.muted)
-                        .accessibilityLabel(Text(verbatim: "\(model.bioLength) of \(ProfileBio.maxLength) characters"))
-                        .accessibilityIdentifier("edit-profile-bio-count")
-                }
-            }
-            if let error = model.bioError {
-                fieldNote(error, isError: true)
-                    .accessibilityIdentifier("edit-profile-bio-error")
-            }
-        }
-        // The counter turning rust says nothing to VoiceOver; say it once as the limit is passed.
-        .onChange(of: model.isBioOverLimit) {
-            if model.isBioOverLimit {
-                AccessibilityNotification.Announcement("Bio is over \(ProfileBio.maxLength) characters.").post()
-            }
-        }
-    }
-
-    /// Empties a field. Hidden, but keeping its room, while the field is empty.
-    private func clearButton(
-        label: String, identifier: String, isShown: Bool, action: @escaping () -> Void
-    ) -> some View {
-        Button(action: action) {
-            Image(systemName: "xmark.circle.fill")
-                .font(.body)
-                .foregroundStyle(WatchGuide.muted.opacity(0.7))
-                .frame(width: 40, height: 44)
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .opacity(isShown ? 1 : 0)
-        .disabled(!isShown)
-        .accessibilityHidden(!isShown)
-        .accessibilityLabel(Text(verbatim: label))
-        .accessibilityIdentifier(identifier)
-    }
-
-    private func fieldNote(_ text: String, isError: Bool = false) -> some View {
-        Text(verbatim: text)
-            .font(.footnote)
-            .foregroundStyle(isError ? StampMark.color : WatchGuide.muted)
-            .fixedSize(horizontal: false, vertical: true)
     }
 
     // MARK: Showing and closing
@@ -493,23 +256,6 @@ struct EditProfilePanel: View {
     }
 
     // MARK: Actions
-
-    private var avatarSource: ProfileAvatar.Source {
-        if let data = model.pendingPhotoData { return .pending(data) }
-        if let url = model.savedPhotoURL { return .file(url) }
-        return .none
-    }
-
-    private func loadPickedPhoto(_ item: PhotosPickerItem) async {
-        isLoadingPhoto = true
-        photoLoadFailed = false
-        defer { isLoadingPhoto = false }
-        if let data = try? await item.loadTransferable(type: Data.self) {
-            model.choosePhoto(data)
-        } else {
-            photoLoadFailed = true
-        }
-    }
 
     private func saveTapped() {
         focusedField = nil

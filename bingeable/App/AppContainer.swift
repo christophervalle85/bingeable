@@ -113,7 +113,13 @@ final class AppContainer: ObservableObject {
 #else
         self.accountDeletionClient = accountDeletionClient
 #endif
-        self.usernameService = useLocalOnlySync ? UnavailableUsernameService() : FirestoreUsernameService()
+        let usernameService: any UsernameServicing = useLocalOnlySync
+            ? UnavailableUsernameService() : FirestoreUsernameService()
+#if DEBUG
+        self.usernameService = deletionScript?.makeUsernameService() ?? usernameService
+#else
+        self.usernameService = usernameService
+#endif
 
         if useFixtureRepositoryForUITests
             || (AppConfiguration.isRunningInPreviewHost && AppConfiguration.discoverPreviewUseFixtureRepository) {

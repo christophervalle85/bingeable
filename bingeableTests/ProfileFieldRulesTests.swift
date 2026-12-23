@@ -126,8 +126,8 @@ struct ProfileDisplayNameRuleTests {
 struct UsernameMessageTests {
     @Test("Availability results map to the field's status", arguments: [
         (UsernameAvailability.available, UsernameCheck.available, "Available"),
-        (.yours, .yours, "That's yours"),
-        (.taken, .taken, "Taken")
+        (.yours, .yours, "That\u{2019}s yours"),
+        (.taken, .taken, "That username is taken. Try another.")
     ])
     func availability(_ result: UsernameAvailability, check: UsernameCheck, message: String) {
         #expect(UsernameCheck(result) == check)

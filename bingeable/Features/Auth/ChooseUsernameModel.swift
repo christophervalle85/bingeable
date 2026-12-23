@@ -20,10 +20,10 @@ nonisolated enum UsernameCheck: Equatable, Sendable {
         case .idle, .checking: nil
         case let .invalid(problem): problem.message
         case .available: "Available"
-        case .yours: "That's yours"
-        case .taken: "Taken"
+        case .yours: "That\u{2019}s yours"
+        case .taken: "That username is taken. Try another."
         case .offline: "Checking needs a connection"
-        case .failed: "Couldn't check that name"
+        case .failed: "Couldn\u{2019}t check that name"
         }
     }
 
@@ -48,27 +48,25 @@ nonisolated enum UsernameCheck: Equatable, Sendable {
     }
 }
 
-/// Drives "Choose your username": a live check as the name is typed, then one claim the
-/// screen waits on. An optional display name is saved after the claim succeeds.
+/// Drives "Choose your username": a live check as the name is typed. The name is claimed at the
+/// end of "Set up your profile", and until then it can still be changed.
 @Observable
 @MainActor
 final class ChooseUsernameModel {
     static let checkDelay: Duration = .milliseconds(400)
-    static let takenMessage = "That username is taken."
-    static let offlineMessage = "You're offline. Choosing a username needs a connection."
-    static let failedMessage = "Your username wasn't saved. Try again."
-    /// A claim was refused but the name still looks free, so it wasn't someone else's.
-    static let refusedMessage = "Couldn't save that name. Try again."
+    static let offlineMessage = "You\u{2019}re offline. Creating your profile needs a connection."
+    static let failedMessage = "Your profile wasn\u{2019}t created. Try again."
     static let needsConnectionMessage = "Needs a connection"
 
     let uid: String
     let scope: ProfileScopeKey
     /// Bound to the field. `usernameDidChange()` tidies it as it's typed.
     var username = ""
-    var displayName = ""
     private(set) var check: UsernameCheck = .idle
+    /// Continue is waiting for the name's check.
+    private(set) var isConfirming = false
     private(set) var isClaiming = false
-    /// Why the last claim didn't go through.
+    /// Why the last claim didn't go through, unless the name was taken: `check` says that.
     private(set) var claimMessage: String?
     /// False until the app has heard from the server about this account. Until then it can't
     /// tell whether the account already has a username, so Continue stays off.
@@ -97,18 +95,16 @@ final class ChooseUsernameModel {
         self.sleep = sleep
     }
 
-    var displayNameProblem: ProfileDisplayName.Problem? {
-        ProfileDisplayName.problem(with: displayName)
-    }
+    /// The typed name, as it would be claimed.
+    var name: String { ProfileUsername.normalized(username) }
 
     var isOffline: Bool {
-        !isAccountConfirmed || check == .offline || claimMessage == Self.offlineMessage
+        !isAccountConfirmed || check == .offline
     }
 
-    /// The server makes the final call, so a claim may go ahead while a check is pending or
-    /// couldn't run.
+    /// Continue may be tapped while a check is pending or couldn't run: `confirm()` checks again.
     var canContinue: Bool {
-        guard isAccountConfirmed, !isClaiming, displayNameProblem == nil else { return false }
+        guard isAccountConfirmed, !isConfirming, !isClaiming else { return false }
         switch check {
         case .idle, .invalid, .taken: return false
         case .checking, .available, .yours, .offline, .failed: return true
@@ -119,12 +115,11 @@ final class ChooseUsernameModel {
     func usernameDidChange() {
         let typed = ProfileUsername.typed(username)
         if typed != username { username = typed }
-        claimMessage = nil
         scheduleCheck(after: Self.checkDelay)
     }
 
-    /// Checks again at once, for Retry.
-    func retry() {
+    /// Checks again at once, for Try again and for a return to this page.
+    func recheck() {
         claimMessage = nil
         scheduleCheck(after: .zero)
     }
@@ -132,7 +127,7 @@ final class ChooseUsernameModel {
     private func scheduleCheck(after delay: Duration) {
         pendingCheck?.cancel()
         pendingCheck = nil
-        let name = ProfileUsername.normalized(username)
+        let name = name
         if name.isEmpty {
             check = .idle
             return
@@ -151,7 +146,7 @@ final class ChooseUsernameModel {
         }
     }
 
-    private func runCheck(_ name: String, afterRefusedClaim: Bool = false) async {
+    private func runCheck(_ name: String) async {
         let result: UsernameCheck
         do {
             result = UsernameCheck(try await service.availability(of: name, for: uid))
@@ -159,56 +154,83 @@ final class ChooseUsernameModel {
             result = UsernameCheck(error)
         }
         // Drop a result for a name that has since changed.
-        guard !Task.isCancelled, ProfileUsername.normalized(username) == name else { return }
+        guard !Task.isCancelled, self.name == name else { return }
         check = result
-        if afterRefusedClaim, result.isGood, claimMessage == Self.takenMessage {
-            claimMessage = Self.refusedMessage
-        }
     }
 
-    /// Claims the typed name and, if it works, saves the display name. Returns whether the
-    /// account now has the username.
-    @discardableResult
-    func claim() async -> Bool {
+    /// Whether sign-up can go on with the typed name. Asks the server unless it just said so.
+    func confirm() async -> Bool {
         guard canContinue else { return false }
-        let name = ProfileUsername.normalized(username)
-        guard ProfileUsername.problem(with: name) == nil else { return false }
-        let draftName = ProfileDisplayName.normalized(displayName)
+        if check.isGood { return true }
+        pendingCheck?.cancel()
+        pendingCheck = nil
+        let name = name
+        isConfirming = true
+        defer { isConfirming = false }
+        check = .checking
+        await runCheck(name)
+        return self.name == name && check.isGood
+    }
+
+    /// Shows the name the account turned out to have.
+    func adopt(_ name: String) {
+        pendingCheck?.cancel()
+        pendingCheck = nil
+        claimMessage = nil
+        username = name
+        check = .yours
+    }
+
+    /// Claims the name that Continue went on with. Returns whether the account now has it.
+    func claim(_ name: String) async -> Bool {
+        guard isAccountConfirmed, !isClaiming, ProfileUsername.problem(with: name) == nil else { return false }
         pendingCheck?.cancel()
         pendingCheck = nil
         isClaiming = true
         claimMessage = nil
         defer { isClaiming = false }
+        gate.willClaim(name, uid: uid)
 
         do {
             try await service.claim(name, for: uid)
         } catch {
-            switch error {
-            case .taken:
-                claimMessage = Self.takenMessage
-                check = .taken
-                // Someone may have just taken it, or the account already has one: look again,
-                // keeping "Taken" up meanwhile.
-                pendingCheck = Task { [weak self] in await self?.runCheck(name, afterRefusedClaim: true) }
-            case .offline:
-                claimMessage = Self.offlineMessage
-                check = .offline
-            case .unavailable, .failed:
-                claimMessage = Self.failedMessage
-            }
-            return false
+            guard await isClaimed(name, despite: error) else { return false }
         }
+        // Signed out meanwhile: this device keeps nothing of the account.
+        guard gate.uid == uid else { return false }
 
         var settings = store.storedSettings(for: scope) ?? .defaults(for: scope)
         settings.username = name
         settings.accountUID = uid
         store.applySynced(settings, scope: scope)
         gate.didClaim(name, uid: uid)
-        if !draftName.isEmpty {
-            var named = store.storedSettings(for: scope) ?? settings
-            named.displayName = draftName
-            store.save(settings: named, scope: scope)
-        }
         return true
+    }
+
+    /// Whether the account has the name after all, since the answer to an earlier claim can get
+    /// lost. If not, says why.
+    private func isClaimed(_ name: String, despite error: UsernameServiceError) async -> Bool {
+        if gate.claimedUsername(for: uid) == name { return true }
+        switch error {
+        case .taken:
+            // The server refuses every claim this way, so ask whose the name is.
+            do {
+                switch try await service.availability(of: name, for: uid) {
+                case .yours: return true
+                case .available: claimMessage = Self.failedMessage
+                case .taken: check = .taken
+                }
+            } catch {
+                // Without an answer, it may still be this account's.
+                if error == .taken { check = .taken } else { claimMessage = Self.message(for: error) }
+            }
+        case .offline, .unavailable, .failed:
+            claimMessage = Self.message(for: error)
+        }
+        return false
+    }
+
+    private static func message(for error: UsernameServiceError) -> String {
+        error == .offline ? offlineMessage : failedMessage
     }
 }

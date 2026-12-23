@@ -1,5 +1,6 @@
 #if DEBUG
 import Foundation
+import UIKit
 
 /// Stands in for the deletion function and Firebase sign-in during UI tests, so no request
 /// leaves the device. The app's own client reads the replies. Chosen with
@@ -9,6 +10,12 @@ import Foundation
 ///   the order given. After the last one, attempts succeed
 /// - `slow`: every reply takes 15 seconds
 /// - `noUsername`: the account hasn't chosen a username
+/// - `usernames`: usernames can be checked and claimed, and the account has no display name
+///   unless `profile` says so. `sam` is taken, `late` turns out to be when it is claimed, and
+///   `stuck` can't be claimed though it stays free. The answer to claiming `lost` gets lost, and
+///   the account shows that name ten seconds later
+/// - `profile`: the account has a display name and, without `noUsername`, the username `sam_99`;
+///   with `photo`, a picture and a bio too
 /// - `expired`: a deletion was left unfinished here more than two hours ago
 /// - `holdNotice`: the message about that stays for two minutes
 /// - `signedOut`: start without an account
@@ -53,7 +60,26 @@ struct AccountDeletionUITestScript {
 
     @MainActor
     func makeProfileSyncService() -> (any ProfileSyncServicing)? {
-        options.contains("noUsername") ? UITestProfileWithoutUsername() : nil
+        // An empty list of services makes it a saved profile even without a name, so it replaces
+        // whatever an earlier test left on the device.
+        var profile = RemoteProfile(providerIDs: [])
+        if options.contains("profile") {
+            profile.displayName = "Sam Rivera"
+        } else if options.contains("noUsername") {
+            profile.displayName = options.contains("usernames") ? nil : "Viewer"
+        } else {
+            return nil
+        }
+        if !options.contains("noUsername") { profile.username = "sam_99" }
+        if options.contains("photo") {
+            profile.photoUpdatedAt = Date(timeIntervalSince1970: 1_700_000_000)
+            profile.bio = "Slow-burn thrillers, comfort sitcoms and anything with a heist."
+        }
+        return UITestProfileService(profile: profile)
+    }
+
+    func makeUsernameService() -> (any UsernameServicing)? {
+        options.contains("usernames") ? UITestUsernameService() : nil
     }
 }
 
@@ -93,21 +119,67 @@ private actor UITestDeletionReplies {
     }
 }
 
-/// An account the server knows, with a name but no username.
-private final class UITestProfileWithoutUsername: ProfileSyncServicing {
+@MainActor
+private enum UITestLateUsername {
+    /// Makes the account show a username, as another copy from the server would.
+    static var report: (String) -> Void = { _ in }
+}
+
+private final class UITestUsernameService: UsernameServicing {
+    private var taken: Set = ["sam"]
+
+    func availability(of name: String, for _: String) async throws(UsernameServiceError) -> UsernameAvailability {
+        taken.contains(name) ? .taken : .available
+    }
+
+    func claim(_ name: String, for _: String) async throws(UsernameServiceError) {
+        if name == "lost" {
+            Task { @MainActor in
+                try? await Task.sleep(for: .seconds(10))
+                UITestLateUsername.report(name)
+            }
+            throw .offline
+        }
+        if name == "late" { taken.insert(name) }
+        if taken.contains(name) || name == "stuck" { throw .taken }
+    }
+}
+
+/// An account the server knows.
+private final class UITestProfileService: ProfileSyncServicing {
+    private let profile: RemoteProfile
+
+    init(profile: RemoteProfile) { self.profile = profile }
+
     func observeProfile(
         for _: String, onChange: @escaping @MainActor (Result<ProfileDocumentSnapshot, Error>) -> Void
     ) throws -> ProfileObservation {
-        let report = Task { @MainActor in
-            onChange(.success(ProfileDocumentSnapshot(
-                profile: RemoteProfile(displayName: "Viewer"), isFromCache: false, hasPendingWrites: false
-            )))
+        let report = Task { @MainActor [profile] in
+            onChange(.success(ProfileDocumentSnapshot(profile: profile, isFromCache: false, hasPendingWrites: false)))
+        }
+        UITestLateUsername.report = { [profile] username in
+            var profile = profile
+            profile.username = username
+            onChange(.success(ProfileDocumentSnapshot(profile: profile, isFromCache: false, hasPendingWrites: false)))
         }
         return ProfileObservation { report.cancel() }
     }
 
     func write(_: ProfileUpload, for _: String, documentExists _: Bool) async throws {}
     func uploadIfAbsent(_: ProfileUpload, for _: String) async throws -> Bool { false }
-    func fetchPhoto(for _: String) async throws -> Data? { nil }
+
+    /// A sunset.
+    func fetchPhoto(for _: String) async throws -> Data? {
+        guard profile.photoUpdatedAt != nil else { return nil }
+        let size = CGSize(width: 512, height: 512)
+        return UIGraphicsImageRenderer(size: size).jpegData(withCompressionQuality: 0.9) { context in
+            UIColor(red: 0.86, green: 0.52, blue: 0.37, alpha: 1).setFill()
+            context.fill(CGRect(origin: .zero, size: size))
+            UIColor(red: 0.99, green: 0.87, blue: 0.63, alpha: 1).setFill()
+            context.cgContext.fillEllipse(in: CGRect(x: 240, y: 130, width: 150, height: 150))
+            UIColor(red: 0.17, green: 0.18, blue: 0.25, alpha: 1).setFill()
+            context.cgContext.fillEllipse(in: CGRect(x: -120, y: 330, width: 760, height: 400))
+        }
+    }
 }
 #endif

@@ -294,6 +294,303 @@ final class AccountDeletionUITests: WatchGuideUITestCase {
         expectWelcome(app, notice: true, timeout: 25)
     }
 
+    func testChoosingAUsername() {
+        let app = launch("noUsername,usernames")
+        let field = app.textFields["choose-username-field"]
+        let status = app.staticTexts["choose-username-status"]
+        let next = app.buttons["choose-username-continue"]
+        let delete = app.buttons["choose-username-delete-account"]
+        let keyboard = app.keyboards.firstMatch
+        XCTAssertTrue(keyboard.waitForExistence(timeout: 10), "It opens ready to type.")
+        XCTAssertEqual(field.label, "Username")
+        XCTAssertTrue(app.staticTexts["You can\u{2019}t change this later."].isHittable)
+        XCTAssertEqual(app.textFields.count, 1, "The name comes on the next page.")
+        XCTAssertTrue(app.buttons["choose-username-sign-out"].isHittable)
+        XCTAssertLessThanOrEqual(next.frame.maxY, keyboard.frame.minY, "Continue stays above the keyboard.")
+        XCTAssertFalse(next.isEnabled)
+        XCTAssertFalse(delete.exists)
+        capture("Choose your username 1 opens", app)
+
+        field.typeText("sam")
+        XCTAssertTrue(status.wait(for: \.label, toEqual: "That username is taken. Try another.", timeout: 5))
+        XCTAssertFalse(next.isEnabled)
+        capture("Choose your username 2 taken", app)
+
+        field.typeText("_99")
+        XCTAssertTrue(status.wait(for: \.label, toEqual: "Available", timeout: 5))
+        XCTAssertTrue(next.isEnabled)
+        XCTAssertLessThanOrEqual(next.frame.maxY, keyboard.frame.minY)
+        capture("Choose your username 3 available", app)
+
+        closeKeyboard(app)
+        XCTAssertTrue(delete.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        XCTAssertGreaterThanOrEqual(delete.frame.minY, next.frame.maxY)
+        capture("Choose your username 4 keyboard closed", app)
+
+        next.tap()
+        XCTAssertTrue(app.staticTexts["set-up-profile-title"].waitForExistence(timeout: 5))
+        let name = app.textFields["edit-profile-name"]
+        let create = app.buttons["set-up-profile-create"]
+        XCTAssertEqual(name.label, "Display name")
+        XCTAssertEqual(name.value as? String, "sam_99", "Filled in with the username.")
+        XCTAssertTrue(app.buttons["edit-profile-choose-photo"].isHittable)
+        XCTAssertTrue(element("edit-profile-bio", in: app).isHittable)
+        XCTAssertFalse(app.keyboards.firstMatch.exists, "Nothing here has to be typed.")
+        XCTAssertTrue(create.isEnabled)
+        capture("Choose your username 5 set up profile", app)
+
+        create.tap()
+        XCTAssertTrue(app.tabBars.buttons["You"].waitForExistence(timeout: 8))
+        app.tabBars.buttons["You"].tap()
+        let identity = element("you-identity", in: app)
+        XCTAssertTrue(identity.wait(for: \.label, toEqual: "@sam_99", timeout: 5), "The username, once.")
+        capture("Choose your username 6 you tab", app)
+        app.buttons["you-edit-avatar"].tap()
+        XCTAssertTrue(name.waitForExistence(timeout: 5))
+        XCTAssertEqual(name.value as? String, "sam_99")
+        XCTAssertFalse(app.buttons["edit-profile-save"].isEnabled, "The filled-in name isn't an edit.")
+        capture("Choose your username 6 edit profile", app)
+    }
+
+    func testSettingUpAProfile() {
+        let app = launch("noUsername,usernames")
+        chooseUsername(app)
+        let name = app.textFields["edit-profile-name"]
+        let bio = element("edit-profile-bio", in: app)
+        let create = app.buttons["set-up-profile-create"]
+        app.buttons["edit-profile-name-clear"].tap()
+        name.typeText("sam@home")
+        XCTAssertTrue(element("edit-profile-name-error", in: app).waitForExistence(timeout: 3))
+        XCTAssertFalse(create.isEnabled)
+        capture("Choose your username 7 profile name error", app)
+        app.buttons["edit-profile-name-clear"].tap()
+        name.typeText("Sam Rivera")
+        XCTAssertFalse(element("edit-profile-bio-count", in: app).exists)
+        bio.tap()
+        bio.typeText("Slow-burn thrillers and anything with a heist.")
+        XCTAssertEqual(element("edit-profile-bio-count", in: app).label, "46 of 150 characters")
+        XCTAssertLessThanOrEqual(bio.frame.maxY, create.frame.minY, "The button doesn't cover the bio.")
+        capture("Choose your username 7 profile typing", app)
+        app.staticTexts["set-up-profile-title"].coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+        XCTAssertTrue(app.keyboards.firstMatch.waitForNonExistence(timeout: 5), "A tap on the page closes the keyboard.")
+        capture("Choose your username 7 profile filled in", app)
+        create.tap()
+        XCTAssertTrue(app.tabBars.buttons["You"].waitForExistence(timeout: 8))
+        app.tabBars.buttons["You"].tap()
+        XCTAssertTrue(element("you-identity", in: app).wait(for: \.label, toEqual: "Sam Rivera, @sam_99", timeout: 5))
+        XCTAssertTrue(element("you-bio", in: app).exists)
+    }
+
+    func testSettingUpAProfileInLandscapeAndAtTheLargestTextSize() {
+        var app = launch("noUsername,usernames")
+        chooseUsername(app)
+        XCUIDevice.shared.orientation = .landscapeLeft
+        defer { XCUIDevice.shared.orientation = .portrait }
+        XCTAssertTrue(app.wait(for: \.frame.isLandscape, toEqual: true, timeout: 5))
+        show(app.buttons["set-up-profile-create"], in: app)
+        captureScreen("Choose your username 8 profile landscape")
+        XCUIDevice.shared.orientation = .portrait
+
+        app = launch("noUsername,usernames", largeText: true)
+        chooseUsername(app)
+        capture("Choose your username 8 profile large text", app)
+        show(app.buttons["set-up-profile-create"], in: app)
+        capture("Choose your username 8 profile large text end", app)
+        app.buttons["set-up-profile-create"].tap()
+        XCTAssertTrue(app.tabBars.buttons["You"].waitForExistence(timeout: 8))
+    }
+
+    func testSettingUpAProfileStartsFromWhatTheAccountHas() {
+        let app = launch("noUsername,usernames,profile,photo")
+        chooseUsername(app)
+        XCTAssertEqual(app.textFields["edit-profile-name"].value as? String, "Sam Rivera")
+        XCTAssertEqual(element("edit-profile-bio-count", in: app).label, "63 of 150 characters")
+        XCTAssertTrue(app.buttons["edit-profile-choose-photo"].wait(for: \.label, toEqual: "Change photo", timeout: 5))
+        XCTAssertTrue(app.buttons["edit-profile-remove-photo"].isHittable)
+        capture("Choose your username 10 profile with photo", app)
+        app.buttons["set-up-profile-create"].tap()
+        XCTAssertTrue(app.tabBars.buttons["You"].waitForExistence(timeout: 8))
+        app.tabBars.buttons["You"].tap()
+        XCTAssertTrue(element("you-identity", in: app).wait(for: \.label, toEqual: "Sam Rivera, @sam_99", timeout: 5))
+    }
+
+    func testEditProfileWithAPhotoAndAtTheLargestTextSize() {
+        for largeText in [false, true] {
+            let app = launch("profile,photo", largeText: largeText)
+            XCTAssertTrue(app.tabBars.buttons["You"].waitForExistence(timeout: 8))
+            app.tabBars.buttons["You"].tap()
+            let avatar = app.buttons["you-edit-avatar"]
+            XCTAssertTrue(avatar.wait(for: \.isHittable, toEqual: true, timeout: 5))
+            avatar.tap()
+            let photo = app.buttons["edit-profile-choose-photo"]
+            XCTAssertTrue(photo.wait(for: \.label, toEqual: "Change photo", timeout: 5))
+            capture("Choose your username 9 edit filled\(largeText ? " large" : "")", app)
+            app.swipeUp()
+            XCTAssertTrue(element("edit-profile-bio", in: app).isHittable)
+            capture("Choose your username 9 edit filled\(largeText ? " large" : "") end", app)
+            app.swipeDown()
+            let remove = app.buttons["edit-profile-remove-photo"]
+            show(remove, in: app)
+            remove.tap()
+            XCTAssertTrue(photo.wait(for: \.label, toEqual: "Add photo", timeout: 5))
+            XCTAssertTrue(app.buttons["edit-profile-save"].isEnabled)
+            capture("Choose your username 9 edit save enabled\(largeText ? " large" : "")", app)
+        }
+    }
+
+    func testGoingBackChangesTheUsername() {
+        let app = launch("noUsername,usernames")
+        chooseUsername(app)
+        let name = app.textFields["edit-profile-name"]
+        let bio = element("edit-profile-bio", in: app)
+        let field = app.textFields["choose-username-field"]
+        let status = app.staticTexts["choose-username-status"]
+        bio.tap()
+        bio.typeText("Anything with a heist.")
+        let back = app.navigationBars.buttons.firstMatch
+        XCTAssertTrue(back.isHittable)
+        capture("Choose your username 11 back button", app)
+        back.tap()
+
+        XCTAssertTrue(field.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        XCTAssertEqual(field.value as? String, "sam_99", "Ready to edit.")
+        XCTAssertTrue(status.wait(for: \.label, toEqual: "Available", timeout: 5))
+        expectContinueAboveTheKeyboard(app)
+        capture("Choose your username 11 went back", app)
+        replaceUsername("sam_lee", app)
+        app.buttons["choose-username-continue"].tap()
+        XCTAssertTrue(name.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        XCTAssertEqual(name.value as? String, "sam_lee", "A name that was only filled in follows the username.")
+        XCTAssertEqual(bio.value as? String, "Anything with a heist.")
+        capture("Choose your username 11 new username", app)
+
+        // A swipe from the edge goes back too.
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0, dy: 0.7))
+            .press(forDuration: 0.05, thenDragTo: app.coordinate(withNormalizedOffset: CGVector(dx: 0.9, dy: 0.7)))
+        XCTAssertTrue(field.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        XCTAssertTrue(status.wait(for: \.label, toEqual: "Available", timeout: 5))
+        expectContinueAboveTheKeyboard(app)
+        app.buttons["choose-username-continue"].tap()
+        XCTAssertTrue(app.buttons["set-up-profile-create"].wait(for: \.isHittable, toEqual: true, timeout: 5))
+        app.buttons["set-up-profile-create"].tap()
+        XCTAssertTrue(app.tabBars.buttons["You"].waitForExistence(timeout: 8))
+        app.tabBars.buttons["You"].tap()
+        XCTAssertTrue(element("you-identity", in: app).wait(for: \.label, toEqual: "@sam_lee", timeout: 5))
+    }
+
+    func testAUsernameSavedAfterAllReturnsToTheProfileAndSaysSo() {
+        let app = launch("noUsername,usernames")
+        let field = app.textFields["choose-username-field"]
+        let status = app.staticTexts["choose-username-status"]
+        let create = app.buttons["set-up-profile-create"]
+        let message = element("set-up-profile-error", in: app)
+        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 10))
+        field.typeText("lost")
+        XCTAssertTrue(status.wait(for: \.label, toEqual: "Available", timeout: 5))
+        app.buttons["choose-username-continue"].tap()
+        XCTAssertTrue(create.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        create.tap()
+        XCTAssertTrue(message.waitForExistence(timeout: 5))
+        XCTAssertEqual(message.label, "You\u{2019}re offline. Creating your profile needs a connection.")
+        capture("Choose your username 12 offline", app)
+        let titleTop = app.staticTexts["set-up-profile-title"].frame.minY
+        app.navigationBars.buttons.firstMatch.tap()
+        XCTAssertTrue(field.wait(for: \.isHittable, toEqual: true, timeout: 5))
+
+        // The account shows the name while another one is being typed.
+        XCTAssertTrue(create.waitForExistence(timeout: 15))
+        XCTAssertTrue(message.wait(for: \.label, toEqual: "Your username was already saved as @lost.", timeout: 5))
+        XCTAssertTrue(app.keyboards.firstMatch.waitForNonExistence(timeout: 5))
+        XCTAssertFalse(app.navigationBars.buttons.firstMatch.exists, "It can't be changed any more.")
+        XCTAssertEqual(
+            app.staticTexts["set-up-profile-title"].frame.minY, titleTop, accuracy: 1,
+            "The page stays put when Back goes away."
+        )
+        capture("Choose your username 12 already saved", app)
+        create.tap()
+        XCTAssertTrue(app.tabBars.buttons["You"].waitForExistence(timeout: 8))
+        app.tabBars.buttons["You"].tap()
+        XCTAssertTrue(element("you-identity", in: app).wait(for: \.label, toEqual: "@lost", timeout: 5))
+    }
+
+    func testClosingTheAppBeforeCreatingTheProfileAsksForTheUsernameAgain() {
+        var app = launch("noUsername,usernames")
+        chooseUsername(app)
+        app.terminate()
+        app = launch("keepSession,noUsername,usernames")
+        XCTAssertTrue(app.textFields["choose-username-field"].waitForExistence(timeout: 10))
+        XCTAssertFalse(app.staticTexts["set-up-profile-title"].exists)
+    }
+
+    func testAUsernameThatCouldNotBeSavedSaysWhy() {
+        let app = launch("noUsername,usernames")
+        let field = app.textFields["choose-username-field"]
+        let status = app.staticTexts["choose-username-status"]
+        let next = app.buttons["choose-username-continue"]
+        let create = app.buttons["set-up-profile-create"]
+        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 10))
+        // Someone else took it after the check.
+        field.typeText("late")
+        XCTAssertTrue(status.wait(for: \.label, toEqual: "Available", timeout: 5))
+        next.tap()
+        XCTAssertTrue(create.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        create.tap()
+        XCTAssertTrue(field.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        XCTAssertTrue(status.wait(for: \.label, toEqual: "That username is taken. Try another.", timeout: 5))
+        XCTAssertFalse(next.isEnabled)
+        expectContinueAboveTheKeyboard(app)
+        capture("Choose your username just taken", app)
+
+        // Refused, though it still looks free.
+        replaceUsername("stuck", app)
+        next.tap()
+        XCTAssertTrue(create.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        create.tap()
+        let error = element("set-up-profile-error", in: app)
+        XCTAssertTrue(error.waitForExistence(timeout: 5))
+        XCTAssertEqual(error.label, "Your profile wasn\u{2019}t created. Try again.")
+        XCTAssertTrue(create.isEnabled)
+        XCTAssertTrue(app.navigationBars.buttons.firstMatch.isHittable)
+        capture("Choose your username refused", app)
+    }
+
+    func testChooseYourUsernameInLandscapeAndAtTheLargestTextSize() {
+        var app = launch("noUsername,usernames")
+        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 10))
+        let field = app.textFields["choose-username-field"]
+        field.typeText("sam_99")
+        XCUIDevice.shared.orientation = .landscapeLeft
+        defer { XCUIDevice.shared.orientation = .portrait }
+        XCTAssertTrue(app.wait(for: \.frame.isLandscape, toEqual: true, timeout: 5))
+        XCTAssertTrue(field.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        RunLoop.current.run(until: Date().addingTimeInterval(1))
+        XCTAssertLessThanOrEqual(field.frame.maxY, app.keyboards.firstMatch.frame.minY)
+        captureScreen("Choose your username 6 landscape")
+        closeKeyboard(app)
+        for name in ["choose-username-continue", "choose-username-delete-account"] {
+            show(app.buttons[name], in: app)
+        }
+        captureScreen("Choose your username 7 landscape end")
+        XCUIDevice.shared.orientation = .portrait
+        XCTAssertTrue(app.wait(for: \.frame.isLandscape, toEqual: false, timeout: 5))
+        XCTAssertEqual(field.value as? String, "sam_99", "Rotating keeps what was typed.")
+        XCTAssertEqual(app.staticTexts["choose-username-status"].label, "Available")
+
+        app = launch("noUsername,usernames", largeText: true)
+        let keyboard = app.keyboards.firstMatch
+        XCTAssertTrue(keyboard.waitForExistence(timeout: 10))
+        app.textFields["choose-username-field"].typeText("sam")
+        let status = app.staticTexts["choose-username-status"]
+        XCTAssertTrue(status.wait(for: \.label, toEqual: "That username is taken. Try another.", timeout: 5))
+        XCTAssertLessThan(status.frame.minY, keyboard.frame.minY, "The result shows while typing.")
+        capture("Choose your username 8 large text", app)
+        closeKeyboard(app)
+        for name in ["choose-username-continue", "choose-username-delete-account"] {
+            show(app.buttons[name], in: app)
+        }
+        capture("Choose your username 9 large text end", app)
+    }
+
     // MARK: Largest text
 
     func testSettingsAndWelcomeAtTheLargestTextSize() {
@@ -401,6 +698,46 @@ final class AccountDeletionUITests: WatchGuideUITestCase {
 
     // MARK: Helpers
 
+    private func chooseUsername(_ app: XCUIApplication, line: UInt = #line) {
+        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 10), line: line)
+        app.textFields["choose-username-field"].typeText("sam_99")
+        let next = app.buttons["choose-username-continue"]
+        XCTAssertTrue(next.wait(for: \.isEnabled, toEqual: true, timeout: 5), line: line)
+        closeKeyboard(app)
+        show(next, in: app)
+        next.tap()
+        XCTAssertTrue(app.staticTexts["set-up-profile-title"].waitForExistence(timeout: 5), line: line)
+    }
+
+    private func expectContinueAboveTheKeyboard(_ app: XCUIApplication, line: UInt = #line) {
+        let keyboard = app.keyboards.firstMatch
+        XCTAssertTrue(keyboard.waitForExistence(timeout: 5), line: line)
+        // It slides up first.
+        RunLoop.current.run(until: Date().addingTimeInterval(1))
+        XCTAssertLessThanOrEqual(
+            app.buttons["choose-username-continue"].frame.maxY, keyboard.frame.minY, line: line
+        )
+    }
+
+    private func replaceUsername(_ name: String, _ app: XCUIApplication, line: UInt = #line) {
+        let field = app.textFields["choose-username-field"]
+        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5), line: line)
+        field.coordinate(withNormalizedOffset: CGVector(dx: 0.95, dy: 0.5)).tap()
+        let typed = field.value as? String ?? ""
+        field.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: typed.count) + name)
+        XCTAssertEqual(field.value as? String, name, line: line)
+        let status = app.staticTexts["choose-username-status"]
+        XCTAssertTrue(status.wait(for: \.label, toEqual: "Available", timeout: 5), line: line)
+    }
+
+    /// The whole screen. An app's own screenshot comes out cropped in landscape.
+    private func captureScreen(_ name: String) {
+        let attachment = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+        attachment.name = name
+        attachment.lifetime = .keepAlways
+        add(attachment)
+    }
+
     private func closeKeyboard(_ app: XCUIApplication, line: UInt = #line) {
         // The simulator may slide it away while a test types; a tap in the field brings it back.
         if app.keyboards.firstMatch.frame.minY > app.frame.maxY - 100 {
@@ -493,4 +830,8 @@ final class AccountDeletionUITests: WatchGuideUITestCase {
     private func element(_ identifier: String, in app: XCUIApplication) -> XCUIElement {
         app.descendants(matching: .any).matching(identifier: identifier).firstMatch
     }
+}
+
+private extension CGRect {
+    var isLandscape: Bool { width > height }
 }

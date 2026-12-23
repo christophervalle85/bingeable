@@ -42,13 +42,13 @@ nonisolated enum ProfileUsername {
             case .mustStartWithLetter:
                 return "Must start with a letter"
             case .endsWithUnderscore:
-                return "Can't end with _"
+                return "Can\u{2019}t end with _"
             case .doubleUnderscore:
-                return "Can't have two _ in a row"
+                return "Can\u{2019}t have two _ in a row"
             case .reserved:
                 return "That name is reserved"
             case .notAllowed:
-                return "That name isn't allowed"
+                return "That name isn\u{2019}t allowed"
             }
         }
     }
@@ -126,13 +126,13 @@ nonisolated enum ProfileDisplayName {
             case .multipleLines:
                 return "Keep your name on one line."
             case .atSign:
-                return "Names can't include @."
+                return "Names can\u{2019}t include @."
             case .hiddenCharacters:
                 return "Remove the hidden or special characters."
             case .link:
-                return "Names can't include links."
+                return "Names can\u{2019}t include links."
             case .notAllowed:
-                return "That name isn't allowed."
+                return "That name isn\u{2019}t allowed."
             }
         }
     }
@@ -219,8 +219,6 @@ nonisolated enum ProfileBio {
     static let maxLineBreaks = 2
     /// The account refuses a run of more accent marks than this on one letter.
     static let maxCombiningRun = 5
-    /// The counter under the field appears from this many characters.
-    static let counterThreshold = 120
 
     enum Problem: Equatable, Sendable {
         case tooLong
@@ -240,7 +238,7 @@ nonisolated enum ProfileBio {
             case .stackedMarks:
                 return "Remove the stacked accent marks."
             case .notAllowed:
-                return "Your bio has a word that isn't allowed."
+                return "Your bio has a word that isn\u{2019}t allowed."
             }
         }
     }

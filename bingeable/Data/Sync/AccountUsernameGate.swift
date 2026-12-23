@@ -27,10 +27,15 @@ final class AccountUsernameGate: ObservableObject {
     /// Whether a server copy of this account has arrived. Until then a username can't be
     /// claimed, since the account may already have one.
     @Published private(set) var hasServerCopy = false
+    /// Whether sign-up has reached "Set up your profile". The username picked before it is only
+    /// claimed at its end, so an account that leaves the app there chooses one again.
+    @Published private(set) var isSettingUpProfile = false
     private(set) var uid: String?
     /// A name this device claimed for `uid`. Usernames can't be removed, so later copies
     /// that don't show it yet are older than the claim.
     private var claimedName: String?
+    /// Every name a claim was sent for, whatever came of it. Its answer can get lost.
+    private var requestedNames: Set<String> = []
     private var graceTask: Task<Void, Never>?
     private let sleep: @Sendable (Duration) async throws -> Void
 
@@ -44,6 +49,8 @@ final class AccountUsernameGate: ObservableObject {
         cancelGrace()
         self.uid = uid
         claimedName = nil
+        requestedNames = []
+        isSettingUpProfile = false
         hasServerCopy = false
         status = knownUsername.isEmpty ? .checking : .satisfied
         if status == .checking { startGrace(for: uid) }
@@ -53,6 +60,13 @@ final class AccountUsernameGate: ObservableObject {
     func accountReported(username: String, fromServer: Bool, uid: String) {
         guard uid == self.uid else { return }
         if fromServer { hasServerCopy = true }
+        // The account's copy can arrive before the claim's own answer, or after that was lost.
+        if !username.isEmpty, claimedName == nil {
+            // One claimed here still has its profile to save, even if the person had gone back.
+            // One chosen on another device leaves nothing to choose.
+            isSettingUpProfile = requestedNames.contains(username)
+            if isSettingUpProfile { didClaim(username, uid: uid) }
+        }
         if !username.isEmpty || claimedName != nil {
             cancelGrace()
             status = .satisfied
@@ -90,12 +104,30 @@ final class AccountUsernameGate: ObservableObject {
         status = .notRequired
     }
 
-    /// A claim for `uid` succeeded.
+    /// A claim for `uid` is about to be sent.
+    func willClaim(_ name: String, uid: String) {
+        guard uid == self.uid else { return }
+        requestedNames.insert(name)
+    }
+
+    /// A claim for `uid` succeeded. "Set up your profile" stays until the profile is saved too.
     func didClaim(_ name: String, uid: String) {
         guard uid == self.uid else { return }
         cancelGrace()
         claimedName = name
         status = .satisfied
+    }
+
+    /// A username was picked, but not claimed yet.
+    func beginProfileSetUp(uid: String) {
+        guard uid == self.uid, status == .required else { return }
+        isSettingUpProfile = true
+    }
+
+    /// The profile was created, or the person went back to choose another username.
+    func endProfileSetUp(uid: String) {
+        guard uid == self.uid else { return }
+        isSettingUpProfile = false
     }
 
     func claimedUsername(for uid: String) -> String? {
@@ -107,6 +139,8 @@ final class AccountUsernameGate: ObservableObject {
         cancelGrace()
         uid = nil
         claimedName = nil
+        requestedNames = []
+        isSettingUpProfile = false
         hasServerCopy = false
         status = .notRequired
     }
