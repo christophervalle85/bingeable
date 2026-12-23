@@ -86,11 +86,46 @@ Do these in order for each project, development first. Each step against `bingea
 
 Once the rules are deployed, older app builds can't save profile changes until they update.
 
+## Settings per project
+
+The rules and indexes are the same in every project. What differs is in one table, `functions/catalog-projects.js`: how often the catalog job works, how much each run does, which features are on, and the request limits. The values are in code, so an environment file can't raise them.
+
+| Setting | Development | Production | Any other project |
+| --- | --- | --- | --- |
+| Publish the genre shelves (`publishBrowse`) | yes | yes | no |
+| Catalog runs per day (`runsPerDay`) | 4 | 4 | 1 |
+| Shows per run (`titles`) | 60, or fewer with `CATALOG_SYNC_LIMIT` | 60 | 30 |
+| TMDB requests per run (`requests`) | 200 | 200 | 100 |
+| Popular shows are added below this catalog size (`rankedAdmissionLimit`) | 950 | 950 | none added |
+| Shows found through Search are added below this size (`searchAdmissionLimit`) | 950 | none added | none added |
+| Captions backed by each show's own refresh (`showEvidence`) | `CATALOG_SHOW_EVIDENCE` | on | off |
+| On-screen shows may finish a long refresh within the run (`continueVisible`) | `CATALOG_CONTINUE_VISIBLE` | on | off |
+| Genre intake (`genreIntake`) | `CATALOG_GENRE_INTAKE` | off | off |
+| Mark saved show pages TMDB lists as changed (`detailChangeInvalidation`) | `DETAIL_CHANGE_INVALIDATION` | on | off |
+| Change-feed measurement (`feedMeasure`) | `CATALOG_FEED_MEASURE` | off | off |
+| Verification campaigns (`verificationCampaign`) | `DISCOVER_VERIFICATION_CAMPAIGN` | off | off |
+| Search limits (`searchLimits`) | see Search limits | see Search limits | see Search limits |
+| Show Detail limits (`detailLimits`) | see Show Detail limits | see Show Detail limits | see Show Detail limits |
+
+A name in capitals is a setting in the dotenv files. Only development has any: elsewhere the dotenv value isn't read. In the code these are marked `SWITCH`, except `CATALOG_SYNC_LIMIT`, which `titleSetting` allows.
+
+A project gets a column only when its ID matches exactly. An unknown, misspelled or missing project ID gets the last column and logs `Project has no catalog settings; using the closed ones` when an instance starts.
+
+### Changing a setting
+
+1. Edit the project's column in `functions/catalog-projects.js`. For the refresh rate, change `runsPerDay` (1, 2 or 4), `titles` or `requests`.
+2. Update the expected values in `functions/test/catalog-projects.test.js` and run the tests.
+3. Deploy the functions that read it, by name: `syncCatalogScheduled` for the job settings, `searchCatalog` for the Search settings, `showDetail` for the Show Detail limits. `showEvidence` needs both `syncCatalogScheduled` and `searchCatalog`.
+
+Every column is checked when the file loads. A missing, extra or invalid setting stops the functions from loading, and so does a number above the fixed ceilings at the top of the file (`RUN_CEILING`, `SEARCH_CEILING` and `DETAIL_CEILING`). Going past a ceiling means changing the ceiling and the setting together. Keep admissions below 1,000, because the shelves can't be published above that many shows.
+
+To change production's `newInstallShare`, edit it in `PRODUCTION_SEARCH_LIMITS` and `OPEN_DETAIL_LIMITS`, then deploy `searchCatalog` and `showDetail`.
+
 ## Catalog job
 
-The `syncCatalogScheduled` function in `us-central1` is scheduled every 6 hours (00:00, 06:00, 12:00 and 18:00 UTC). Only the development project (`bingeable-b8e5e`) runs at every slot. Any other project, including one whose project ID can't be resolved, runs only the 12:00 UTC slot; the other slots return before reading Firestore or calling TMDB, so production still runs once a day. This also applies to a manual **Force run** from Cloud Scheduler: in production it does work only between 12:00 and 17:59 UTC, and at other times it logs `Catalog run skipped outside the daily slot` and stops. When deployed, it publishes completed evaluations to the `readiness` field on `shows/{showId}`. The summary records the series lifecycle, verified season numbers and poster label. `verifiedSeasonCount` counts the seasons the evidence proves complete. `fullSeasonCount` is null while the exact total is unknown. If an ongoing show’s evidence expires, its count of fully aired seasons stays unconfirmed until a run has enough requests left to recheck it.
+The `syncCatalogScheduled` function in `us-central1` is scheduled every 6 hours (00:00, 06:00, 12:00 and 18:00 UTC). Development and production work at every slot. Any other project works only at 12:00 UTC; its other slots return before reading Firestore or calling TMDB and log `Catalog run skipped outside this project's slots`. A manual **Force run** from Cloud Scheduler counts as the slot it falls in, so in development and production it works at any time. When deployed, it publishes completed evaluations to the `readiness` field on `shows/{showId}`. The summary records the series lifecycle, verified season numbers and poster label. `verifiedSeasonCount` counts the seasons the evidence proves complete. `fullSeasonCount` is null while the exact total is unknown. If an ongoing show’s evidence expires, its count of fully aired seasons stays unconfirmed until a run has enough requests left to recheck it.
 
-Each run refreshes up to 30 shows and makes up to 100 TMDB requests. The development project gets up to 60 shows and 200 requests; `catalogRunCaps` in `functions/catalog-projects.js` sets both, so no environment file can raise production's. A show's seasons are fetched in batches: one request covers up to 20 seasons and about 400 episodes, and a show gets at most two batches per run before the rest waits for the next run. A batch that is too large is split in half and each half retried, and a season that TMDB leaves out of a batch (or returns without a usable ID) is requested again on its own. Both are extra requests, and all of a show's season requests in one run share a limit of 25; when it runs out, the show continues in the next run. Each run also queues up to 100 older show records that have no queue entry yet, using Firestore reads only.
+In development and production each run refreshes up to 60 shows and makes up to 200 TMDB requests. A show's seasons are fetched in batches: one request covers up to 20 seasons and about 400 episodes, and a show gets at most two batches per run before the rest waits for the next run. A batch that is too large is split in half and each half retried, and a season that TMDB leaves out of a batch (or returns without a usable ID) is requested again on its own. Both are extra requests, and all of a show's season requests in one run share a limit of 25; when it runs out, the show continues in the next run. Each run also queues up to 100 older show records that have no queue entry yet, using Firestore reads only.
 
 The run report logged after each run includes these counts, which never include show IDs or titles: `feedRequests` (change-feed pages requested), `recheckRequests` (per-show change histories), `changeSlotsUsed` (changed shows picked ahead of the due order), `seasonBatchRequests`, `seasonsFetched`, `batchSplits`, `maxBatchBytes` (largest batch response, decompressed) and `missingAppendedSeasons`. It also records `titleLimit` and `requestLimit` (the caps this run used), `durationMs` (the handler's elapsed time) and `tmdbThrottled` (true once TMDB answered 429, after which the run makes no more requests). Two fields are the exception and carry TMDB show IDs. Its `errors` list logs a failed refresh as `Refresh failed for show <id> (<code>)`. `refreshFailures` lists up to 10 failed refreshes per run as `{id, code, phase}`. `phase` is the step that failed: `history`, `show`, `seasons`, `readEvidence` or `publish`. `code` comes from a fixed list, and the error's own message is never logged:
 
@@ -100,7 +135,11 @@ The run report logged after each run includes these counts, which never include 
 - `STORE_ERROR` for any other error that carries a status or numeric code, such as a Firestore error;
 - `UNKNOWN` for anything else.
 
-In development, `browseCatalog.captions` reports on the cards people see first: Featured plus the first 8 cards of each shelf, each title counted once. It isn't part of any published page. `visible` counts those cards, and `shown` the ones with a caption. Each card without a caption is counted under the first reason that applies:
+When TMDB first answers 429, the job also opens the shared TMDB breaker described under Search limits, so Search and Show Detail stop calling TMDB for 10 minutes too. It logs `Catalog job opened the shared TMDB pause`, or `Catalog job could not open the shared TMDB pause` with an error `code` if the write failed; the run carries on either way.
+
+Popular shows are added until the catalog reaches 950 (`rankedAdmissionLimit`). From then on the run still refreshes and publishes, and `admissions.refused` counts the shows it turned away. From 900 the job logs `Catalog is nearing its size limit` with `workCount`, `showCount`, `refused` and `admissionThreshold`. Nothing removes old shows from the catalog.
+
+Where the shelves are published, `browseCatalog.captions` reports on the cards people see first: Featured plus the first 8 cards of each shelf, each title counted once. It isn't part of any published page. `visible` counts those cards, and `shown` the ones with a caption. Each card without a caption is counted under the first reason that applies:
 
 - `window`: a listed change hasn't been checked yet;
 - `pendingRefresh`: a relevant change is waiting for a refresh;
@@ -127,7 +166,7 @@ With `CATALOG_FEED_MEASURE=true`, development runs also measure the change feed 
 - `catalogJobs/sixHour.feedMeasure` keeps, for each of the newest 4 days, the largest `total_results` seen on any valid change-list page, from both the regular reader and the shadow passes. A page counts only if it agrees with itself: at most 100 results per page, no results exactly when there are no pages, and 100 rows on every page but the last. The value is only ever raised. `feedMeasureSettled` records, for the same 4 days, whether the 12:00 settle confirmed the day; once true, it stays true. Both are written once per run, after the passes, in one transaction fenced by the lease. A failed write is counted in `feedMeasure.maxObservedFailures` and fails nothing else.
 - `feedMeasure.rejectedPages` counts the change-list pages, from the regular reader and the shadow passes, that were read and parsed but left out of `feedMeasure`. Each goes under one reason: `malformed` (the rows, IDs, page number or totals are unusable), `cap` (over 40 pages or 4,000 results), `zero_mismatch` (no pages but some results, or the reverse), `over_total` (more results than the pages can hold, or more rows than results) or `not_full` (an earlier page without exactly 100 rows, or a last page over 100). A day TMDB reports as 1 page with 0 results counts as `zero_mismatch`, so an empty day is never confirmed. If these counts keep rising, `maxObserved` and `confirmed` are built on fewer pages than were read, so look at them before trusting the Phase 2 numbers.
 
-With `CATALOG_SHOW_EVIDENCE=true`, development stops treating TMDB's change list as complete. A caption is then backed by the show's own last refresh, and the list only brings a refresh forward. The switch is read by two functions, `syncCatalogScheduled` and `searchCatalog`, because Discover, Browse and Search share one fence; deploy both, by name, when you change it. While it is on:
+With `showEvidence` on (always in production, through `CATALOG_SHOW_EVIDENCE=true` in development), the job stops treating TMDB's change list as complete. A caption is then backed by the show's own last refresh, and the list only brings a refresh forward. Two functions read it, `syncCatalogScheduled` and `searchCatalog`, because Discover, Browse and Search share one fence; deploy both, by name, when you change it. While it is on:
 
 - **Fence.** A caption is shown while the show's last refresh (`readinessV2.sourceObservedAt`) is inside its tier's lease, and `expiresAt` is the earlier of publish time plus 48 hours and the end of the lease. The change window, the gap cutoff (`lastChangeGap`) and the feed heartbeat (`feedCurrent`, `feedHealthyThrough`) aren't read. A pending refresh (`forceSeasonRefresh`, `dirtySeasons`, `stage.recheckThrough`), evidence older than proof version 2 and a missing second-version summary still hide the caption. A lease that can't be worked out counts as run out.
 - **Tiers.** Worked out from the stored show document as of its last refresh, by UTC day:
@@ -160,9 +199,9 @@ Four fixed strings can appear in `errors`, and any of them turns the run log int
 
 In the last three cases the rest of the run, including both publishes, still happens. A run that has lost its lease stops instead.
 
-To roll back, set `CATALOG_SHOW_EVIDENCE=false` and deploy both functions by name. The first run with it off finds `hintFeed`, records a change-feed gap through its own start time and removes `hintFeed`; if that write fails the run stops and the next one tries again. Captions then hide and come back as the gap repair reaches each show or its next refresh comes due, whichever is first: within a day for airing shows, a week for other ongoing ones, and up to about a month for finished ones, more slowly if the daily caps are the limit. The old reader picks up at the day of the last run made with the switch on. The old behaviour returns with its known flaw: a list-wide gap hides captions again. Don't run a verification campaign while the switch is on; it publishes with the old fence. Production stays off: at these intervals a catalog this size needs more shows per day than production's caps allow.
+To roll back, set `CATALOG_SHOW_EVIDENCE=false` in development, or `showEvidence: false` in production's column, and deploy both functions by name. The first run with it off finds `hintFeed`, records a change-feed gap through its own start time and removes `hintFeed`; if that write fails the run stops and the next one tries again. Captions then hide and come back as the gap repair reaches each show or its next refresh comes due, whichever is first: within a day for airing shows, a week for other ongoing ones, and up to about a month for finished ones, more slowly if the daily caps are the limit. The old reader picks up at the day of the last run made with the switch on. The old behaviour returns with its known flaw: a list-wide gap hides captions again. Don't run a verification campaign while the switch is on; it publishes with the old fence.
 
-With `CATALOG_SHOW_EVIDENCE` off, a verified ended series keeps its full-series label without routine rechecks. A relevant source change triggers a recheck. If the worker detects a gap in TMDB’s change feed, it records the gap and scans up to eight catalog titles per run, saving its place. As it reaches titles whose evidence predates the end of the gap, it clears their readiness claims and queues them for rechecking within the usual run limits.
+With `showEvidence` off, a verified ended series keeps its full-series label without routine rechecks. A relevant source change triggers a recheck. If the worker detects a gap in TMDB’s change feed, it records the gap and scans up to eight catalog titles per run, saving its place. As it reaches titles whose evidence predates the end of the gap, it clears their readiness claims and queues them for rechecking within the usual run limits.
 
 Run the offline tests from the repository root with Node 22:
 
@@ -172,32 +211,34 @@ npm --prefix functions test
 
 The job test uses the bundled episode capture and an in-memory catalog. It prints the labels for Breaking Bad and Severance. This test requires neither a TMDB key nor a Firebase emulator.
 
-The catalog worker keeps up to 24 ranked shows in `catalogPages/discover-v1`. In development it also builds genre shelves from stored shows, with no additional TMDB requests. The `catalogPages/discover-v2` manifest lists the content digest of each shelf page. Changed pages replace the previous contents at the same paths. The shared build supports up to 1,000 show documents. Overflow preserves the last complete catalog. Guests and signed-in viewers can `get` the public manifest, shelf pages and `discover-v1`. Catalog queries, private records and writes remain restricted to the backend.
+The catalog worker keeps up to 24 ranked shows in `catalogPages/discover-v1`. In development and production it also builds genre shelves from stored shows, with no additional TMDB requests. The `catalogPages/discover-v2` manifest lists the content digest of each shelf page. Changed pages replace the previous contents at the same paths. The shared build supports up to 1,000 show documents. Overflow preserves the last complete catalog. Guests and signed-in viewers can `get` the public manifest, shelf pages and `discover-v1`. Catalog queries, private records and writes remain restricted to the backend.
 
 To try the Firestore reader in a Debug build, start the local emulator as described above and set `DISCOVER_USE_FIRESTORE=1` and `FIRESTORE_USE_EMULATOR=1` in the Xcode Run scheme. Discover checks the manifest every six hours or on pull-to-refresh. It uses `discover-v1` if the manifest is unpublished. On a refresh error it keeps saved content and offers Retry without calling TMDB. Discover hides a readiness label when its evidence expires. At 48 hours after manifest publication, all remaining labels and the “Ready to binge” shelf are hidden until a fresh manifest arrives.
 
 ## Search limits
 
-`searchCatalog` limits how many cache misses reach TMDB. A cache hit costs nothing and is never refused by these limits. A miss is refused first if this instance remembers a recent refusal of the caller's pool or the shared TMDB breaker is open. Otherwise it has to pass the caller's network and install limits and the app-wide budget, and the TMDB rate limit applies when it calls TMDB. The values live in `functions/catalog-projects.js`, so no environment file can raise them.
+`searchCatalog` limits how many cache misses reach TMDB. A cache hit costs nothing and is never refused by these limits. A miss is refused first if this instance remembers a recent refusal of the caller's pool or the shared TMDB breaker is open. Otherwise it has to pass the caller's network and install limits and the app-wide budget, and the TMDB rate limit applies when it calls TMDB. The values are in `functions/catalog-projects.js` (see Settings per project).
 
-| Limit (misses only) | Development | Production |
-| --- | --- | --- |
-| Per network bucket, per minute | 20 | 10 |
-| Per network bucket, per hour | 120 | 45 |
-| Per verified install bucket, per hour | 60 | 30 |
-| App-wide, per hour | 600 | 300 |
-| App-wide, per UTC day | 5,000 | 3,000 |
-| New-install share of the app-wide hour and day totals | 25% | 25% |
-| Unverified share of the app-wide hour and day totals | 25% | 25% |
-| Budget shards | 10 | 10 |
-| TMDB calls per instance | 2.5 a second, 2 in flight | 1 a second, 2 in flight |
-| TMDB 429 breaker | 10 minutes | 10 minutes |
+| Limit (misses only) | Development | Production | Any other project |
+| --- | --- | --- | --- |
+| Per network bucket, per minute | 20 | 10 | 10 |
+| Per network bucket, per hour | 120 | 45 | 45 |
+| Per verified install bucket, per hour | 60 | 30 | 30 |
+| App-wide, per hour | 600 | 600 | 300 |
+| App-wide, per UTC day | 5,000 | 5,000 | 3,000 |
+| New-install share of the app-wide hour and day totals | 25% | 50% | 25% |
+| Unverified share of the app-wide hour and day totals | 25% | 25% | 25% |
+| Budget shards | 10 | 10 | 10 |
+| TMDB calls per instance | 2.5 a second, 2 in flight | 1 a second, 2 in flight | 1 a second, 2 in flight |
+| TMDB 429 breaker | 10 minutes | 10 minutes | 10 minutes |
 
 A network or install bucket is the first 3 hex characters of a hash, so there are 4,096 of each and callers that land in the same bucket share its allowance. A verified caller whose sign-in is under 24 hours old counts against the new-install share. A caller without a verified ID counts against the unverified share, whatever its token claims. Established callers have no share of their own and can use whatever the other two leave.
 
-### Which profile a project gets
+### Which limits a project gets
 
-`searchLimits(projectID)` returns the development profile only when the project ID is `bingeable-b8e5e`. Production, an unresolved project (null, undefined or an empty string) and any unknown project get the production profile. The function reads no environment variable, so `.env` files can't change it. Tests can pass their own limits to the store, but `validateSearchLimits` accepts nothing looser than the development profile, and `breakerMs` must be between 10 minutes and 1 day. `functions/index.js` logs the choice once when an instance starts: `Search limits` with `profile` (`development` or `production`) and `shards`.
+`functions/index.js` logs the choice once when an instance starts: `Search limits` with `profile` (`development`, `production` or `closed`) and `shards`. Tests can pass their own limits to the store. `validateSearchLimits` refuses anything above `SEARCH_CEILING`, and `breakerMs` must be between 10 minutes and 1 day.
+
+Search adds shows it finds to the catalog only in development. Elsewhere it answers the search and leaves the catalog as it is.
 
 ### Firestore documents
 
@@ -214,7 +255,7 @@ A miss starts at a random shard and tries up to three, one transaction each. A f
 
 ### Shared TMDB breaker
 
-`catalogDetailBudgets/breaker` holds one field, `retryAt` (epoch milliseconds). When TMDB answers a search with 429, Search sets `retryAt` to 10 minutes ahead and never shortens a longer opening. Show Detail uses the same document and the same helpers (`readTMDBBreaker` and `tripTMDBBreaker` in `functions/show-detail-store.js`), so a 429 seen by either function stops TMDB misses in both. Search ignores a `retryAt` more than 10 minutes and 60 seconds ahead, which a real trip never writes, so a bad value can't block misses indefinitely. Show Detail still honors such a value. To stop Search's TMDB traffic, use the kill switch (see Rollback and emergency stop), not a long `retryAt`: Search would ignore it and Show Detail would be stopped instead. While `retryAt` is in the future, a Search miss is refused with reason `breaker` before it spends any budget, and cache hits are still served. The catalog job doesn't read the breaker. A request refused for the TMDB rate limit or the breaker releases its lease at once, with no backoff, so a repeat of the same query gets a fresh claim and, if the cause is still there, another 429 rather than a 503. The refused miss stays counted against the budgets.
+`catalogDetailBudgets/breaker` holds one field, `retryAt` (epoch milliseconds). When TMDB answers a search with 429, Search sets `retryAt` to 10 minutes ahead and never shortens a longer opening. Show Detail uses the same document and the same helpers (`readTMDBBreaker` and `tripTMDBBreaker` in `functions/show-detail-store.js`), so a 429 seen by either function stops TMDB misses in both. The catalog job opens it too when TMDB answers one of its requests with 429. Search ignores a `retryAt` more than 10 minutes and 60 seconds ahead, which a real trip never writes, so a bad value can't block misses indefinitely. Show Detail still honors such a value. To stop Search's TMDB traffic, use the kill switch (see Rollback and emergency stop), not a long `retryAt`: Search would ignore it and Show Detail would be stopped instead. While `retryAt` is in the future, a Search miss is refused with reason `breaker` before it spends any budget, and cache hits are still served. The catalog job opens the breaker but doesn't read it, so a run can still call TMDB while it is open. A request refused for the TMDB rate limit or the breaker releases its lease at once, with no backoff, so a repeat of the same query gets a fresh claim and, if the cause is still there, another 429 rather than a 503. The refused miss stays counted against the budgets.
 
 ### Status codes and Retry-After
 
@@ -238,7 +279,7 @@ Each instance counts events and writes them at most once a minute, and only when
 
 | Log message | Level | Fields | What it means |
 | --- | --- | --- | --- |
-| `Search limits` | info | `profile`, `shards` | Written once when an instance starts. Check that dev shows `development` and 10 shards. |
+| `Search limits` | info | `profile`, `shards` | Written once when an instance starts. Check that it names the right project (`development` or `production`) and 10 shards. `closed` means the project ID wasn't recognised. |
 | `Search budget refused` | warn | `reason`, `count` | Misses answered 429. `reason` is one of `network`, `networkHour`, `install`, `upstream`, `upstreamDay`, `newInstall`, `unverified`, `tmdbRate` or `breaker`. |
 | `Search store retried` | info | `code`, `count` | A Firestore operation was retried. `code` is the gRPC code, or `none`. |
 | `Search store failed` | warn | `code`, `count` | A Firestore operation failed after its retries. This covers the cache read, the breaker read, the claim, `finish`, `fail`, the lease release, the breaker write and the queueing of unknown titles. The request doesn't always fail: a failed breaker write or lease release still ends in the 429, and a failed title queue still ends in a 200. A failed claim, breaker read or `finish` gives a 503. |
@@ -249,13 +290,13 @@ While watching dev for three or more days (rollout step 9), look at:
 
 - Refusals by reason. A few `network` and `tmdbRate` refusals are expected under test load. `upstream`, `upstreamDay`, `newInstall` or `unverified` means the app-wide budget or one of its shares ran out, so compare the shard totals below with the dev limits.
 - `Search store retried` and `Search store failed`. Occasional retries are normal. A steady stream of `failed` lines is a Firestore problem, not a limit, though not every one means a failed request.
-- `Search TMDB breaker`. Each line is a TMDB 429 on a search miss. It should be rare. If it appears repeatedly, TMDB is throttling the project's outbound traffic, and Show Detail is blocked while the breaker is open.
+- `Search TMDB breaker`. Each line is a TMDB 429 on a search miss. It should be rare. If it appears repeatedly, TMDB is throttling the project's outbound traffic, and Show Detail makes no TMDB calls while the breaker is open.
 - Shard totals. In the `catalogSearchBudgets` collection, add up `hourCount` across the `upstream-shard-*` documents for the current hour. It should never exceed 600, and `dayCount` should never exceed 5,000. Ignore a shard whose `hourWindow` or `dayWindow` is older than the current hour or UTC day, because it counts as 0.
 - `Search caller network source`: `forwarded` should account for nearly all counts, with the same `entries` value for real devices. If `socket` or `unknown` is common, or a few testers hit `network` refusals, check the `X-Forwarded-For` layout against `functions/client-peer.js`.
 
 ### Rollback and emergency stop
 
-- Server: redeploy the previous commit by function name (see below). The previous code uses the old `upstream` and `upstream-new` documents, which this change leaves in place. No index, rules, TTL or data changes are involved.
+- Server: redeploy the previous commit by function name (see below). No index, rules, TTL or data changes are involved.
 - Emergency stop: set `searchCatalog` to `true` in the `config/catalogKillSwitch` document. `searchCatalog` then answers 503. Each instance re-reads the document at most every 30 seconds, so allow up to that long. Clients can't read or write `config/**`, and only an operator clears the flag. The `catalogBudgetShutoff` function sets this flag, along with `showDetail`, when the budget threshold is reached.
 
 ### Deploying a search change
@@ -266,7 +307,34 @@ Deploy `searchCatalog` by name. It needs explicit approval, and production needs
 firebase deploy --only functions:searchCatalog --project bingeable-b8e5e
 ```
 
-`functions/show-detail-store.js` changed only to export the breaker helpers: the body of Show Detail's `tripBreaker` moved into `tripTMDBBreaker`, which also takes an optional `transaction` option that only Search passes. Show Detail's behavior is the same. Show Detail doesn't need a redeploy for the shared breaker to work, because both functions use the same Firestore document.
+The catalog job, Search and Show Detail share the settings table and the breaker. When a release changes either, deploy `syncCatalogScheduled`, `searchCatalog` and `showDetail` together, by name.
+
+## Show Detail limits
+
+`showDetail` limits how many cache misses reach TMDB. A saved answer never counts. The values are in `functions/catalog-projects.js` (see Settings per project), and uncached shows are answered at any time of day.
+
+| Limit (misses only) | Development | Production | Any other project | `reason` in the log |
+| --- | --- | --- | --- | --- |
+| Per network bucket, per minute | 60 | 60 | 60 | `peer` |
+| Per network bucket, per hour | 300 | 300 | 300 | `peerHour` |
+| Per verified install bucket, per hour | 60 | 60 | 60 | `install` |
+| App-wide, per second | 5 | 5 | 5 | `burst` |
+| App-wide, per hour | 1,500 | 1,500 | 1,000 | `hour` |
+| App-wide, per UTC day | 10,000 | 10,000 | 3,000 | `day` |
+| New-install share of the hour and day totals | 50% | 50% | 25% | `newInstallHour`, `newInstallDay` |
+| Unverified share of the hour and day totals | 25% | 25% | 25% | `unverifiedHour`, `unverifiedDay` |
+
+Buckets and shares work as they do in Search. Each caller counts against one share at most: a verified caller whose sign-in is under 24 hours old against the new-install share, and a caller without a verified ID against the unverified share. Established callers can use whatever the other two leave.
+
+A refused miss is answered from a recent saved copy when there is one. Otherwise the answer is `429` with `Retry-After`. Each refused miss logs `Show detail miss refused` with `kind` and `reason`. When several limits refuse the same miss, `reason` is the one that clears last. `breaker` means the shared TMDB breaker is open.
+
+The counters are in `catalogDetailBudgets`, server-only:
+
+- `peer-<3hex>`: the network bucket. `window` and `count` are the minute; `hourWindow` and `hourCount` are the hour.
+- `install-<3hex>`: the install bucket's hour.
+- `second`, `hour` and `day`: every miss.
+- `hour-new`, `day-new`, `hour-unverified` and `day-unverified`: each share's part of the hour and day.
+- `breaker`: the shared TMDB breaker, described under Search limits.
 
 ## Account deletion
 
@@ -355,7 +423,7 @@ To turn it off, set `enabled` to `false`. No deploy is needed. A new hash key or
 
 | Function | What it does |
 | --- | --- |
-| `syncCatalogScheduled` | The catalog job described above: every 6 hours in development, once a day at 12:00 UTC elsewhere. |
+| `syncCatalogScheduled` | The catalog job described above: every 6 hours in development and production, once a day at 12:00 UTC elsewhere. |
 | `searchCatalog` | Public HTTPS endpoint behind the app's Search. |
 | `showDetail` | Public HTTPS endpoint behind Show Detail, so the app holds no TMDB key. |
 | `catalogBudgetShutoff` | Listens on the Pub/Sub topic `catalog-budget-alerts` and switches off both catalog endpoints when the month's cost reaches the budget threshold. |
@@ -380,11 +448,11 @@ The Firebase CLI resolves every setting the code declares, even when you deploy 
 | `CALLER_CHECK_MODE` | Yes | `monitor` serves callers that fail the token checks and logs them. `enforce` refuses them. |
 | `APP_CHECK_APP_ID` | Yes | The iOS app's Firebase app ID. App Check tokens from any other app are refused, and an empty value fails every App Check check. |
 | `BUDGET_ID`, `BILLING_ACCOUNT_ID` | Yes | The Cloud Billing budget whose alerts can trigger the shutoff. |
-| `DISCOVER_VERIFICATION_CAMPAIGN` | Yes, may be empty | Set it, even to an empty value, or non-interactive deploys can fail. |
-| `BUDGET_THRESHOLD_USD` | No (25) | Monthly cost at which `catalogBudgetShutoff` switches the catalog endpoints off. |
+| `DISCOVER_VERIFICATION_CAMPAIGN` | Yes, may be empty | Set it, even to an empty value, or non-interactive deploys can fail. Acts only in development. |
+| `BUDGET_THRESHOLD_USD` | No (25) | Monthly cost at which `catalogBudgetShutoff` switches the catalog endpoints off. Set it to 50 for production. |
 | `TMDB_LANGUAGE` | No (`en-US`) | Catalog language. |
-| `CATALOG_SYNC_LIMIT` | No (60) | Titles per run. It can only lower the project's cap (60 in development, 30 elsewhere), so the default leaves production at 30. |
-| `CATALOG_GENRE_INTAKE`, `DETAIL_CHANGE_INVALIDATION`, `CATALOG_FEED_MEASURE`, `CATALOG_SHOW_EVIDENCE` | No (false) | Development features. They take effect only in the development project. `CATALOG_FEED_MEASURE` turns on the change-feed measurement described under Catalog job. `CATALOG_SHOW_EVIDENCE` fences captions by each show's own last refresh, also described there; it needs both `syncCatalogScheduled` and `searchCatalog` deployed. |
+| `CATALOG_SYNC_LIMIT` | No (60) | Titles per run. It can only lower development's 60, and no other project reads it. |
+| `CATALOG_GENRE_INTAKE`, `DETAIL_CHANGE_INVALIDATION`, `CATALOG_FEED_MEASURE`, `CATALOG_SHOW_EVIDENCE`, `CATALOG_CONTINUE_VISIBLE` | No (false) | Development switches. No other project reads them; production's values are in the table under Settings per project. `CATALOG_FEED_MEASURE` turns on the change-feed measurement described under Catalog job. `CATALOG_SHOW_EVIDENCE` fences captions by each show's own last refresh, also described there; it needs both `syncCatalogScheduled` and `searchCatalog` deployed. |
 
 The password reset settings are listed under Password reset. They aren't needed to deploy the other functions.
 
