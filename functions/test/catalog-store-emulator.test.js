@@ -7,7 +7,7 @@ const {randomBytes} = require("node:crypto");
 const test = require("node:test");
 const {Firestore} = require("firebase-admin/firestore");
 const {CONTROL, createFirestoreCatalogStore, workPath, showPath} = require("../catalog-store");
-const {runCatalogJob} = require("../catalog-job");
+const {runCatalogJob} = require("./catalog-job-fixture.cjs");
 const {DISCOVER_PATH} = require("../discover-page");
 
 const offline = /^127\.0\.0\.1:\d+$/.test(process.env.FIRESTORE_EMULATOR_HOST ?? "");
@@ -134,7 +134,7 @@ test("store.expireDetailShows flags indexed shows on the Firestore driver", {
   await t.test("the Show Detail store reads a recorded changedAt and the job's coverage", async () => {
     const detail = createShowDetailStore(db);
     const claim = await detail.claim({requests: [{key: "k".repeat(64), fresh: () => true}], showID: 1,
-      peerBucket: "abc", now: Date.parse(NOW) - 6 * 3600000}); // Outside the 11:55-12:15 worker window.
+      peerBucket: "abc", now: Date.parse(NOW) - 6 * 3600000});
     assert.equal(claim.state, "owner");
     assert.equal(claim.index.changedAt, Date.parse(NOW));
     await store.apply(token, [[CONTROL, {detailCoverageFrom: "2026-12-01T00:00:00.000Z",

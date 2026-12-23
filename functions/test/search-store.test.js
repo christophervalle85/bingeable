@@ -5,8 +5,8 @@ const {createHash, randomBytes} = require("node:crypto");
 const test = require("node:test");
 const {allowAll} = require("./guard-fixture.cjs");
 const {Firestore} = require("firebase-admin/firestore");
-const {createSearchStore, shardCap} = require("../search-store");
-const {SEARCH_LIMITS, DEV_SEARCH_LIMITS} = require("../catalog-projects");
+const searchStore = require("../search-store");
+const {SEARCH_LIMITS, DEV_SEARCH_LIMITS, projectSettings} = require("../catalog-projects");
 const {isTransientFirestoreError} = require("../firestore-retry");
 
 const host = process.env.FIRESTORE_EMULATOR_HOST;
@@ -17,6 +17,9 @@ const start = Date.UTC(2026, 0, 1);
 // 2-9 s in, later on a busy host; tests against it widen the contention retry
 // window (production keeps the 3 s default, see firestore-retry.js).
 const EMULATOR = Object.freeze({contentionBudgetMs: 15000});
+const {shardCap} = searchStore;
+// The store requires a catalog size limit; most tests here aren't about it.
+const createSearchStore = (db, options) => searchStore.createSearchStore(db, {admissionThreshold: 950, ...options});
 const request = (key, now = start, client = "first") => ({key: hash(key), clientKey: hash(client), now});
 
 // ---- In-memory Firestore (no emulator) -----------------------------------------
@@ -632,13 +635,14 @@ test("Search admissions respect the shared catalog size limit in the local Fires
     assert.equal((await work(db, 5002)).exists, true);
   });
 
-  await t.test("without a threshold Search admits above any size, as before", async () => {
-    const db = await catalog(ids(1, 960));
-    const store = createSearchStore(db, EMULATOR);
-    await store.admitMissing([...ids(5001, 4), 5], start);
-    for (const id of ids(5001, 4)) assert.equal((await work(db, id)).exists, true);
-    assert.deepEqual((await work(db, 5)).data(), {dueAt: null, active: "settled"});
-    assert.equal(await workSize(db), 964);
+  await t.test("with a limit of 0 Search adds nothing, even to an empty catalog, and touches no document", async () => {
+    const untouchable = new Proxy({}, {get() { throw new Error("the database was used"); }});
+    const store = createSearchStore({collection: () => ({doc: () => ({})}), doc: () => untouchable,
+      runTransaction: () => assert.fail("no transaction")}, {...EMULATOR, admissionThreshold: 0});
+    assert.deepEqual(await store.admitMissing(ids(5001, 4), start), {status: "disabled", admitted: 0, refused: 4});
+    const db = await catalog([]);
+    await createSearchStore(db, {...EMULATOR, admissionThreshold: 0}).admitMissing(ids(5001, 4), start);
+    assert.equal(await workSize(db), 0);
   });
 
   await t.test("the 12-per-6h budget still caps admissions when the catalog has room", async () => {
@@ -860,16 +864,20 @@ test("AC12: one network is refused at its hourly cap while the global count is s
   assert.equal((await store.claim(net("next hour", 996, start + HOUR))).state, "owner");
 });
 
-test("the store validates its limits and refuses anything looser than development", () => {
+test("the store validates its limits and refuses anything above the ceiling", () => {
   const db = fakeFirestore();
-  for (const limits of [SEARCH_LIMITS, DEV_SEARCH_LIMITS, {...DEV_SEARCH_LIMITS, upstreamPerHour: 20, shards: 4}]) {
+  const production = projectSettings("bingeable-prod").searchLimits;
+  for (const limits of [SEARCH_LIMITS, DEV_SEARCH_LIMITS, production, {...DEV_SEARCH_LIMITS, upstreamPerHour: 20, shards: 4}]) {
     assert.doesNotThrow(() => createSearchStore(db, {limits}));
   }
   for (const [limits, pattern] of [
-    [{...DEV_SEARCH_LIMITS, upstreamPerHour: 601}, /above the development/],
-    [{...DEV_SEARCH_LIMITS, networkPerMinute: 21}, /above the development/],
-    [{...DEV_SEARCH_LIMITS, newInstallShare: 0.5}, /above the development/],
-    [{...DEV_SEARCH_LIMITS, tmdbPerSecond: 3}, /above the development/],
+    [{...production, upstreamPerHour: 601}, /above the ceiling/],
+    [{...production, upstreamPerDay: 5001}, /above the ceiling/],
+    [{...production, unverifiedShare: 0.26}, /above the ceiling/],
+    [{...DEV_SEARCH_LIMITS, upstreamPerHour: 601}, /above the ceiling/],
+    [{...DEV_SEARCH_LIMITS, networkPerMinute: 21}, /above the ceiling/],
+    [{...DEV_SEARCH_LIMITS, newInstallShare: 0.51}, /above the ceiling/],
+    [{...DEV_SEARCH_LIMITS, tmdbPerSecond: 3}, /above the ceiling/],
     [{...DEV_SEARCH_LIMITS, installPerHour: 0}, /positive integer/],
     [{...DEV_SEARCH_LIMITS, installPerHour: 1.5}, /positive integer/],
     [{...DEV_SEARCH_LIMITS, upstreamPerDay: "5000"}, /positive integer/],
@@ -888,6 +896,13 @@ test("the store validates its limits and refuses anything looser than developmen
   ]) {
     assert.throws(() => createSearchStore(db, {limits}), pattern, JSON.stringify(limits));
   }
+});
+
+test("the store refuses to start without a size limit, so a missing one never means unlimited", () => {
+  for (const admissionThreshold of [undefined, null, -1, 1.5, Infinity, "950"]) {
+    assert.throws(() => createSearchStore(fakeFirestore(), {admissionThreshold}), /admissionThreshold/, String(admissionThreshold));
+  }
+  assert.throws(() => searchStore.createSearchStore(fakeFirestore()), /admissionThreshold/);
 });
 
 test("pools must match the caller: unverified has no install bucket, the others need one", async () => {

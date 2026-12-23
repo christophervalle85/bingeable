@@ -19,7 +19,7 @@ after(() => {
   assert.equal(networkAttempts, 0);
 });
 
-const {runCatalogJob} = require("../catalog-job");
+const {runCatalogJob} = require("./catalog-job-fixture.cjs");
 const {runHealth} = require("../run-health");
 const {CONTROL, workPath, showPath: showPathOf, createMemoryCatalogStore} = require("../catalog-store");
 const {createCatalogSource} = require("../catalog-source");
@@ -119,35 +119,30 @@ test("Firebase schedules a catalog run every 6 hours UTC", () => {
   assert.equal(trigger.timeZone, "Etc/UTC");
 });
 
-test("development runs every 6-hour slot; every other project runs only the 12:00 UTC slot", () => {
+test("a project's runs per day decide which 6-hour slots do any work", () => {
   const {scheduledRunAllowed} = require("../catalog-job");
-  const {DEV_PROJECT} = require("../catalog-projects");
   const slot = hour => `2026-12-07T${String(hour).padStart(2, "0")}:00:00Z`;
-  for (const hour of [0, 6, 12, 18]) {
-    assert.equal(scheduledRunAllowed({projectID: DEV_PROJECT, scheduleTime: slot(hour)}).run, true, "dev " + hour);
-    // Production, an unknown project and an unresolved project ID behave alike.
-    for (const projectID of ["bingeable-prod", "demo-bingeable", null, undefined, ""]) {
-      assert.deepEqual(scheduledRunAllowed({projectID, scheduleTime: slot(hour)}), {run: hour === 12, slotHour: hour},
-        projectID + " " + hour);
-    }
+  for (const [runsPerDay, hours] of [[4, [0, 6, 12, 18]], [2, [0, 12]], [1, [12]]]) {
+    const ran = [0, 6, 12, 18].filter(hour => scheduledRunAllowed({runsPerDay, scheduleTime: slot(hour)}).run);
+    assert.deepEqual(ran, hours, runsPerDay + " a day");
   }
+  assert.deepEqual(scheduledRunAllowed({runsPerDay: 1, scheduleTime: slot(6)}), {run: false, slotHour: 6});
+  // A missing or unsupported rate is a mistake in the settings, not a skip.
+  for (const runsPerDay of [undefined, null, 0, 3, 8, "4"]) {
+    assert.throws(() => scheduledRunAllowed({runsPerDay, scheduleTime: slot(12)}), /runsPerDay/, String(runsPerDay));
+  }
+  const daily = (scheduleTime, now) => scheduledRunAllowed({runsPerDay: 1, scheduleTime, now: new Date(now)}).run;
   // scheduleTime wins over the clock: a late start still belongs to its slot.
-  assert.equal(scheduledRunAllowed({projectID: "bingeable-prod", scheduleTime: slot(6),
-    now: new Date(slot(12))}).run, false);
-  assert.equal(scheduledRunAllowed({projectID: "bingeable-prod", scheduleTime: slot(12),
-    now: new Date("2026-12-07T13:59:00Z")}).run, true);
+  assert.equal(daily(slot(6), slot(12)), false);
+  assert.equal(daily(slot(12), "2026-12-07T13:59:00Z"), true);
   // Without a usable scheduleTime, the clock's 6-hour slot decides.
   for (const scheduleTime of [undefined, null, "", "not a time", 12]) {
-    assert.equal(scheduledRunAllowed({projectID: "bingeable-prod", scheduleTime,
-      now: new Date("2026-12-07T12:00:30Z")}).run, true, String(scheduleTime));
-    assert.equal(scheduledRunAllowed({projectID: "bingeable-prod", scheduleTime,
-      now: new Date("2026-12-07T17:59:59Z")}).run, true, String(scheduleTime));
-    assert.equal(scheduledRunAllowed({projectID: "bingeable-prod", scheduleTime,
-      now: new Date("2026-12-07T18:00:00Z")}).run, false, String(scheduleTime));
-    assert.equal(scheduledRunAllowed({projectID: "bingeable-prod", scheduleTime,
-      now: new Date("2026-12-07T06:10:00Z")}).run, false, String(scheduleTime));
+    assert.equal(daily(scheduleTime, "2026-12-07T12:00:30Z"), true, String(scheduleTime));
+    assert.equal(daily(scheduleTime, "2026-12-07T17:59:59Z"), true, String(scheduleTime));
+    assert.equal(daily(scheduleTime, "2026-12-07T18:00:00Z"), false, String(scheduleTime));
+    assert.equal(daily(scheduleTime, "2026-12-07T06:10:00Z"), false, String(scheduleTime));
   }
-  assert.equal(scheduledRunAllowed({projectID: null, now: new Date(NaN)}).run, false, "no usable time never runs");
+  assert.equal(daily(undefined, NaN), false, "no usable time never runs");
 });
 
 test("scheduled job publishes Breaking Bad — Full series and Severance — 2 full seasons", async (t) => {
@@ -928,17 +923,36 @@ test("seedLegacy with exactly 100 legacy shows ends on the following run", async
   for (const id of range(1, 100)) assert.equal((await store.readWork(id))?.dueAt, LIMIT_TIME);
 });
 
-test("without a threshold, ranking admissions queue the same titles as before, above any size", async () => {
-  // 960 tracked titles, one ranked title already tracked, one with only a
-  // show document. enqueueNew checks work records only.
-  const store = createMemoryCatalogStore({shows: [{showID: 2002, name: "Legacy 2002"}]});
-  await seedCatalog(store, [...parkedWork(range(1, 960)), [workPath(2003), {dueAt: LATER, marker: "kept"}],
-    [CONTROL, {scanDone: true}]]);
+test("with a limit of 0, ranking admissions add nothing and the ranking is still published", async () => {
+  const store = createMemoryCatalogStore();
   const ranked = range(2001, 5);
-  const run = await runCatalogJob({store, source: new RankingSource(ranked), now: LIMIT_TIME});
-  assert.equal(run.admissions, undefined);
-  for (const id of [2001, 2002, 2004, 2005]) assert.equal((await store.readWork(id))?.dueAt, LIMIT_TIME, "show " + id);
-  assert.deepEqual(await store.readWork(2003), {dueAt: LATER, marker: "kept"});
+  const run = await runCatalogJob({store, source: new RankingSource(ranked), now: LIMIT_TIME, admissionThreshold: 0});
+  assert.deepEqual(run.admissions, {admitted: 0, refused: 5, skippedReason: "catalog_full", workCount: 0, showCount: 0});
+  for (const id of ranked) assert.equal(await store.readWork(id), undefined);
+  assert.equal(run.discoverPage, "published");
+});
+
+test("the job refuses to start without a size limit, so a missing one never means unlimited", async () => {
+  const store = {acquire: async () => assert.fail("no lease is taken")};
+  for (const admissionThreshold of [undefined, null, -1, 1.5, Infinity, "950"]) {
+    await assert.rejects(runCatalogJob({store, source: {}, admissionThreshold}), /admissionThreshold/, String(admissionThreshold));
+  }
+});
+
+test("with 950 shows a popular new show is refused and reported, and both Discover publishes still happen", async () => {
+  const comedy = {id: 35, name: "Comedy"};
+  const shows = range(1, 950).map(id => ({showID: id, name: "Show " + id, genres: [comedy], voteAverage: 8, voteCount: 100,
+    posterPath: "/p.jpg"}));
+  const store = createMemoryCatalogStore({shows});
+  await seedCatalog(store, [...parkedWork(range(1, 950)), [CONTROL, {scanDone: true}]]);
+  const run = await runCatalogJob({store, source: new RankingSource([2001, 1, 2]), now: LIMIT_TIME,
+    publishBrowse: true, admissionThreshold: 950});
+  assert.deepEqual(run.admissions, {admitted: 0, refused: 1, skippedReason: "catalog_full", workCount: 950, showCount: 950});
+  assert.equal(await store.readWork(2001), undefined);
+  assert.equal(run.discoverPage, "published");
+  assert.equal(run.browseCatalog.status, "published");
+  assert.ok(run.browseCatalog.titles >= 950, String(run.browseCatalog.titles));
+  assert.deepEqual(run.errors, []);
 });
 
 test("Browse headroom is recorded with full-rewrite figures after a publish and cleared otherwise", async () => {
@@ -1647,6 +1661,21 @@ async function seedDetail(store, writes, control = {}) {
 
 const indexDoc = (id, extra = {}) => [detailShowPath(id), {showID: id, seasons: [1], languages: ["en-US"], ...extra}];
 
+test("with per-show evidence on, as in production, changed shows are still flagged but no coverage is recorded", async () => {
+  const store = createMemoryCatalogStore();
+  await seedDetail(store, [indexDoc(12), indexDoc(99)], {hintFeed: {day: detailDay, page: 1, tries: 0},
+    detailCoverageFrom: "2026-11-01T00:00:00.000Z", detailCheckedThrough: "2026-12-05T00:00:00.000Z"});
+  const run = await runCatalogJob({store, source: detailFeedSource(), now: "2026-12-07T07:00:00.000Z",
+    detailChangeInvalidation: true, showEvidence: true, continueVisible: true});
+  assert.ok(run.detailChanges.matched > 0, JSON.stringify(run));
+  assert.equal(run.detailChanges.failures, 0);
+  assert.equal(store.readDocument(detailShowPath(12)).changedAt, dayEnd);
+  assert.equal(store.readDocument(detailShowPath(99)).changedAt, undefined);
+  const control = store.readDocument(CONTROL);
+  assert.equal(control.detailCoverageFrom, null);
+  assert.equal(control.detailCheckedThrough, null);
+});
+
 test("detail invalidation flags indexed IDs from pages read, records coverage and makes no extra TMDB request", async () => {
   const off = createMemoryCatalogStore();
   await seedDetail(off, [indexDoc(12), indexDoc(14), indexDoc(99)]);
@@ -2191,10 +2220,10 @@ test("a run that resumes a restarted replay on a new coverage day doesn't extend
 
 // ---- Per-run caps: request budget and show cap -------------------------------
 // These drive the real source adapter over a fake TMDB, with the development
-// caps from catalogRunCaps.
+// caps from the settings table.
 
 const projects = require("../catalog-projects");
-const devCaps = projects.catalogRunCaps(projects.DEV_PROJECT);
+const devCaps = projects.projectSettings(projects.DEV_PROJECT);
 const showIDOf = url => Number(/^\/3\/tv\/(\d+)/.exec(url.pathname)?.[1]);
 
 // The real createCatalogSource over a fake TMDB. The change feed lists

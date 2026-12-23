@@ -7,7 +7,7 @@ const {BROWSE_MANIFEST_PATH, MAX_BROWSE_SHOWS, BROWSE_SHOW_FIELDS, BROWSE_WORK_F
 const {DISCOVER_PATH, rankedIDs, buildDiscoverPage, servingContext} = require("./discover-page");
 const {allowedAdmissions} = require("./catalog-capacity");
 const {mergeMeasure, mergeSettled} = require("./catalog-feed");
-const {DEV_PROJECT} = require("./catalog-projects");
+const {projectSettings} = require("./catalog-projects");
 
 // All worker state is server-only. Staging uses alternating slots so a failed
 // refresh cannot overwrite the active evidence, or accumulate daily generations.
@@ -173,7 +173,7 @@ function catalogStore(driver) {
       });
     },
     async publishBrowseCatalog(token, publishedAt, {showEvidence = false} = {}) {
-      if (!driver.allowBrowse()) throw new Error("Browsing catalog requires development");
+      if (!driver.allowBrowse()) throw new Error("Browsing catalog is off for this project");
       const reads = {controlReads: 0, showReads: 0, workReads: 0};
       try {
         return await driver.transaction(async tx => {
@@ -273,7 +273,7 @@ function createFirestoreCatalogStore(db) {
   const {FieldPath} = require("firebase-admin/firestore");
   const documentID = FieldPath.documentId();
   return catalogStore({
-    allowBrowse: () => db.projectId === DEV_PROJECT ||
+    allowBrowse: () => projectSettings(db.projectId).publishBrowse ||
       (db.projectId.startsWith("demo-") && /^127\.0\.0\.1:\d+$/.test(process.env.FIRESTORE_EMULATOR_HOST ?? "")),
     read: async (path) => (await db.doc(path).get()).data(),
     transaction: (body) => db.runTransaction((t) => body({

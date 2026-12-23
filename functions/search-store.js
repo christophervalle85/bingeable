@@ -79,16 +79,16 @@ function servable(entry, now) {
 }
 
 /**
- * A null `admissionThreshold` (production) admits as before. With a threshold,
- * Search shares the catalog size limit with the scheduled worker.
+ * `admissionThreshold` is required: the catalog size at which Search stops
+ * adding the shows it finds. 0 means Search never adds one.
  * Transient Firestore errors are retried (firestore-retry.js); `sleep`,
  * `onRetry` and `retryBudget` are passed through to withTransientRetry, and
  * `onFailure({code})` is called when an operation fails for good.
  */
-function createSearchStore(db, {admissionThreshold = null, limits = SEARCH_LIMITS, random = Math.random, sleep, onRetry,
+function createSearchStore(db, {admissionThreshold, limits = SEARCH_LIMITS, random = Math.random, sleep, onRetry,
   onFailure, retryBudget, contentionBudgetMs, clock = Date.now, showEvidence = false} = {}) {
-  if (admissionThreshold !== null && !(Number.isSafeInteger(admissionThreshold) && admissionThreshold >= 0)) {
-    throw new Error("Search admissionThreshold must be null or a non-negative integer");
+  if (!(Number.isSafeInteger(admissionThreshold) && admissionThreshold >= 0)) {
+    throw new Error("Search admissionThreshold must be a non-negative integer");
   }
   if (typeof showEvidence !== "boolean") throw new Error("Search showEvidence must be a boolean");
   const limit = validateSearchLimits(limits);
@@ -321,6 +321,8 @@ function createSearchStore(db, {admissionThreshold = null, limits = SEARCH_LIMIT
     async admitMissing(ids, now) {
       const candidates = [...new Set(ids)].slice(0, 4);
       if (!candidates.length) return {status: "none", admitted: 0, refused: 0};
+      // Search adds no shows in this project: no read, no write.
+      if (admissionThreshold === 0) return {status: "disabled", admitted: 0, refused: candidates.length};
       const budget = budgetRef("newTitles");
       // Safe to retry: a retry after a commit finds the work records it made
       // and admits nothing more.
@@ -328,37 +330,29 @@ function createSearchStore(db, {admissionThreshold = null, limits = SEARCH_LIMIT
         const counter = counterForWindow(await tx.get(budget), now, 6 * HOUR);
         const remaining = 12 - counter.count;
         if (remaining <= 0) return {status: "budget_exhausted", admitted: 0, refused: 0};
-        let additions;
-        let refused = 0;
-        if (admissionThreshold === null) {
-          const snapshots = await tx.getAll(...candidates.map(id => db.doc(workPath(id))));
-          additions = snapshots.filter(snapshot => !snapshot.exists).slice(0, remaining).map(snapshot => snapshot.ref);
-        } else {
-          const refs = [...candidates.map(id => db.doc(workPath(id))), ...candidates.map(id => db.doc(showPath(id)))];
-          const snapshots = await tx.getAll(...refs);
-          const existing = candidates.filter((_, i) => snapshots[i].exists || snapshots[candidates.length + i].exists);
-          const unknown = candidates.filter(id => !existing.includes(id));
-          if (!unknown.length) return {status: "none", admitted: 0, refused: 0};
-          let workCount;
-          let showCount;
-          try {
-            // Sequential, so no aggregate read is still in flight at commit.
-            workCount = (await tx.get(db.collection(WORK).count())).data().count;
-            showCount = (await tx.get(db.collection(SHOWS).count())).data().count;
-            if (![workCount, showCount].every(count => Number.isSafeInteger(count) && count >= 0)) {
-              throw new Error("Invalid catalog count");
-            }
-          } catch {
-            return {status: "count_failed", admitted: 0, refused: unknown.length};
+        const refs = [...candidates.map(id => db.doc(workPath(id))), ...candidates.map(id => db.doc(showPath(id)))];
+        const snapshots = await tx.getAll(...refs);
+        const existing = candidates.filter((_, i) => snapshots[i].exists || snapshots[candidates.length + i].exists);
+        const unknown = candidates.filter(id => !existing.includes(id));
+        if (!unknown.length) return {status: "none", admitted: 0, refused: 0};
+        let workCount;
+        let showCount;
+        try {
+          // Sequential, so no aggregate read is still in flight at commit.
+          workCount = (await tx.get(db.collection(WORK).count())).data().count;
+          showCount = (await tx.get(db.collection(SHOWS).count())).data().count;
+          if (![workCount, showCount].every(count => Number.isSafeInteger(count) && count >= 0)) {
+            throw new Error("Invalid catalog count");
           }
-          const allowed = allowedAdmissions({ids: unknown, existing, workCount, showCount,
-            threshold: admissionThreshold}).slice(0, remaining);
-          refused = unknown.length - allowed.length;
-          if (!allowed.length) return {status: "catalog_full", admitted: 0, refused, workCount, showCount};
-          additions = snapshots.slice(0, candidates.length)
-              .filter((_, i) => allowed.includes(candidates[i])).map(snapshot => snapshot.ref);
+        } catch {
+          return {status: "count_failed", admitted: 0, refused: unknown.length};
         }
-        if (!additions.length) return {status: "none", admitted: 0, refused};
+        const allowed = allowedAdmissions({ids: unknown, existing, workCount, showCount,
+          threshold: admissionThreshold}).slice(0, remaining);
+        const refused = unknown.length - allowed.length;
+        if (!allowed.length) return {status: "catalog_full", admitted: 0, refused, workCount, showCount};
+        const additions = snapshots.slice(0, candidates.length)
+            .filter((_, i) => allowed.includes(candidates[i])).map(snapshot => snapshot.ref);
         for (const ref of additions) tx.create(ref, {dueAt: new Date(now).toISOString()});
         tx.set(budget, {window: counter.window, count: counter.count + additions.length});
         return {status: "admitted", admitted: additions.length, refused};

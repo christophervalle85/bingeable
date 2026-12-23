@@ -1,7 +1,7 @@
 "use strict";
 
-// One size limit shared by every development path that adds a new show.
-// Production passes a null threshold, which leaves admissions to the caller.
+// One size check shared by every path that adds a new show. Without a
+// threshold, or with 0, it allows none.
 const validID = value => Number.isSafeInteger(value) && value > 0;
 const validCount = value => Number.isSafeInteger(value) && value >= 0;
 

@@ -67,7 +67,7 @@ async function startSearchFixture(options = {}) {
     if (onWait) await onWait(ms);
     await sleepFor(ms);
   };
-  const handler = createSearchHandler({guard: allowAll, store: createSearchStore(db, {limits: DEV_SEARCH_LIMITS, contentionBudgetMs: 15000}), sleep, searchTMDB: async ({query, page}) => {
+  const handler = createSearchHandler({guard: allowAll, store: createSearchStore(db, {admissionThreshold: 950, limits: DEV_SEARCH_LIMITS, contentionBudgetMs: 15000}), sleep, searchTMDB: async ({query, page}) => {
     lookups++;
     if (gate) {
       held++;

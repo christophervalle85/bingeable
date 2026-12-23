@@ -5,7 +5,7 @@ const test = require("node:test");
 const {inspectSeasonInventory} = require("../season-inventory");
 const {evaluateSeasonProofs} = require("../catalog-readiness");
 const {nextCatalogCheck} = require("../catalog-schedule");
-const {runCatalogJob} = require("../catalog-job");
+const {runCatalogJob} = require("./catalog-job-fixture.cjs");
 const {createMemoryCatalogStore} = require("../catalog-store");
 
 const at = "2026-12-04T12:00:00.000Z";

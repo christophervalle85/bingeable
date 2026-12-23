@@ -5,7 +5,7 @@ const {randomBytes} = require("node:crypto");
 const test = require("node:test");
 const {BROWSE_MANIFEST_PATH, ROW_FRONT_SIZE, buildBrowseCatalog, planBrowseUpdate} = require("../discover-browse");
 const {createMemoryCatalogStore, createFirestoreCatalogStore, CONTROL, showPath, workPath} = require("../catalog-store");
-const {runCatalogJob} = require("../catalog-job");
+const {runCatalogJob} = require("./catalog-job-fixture.cjs");
 const {DISCOVER_PATH} = require("../discover-page");
 
 const time = hour => new Date(Date.UTC(2026, 11, 5, hour)).toISOString();
@@ -161,8 +161,12 @@ test("malformed deletion paths, oversized catalogs, superseded workers and older
   const invalid = structuredClone(previous);
   invalid.rows[0].id = "other/private/data";
   assert.throws(() => planBrowseUpdate(invalid, {manifest: previous, pages: new Map()}), /previous browse row/);
-  const prod = createFirestoreCatalogStore({projectId: "production"});
-  await assert.rejects(prod.publishBrowseCatalog("token", time(0)), /development/);
+  // Only projects the settings table opens may publish: the open ones get past
+  // the check and reach the database.
+  const publish = projectId => createFirestoreCatalogStore({projectId,
+    runTransaction: async () => { throw new Error("reached the database"); }}).publishBrowseCatalog("token", time(0));
+  for (const projectId of ["bingeable-b8e5e", "bingeable-prod"]) await assert.rejects(publish(projectId), /reached the database/);
+  for (const projectId of ["production", "bingeable-prod2", ""]) await assert.rejects(publish(projectId), /off for this project/);
 });
 
 async function exercisePublisher(store, titles) {

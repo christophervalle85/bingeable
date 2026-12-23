@@ -2,7 +2,7 @@
 
 const assert = require("node:assert/strict");
 const test = require("node:test");
-const {runCatalogJob} = require("../catalog-job");
+const {runCatalogJob} = require("./catalog-job-fixture.cjs");
 const {createMemoryCatalogStore} = require("../catalog-store");
 const {makeCard} = require("../discover-page");
 const {nextCatalogCheck} = require("../catalog-schedule");

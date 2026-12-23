@@ -284,7 +284,7 @@ test("warm Search checks current work and change coverage in the same batch as t
     return paths.map(path => ({data: () => docs.get(path)}));
   }};
   const store = memoryStore();
-  store.readShows = createSearchStore(db).readShows;
+  store.readShows = createSearchStore(db, {admissionThreshold: 950}).readShows;
   const handler = createSearchHandler({guard: allowAll, store, now: () => instant, searchTMDB: async () => {
     upstream++;
     return response([result(1396, "Localized")]);

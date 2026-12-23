@@ -4,7 +4,7 @@ const assert = require("node:assert/strict");
 const test = require("node:test");
 const {buildDiscoverPage, rankedIDs, DISCOVER_PATH} = require("../discover-page");
 const {createMemoryCatalogStore, CONTROL} = require("../catalog-store");
-const {runCatalogJob} = require("../catalog-job");
+const {runCatalogJob} = require("./catalog-job-fixture.cjs");
 const {createCatalogSource} = require("../catalog-source");
 
 const at = "2026-12-03T10:00:00.000Z";

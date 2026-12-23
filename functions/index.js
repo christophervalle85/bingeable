@@ -14,8 +14,8 @@ const {createRequestGuard} = require("./request-guard");
 const {createCatalogSource} = require("./catalog-source");
 const {createFirestoreCatalogStore} = require("./catalog-store");
 const {runDiscoverVerification} = require("./discover-verification");
-const {DEV_PROJECT, CATALOG_SYNC_LIMIT_DEFAULT, catalogAdmissionSettings, catalogRunCaps, nearAdmissionLimit,
-  searchLimits, searchLimitsProfile} = require("./catalog-projects");
+const {PRODUCTION_PROJECT, CATALOG_SYNC_LIMIT_DEFAULT, currentProject, settingValue, nearAdmissionLimit} =
+  require("./catalog-projects");
 const {runCatalogJob, scheduledRunAllowed} = require("./catalog-job");
 const {runHealth, thrownRunHealth} = require("./run-health");
 const {createSearchStore} = require("./search-store");
@@ -30,20 +30,21 @@ const {createResetMailer} = require("./reset-mail");
 initializeApp();
 const tmdbKey = defineSecret("TMDB_API_KEY");
 const language = defineString("TMDB_LANGUAGE", {default: "en-US"});
+// The settings from here to CATALOG_CONTINUE_VISIBLE act only in a project whose
+// column in catalog-projects.js lets them, which is development. Production's
+// values are in that table and these are never read there.
 const verificationCampaign = defineString("DISCOVER_VERIFICATION_CAMPAIGN", {default: ""});
-// Can only lower the project's show cap (catalogRunCaps), never raise it.
+// Can only lower the project's shows per run, never raise it.
 const catalogLimit = defineInt("CATALOG_SYNC_LIMIT", {default: CATALOG_SYNC_LIMIT_DEFAULT});
-// Genre discovery intake. Runs only in development, and only when this is true.
+// Genre discovery intake.
 const genreIntake = defineBoolean("CATALOG_GENRE_INTAKE", {default: false});
-// Show Detail change invalidation from TMDB's changes feed. Development only,
-// and only when this is true.
+// Show Detail change invalidation from TMDB's changes feed.
 const detailChangeInvalidation = defineBoolean("DETAIL_CHANGE_INVALIDATION", {default: false});
 // Log-only change-feed measurement (shadow settle passes, maxObserved, re-hide
-// counts). Development only, and only when this is true.
+// counts).
 const feedMeasure = defineBoolean("CATALOG_FEED_MEASURE", {default: false});
 // Captions fenced by each show's own last refresh, with the change list as a
-// hint only. Read by the catalog job and by Search. Development only, and only
-// when this is true.
+// hint only. Read by the catalog job and by Search.
 const showEvidence = defineBoolean("CATALOG_SHOW_EVIDENCE", {default: false});
 const continueVisible = defineBoolean("CATALOG_CONTINUE_VISIBLE", {default: false});
 
@@ -60,18 +61,19 @@ const budgetThreshold = defineInt("BUDGET_THRESHOLD_USD", {default: 25});
 // Caller checks: CALLER_CHECK_MODE (enforce | monitor | off) is a plain
 // environment variable read by caller-identity.js; unset means enforce.
 
-// Only development limits catalog growth. Production admits as before.
-const {projectID, admissionThreshold, projectResolved} = catalogAdmissionSettings();
-if (!projectResolved) logger.warn("Project ID unresolved; catalog size limit is off");
-// Per-run shows and TMDB requests: larger in development only. Production and
-// an unresolved project keep 30 shows and 100 requests.
-const runCaps = catalogRunCaps(projectID);
-// Search miss limits, chosen by project ID only (never from .env). Production
-// and an unresolved project get the production profile.
-const searchLimitSet = searchLimits(projectID);
-logger.info("Search limits", {profile: searchLimitsProfile(projectID), shards: searchLimitSet.shards});
+// This project's column of the settings table. A project that isn't listed gets
+// the closed one: it adds no shows and publishes no browse shelves, only the
+// ranked page.
+const {projectID, settings} = currentProject();
+if (settings.profile === "closed") {
+  logger.warn("Project has no catalog settings; using the closed ones", {projectResolved: projectID !== null});
+}
+const {searchLimits, detailLimits} = settings;
+logger.info("Search limits", {profile: settings.profile, shards: searchLimits.shards});
+// Search and the job must agree on this one: they share one caption fence.
+const useShowEvidence = () => settingValue(settings.showEvidence, () => showEvidence.value());
 
-// Every 6 hours. Outside development only the 12:00 UTC slot does any work.
+// Every 6 hours. The settings table says which of the four slots do any work.
 exports.syncCatalogScheduled = onSchedule({
   schedule: "0 */6 * * *",
   timeZone: "Etc/UTC",
@@ -84,35 +86,36 @@ exports.syncCatalogScheduled = onSchedule({
 }, async (event) => {
   const startedAt = performance.now();
   // Before any Firestore or TMDB access.
-  const slot = scheduledRunAllowed({projectID, scheduleTime: event?.scheduleTime, now: new Date()});
+  const slot = scheduledRunAllowed({runsPerDay: settings.runsPerDay, scheduleTime: event?.scheduleTime, now: new Date()});
   if (!slot.run) {
-    logger.info("Catalog run skipped outside the daily slot", {slotHour: slot.slotHour});
+    logger.info("Catalog run skipped outside this project's slots", {slotHour: slot.slotHour});
     return;
   }
   const store = createFirestoreCatalogStore(getFirestore());
   const createSource = budget => createCatalogSource({apiKey: tmdbKey.value(), language: language.value(), ...budget});
-  if (verificationCampaign.value()) {
-    const result = await runDiscoverVerification({projectID,
-      campaign: verificationCampaign.value(), store, createSource});
+  const campaign = settingValue(settings.verificationCampaign, () => verificationCampaign.value());
+  if (campaign) {
+    const result = await runDiscoverVerification({projectID, campaign, store, createSource});
     logger.info("Discover verification campaign", result);
     return;
   }
-  const titleLimit = Math.min(catalogLimit.value(), runCaps.titles);
-  const requestLimit = runCaps.requests;
+  const titleLimit = settings.titleSetting ? Math.min(catalogLimit.value(), settings.titles) : settings.titles;
+  const requestLimit = settings.requests;
   const source = createSource({requestLimit});
-  const useEvidence = projectID === DEV_PROJECT && showEvidence.value();
+  const useEvidence = useShowEvidence();
+  const admissionThreshold = settings.rankedAdmissionLimit;
   let result;
   try {
     result = await runCatalogJob({
       store, source, now: new Date(),
       titleLimit,
-      publishBrowse: projectID === DEV_PROJECT,
+      publishBrowse: settings.publishBrowse,
       admissionThreshold,
-      genreIntake: projectID === DEV_PROJECT && genreIntake.value(),
-      detailChangeInvalidation: projectID === DEV_PROJECT && detailChangeInvalidation.value(),
-      feedMeasure: projectID === DEV_PROJECT && feedMeasure.value(),
+      genreIntake: settingValue(settings.genreIntake, () => genreIntake.value()),
+      detailChangeInvalidation: settingValue(settings.detailChangeInvalidation, () => detailChangeInvalidation.value()),
+      feedMeasure: settingValue(settings.feedMeasure, () => feedMeasure.value()),
       showEvidence: useEvidence,
-      continueVisible: useEvidence && continueVisible.value(),
+      continueVisible: useEvidence && settingValue(settings.continueVisible, () => continueVisible.value()),
     });
   } catch (error) {
     // Only a code, never the error's message. The rethrow keeps the
@@ -127,8 +130,8 @@ exports.syncCatalogScheduled = onSchedule({
   const report = {...result, tmdbRequests: source.requestCount, titleLimit, requestLimit,
     durationMs: Math.round(performance.now() - startedAt), tmdbThrottled: source.throttled, health};
   if (nearAdmissionLimit(result.admissions)) {
-    const {workCount, showCount} = result.admissions;
-    logger.warn("Catalog is nearing its development size limit", {workCount, showCount, admissionThreshold});
+    const {workCount, showCount, refused} = result.admissions;
+    logger.warn("Catalog is nearing its size limit", {workCount, showCount, refused, admissionThreshold});
   }
   // Severity comes from runHealth alone. A report without an errors list is
   // degraded (no_report); failed here only means the job returned no object.
@@ -232,12 +235,12 @@ exports.searchCatalog = onRequest({
   const reporter = createSearchReporter({log: logger});
   const handler = createSearchHandler({
     guard, cache,
-    store: createSearchStore(getFirestore(), {admissionThreshold, limits: searchLimitSet,
-      showEvidence: projectID === DEV_PROJECT && showEvidence.value(),
+    store: createSearchStore(getFirestore(), {admissionThreshold: settings.searchAdmissionLimit, limits: searchLimits,
+      showEvidence: useShowEvidence(),
       onRetry: reporter.retried, onFailure: reporter.failed}),
     searchTMDB: createTMDBSearch({apiKey: tmdbKey.value()}),
     // Built once per instance, so the TMDB rate holds per instance.
-    tmdbLimiter: createTMDBLimiter({perSecond: searchLimitSet.tmdbPerSecond, inFlight: searchLimitSet.tmdbInFlight}),
+    tmdbLimiter: createTMDBLimiter({perSecond: searchLimits.tmdbPerSecond, inFlight: searchLimits.tmdbInFlight}),
     onLimited: reporter.refused,
     onBreakerOpened: reporter.breakerOpened,
     onCallerNetwork: reporter.networkSource,
@@ -261,7 +264,7 @@ exports.showDetail = onRequest({
   memory: "256MiB", maxInstances: 2, concurrency: 8, secrets: [tmdbKey],
 }, protectedCatalogFunction("showDetail", ({guard, cache}) => createShowDetailHandler({
   guard, cache,
-  store: createShowDetailStore(getFirestore()),
+  store: createShowDetailStore(getFirestore(), {limits: detailLimits}),
   tmdb: createTMDBDetail({apiKey: tmdbKey.value()}),
   log: {
     info: outcome => logger.info("Show detail request", outcome),
@@ -372,7 +375,6 @@ exports.deleteAccount = onRequest({
 //                               or * outside development
 //   PASSWORD_RESET_DAILY_SENDS  emails a day (default 50, the development maximum)
 const RESET_HASH_KEY = "PASSWORD_RESET_HASH_KEY";
-const PRODUCTION_PROJECT = "bingeable-prod";
 
 let resetInstance;
 function passwordReset() {
