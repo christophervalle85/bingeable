@@ -317,6 +317,7 @@ The catalog job, Search and Show Detail share the settings table and the breaker
 | --- | --- | --- | --- | --- |
 | Per network bucket, per minute | 60 | 60 | 60 | `peer` |
 | Per network bucket, per hour | 300 | 300 | 300 | `peerHour` |
+| Per IPv6 /48 bucket, per hour | 900 | 900 | 600 | `wideHour` |
 | Per verified install bucket, per hour | 60 | 60 | 60 | `install` |
 | App-wide, per second | 5 | 5 | 5 | `burst` |
 | App-wide, per hour | 1,500 | 1,500 | 1,000 | `hour` |
@@ -324,13 +325,14 @@ The catalog job, Search and Show Detail share the settings table and the breaker
 | New-install share of the hour and day totals | 50% | 50% | 25% | `newInstallHour`, `newInstallDay` |
 | Unverified share of the hour and day totals | 25% | 25% | 25% | `unverifiedHour`, `unverifiedDay` |
 
-Buckets and shares work as they do in Search. Each caller counts against one share at most: a verified caller whose sign-in is under 24 hours old against the new-install share, and a caller without a verified ID against the unverified share. Established callers can use whatever the other two leave.
+Buckets and shares work as they do in Search. A caller's network is its IPv4 address or its IPv6 /64. An IPv6 caller also counts against the /48 its /64 belongs to; an IPv4 caller has no such second limit. Each caller counts against one share at most: a verified caller whose sign-in is under 24 hours old against the new-install share, and a caller without a verified ID against the unverified share. Established callers can use whatever the other two leave.
 
-A refused miss is answered from a recent saved copy when there is one. Otherwise the answer is `429` with `Retry-After`. Each refused miss logs `Show detail miss refused` with `kind` and `reason`. When several limits refuse the same miss, `reason` is the one that clears last. `breaker` means the shared TMDB breaker is open.
+A refused miss is answered from a recent saved copy when there is one. Otherwise the answer is `429` with `Retry-After`. A refused miss isn't counted against any of these limits. Each refused miss logs `Show detail miss refused` with `kind` and `reason`. When several limits refuse the same miss, `reason` is the one that clears last. `breaker` means the shared TMDB breaker is open.
 
 The counters are in `catalogDetailBudgets`, server-only:
 
 - `peer-<3hex>`: the network bucket. `window` and `count` are the minute; `hourWindow` and `hourCount` are the hour.
+- `wide-<3hex>`: the /48 bucket's hour, for IPv6 callers only. It adds one read and one write to an uncached lookup.
 - `install-<3hex>`: the install bucket's hour.
 - `second`, `hour` and `day`: every miss.
 - `hour-new`, `day-new`, `hour-unverified` and `day-unverified`: each share's part of the hour and day.
