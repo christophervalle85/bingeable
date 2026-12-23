@@ -217,12 +217,13 @@ To try the Firestore reader in a Debug build, start the local emulator as descri
 
 ## Search limits
 
-`searchCatalog` limits how many cache misses reach TMDB. A cache hit costs nothing and is never refused by these limits. A miss is refused first if this instance remembers a recent refusal of the caller's pool or the shared TMDB breaker is open. Otherwise it has to pass the caller's network and install limits and the app-wide budget, and the TMDB rate limit applies when it calls TMDB. The values are in `functions/catalog-projects.js` (see Settings per project).
+`searchCatalog` limits how many cache misses reach TMDB. A cache hit costs nothing and is never refused by these limits. A miss is refused first if this instance remembers a recent refusal of the caller's pool or the shared TMDB breaker is open. Otherwise it has to pass the caller's network, /48 and install limits and the app-wide budget, and the TMDB rate limit applies when it calls TMDB. The values are in `functions/catalog-projects.js` (see Settings per project).
 
 | Limit (misses only) | Development | Production | Any other project |
 | --- | --- | --- | --- |
 | Per network bucket, per minute | 20 | 10 | 10 |
 | Per network bucket, per hour | 120 | 45 | 45 |
+| Per IPv6 /48 bucket, per hour | 360 | 135 | 135 |
 | Per verified install bucket, per hour | 60 | 30 | 30 |
 | App-wide, per hour | 600 | 600 | 300 |
 | App-wide, per UTC day | 5,000 | 5,000 | 3,000 |
@@ -232,7 +233,7 @@ To try the Firestore reader in a Debug build, start the local emulator as descri
 | TMDB calls per instance | 2.5 a second, 2 in flight | 1 a second, 2 in flight | 1 a second, 2 in flight |
 | TMDB 429 breaker | 10 minutes | 10 minutes | 10 minutes |
 
-A network or install bucket is the first 3 hex characters of a hash, so there are 4,096 of each and callers that land in the same bucket share its allowance. A verified caller whose sign-in is under 24 hours old counts against the new-install share. A caller without a verified ID counts against the unverified share, whatever its token claims. Established callers have no share of their own and can use whatever the other two leave.
+A caller's network is its IPv4 address or its IPv6 /64. An IPv6 caller also counts against the /48 its /64 belongs to; an IPv4 caller has no such second limit. A network, /48 or install bucket is the first 3 hex characters of a hash, so there are 4,096 of each and callers that land in the same bucket share its allowance. A verified caller whose sign-in is under 24 hours old counts against the new-install share. A caller without a verified ID counts against the unverified share, whatever its token claims. Established callers have no share of their own and can use whatever the other two leave.
 
 ### Which limits a project gets
 
@@ -245,13 +246,14 @@ Search adds shows it finds to the catalog only in development. Elsewhere it answ
 All of these are server-only.
 
 - `catalogSearchBudgets/client-<3hex>`: the network bucket. `window` and `count` are the minute; `hourWindow` and `hourCount` are the hour.
+- `catalogSearchBudgets/wide-<3hex>`: the /48 bucket, for IPv6 callers only. `window` and `count` are the hour.
 - `catalogSearchBudgets/install-<3hex>`: the install bucket. `window` and `count` are the hour.
 - `catalogSearchBudgets/upstream-shard-<i>`, with `i` from 0 to 9: one tenth of the app-wide budget. Fields are `hourWindow`, `hourCount`, `newHourCount`, `unverifiedHourCount`, `dayWindow`, `dayCount`, `newDayCount` and `unverifiedDayCount`. A window older than the current one counts as 0. Shard `i` gets `floor(total / 10)` of each total, plus one for the first `total % 10` shards, so the shares add up to the total exactly. The new-install and unverified counts have their own caps in each shard.
 - `catalogSearchBudgets/upstream` and `upstream-new`: the old app-wide counters. The code no longer reads them. They stay in place so a rollback finds them, and nothing needs to delete them.
 - `catalogSearchCache/<hash>`: cached results and leases, as before. Entries a request has finished now also carry a `settledBy` field, the token of the request that wrote the result. If a write's outcome is unknown and the request retries it, the retry sees its own token and reports success instead of failing.
 - `catalogDetailBudgets/breaker`: the shared TMDB breaker, described below.
 
-A miss starts at a random shard and tries up to three, one transaction each. A full shard commits nothing and the next one is tried, so a refusal for the app-wide hour or day needs three full shards in a row and mostly appears near the end of a window. After every shard it tried has refused a pool (`upstream`, `upstreamDay`, `newInstall` or `unverified`), that instance refuses the same pool again without opening a transaction, at the cost of one read. The memory lasts 5 seconds or until the refusing window ends (the next hour, or the next UTC day for `upstreamDay`), whichever comes first. It is checked before the network and install limits. Each of those requests still counts as a refusal in the logs, so a burst of identical `Search budget refused` counts can come from one exhausted budget.
+A miss starts at a random shard and tries up to three, one transaction each. A refusal by the caller's own limits (network, /48 or install) ends there, and counts nothing. For an IPv6 caller the /48 limit adds one read to each transaction that checks the limits and one write to an admitted miss. A full shard commits nothing and the next one is tried, so a refusal for the app-wide hour or day needs three full shards in a row and mostly appears near the end of a window. After every shard it tried has refused a pool (`upstream`, `upstreamDay`, `newInstall` or `unverified`), that instance refuses the same pool again without opening a transaction, at the cost of one read. The memory lasts 5 seconds or until the refusing window ends (the next hour, or the next UTC day for `upstreamDay`), whichever comes first. It is checked before the network, /48 and install limits. Each of those requests still counts as a refusal in the logs, so a burst of identical `Search budget refused` counts can come from one exhausted budget.
 
 ### Shared TMDB breaker
 
@@ -265,7 +267,7 @@ Search refusals answer `429` with `{"error": "Search limit reached"}`. The respo
 | --- | --- | --- |
 | Per-network minute limit | 429 | The time to the next minute (at most 60), plus 1 to 10 |
 | TMDB rate limit (a miss waited 1 s for a slot) | 429 | 1 to 5 |
-| Network hour, install, app-wide hour or day, new-install or unverified share | 429 | 60 to 300, never the exact time left in the hour or UTC day |
+| Network hour, /48 hour, install, app-wide hour or day, new-install or unverified share | 429 | 60 to 300, never the exact time left in the hour or UTC day |
 | Breaker open | 429 | 60 to 300 |
 | Backoff after a failed fill of the same query | 503 | What remains of the 5 s backoff, 1 to 5 |
 | Another request's fill didn't finish in time | 503 | 2 |
@@ -280,7 +282,7 @@ Each instance counts events and writes them at most once a minute, and only when
 | Log message | Level | Fields | What it means |
 | --- | --- | --- | --- |
 | `Search limits` | info | `profile`, `shards` | Written once when an instance starts. Check that it names the right project (`development` or `production`) and 10 shards. `closed` means the project ID wasn't recognised. |
-| `Search budget refused` | warn | `reason`, `count` | Misses answered 429. `reason` is one of `network`, `networkHour`, `install`, `upstream`, `upstreamDay`, `newInstall`, `unverified`, `tmdbRate` or `breaker`. |
+| `Search budget refused` | warn | `reason`, `count` | Misses answered 429. `reason` is one of `network`, `networkHour`, `wideHour`, `install`, `upstream`, `upstreamDay`, `newInstall`, `unverified`, `tmdbRate` or `breaker`. |
 | `Search store retried` | info | `code`, `count` | A Firestore operation was retried. `code` is the gRPC code, or `none`. |
 | `Search store failed` | warn | `code`, `count` | A Firestore operation failed after its retries. This covers the cache read, the breaker read, the claim, `finish`, `fail`, the lease release, the breaker write and the queueing of unknown titles. The request doesn't always fail: a failed breaker write or lease release still ends in the 429, and a failed title queue still ends in a 200. A failed claim, breaker read or `finish` gives a 503. |
 | `Search TMDB breaker` | warn | `opened` | Times this instance tripped the breaker, or found it already open for longer, after a TMDB 429. A 429 whose trip failed isn't counted. |
@@ -325,7 +327,7 @@ The catalog job, Search and Show Detail share the settings table and the breaker
 | New-install share of the hour and day totals | 50% | 50% | 25% | `newInstallHour`, `newInstallDay` |
 | Unverified share of the hour and day totals | 25% | 25% | 25% | `unverifiedHour`, `unverifiedDay` |
 
-Buckets and shares work as they do in Search. A caller's network is its IPv4 address or its IPv6 /64. An IPv6 caller also counts against the /48 its /64 belongs to; an IPv4 caller has no such second limit. Each caller counts against one share at most: a verified caller whose sign-in is under 24 hours old against the new-install share, and a caller without a verified ID against the unverified share. Established callers can use whatever the other two leave.
+Buckets, networks and shares work as they do in Search. Each caller counts against one share at most: a verified caller whose sign-in is under 24 hours old against the new-install share, and a caller without a verified ID against the unverified share. Established callers can use whatever the other two leave.
 
 A refused miss is answered from a recent saved copy when there is one. Otherwise the answer is `429` with `Retry-After`. A refused miss isn't counted against any of these limits. Each refused miss logs `Show detail miss refused` with `kind` and `reason`. When several limits refuse the same miss, `reason` is the one that clears last. `breaker` means the shared TMDB breaker is open.
 
