@@ -46,6 +46,7 @@ final class LibraryStore: ObservableObject {
     private var session = UUID()
     private var reader = UUID()
     private var hasRestoredSession = false
+    private var pausedScopeID: String?
 
     // A listener can deliver a newer server edit while a transaction is suspended.
     // Retain only that show's observations for the lifetime of its transaction.
@@ -310,6 +311,41 @@ final class LibraryStore: ObservableObject {
         saveAndRefresh()
     }
 
+    /// Deletes every row of one account, unsent edits included. Call it once the account is no
+    /// longer the active scope. Returns whether they are gone from storage.
+    @discardableResult
+    func removeAllRows(ofAccount uid: String) -> Bool {
+        removeRows(ofAccount: uid) { _ in true }
+    }
+
+    /// Deletes the rows the account's cloud library already has. Unsent edits stay.
+    func removeConfirmedRows(ofAccount uid: String) {
+        removeRows(ofAccount: uid) { $0.cloudSyncState == SyncState.confirmed.rawValue }
+    }
+
+    @discardableResult
+    private func removeRows(ofAccount uid: String, where matches: (TrackedShowEntity) -> Bool) -> Bool {
+        // Guest rows, and older rows saved without a scope, belong to no account.
+        guard Self.normalizeScopeID(uid) != Self.guestScopeID else { return true }
+        do {
+            let rows = try context.fetch(FetchDescriptor<TrackedShowEntity>(
+                predicate: #Predicate<TrackedShowEntity> { $0.scopeID == uid }
+            ))
+            for row in rows where matches(row) { context.delete(row) }
+        } catch {
+            NSLog("Unable to remove an account's library rows: %@", error.localizedDescription)
+            return false
+        }
+        return saveAndRefresh()
+    }
+
+    /// Holds back writes for one scope while its account may be gone, and sends them when it is
+    /// released. Nil holds nothing.
+    func setUploadsPaused(scopeID: String?) {
+        pausedScopeID = scopeID
+        enqueueSync()
+    }
+
     private func mapTrackedShow(from entity: TrackedShowEntity) -> TrackedShow {
         TrackedShow(
             id: entity.showID,
@@ -322,14 +358,18 @@ final class LibraryStore: ObservableObject {
         )
     }
 
-    private func saveAndRefresh() {
+    @discardableResult
+    private func saveAndRefresh() -> Bool {
+        var isSaved = true
         do {
             try context.save()
         } catch {
             NSLog("Unable to save library changes: \(error.localizedDescription)")
+            isSaved = false
         }
 
         refresh()
+        return isSaved
     }
 
     private func migrateLoadedItemsIfNeeded() {
@@ -384,7 +424,7 @@ final class LibraryStore: ObservableObject {
     // and Firestore applies each mutation transactionally across devices.
     private func enqueueSync() {
         let scope = activeScopeID
-        guard shouldSync(scopeID: scope), let syncService, bootstrapTask == nil,
+        guard shouldSync(scopeID: scope), scope != pausedScopeID, let syncService, bootstrapTask == nil,
               storedItems.contains(where: needsWrite) else { return }
         let session = self.session
         let previous = syncTask
@@ -392,7 +432,7 @@ final class LibraryStore: ObservableObject {
             await previous?.value
             guard let self, self.session == session else { return }
             for item in self.storedItems where self.needsWrite(item) {
-                guard self.session == session, !Task.isCancelled else { return }
+                guard self.session == session, scope != self.pausedScopeID, !Task.isCancelled else { return }
                 do {
                     try await self.flush(item, scope: scope, session: session, service: syncService)
                 } catch {

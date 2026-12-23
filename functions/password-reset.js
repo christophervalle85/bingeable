@@ -1,12 +1,12 @@
 "use strict";
 
-const {MAX_TOKEN_LENGTH} = require("./caller-identity");
+const {RequestError, invalid, errorCode, withDeadline, parseBody, bearerToken, tokenError,
+  createOutcomeReporter} = require("./account-request");
 const {clientPeer} = require("./client-peer");
 const {isAddress} = require("./reset-mail");
 const {createResetGate} = require("./password-reset-gate");
 const {createPasswordResetStore, newCode, RESEND_MS} = require("./password-reset-store");
 
-const MAX_BODY_BYTES = 8192;
 const MIN_PASSWORD_LENGTH = 8;
 const MAX_PASSWORD_BYTES = 1024;
 const STORE_TIMEOUT_MS = 10_000;
@@ -16,18 +16,10 @@ const NOTICE_TIMEOUT_MS = 3_000;
 // start of the request: when the password must be set, and when the other
 // sessions must be revoked. The notice and the reply come after them.
 const COMPLETE_DEADLINES = Object.freeze({updateMs: 12_000, revokeMs: 15_000});
-const REPORT_INTERVAL_MS = 60_000;
 const DEV_DAILY_SENDS = 50;
 
 const SECRET = /^[\w-]{43}$/;
 const CODE = /^\d{8}$/;
-const BEARER = /^Bearer ([\w-]+\.[\w-]+\.[\w-]*)$/i;
-// Firebase's own answers about a token; anything else means it couldn't be
-// checked. firebase-admin also reports a failed key fetch as argument-error,
-// so that one is settled by the key probe, as in caller-identity.js.
-const AMBIGUOUS_TOKEN = "auth/argument-error";
-const REFUSED_TOKENS = new Set(["auth/invalid-id-token", "auth/id-token-expired",
-  "auth/id-token-revoked", "auth/user-disabled", "auth/user-not-found"]);
 const REFUSED_PASSWORDS = new Set(["auth/invalid-password", "auth/weak-password",
   "auth/password-does-not-meet-requirements"]);
 
@@ -35,74 +27,8 @@ const STATUS = Object.freeze({invalid_request: 400, invalid_email: 400, weak_pas
   method_not_allowed: 405, unsupported_media_type: 415, expired: 410, start_again: 410, wrong_code: 422,
   too_many_tries: 429, rate_limited: 429, unavailable: 503});
 
-class ResetError extends Error {
-  constructor(code, fields = {}) {
-    super(code);
-    this.code = code;
-    this.fields = fields;
-  }
-}
-
-const invalid = () => new ResetError("invalid_request");
-
-// A code safe to log. Messages, and codes in any other shape, can carry an address.
-function errorCode(error) {
-  const code = error?.code;
-  if (Number.isSafeInteger(code)) return code;
-  return typeof code === "string" && (/^(?:auth|app)\/[a-z-]{1,60}$/.test(code) || /^E[A-Z]{2,20}$/.test(code)) ? code : "unknown";
-}
-
-async function withDeadline(promise, ms) {
-  let timer;
-  const deadline = new Promise((_, reject) => {
-    timer = setTimeout(() => reject(Object.assign(new Error("Timed out"), {code: "ETIMEDOUT"})), ms);
-  });
-  try {
-    return await Promise.race([promise, deadline]);
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
-/** The body, when it's a JSON object whose fields are exactly one of `shapes`, all strings. */
-function parseBody(req, shapes) {
-  if (req.method !== "POST") throw new ResetError("method_not_allowed");
-  const type = req.headers?.["content-type"];
-  if (typeof type !== "string" || type.split(";")[0].trim().toLowerCase() !== "application/json") {
-    throw new ResetError("unsupported_media_type");
-  }
-  if (req.rawBody?.length > MAX_BODY_BYTES || Number(req.headers["content-length"]) > MAX_BODY_BYTES ||
-      req.originalUrl?.includes("?")) throw invalid();
-  const body = req.body;
-  if (!body || typeof body !== "object" || Array.isArray(body)) throw invalid();
-  const keys = Object.keys(body);
-  if (!shapes.some(shape => shape.length === keys.length && shape.every(key => Object.hasOwn(body, key))) ||
-      keys.some(key => typeof body[key] !== "string" || !body[key].isWellFormed())) throw invalid();
-  return body;
-}
-
 function requireShape(value, pattern) {
   if (!pattern.test(value)) throw invalid();
-}
-
-/**
- * Counts by fixed outcome name and logs them at most once a minute per
- * instance; an error is logged at once. No addresses, codes, IDs or uids.
- */
-function createResetReporter({log, now = Date.now, intervalMs = REPORT_INTERVAL_MS}) {
-  const counts = new Map();
-  let lastAt = -Infinity;
-  return {
-    count: outcome => counts.set(outcome, (counts.get(outcome) ?? 0) + 1),
-    failed: (step, error) => log.error("Password reset step failed", {step, code: errorCode(error)}),
-    flush() {
-      const at = now();
-      if (at - lastAt < intervalMs && at >= lastAt) return;
-      lastAt = at;
-      for (const [outcome, count] of counts) log.info("Password reset outcomes", {outcome, count});
-      counts.clear();
-    },
-  };
 }
 
 /**
@@ -129,7 +55,8 @@ function createPasswordReset({db, auth, hashKey, mailer, recipients, dailySends,
   keyHealth, log, now = Date.now, retry, storeTimeoutMs = STORE_TIMEOUT_MS,
   completeDeadlines = COMPLETE_DEADLINES}) {
   const policy = recipientPolicy({recipients, dailySends, development});
-  const reporter = createResetReporter({log, now});
+  const reporter = createOutcomeReporter({message: "Password reset outcomes", log, now});
+  const stepFailed = (step, error) => log.error("Password reset step failed", {step, code: errorCode(error)});
   const gate = createResetGate({now});
   let store = null;
   if (mailer) {
@@ -144,7 +71,7 @@ function createPasswordReset({db, auth, hashKey, mailer, recipients, dailySends,
     if (Object.hasOwn(STATUS, result.outcome)) {
       const {outcome, attemptsLeft, retryAfter} = result;
       if (result.wrong) reporter.count("verify.wrong_try");
-      throw new ResetError(outcome, {...(attemptsLeft && {attemptsLeft}), ...(retryAfter && {retryAfter})});
+      throw new RequestError(outcome, {...(attemptsLeft && {attemptsLeft}), ...(retryAfter && {retryAfter})});
     }
     return result;
   }
@@ -155,7 +82,7 @@ function createPasswordReset({db, auth, hashKey, mailer, recipients, dailySends,
     res.set("Cache-Control", "no-store");
     try {
       const body = parseBody(req, shapes);
-      if (!store) throw new ResetError("unavailable");
+      if (!store) throw new RequestError("unavailable");
       const {network} = clientPeer(req);
       const refusal = gate.admit(network);
       if (refusal) checked(refusal);
@@ -163,8 +90,8 @@ function createPasswordReset({db, auth, hashKey, mailer, recipients, dailySends,
       reporter.count(name + ".ok");
       return res.status(status).json(reply);
     } catch (error) {
-      const known = error instanceof ResetError;
-      if (!known) reporter.failed(name, error);
+      const known = error instanceof RequestError;
+      if (!known) stepFailed(name, error);
       const code = known ? error.code : "unavailable";
       const fields = known ? error.fields : {};
       reporter.count(name + "." + code);
@@ -177,20 +104,20 @@ function createPasswordReset({db, auth, hashKey, mailer, recipients, dailySends,
   };
 
   // Settings: the address of the account the ID token belongs to.
-  async function tokenAddress(header) {
-    const match = typeof header === "string" && header.length <= MAX_TOKEN_LENGTH ? BEARER.exec(header) : null;
-    if (!match || !acceptTokens) throw new ResetError("unauthorized");
-    if (!await withDeadline(store.enabled(), storeTimeoutMs)) throw new ResetError("unavailable");
+  async function tokenAddress(req) {
+    const idToken = bearerToken(req);
+    if (!acceptTokens) throw new RequestError("unauthorized");
+    if (!await withDeadline(store.enabled(), storeTimeoutMs)) throw new RequestError("unavailable");
+    let email;
     try {
-      const token = await auth().verifyIdToken(match[1], true);
+      const token = await auth().verifyIdToken(idToken, true);
       const provider = token.firebase?.sign_in_provider;
-      const email = provider && provider !== "anonymous" ? (await auth().getUser(token.uid)).email : null;
-      if (!email) throw new ResetError("unauthorized");
-      return email;
+      email = provider && provider !== "anonymous" ? (await auth().getUser(token.uid)).email : null;
     } catch (error) {
-      const refused = REFUSED_TOKENS.has(error?.code) || (error?.code === AMBIGUOUS_TOKEN && await keyHealth.healthy());
-      throw refused ? new ResetError("unauthorized") : error;
+      throw await tokenError(error, keyHealth);
     }
+    if (!email) throw new RequestError("unauthorized");
+    return email;
   }
 
   const requestPasswordReset = endpoint("request", [["email"], ["challengeId"], []], async (body, req, network) => {
@@ -199,8 +126,8 @@ function createPasswordReset({db, auth, hashKey, mailer, recipients, dailySends,
       requireShape(body.challengeId, SECRET);
       result = await stored(store.resend({challengeId: body.challengeId, network}));
     } else {
-      if (body.email !== undefined && !isAddress(body.email)) throw new ResetError("invalid_email");
-      const email = body.email ?? await tokenAddress(req.headers.authorization);
+      if (body.email !== undefined && !isAddress(body.email)) throw new RequestError("invalid_email");
+      const email = body.email ?? await tokenAddress(req);
       result = await stored(store.create({email: email.toLowerCase(), network}));
     }
     return [202, {challengeId: result.challengeId, expiresIn: result.expiresIn, resendIn: RESEND_MS / 1000}];
@@ -233,30 +160,33 @@ function createPasswordReset({db, auth, hashKey, mailer, recipients, dailySends,
     const {challengeId, ticket, newPassword} = body;
     requireShape(challengeId, SECRET);
     if (Array.from(newPassword).length < MIN_PASSWORD_LENGTH || Buffer.byteLength(newPassword) > MAX_PASSWORD_BYTES) {
-      throw new ResetError("weak_password");
+      throw new RequestError("weak_password");
     }
     const {call, uid, sentTo} = await stored(store.consume({challengeId, ticket, network}));
     const user = await lookUp(() => within(auth().getUser(uid), updateMs));
     // The code proved the inbox it was sent to, so the address must still be the account's.
-    if (!canReset(user) || store.addressKey(user.email) !== sentTo) throw new ResetError("start_again");
+    if (!canReset(user) || store.addressKey(user.email) !== sentTo) throw new RequestError("start_again");
     try {
       // After a timeout the password may still have changed, so the ticket stays spent.
       await within(auth().updateUser(uid, {password: newPassword}), updateMs);
     } catch (error) {
-      if (error?.code === "auth/user-not-found") throw new ResetError("start_again");
+      if (error?.code === "auth/user-not-found") throw new RequestError("start_again");
       if (!REFUSED_PASSWORDS.has(error?.code)) throw error;
       checked(await within(store.release({challengeId, call}), revokeMs));
-      throw new ResetError("weak_password");
+      throw new RequestError("weak_password");
     }
     // The password has changed from here on, so failures are logged and the reply says so.
+    let deleted = false;
     const signedOut = await within(auth().revokeRefreshTokens(uid).catch(() => auth().revokeRefreshTokens(uid)), revokeMs)
       .then(() => true, error => {
-        reporter.failed("revoke", error);
+        // The account was deleted in the meantime, so there is nobody to tell.
+        deleted = error?.code === "auth/user-not-found";
+        if (!deleted) stepFailed("revoke", error);
         return false;
       });
-    if (policy.allows(user.email)) {
+    if (!deleted && policy.allows(user.email)) {
       await withDeadline(mailer.sendPasswordChanged({to: user.email, signedOut}), NOTICE_TIMEOUT_MS)
-        .catch(error => reporter.failed("notice", error));
+        .catch(error => stepFailed("notice", error));
     }
     return [200, {status: "changed"}];
   });
@@ -287,10 +217,10 @@ function createPasswordReset({db, auth, hashKey, mailer, recipients, dailySends,
         reporter.count("send.sent");
       } catch (error) {
         // Not tried again: the provider may have accepted it. "Send again" gets a new code.
-        reporter.failed("send", error);
+        stepFailed("send", error);
       }
     } catch (error) {
-      reporter.failed("worker", error);
+      stepFailed("worker", error);
       throw new Error("Password reset email job will be tried again");
     } finally {
       reporter.flush();

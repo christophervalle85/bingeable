@@ -762,3 +762,104 @@ test('the rules and the app list the same curated genres', t => {
   const ids = list => list.split(',').map(id => Number(id.trim()));
   assert.deepEqual(ids(rulesList[1]), ids(appList[1]));
 });
+
+// Marks the account's deletion as started, as functions/deletion-marker.js does.
+async function setMarker(user, fields) {
+  const response = await fetch(`${documents}/deletions/${user.localId}`, {
+    method: 'PATCH', headers: admin, body: JSON.stringify({ fields }),
+  });
+  assert.equal(response.status, 200);
+}
+const at = milliseconds => ({ timestampValue: new Date(milliseconds).toISOString() });
+const MINUTE = 60_000;
+
+// The same cases as the deletion marker test in functions/test/password-reset.test.js.
+test('a deletion marker blocks writes until it expires, or for good without an expiry', async () => {
+  const markers = {
+    none: [null, 200],
+    live: [{ deletedAt: at(Date.now()), expiresAt: at(Date.now() + 60 * MINUTE) }, 403],
+    expired: [{ deletedAt: at(Date.now() - 121 * MINUTE), expiresAt: at(Date.now() - MINUTE) }, 200],
+    'without expiresAt': [{ deletedAt: at(Date.now()) }, 403],
+    'with an unusable expiresAt': [{ expiresAt: { integerValue: '1' } }, 403],
+  };
+  for (const [label, [marker, expected]] of Object.entries(markers)) {
+    const user = await newProfile({ displayName: string('Sam') });
+    const withPhoto = await newProfile();
+    await expectStatus(withPhoto, [setPhoto(withPhoto, jpeg(10))], 200, 'photo');
+    const aged = { fields: { ...await readAsAdmin(photoPath(withPhoto)), updatedAt: fixedTime } };
+    assert.equal((await fetch(documents + photoPath(withPhoto),
+      { method: 'PATCH', headers: admin, body: JSON.stringify(aged) })).status, 200);
+    const fresh = await account();
+    const freshWithName = await account();
+    if (marker) for (const each of [user, withPhoto, fresh, freshWithName]) await setMarker(each, marker);
+
+    await expectStatus(fresh, [createProfile(fresh)], expected, `${label}: create the profile`);
+    await expectStatus(user, [updateProfile(user, { displayName: string('Samantha') })], expected, `${label}: update it`);
+    await expectStatus(user, [setPhoto(user, jpeg(10))], expected, `${label}: add a photo`);
+    await expectStatus(withPhoto, [setPhoto(withPhoto, jpeg(20))], expected, `${label}: replace the photo`);
+    await expectStatus(user, claim(user, freshName()), expected, `${label}: claim a username`);
+    const username = freshName();
+    await expectStatus(freshWithName, [createProfile(freshWithName, { username: string(username) }),
+      claimDoc(freshWithName, username)], expected, `${label}: create the profile with a username`);
+    assert.equal(await readAsAdmin(claimPath(username)) === 404, expected === 403, label);
+  }
+});
+
+// Emulated request times move on, so the edge is checked with markers that expire during the test.
+test('writes open again once the marker expires', async () => {
+  const user = await newProfile();
+  const expiresAt = Date.now() + 1500;
+  await setMarker(user, { deletedAt: at(expiresAt - 120 * MINUTE), expiresAt: at(expiresAt) });
+  await expectStatus(user, [updateProfile(user, { displayName: string('Sam') })], 403, 'before');
+  await new Promise(resolve => setTimeout(resolve, expiresAt - Date.now() + 50));
+  await expectStatus(user, [updateProfile(user, { displayName: string('Sam') })], 200, 'after');
+});
+
+test('a marker leaves reads, photo removal and other accounts alone, and never allows deleting the account', async () => {
+  const user = await newProfile({ displayName: string('Sam') });
+  await expectStatus(user, [setPhoto(user, jpeg(10))], 200, 'photo');
+  const username = freshName();
+  await expectStatus(user, claim(user, username), 200, 'claim');
+  await setMarker(user, { expiresAt: at(Date.now() + 60 * MINUTE) });
+  assert.equal((await asUser(user, 'GET', home(user))).status, 200);
+  assert.equal((await asUser(user, 'GET', photoPath(user))).status, 200);
+  assert.equal((await asUser(user, 'GET', claimPath(username))).status, 200);
+  assert.equal((await asUser(user, 'DELETE', home(user))).status, 403);
+  assert.equal((await asUser(user, 'DELETE', claimPath(username))).status, 403);
+  assert.equal((await asUser(user, 'DELETE', photoPath(user))).status, 200);
+  const bystander = await newProfile();
+  await expectStatus(bystander, claim(bystander, freshName()), 200, 'another account');
+});
+
+test('clients cannot read, list or write deletion markers, their own included', async () => {
+  const user = await newProfile();
+  const fields = { uid: string(user.localId), expiresAt: at(Date.now() - MINUTE) };
+  await setMarker(user, fields);
+  const path = `/deletions/${user.localId}`;
+  for (const [who, client] of [['owner', user], ['other account', other], ['anonymous', guest], ['signed out', null]]) {
+    const attempts = {
+      get: asUser(client, 'GET', path),
+      list: asUser(client, 'GET', '/deletions'),
+      query: asUser(client, 'POST', ':runQuery', { structuredQuery: { from: [{ collectionId: 'deletions' }],
+        where: { fieldFilter: { field: { fieldPath: 'uid' }, op: 'EQUAL', value: string(user.localId) } } } }),
+      create: asUser(client, 'POST', `/deletions?documentId=${client?.localId ?? randomUUID()}x`, { fields }),
+      update: asUser(client, 'PATCH', path, { fields }),
+      delete: asUser(client, 'DELETE', path),
+    };
+    for (const [action, response] of Object.entries(attempts)) {
+      assert.equal((await response).status, 403, `${who} ${action}`);
+    }
+  }
+});
+
+// The largest writes the app sends, with an expired marker, which takes the most document reads.
+test('a full profile with a photo and a username still fits the limits on document reads', async () => {
+  const user = await account();
+  await setMarker(user, { expiresAt: at(Date.now() - MINUTE) });
+  const username = freshName();
+  await expectStatus(user, [
+    createProfile(user, { displayName: string('Sam'), username: string(username), providerIDs: ints([8, 15, 384, 9]),
+      genreIDs: ints([18, 35]), bio: string('Watches everything.') }, { stamped: ['createdAt', 'updatedAt', 'photoUpdatedAt'] }),
+    claimDoc(user, username), setPhoto(user, jpeg(1000)),
+  ], 200, 'everything at once');
+});

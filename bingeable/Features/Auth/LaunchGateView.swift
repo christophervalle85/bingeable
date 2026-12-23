@@ -5,22 +5,42 @@ struct LaunchGateView: View {
     @EnvironmentObject private var sessionManager: SessionManager
     @EnvironmentObject private var usernameGate: AccountUsernameGate
     @StateObject private var router = AuthRouter()
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
+        let screen = Self.screen(
+            for: sessionManager.authState, gate: usernameGate.status,
+            isSettingUpProfile: usernameGate.isSettingUpProfile, deletion: sessionManager.accountDeletion
+        )
         Group {
-            switch Self.screen(for: sessionManager.authState, gate: usernameGate.status) {
+            switch screen {
             case .app:
                 MainTabView()
             case .auth:
                 AuthEntryView()
             case let .accountCheck(email):
                 AccountCheckView(email: email)
-            case let .chooseUsername(uid, email):
-                ChooseUsernameGateScreen(uid: uid, email: email)
+            case let .unfinishedDeletion(email):
+                UnfinishedDeletionView(email: email)
+            case let .chooseUsername(uid, email), let .setUpProfile(uid, email):
+                // One view for both, so that going back keeps what was typed.
+                SignUpGateScreen(uid: uid, email: email)
                     .id(uid)
             }
         }
         .environmentObject(router)
+        .overlay(alignment: .top) {
+            let deleteAgain = sessionManager.showsIncompleteDeletionNotice ? screen.deleteAgain : nil
+            ZStack {
+                if let deleteAgain {
+                    IncompleteDeletionBanner(deleteAgain: deleteAgain) {
+                        sessionManager.dismissIncompleteDeletionNotice()
+                    }
+                    .transition(reduceMotion ? .opacity : .move(edge: .top).combined(with: .opacity))
+                }
+            }
+            .animation(.easeOut(duration: 0.25), value: deleteAgain != nil)
+        }
         // Here, not on Sign in, which is replaced as soon as the new sign-in works.
         .passwordResetSheet($router.passwordReset)
     }
@@ -30,27 +50,51 @@ struct LaunchGateView: View {
         case auth
         case accountCheck(email: String?)
         case chooseUsername(uid: String, email: String?)
+        case setUpProfile(uid: String, email: String?)
+        /// "Deletion didn't finish", with Try again and Sign out.
+        case unfinishedDeletion(email: String?)
+
+        /// What the message about an unfinished deletion points to here. Nil where it isn't shown,
+        /// such as while the app is still finding out what the account has left.
+        var deleteAgain: IncompleteDeletionBanner.DeleteAgain? {
+            switch self {
+            case .app: .inSettings
+            case .chooseUsername: .below
+            case .auth, .accountCheck, .setUpProfile, .unfinishedDeletion: nil
+            }
+        }
     }
 
-    /// A signed-in account can't reach the app until it has a username.
-    static func screen(for state: SessionManager.AuthState, gate: AccountUsernameGate.Status) -> Screen {
+    /// A signed-in account can't reach the app until it has a username. Once it has picked one, it
+    /// is offered the rest of its profile, and both are saved together. An account being deleted
+    /// is never asked for one, nor is one that may have been deleted on another device.
+    static func screen(
+        for state: SessionManager.AuthState, gate: AccountUsernameGate.Status,
+        isSettingUpProfile: Bool = false,
+        deletion: SessionManager.AccountDeletionState = .none
+    ) -> Screen {
         switch state {
         case .signedOut:
             return .auth
         case .guestLocal:
             return .app
+        case let .signedIn(_, email) where deletion == .unfinished:
+            return .unfinishedDeletion(email: email)
         case let .signedIn(uid, email):
             switch gate {
+            case .satisfied where isSettingUpProfile: return .setUpProfile(uid: uid, email: email)
             case .notRequired, .satisfied: return .app
             case .checking: return .accountCheck(email: email)
+            case .required where deletion == .checking: return .accountCheck(email: email)
+            case .required where isSettingUpProfile: return .setUpProfile(uid: uid, email: email)
             case .required: return .chooseUsername(uid: uid, email: email)
             }
         }
     }
 }
 
-/// Builds the model for "Choose your username" from the app's services.
-private struct ChooseUsernameGateScreen: View {
+/// Builds the model for sign-up from the app's services.
+private struct SignUpGateScreen: View {
     let uid: String
     let email: String?
 
@@ -58,16 +102,57 @@ private struct ChooseUsernameGateScreen: View {
     @EnvironmentObject private var profileSettingsStore: ProfileSettingsStore
 
     var body: some View {
-        ChooseUsernameView(
-            model: ChooseUsernameModel(
-                uid: uid,
-                scope: ProfileScopeKey(accountUID: uid, email: email),
-                service: appContainer.usernameService,
-                store: profileSettingsStore,
-                gate: appContainer.usernameGate
-            ),
-            email: email
+        let gate = appContainer.usernameGate
+        let username = ChooseUsernameModel(
+            uid: uid,
+            scope: ProfileScopeKey(accountUID: uid, email: email),
+            service: appContainer.usernameService,
+            store: profileSettingsStore,
+            gate: gate
         )
+        SignUpFlowView(model: SignUpModel(username: username, store: profileSettingsStore, gate: gate), email: email)
+    }
+}
+
+/// "Choose your username" with "Set up your profile" on top of it, so Back works as on Sign in.
+private struct SignUpFlowView: View {
+    @State private var model: SignUpModel
+    let email: String?
+
+    @EnvironmentObject private var usernameGate: AccountUsernameGate
+    @State private var isProfileOnScreen = false
+
+    init(model: SignUpModel, email: String?) {
+        _model = State(initialValue: model)
+        self.email = email
+    }
+
+    var body: some View {
+        NavigationStack {
+            ChooseUsernameView(
+                model: model.username, email: email, isCovered: isProfileOnScreen, next: model.continueToProfile
+            )
+            .toolbar(.hidden, for: .navigationBar)
+            .navigationDestination(isPresented: isSettingUpProfile) {
+                if let profile = model.profile {
+                    SetUpProfileView(signUp: model, model: profile)
+                        .onAppear { isProfileOnScreen = true }
+                        .onDisappear { isProfileOnScreen = false }
+                }
+            }
+        }
+        .tint(WatchGuide.green)
+        .preferredColorScheme(.light)
+        .onAppear { model.start() }
+        .onChange(of: usernameGate.status) { model.accountChanged() }
+    }
+
+    private var isSettingUpProfile: Binding<Bool> {
+        Binding {
+            usernameGate.isSettingUpProfile && model.profile != nil
+        } set: { isPresented in
+            if !isPresented { model.goBack() }
+        }
     }
 }
 
@@ -120,6 +205,7 @@ private struct WelcomeView: View {
     @EnvironmentObject private var sessionManager: SessionManager
     @Binding var path: [AuthRoute]
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ScaledMetric(relativeTo: .title2) private var stampSize = 34.0
 
     var body: some View {
@@ -127,6 +213,15 @@ private struct WelcomeView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 0) {
                     wordmark
+                    if sessionManager.showsAccountDeletedNotice {
+                        // Stays until it is dismissed, or someone signs in or goes on as a guest.
+                        DismissibleNotice(text: Self.accountDeletedText, identifier: "auth-account-deleted") {
+                            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) {
+                                sessionManager.dismissAccountDeletedNotice()
+                            }
+                        }
+                        .padding(.top, 20)
+                    }
                     WelcomePosterFan(width: min(proxy.size.width - 48, 460))
                         .padding(.top, 28)
                     headline
@@ -144,7 +239,13 @@ private struct WelcomeView: View {
         }
         .authScreenBackground()
         .toolbar(.hidden, for: .navigationBar)
+        .onChange(of: sessionManager.showsAccountDeletedNotice, initial: true) { _, isShown in
+            guard isShown else { return }
+            AccessibilityNotification.Announcement.post(important: Self.accountDeletedText)
+        }
     }
+
+    private static let accountDeletedText = "This account was deleted."
 
     /// The same stamp and wordmark as the app's header.
     private var wordmark: some View {

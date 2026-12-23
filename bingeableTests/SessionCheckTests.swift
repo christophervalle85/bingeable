@@ -200,13 +200,35 @@ struct SessionCheckTests {
         await session.recheckSessionIfNeeded()
         #expect(first.record != nil)
 
-        // Unlocked, and Firebase has no account either: nothing is left to check.
+        // Unlocked, and Firebase has no account either. Once no save can still be running,
+        // nothing is left to check.
         locked.value = true
         session.noteProtectedDataAvailability()
-        #expect(first.record == nil)
+        #expect(first.record != nil)
+        first.clock.advance(SessionManager.sessionCheckMargin)
+        let later = Fixture(defaults: first.defaults, auth: auth, clock: first.clock)
+        #expect(later.record == nil)
     }
 
-    @Test("Another account or a guest's Firebase user drops the record, and is never checked", arguments: [
+    @Test("A record that can't be read before the first unlock is read after it")
+    func recordReadAfterFirstUnlock() async throws {
+        let defaults = ProfileTestSupport.isolatedDefaults()
+        let unlocked = ProtectedDataFlag(false)
+        let auth = FakeAuthAdapter()
+        auth.setCurrentAndNotify(AuthSessionUser(uid: uid, email: email))
+        let session = SessionManager(defaults: defaults, authAdapter: auth, isProtectedDataAvailable: { unlocked.value })
+        var need: SessionManager.SessionCheckNeed?
+        let watch = session.sessionCheckNeed.sink { need = $0 }
+        defer { watch.cancel() }
+        #expect(need == SessionManager.SessionCheckNeed.none)
+
+        defaults.set(["uid": uid, "savedAt": Date()], forKey: recordKey)
+        unlocked.value = true
+        session.noteProtectedDataAvailability()
+        #expect(need == .routine)
+    }
+
+    @Test("Another account or a guest's Firebase user is never checked, and an account drops the record", arguments: [
         AuthSessionUser(uid: "someone-else", email: "other@example.com"),
         AuthSessionUser(uid: "anon", email: nil, isAnonymous: true)
     ])
@@ -221,7 +243,8 @@ struct SessionCheckTests {
         #expect(auth.idTokenRequests.isEmpty)
         #expect(auth.current == user)
         #expect(auth.signOutCount == 0)
-        #expect(relaunched.record == nil)
+        #expect((relaunched.record == nil) == !user.isAnonymous)
+        #expect(!relaunched.isCheckNeeded)
     }
 
     // MARK: - What makes a check unnecessary
@@ -276,6 +299,18 @@ struct SessionCheckTests {
         await fixture.session.recheckSessionIfNeeded()
         await settle()
         #expect(fixture.session.authState == .signedOut)
+        // A save may still be running, and would end the next session too.
+        #expect(fixture.record != nil)
+        #expect(!fixture.isCheckNeeded, "There is no session to check.")
+
+        try await fixture.session.signIn(email: email, password: "new password")
+        await settle()
+        #expect(fixture.isCheckNeeded)
+        fixture.clock.advance(SessionManager.sessionCheckMargin)
+        fixture.auth.idTokenErrors = [staleSessionError]
+        await fixture.session.recheckSessionIfNeeded()
+        await settle()
+        #expect(fixture.session.authState == .signedOut)
         #expect(fixture.record == nil)
     }
 
@@ -325,12 +360,53 @@ struct SessionCheckTests {
         #expect(relaunched.isCheckNeeded)
     }
 
-    @Test("After a lost reply, signing out, signing up or signing in to another account still clears the check",
+    @Test("After a lost reply, a sign-out keeps the record for the same account's next sign-in")
+    func lostReplyThenSignOutAndIn() async throws {
+        let fixture = try await Fixture.signedInAfterLostReply(.reset)
+        let savedAt = fixture.record?["savedAt"] as? Date
+        try await fixture.session.signOut()
+        await settle()
+        #expect(fixture.record?["savedAt"] as? Date == savedAt)
+        #expect(!fixture.isCheckNeeded, "Signed out, there is no session to check.")
+
+        fixture.clock.advance(30)
+        try await fixture.session.signIn(email: email, password: "new password")
+        await settle()
+        #expect(fixture.record?["savedAt"] as? Date == savedAt)
+        #expect(fixture.isCheckNeeded)
+        fixture.auth.idTokenErrors = [staleSessionError]
+        await fixture.session.recheckSessionIfNeeded()
+        await settle()
+        #expect(fixture.session.authState == .signedOut)
+    }
+
+    @Test("A sign-in after the margin needs no check, since no save can still be running")
+    func signInAfterTheMargin() async throws {
+        let fixture = try await Fixture.signedInAfterLostReply(.reset)
+        try await fixture.session.signOut()
+        fixture.clock.advance(SessionManager.sessionCheckMargin)
+        try await fixture.session.signIn(email: email, password: "new password")
+        await settle()
+        #expect(fixture.record == nil)
+        #expect(!fixture.isCheckNeeded)
+    }
+
+    @Test("A refused second save leaves the first one confirmed, so a sign-in still clears the check")
+    func refusedSecondSaveKeepsConfirmation() async throws {
+        let fixture = try await Fixture.leftOffline()
+        fixture.service.errors = [.weakPassword]
+        await #expect(throws: PasswordResetError.weakPassword) { _ = try await fixture.finish() }
+        #expect(fixture.record != nil)
+        fixture.auth.emailAuthError = nil
+        try await fixture.session.signIn(email: email, password: "new password")
+        #expect(fixture.record == nil)
+    }
+
+    @Test("After a lost reply, signing up or signing in to another account still clears the check",
           arguments: Leaving.allCases)
     func lostReplyThenLeaving(by event: Leaving) async throws {
         let fixture = try await Fixture.signedInAfterLostReply(.reset)
         switch event {
-        case .signOut: try await fixture.session.signOut()
         case .signUp: try await fixture.session.signUp(email: "new@example.com", password: "new password")
         case .otherAccount: try await fixture.session.signIn(email: "other@example.com", password: "other password")
         }
@@ -351,7 +427,7 @@ struct SessionCheckTests {
     }
 
     enum Leaving: CaseIterable, Sendable {
-        case signOut, signUp, otherAccount
+        case signUp, otherAccount
     }
 
     // MARK: - When checks run
@@ -417,10 +493,31 @@ struct SessionCheckTests {
 
         device.scheduler.scenePhaseDidChange(.background)
         #expect(await ProfileTestSupport.waitUntil { device.openMonitors == 0 })
+        #expect(await ProfileTestSupport.waitUntil { device.sleeps.cancelled == 1 }, "The next check no longer waits.")
         #expect(fixture.auth.idTokenRequests.count == requests + 1)
 
         device.scheduler.scenePhaseDidChange(.active)
         #expect(await ProfileTestSupport.waitUntil { fixture.auth.idTokenRequests.count == requests + 2 })
+    }
+
+    @Test("An account whose document is gone is checked at once, then a few times in quick succession")
+    func missingDocumentIsUrgent() async throws {
+        let fixture = try await Fixture.signedIn()
+        fixture.auth.idTokenErrors = Array(repeating: offlineError, count: 50)
+        let device = Device(session: fixture.session)
+        device.sleeps.isInstant = true
+        device.scheduler.scenePhaseDidChange(.active)
+        await settle()
+        #expect(fixture.auth.idTokenRequests.isEmpty)
+
+        fixture.session.accountDocumentIsMissing(uid: uid)
+        let delays = SessionCheckScheduler.urgentDelays + SessionCheckScheduler.retryDelays
+        #expect(await ProfileTestSupport.waitUntil { fixture.auth.idTokenRequests.count == 1 + delays.count })
+        await settle()
+        #expect(device.sleeps.requested == delays)
+        let quick = SessionCheckScheduler.urgentDelays.reduce(.zero, +)
+        #expect(quick == .seconds(30))
+        #expect(quick > .seconds(SessionManager.deletionCheckWindow))
     }
 
     @Test("Nothing is checked while a reset is still open, so it isn't ended from outside")
@@ -447,7 +544,7 @@ struct SessionCheckTests {
 }
 
 @MainActor
-private final class WallClock {
+final class WallClock {
     private(set) var date = Date(timeIntervalSince1970: 1_800_000_000)
     func advance(_ seconds: TimeInterval) { date += seconds }
 }
@@ -456,7 +553,7 @@ private final class WallClock {
 private final class Fixture {
     let auth: FakeAuthAdapter
     let service = FakePasswordResetService()
-    let clock = WallClock()
+    let clock: WallClock
     let defaults: UserDefaults
     let session: SessionManager
     private(set) var isCheckNeeded = false
@@ -464,16 +561,18 @@ private final class Fixture {
 
     init(
         defaults: UserDefaults = ProfileTestSupport.isolatedDefaults(), auth existing: FakeAuthAdapter? = nil,
-        sessionCheckTimeout: Duration = .seconds(5)
+        clock existingClock: WallClock? = nil, sessionCheckTimeout: Duration = .seconds(5)
     ) {
+        let clock = existingClock ?? WallClock()
+        self.clock = clock
         let auth = existing ?? FakeAuthAdapter()
         self.defaults = defaults
         self.auth = auth
         session = SessionManager(
             defaults: defaults, authAdapter: auth, isProtectedDataAvailable: { true },
-            date: { [clock] in clock.date }, sessionCheckTimeout: sessionCheckTimeout
+            date: { clock.date }, sessionCheckTimeout: sessionCheckTimeout
         )
-        subscription = session.sessionCheckNeeded.sink { [weak self] in self?.isCheckNeeded = $0 }
+        subscription = session.sessionCheckNeed.sink { [weak self] in self?.isCheckNeeded = $0 != .none }
     }
 
     static func signedIn(sessionCheckTimeout: Duration = .seconds(5)) async throws -> Fixture {
@@ -563,10 +662,17 @@ private final class Device {
         /// When false, a wait lasts until its task is cancelled.
         var isInstant = false
         private(set) var requested: [Duration] = []
+        private(set) var cancelled = 0
 
         func sleep(_ duration: Duration) async throws {
             requested.append(duration)
-            if !isInstant { try await Task.sleep(for: .seconds(3_600)) }
+            guard !isInstant else { return }
+            do {
+                try await Task.sleep(for: .seconds(3_600))
+            } catch {
+                cancelled += 1
+                throw error
+            }
         }
     }
 }

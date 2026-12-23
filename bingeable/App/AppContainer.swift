@@ -15,6 +15,8 @@ final class AppContainer: ObservableObject {
     let usernameGate = AccountUsernameGate()
     /// Emails reset codes and sets new passwords. Unavailable in local-only runs.
     let passwordResetClient: any PasswordResetServing
+    /// Deletes accounts, through `SessionManager.deleteAccount`. Unavailable in local-only runs.
+    let accountDeletionClient: any AccountDeleting
     let discoverCatalogRepository: (any DiscoverCatalogServing)?
     let discoverBrowseRepository: (any DiscoverBrowseServing)?
     let searchCatalogRepository: (any SearchCatalogServing)?
@@ -44,7 +46,9 @@ final class AppContainer: ObservableObject {
         let environment = ProcessInfo.processInfo.environment
 #if DEBUG
         let resetScript = PasswordResetUITestScript(environment: environment)
-        let sessionManager = injectedSession ?? SessionManager(authAdapter: resetScript?.makeAuthAdapter())
+        let deletionScript = AccountDeletionUITestScript(environment: environment)
+        let sessionManager = injectedSession ?? deletionScript?.makeSessionManager()
+            ?? SessionManager(authAdapter: resetScript?.makeAuthAdapter())
 #else
         let sessionManager = injectedSession ?? SessionManager()
 #endif
@@ -85,6 +89,9 @@ final class AppContainer: ObservableObject {
         let regionProvider = StoredRegionProvider()
         self.librarySyncService = librarySyncService
             ?? (useLocalOnlySync ? NoopLibrarySyncService() : FirestoreLibrarySyncService())
+#if DEBUG
+        let profileSyncService = profileSyncService ?? deletionScript?.makeProfileSyncService()
+#endif
         self.profileSyncService = profileSyncService
             ?? (useLocalOnlySync ? NoopProfileSyncService() : FirestoreProfileSyncService())
         let passwordResetToken: PasswordResetClient.AccountToken = { [weak sessionManager] in
@@ -98,7 +105,21 @@ final class AppContainer: ObservableObject {
 #else
         self.passwordResetClient = passwordResetClient
 #endif
-        self.usernameService = useLocalOnlySync ? UnavailableUsernameService() : FirestoreUsernameService()
+        let accountDeletionClient = useLocalOnlySync
+            ? AccountDeletionClient(endpoint: { nil })
+            : AccountDeletionClient()
+#if DEBUG
+        self.accountDeletionClient = deletionScript?.makeClient() ?? accountDeletionClient
+#else
+        self.accountDeletionClient = accountDeletionClient
+#endif
+        let usernameService: any UsernameServicing = useLocalOnlySync
+            ? UnavailableUsernameService() : FirestoreUsernameService()
+#if DEBUG
+        self.usernameService = deletionScript?.makeUsernameService() ?? usernameService
+#else
+        self.usernameService = usernameService
+#endif
 
         if useFixtureRepositoryForUITests
             || (AppConfiguration.isRunningInPreviewHost && AppConfiguration.discoverPreviewUseFixtureRepository) {

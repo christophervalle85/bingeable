@@ -9,9 +9,9 @@ enum AuthStyle {
     static let error = StampMark.color
 }
 
-/// Full-width pill. Primary is filled ink; secondary is outlined.
+/// Full-width pill. Primary is filled ink; secondary is outlined; destructive is filled rust.
 struct AuthPillButtonStyle: ButtonStyle {
-    enum Kind { case primary, secondary }
+    enum Kind { case primary, secondary, destructive }
 
     let kind: Kind
     /// Keeps the filled look while the action runs, so a spinner doesn't read as disabled.
@@ -42,12 +42,16 @@ struct AuthPillButtonStyle: ButtonStyle {
 
     private func foreground(looksDisabled: Bool) -> Color {
         if looksDisabled { return WatchGuide.muted }
-        return kind == .primary ? WatchGuide.paper : WatchGuide.ink
+        return kind == .secondary ? WatchGuide.ink : WatchGuide.paper
     }
 
     private func background(looksDisabled: Bool) -> Color {
         if looksDisabled { return WatchGuide.ink.opacity(0.06) }
-        return kind == .primary ? WatchGuide.ink : Color.white.opacity(0.5)
+        return switch kind {
+        case .primary: WatchGuide.ink
+        case .secondary: Color.white.opacity(0.5)
+        case .destructive: AuthStyle.error
+        }
     }
 }
 
@@ -60,6 +64,25 @@ struct AuthTextButtonStyle: ButtonStyle {
             .frame(minHeight: 44)
             .contentShape(Rectangle())
             .opacity(configuration.isPressed ? 0.6 : 1)
+    }
+}
+
+/// A quieter text action: small underlined text with a 44 pt target.
+struct AuthLinkButtonStyle: ButtonStyle {
+    var color = WatchGuide.ink
+    var weight = Font.Weight.semibold
+
+    @Environment(\.isEnabled) private var isEnabled
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.subheadline.weight(weight))
+            .foregroundStyle(color)
+            .underline(color: color.opacity(0.35))
+            .multilineTextAlignment(.center)
+            .frame(minWidth: 44, minHeight: 44)
+            .contentShape(Rectangle())
+            .opacity(isEnabled ? (configuration.isPressed ? 0.6 : 1) : 0.5)
     }
 }
 
@@ -86,14 +109,24 @@ struct AuthHeader: View {
     }
 }
 
-/// A labelled field on paper: label above, hairline-bordered rounded input.
+/// A labelled field on paper: label above, with an optional note under it, then a
+/// hairline-bordered rounded input.
 struct AuthField<Input: View, Accessory: View>: View {
     let label: String
+    let note: String?
+    let noteSymbol: String?
+    let isFocused: Bool
     @ViewBuilder let input: Input
     @ViewBuilder let accessory: Accessory
 
-    init(label: String, @ViewBuilder input: () -> Input, @ViewBuilder accessory: () -> Accessory = { EmptyView() }) {
+    init(
+        label: String, note: String? = nil, noteSymbol: String? = nil, isFocused: Bool = false,
+        @ViewBuilder input: () -> Input, @ViewBuilder accessory: () -> Accessory = { EmptyView() }
+    ) {
         self.label = label
+        self.note = note
+        self.noteSymbol = noteSymbol
+        self.isFocused = isFocused
         self.input = input()
         self.accessory = accessory()
     }
@@ -101,9 +134,12 @@ struct AuthField<Input: View, Accessory: View>: View {
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
         VStack(alignment: .leading, spacing: 6) {
-            Text(verbatim: label)
-                .font(.subheadline.weight(.semibold))
-                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(verbatim: label)
+                    .font(.subheadline.weight(.semibold))
+                    .accessibilityHidden(true)
+                if let note { noteLine(note) }
+            }
             HStack(spacing: 4) {
                 input
                     .font(.body)
@@ -113,7 +149,83 @@ struct AuthField<Input: View, Accessory: View>: View {
             .padding(.leading, 14)
             .padding(.trailing, 4)
             .background(Color.white.opacity(0.5), in: shape)
-            .overlay { shape.strokeBorder(WatchGuide.ink.opacity(0.22)) }
+            .overlay { shape.strokeBorder(WatchGuide.ink.opacity(isFocused ? 0.55 : 0.22)) }
+        }
+    }
+
+    private func noteLine(_ note: String) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 5) {
+            if let noteSymbol {
+                Image(systemName: noteSymbol)
+                    .imageScale(.small)
+                    .accessibilityHidden(true)
+            }
+            Text(verbatim: note)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .font(.footnote)
+        .foregroundStyle(WatchGuide.muted)
+    }
+}
+
+/// A form that scrolls, with its actions pinned under it. They stay above the keyboard, unless
+/// that would cover the form: in landscape and at the largest text sizes they come after it.
+struct AuthActionPage<Form: View, Actions: View>: View {
+    let identifier: String
+    /// For a tap beside the fields.
+    let closeKeyboard: () -> Void
+    @ViewBuilder let form: Form
+    /// Gets whether an open keyboard leaves room for the main action only.
+    @ViewBuilder let actions: (_ isTight: Bool) -> Actions
+
+    @Environment(\.dynamicTypeSize) private var typeSize
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
+    @State private var isKeyboardUp = false
+
+    private var pinsActions: Bool { verticalSizeClass != .compact && !typeSize.isAccessibilitySize }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 0) {
+                    form
+                    if !pinsActions {
+                        actions(false)
+                            .padding(.top, 24)
+                    }
+                }
+                .padding(.bottom, 24)
+                .modifier(Column())
+                .background {
+                    Color.clear
+                        .contentShape(Rectangle())
+                        .onTapGesture(perform: closeKeyboard)
+                }
+            }
+            // Always scrolls, even when everything fits: dragging down is how the keyboard closes.
+            .scrollBounceBehavior(.always)
+            .scrollDismissesKeyboard(.interactively)
+            .accessibilityIdentifier(identifier)
+            if pinsActions {
+                actions(isKeyboardUp)
+                    .padding(.vertical, 12)
+                    .modifier(Column())
+            }
+        }
+        // An open keyboard counts as unsafe area; nothing else at the bottom is this tall.
+        .onGeometryChange(for: Bool.self) { $0.safeAreaInsets.bottom > 120 } action: { isKeyboardUp = $0 }
+        .authScreenBackground()
+        .tint(WatchGuide.green)
+        .preferredColorScheme(.light)
+    }
+
+    /// The form and the actions share a column, so that their edges line up.
+    private struct Column: ViewModifier {
+        func body(content: Content) -> some View {
+            content
+                .frame(maxWidth: 460, alignment: .leading)
+                .padding(.horizontal, 24)
+                .frame(maxWidth: .infinity)
         }
     }
 }
@@ -134,6 +246,111 @@ struct AuthMessage: View {
         .foregroundStyle(isError ? AuthStyle.error : WatchGuide.ink)
         .frame(maxWidth: .infinity, alignment: .leading)
         .accessibilityElement(children: .combine)
+    }
+}
+
+/// A message with a close button.
+struct DismissibleNotice: View {
+    let text: String
+    /// Also names the close button, with "-dismiss" added.
+    let identifier: String
+    let dismiss: () -> Void
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+        HStack(spacing: 4) {
+            Text(verbatim: text)
+                .font(.subheadline.weight(.medium))
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.vertical, 12)
+                .accessibilityIdentifier(identifier)
+            Button(action: dismiss) {
+                Image(systemName: "xmark")
+                    .font(.subheadline.weight(.semibold))
+                    // Bigger than this it no longer fits its 44 pt button.
+                    .dynamicTypeSize(...DynamicTypeSize.accessibility1)
+                    .foregroundStyle(WatchGuide.muted)
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(Text(verbatim: "Dismiss"))
+            .accessibilityIdentifier("\(identifier)-dismiss")
+        }
+        .padding(.leading, 14)
+        .padding(.trailing, 4)
+        .background(Color.white.opacity(0.5), in: shape)
+        .overlay { shape.strokeBorder(AuthStyle.hairline) }
+    }
+}
+
+/// Which account is signed in, with Sign out: the way out of a screen that an account can't skip.
+struct AuthSignOutArea: View {
+    let email: String?
+    let identifier: String
+    var isDisabled = false
+    @Binding var isSigningOut: Bool
+
+    @State private var message: String?
+
+    var body: some View {
+        VStack(spacing: 2) {
+            if let email { AuthSignedInAs(email: email) }
+            AuthSignOutButton(
+                identifier: identifier, isDisabled: isDisabled, isSigningOut: $isSigningOut, message: $message
+            )
+            if let message {
+                AuthMessage(text: message)
+            }
+        }
+        .frame(maxWidth: .infinity)
+    }
+}
+
+struct AuthSignedInAs: View {
+    let email: String
+
+    var body: some View {
+        Text(verbatim: "Signed in as \(email)")
+            .font(.footnote)
+            .foregroundStyle(WatchGuide.muted)
+            .multilineTextAlignment(.center)
+    }
+}
+
+/// Signs out. The screen shows `message`, why it didn't work.
+struct AuthSignOutButton: View {
+    let identifier: String
+    var isDisabled = false
+    @Binding var isSigningOut: Bool
+    @Binding var message: String?
+
+    @EnvironmentObject private var sessionManager: SessionManager
+
+    var body: some View {
+        Button(action: signOut) {
+            HStack(spacing: 8) {
+                if isSigningOut { ProgressView().controlSize(.small) }
+                Text(verbatim: "Sign out")
+            }
+        }
+        .buttonStyle(AuthLinkButtonStyle())
+        .disabled(isSigningOut || isDisabled)
+        .accessibilityIdentifier(identifier)
+    }
+
+    private func signOut() {
+        isSigningOut = true
+        message = nil
+        Task {
+            defer { isSigningOut = false }
+            do {
+                try await sessionManager.signOut()
+            } catch {
+                message = error.localizedDescription
+            }
+        }
     }
 }
 

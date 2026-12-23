@@ -1,5 +1,6 @@
 "use strict";
 
+const {Timestamp} = require("firebase-admin/firestore");
 const {createMemoryMailer} = require("../reset-mail");
 const {createPasswordReset} = require("../password-reset");
 const {SWITCH_DOC, JOBS} = require("../password-reset-store");
@@ -7,19 +8,22 @@ const {SWITCH_DOC, JOBS} = require("../password-reset-store");
 const HASH_KEY = "test-hash-key-test-hash-key-test-hash-key";
 const START = Date.UTC(2026, 0, 1);
 
-// Only what password-reset-store.js uses. Transactions overlap: each read lets
+// Only what password-reset-store.js and account-deletion.js use. Transactions overlap: each read lets
 // the others run, and a commit is refused with ABORTED (10) when anything it
 // read has changed since, so calls made together always collide. `db.hooks`
 // holds functions for the next transactions, called with "before" and "after"
-// the commit; they may throw. `db.reads` lists the paths read.
+// the commit; they may throw. `db.reads` lists the paths read. Dates are read
+// back as Timestamps, as from Firestore.
 function memoryFirestore() {
   const docs = new Map();
   const snapshot = ref => {
     const data = docs.get(ref.path);
-    return {id: ref.id, ref, exists: data !== undefined, data: () => structuredClone(data)};
+    return {id: ref.id, ref, exists: data !== undefined, data: () => data && Object.fromEntries(Object.entries(structuredClone(data))
+      .map(([field, value]) => [field, value instanceof Date ? Timestamp.fromDate(value) : value]))};
   };
   const ref = path => ({path, id: path.split("/").pop(), get: async () => { db.check(); db.reads.push(path); return snapshot(ref(path)); },
-    set: async data => { docs.set(path, structuredClone(data)); }, delete: async () => { db.check(); docs.delete(path); }});
+    set: async data => { docs.set(path, structuredClone(data)); }, delete: async () => { db.check(); docs.delete(path); },
+    collection: name => db.collection(path + "/" + name)});
   const query = (name, field, value) => ({query: () => {
     const found = [...docs.keys()].filter(path => path.startsWith(name + "/") && docs.get(path)[field] === value);
     return {empty: !found.length, docs: found.map(path => snapshot(ref(path)))};
@@ -28,8 +32,12 @@ function memoryFirestore() {
     docs, hooks: [], reads: [], failure: null, aborted: 0,
     check() { if (db.failure) throw db.failure; },
     doc: ref,
-    collection: name => ({doc: id => ref(name + "/" + id), where: (field, _, value) => query(name, field, value),
+    collection: name => ({path: name, doc: id => ref(name + "/" + id), where: (field, _, value) => query(name, field, value),
       get: async () => ({docs: [...docs.keys()].filter(path => path.startsWith(name + "/")).map(path => snapshot(ref(path)))})}),
+    async recursiveDelete({path: root}) {
+      db.check();
+      for (const path of [...docs.keys()]) if (path === root || path.startsWith(root + "/")) docs.delete(path);
+    },
     async runTransaction(body) {
       db.check();
       const hook = db.hooks.shift();
@@ -86,9 +94,11 @@ function memoryAuth(users) {
     getUserByEmail: email => find(user => user.email === email),
     updateUser: (uid, {password}) => { find(user => user.uid === uid).password = password; },
     revokeRefreshTokens: uid => { find(user => user.uid === uid).revoked = true; },
+    deleteUser: uid => { accounts.delete(find(user => user.uid === uid).uid); },
     verifyIdToken: (token, checkRevoked) => {
       const [uid, provider] = Buffer.from(token.split(".")[1], "base64url").toString().split(" ");
       const user = find(account => account.uid === uid);
+      if (checkRevoked && user.disabled) throw failure("auth/user-disabled");
       if (checkRevoked && user.revoked) throw failure("auth/id-token-revoked");
       return {uid, email: "stale@example.test", firebase: {sign_in_provider: provider}};
     },

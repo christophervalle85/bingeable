@@ -202,6 +202,32 @@ both("a completion is refused without a reason when the account can no longer be
   }
 });
 
+// The same cases as "a deletion marker blocks writes until it expires" in firebase/profile-rules.test.cjs.
+both("a deletion marker stops a code and a completion until it expires, or for good without an expiry", async h => {
+  const deletion = h.db.doc("deletions/known");
+  const markers = {
+    none: [null, false],
+    live: [offset => ({expiresAt: new Date(offset + HOUR)}), true],
+    "about to expire": [offset => ({expiresAt: new Date(offset + 1)}), true],
+    "expiring now": [offset => ({expiresAt: new Date(offset)}), false],
+    expired: [offset => ({expiresAt: new Date(offset - HOUR)}), false],
+    "without expiresAt": [offset => ({deletedAt: new Date(offset - DAY)}), true],
+    "with an unusable expiresAt": [() => ({expiresAt: 1}), true],
+  };
+  for (const [name, [data, blocks]] of Object.entries(markers)) {
+    h.clock.now += 2 * DAY;
+    const {challengeId, code} = await h.start("known@example.test");
+    const {ticket} = (await h.verify(challengeId, code)).body;
+    if (data) await deletion.set(data(h.clock.now));
+    const sent = h.mailer.outbox.length;
+    await h.post("requestPasswordReset", {email: "known@example.test"});
+    await h.work();
+    assert.equal(h.mailer.outbox.length - sent, blocks ? 0 : 1, name);
+    assert.equal((await h.complete(challengeId, ticket)).code, blocks ? 410 : 200, name);
+    await deletion.delete();
+  }
+});
+
 both("network, account and app-wide limits hold across two instances and open again at the window's edge", async h => {
   const second = h.build();
   const request = (email, net, i) => h.post("requestPasswordReset", {email}, {network: net, via: i % 2 ? second : h.api});
@@ -405,6 +431,18 @@ test("the notice mentions other devices only when their sessions were revoked", 
   }
 });
 
+test("no notice is sent when the account was deleted while its password was being changed", async () => {
+  const h = await memory();
+  const {challengeId, code} = await h.start("known@example.test");
+  const {ticket} = (await h.verify(challengeId, code)).body;
+  const revoke = h.auth.revokeRefreshTokens;
+  h.auth.revokeRefreshTokens = uid => { h.auth.accounts.delete(uid); return revoke(uid); };
+  const res = await h.complete(challengeId, ticket);
+  assert.deepEqual([res.code, res.body], [200, {status: "changed"}]);
+  assert.equal(h.mailer.outbox.length, 1);
+  assert.deepEqual(h.logs.filter(({level}) => level === "error"), []);
+});
+
 test("a lookup failure keeps the job for another delivery; a send failure does not send twice", async () => {
   const h = await memory();
   const {body: {challengeId}} = await h.post("requestPasswordReset", {email: "known@example.test"});
@@ -428,14 +466,6 @@ test("a lookup failure keeps the job for another delivery; a send failure does n
   h.auth.calls.length = 0;
   await h.work();
   assert.deepEqual([(await h.jobs()).length, h.auth.calls.length], [0, 0]);
-});
-
-test("an account being deleted gets no code", async () => {
-  const h = await memory();
-  await h.db.doc("deletions/known").set({deletedAt: 1});
-  assert.equal((await h.post("requestPasswordReset", {email: "known@example.test"})).code, 202);
-  await h.work();
-  assert.deepEqual([(await h.jobs()).length, h.mailer.outbox.length], [0, 0]);
 });
 
 const limitPath = (scope, key) => LIMITS + "/" +

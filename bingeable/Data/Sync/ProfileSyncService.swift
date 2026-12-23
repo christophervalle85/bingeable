@@ -304,6 +304,18 @@ final class FirestoreProfileSyncService: ProfileSyncServicing {
 }
 #endif
 
+/// Told what the server says about the account's document, to find out whether the account was
+/// deleted on another device.
+@MainActor
+protocol AccountDeletionWatching: AnyObject {
+    /// The server has no document for an account this device knows had one.
+    func accountDocumentIsMissing(uid: String)
+    /// The server has the account's document.
+    func accountDocumentIsPresent(uid: String)
+    /// Whether nothing may be uploaded for the account, because it may be gone.
+    func isSyncPaused(for uid: String) -> Bool
+}
+
 /// Keeps a signed-in account's profile in step with `users/{uid}`.
 ///
 /// The device copy in `ProfileSettingsStore` is the offline cache. Edits stay
@@ -325,6 +337,7 @@ final class ProfileSyncController {
     private let store: ProfileSettingsStore
     /// Told what the account's username is, so the app can ask for one when it has none.
     private let usernameGate: AccountUsernameGate?
+    private let deletionWatch: (any AccountDeletionWatching)?
     private let sleep: @Sendable (Duration) async throws -> Void
     private let now: () -> ContinuousClock.Instant
     private let logger = Logger(subsystem: "bingeable", category: "ProfileSync")
@@ -335,6 +348,17 @@ final class ProfileSyncController {
     private var localChangesSubscription: AnyCancellable?
     /// Whether the user document exists; nil until a snapshot shows it or the server denies it.
     private var remoteDocumentExists: Bool?
+    /// Whether this device's copy has been compared with the server's. Until then an unsent edit
+    /// may be older than the account's own profile, so the end of a pause doesn't send it.
+    private var hasComparedServerCopy = false
+    /// Whether a missing document may mean the account was deleted: the server has shown this
+    /// account's document before. Nil until then, when a confirmed username says so instead.
+    private var expectsDocument: Bool?
+    /// The latest snapshot received while sync was paused.
+    private var pausedSnapshot: ProfileDocumentSnapshot?
+    /// Set while a snapshot is being reported, which can end the pause: that snapshot is then
+    /// newer than the one kept, and is handled next.
+    private var isReportingDocument = false
     private var didConsiderInitialUpload = false
     /// Writes queued or running for the current account. Snapshots wait until they settle.
     private var writesInFlight = 0
@@ -361,12 +385,14 @@ final class ProfileSyncController {
         service: any ProfileSyncServicing,
         store: ProfileSettingsStore,
         usernameGate: AccountUsernameGate? = nil,
+        deletionWatch: (any AccountDeletionWatching)? = nil,
         sleep: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) },
         now: @escaping () -> ContinuousClock.Instant = { ContinuousClock.now }
     ) {
         self.service = service
         self.store = store
         self.usernameGate = usernameGate
+        self.deletionWatch = deletionWatch
         self.sleep = sleep
         self.now = now
     }
@@ -418,6 +444,9 @@ final class ProfileSyncController {
         account = next
         generation += 1
         remoteDocumentExists = nil
+        hasComparedServerCopy = false
+        expectsDocument = nil
+        pausedSnapshot = nil
         didConsiderInitialUpload = false
         writesInFlight = 0
         deferredSnapshot = nil
@@ -470,11 +499,66 @@ final class ProfileSyncController {
         writeTail = nil
         writesInFlight = 0
         deferredSnapshot = nil
+        pausedSnapshot = nil
+    }
+
+    // MARK: Deleted accounts
+
+    private var isPaused: Bool {
+        account.map { deletionWatch?.isSyncPaused(for: $0.uid) ?? false } ?? false
+    }
+
+    /// Call when sync may no longer be paused. Goes on with the last snapshot, or sends the
+    /// edits that waited.
+    func syncPauseDidChange() {
+        guard let account, !isPaused, !isReportingDocument else { return }
+        if let snapshot = pausedSnapshot ?? deferredSnapshot {
+            // `receive` holds it again if a write is still running.
+            pausedSnapshot = nil
+            deferredSnapshot = nil
+            // The account is still there without its document, so its absence says nothing more.
+            if snapshot.profile == nil { expectsDocument = false }
+            receive(snapshot, generation: generation)
+            // A server copy sends the edits itself, if they still apply.
+            guard snapshot.isFromCache else { return }
+        }
+        // Before that, the server's first snapshot decides what becomes of the edits.
+        if hasComparedServerCopy, let local = store.storedSettings(for: account.scope), needsPush(local) {
+            enqueuePush(generation: generation)
+        }
+    }
+
+    /// Passes on what the server says about the document. Cached copies say nothing.
+    private func reportDocument(in snapshot: ProfileDocumentSnapshot, account: Account) {
+        guard !snapshot.isFromCache, !snapshot.hasPendingWrites else { return }
+        isReportingDocument = true
+        defer { isReportingDocument = false }
+        if snapshot.profile != nil {
+            expectsDocument = true
+            deletionWatch?.accountDocumentIsPresent(uid: account.uid)
+        } else if expectsDocument ?? hasConfirmedUsername(account) {
+            deletionWatch?.accountDocumentIsMissing(uid: account.uid)
+        }
+    }
+
+    private func hasConfirmedUsername(_ account: Account) -> Bool {
+        store.storedSettings(for: account.scope).map { $0.accountUID == account.uid && !$0.username.isEmpty } ?? false
     }
 
     // MARK: Receiving
 
     private func receive(_ snapshot: ProfileDocumentSnapshot, generation: Int) {
+        if let account { reportDocument(in: snapshot, account: account) }
+        guard !isPaused else {
+            // Until the account is known to be there, this must not ask for a username, clear
+            // the saved one or upload anything.
+            if !snapshot.hasPendingWrites {
+                pausedSnapshot = snapshot
+                deferredSnapshot = nil
+            }
+            return
+        }
+        pausedSnapshot = nil
         // Profile writes never touch the username, so every copy can report it.
         if let account {
             usernameGate?.accountReported(
@@ -491,12 +575,14 @@ final class ProfileSyncController {
             deferredSnapshot = snapshot
             return
         }
-        // The rules never allow deleting a user document, so a cached copy proves it exists.
+        // A cached copy is enough here: only deleting the account removes the document, and only
+        // a server copy counts as news of that (see `reportDocument`).
         if snapshot.profile != nil {
             remoteDocumentExists = true
         } else if !snapshot.isFromCache {
             remoteDocumentExists = false
         }
+        if !snapshot.isFromCache { hasComparedServerCopy = true }
         guard let account else { return }
         if let profile = snapshot.profile {
             accountDisplayName = profile.displayName ?? ""
@@ -686,6 +772,12 @@ final class ProfileSyncController {
                 upload.photo = .replace(jpeg)
             }
             var wrote = false
+            // Tried again from the snapshot that arrives, or was kept, when the pause ends.
+            if let self, self.generation != generation || self.isPaused {
+                if self.generation == generation { self.didConsiderInitialUpload = false }
+                self.writeDidFinish(generation: generation, wrote: nil)
+                return
+            }
             do {
                 wrote = try await service.uploadIfAbsent(upload, for: account.uid)
             } catch {
@@ -715,7 +807,7 @@ final class ProfileSyncController {
             await previous?.value
             guard let self else { return }
             var wrote: ProfileUpload?
-            if !Task.isCancelled, self.generation == generation {
+            if !Task.isCancelled, self.generation == generation, !self.isPaused {
                 wrote = await self.push(account: account, generation: generation)
             }
             self.writeDidFinish(generation: generation, wrote: wrote)
@@ -755,7 +847,7 @@ final class ProfileSyncController {
                 let wait = Self.photoWriteInterval - lastPhotoWrite.duration(to: now())
                 if wait > .zero { try? await sleep(wait) }
             }
-            guard self.generation == generation else { return nil }
+            guard self.generation == generation, !isPaused else { return nil }
             lastPhotoWrite = now()
             if case .replace = photo { awaitingOwnPhotoStamp = true }
         }
@@ -800,8 +892,13 @@ final class ProfileSyncController {
         guard self.generation == generation else { return }
         writesInFlight = max(0, writesInFlight - 1)
         guard writesInFlight == 0, let snapshot = deferredSnapshot else { return }
+        if let wrote, !Self.snapshot(snapshot, shows: wrote) {
+            deferredSnapshot = nil
+            return
+        }
+        // Kept for the end of the pause.
+        guard !isPaused else { return }
         deferredSnapshot = nil
-        if let wrote, !Self.snapshot(snapshot, shows: wrote) { return }
         receive(snapshot, generation: generation)
     }
 

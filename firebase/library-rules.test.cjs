@@ -385,3 +385,58 @@ test('the kill switch and Search cache and budget documents are server-only', as
     }
   }
 });
+
+// Marks an account's deletion as started, as functions/deletion-marker.js does.
+async function setMarker(user, fields) {
+  const response = await fetch(`${documents}/deletions/${user.localId}`, {
+    method: 'PATCH', headers: { Authorization: 'Bearer owner', 'Content-Type': 'application/json' },
+    body: JSON.stringify({ fields }),
+  });
+  assert.equal(response.status, 200);
+}
+const minutesFromNow = minutes => ({ timestampValue: new Date(Date.now() + minutes * 60_000).toISOString() });
+
+// Saves `ids` to the user's Library in one commit and resolves to the status.
+async function saveAll(user, ids) {
+  const response = await fetch(`${documents}:commit`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${user.idToken}` },
+    body: JSON.stringify({ writes: ids.map(id => ({ update: {
+      name: `projects/${project}/databases/(default)/documents/users/${user.localId}/library/${id}`,
+      fields: { ...entry(id), schemaVersion: version },
+    } })) }),
+  });
+  await response.arrayBuffer();
+  return response.status;
+}
+
+test('a deletion marker blocks saves and moves until it expires, and never removals', async () => {
+  const markers = {
+    none: [null, 200],
+    live: [{ expiresAt: minutesFromNow(60) }, 403],
+    expired: [{ expiresAt: minutesFromNow(-1) }, 200],
+    'without expiresAt': [{ deletedAt: minutesFromNow(0) }, 403],
+  };
+  for (const [label, [marker, expected]] of Object.entries(markers)) {
+    const user = await account();
+    assert.equal(await saveAll(user, ['1']), 200, label);
+    if (marker) await setMarker(user, marker);
+    assert.equal(await saveAll(user, ['1']), expected, `${label}: update`);
+    assert.equal(await saveAll(user, ['2']), expected, `${label}: create`);
+    const path = `${documents}/users/${user.localId}/library/1`;
+    const headers = { Authorization: `Bearer ${user.idToken}` };
+    assert.equal((await fetch(path, { headers })).status, 200, `${label}: read`);
+    assert.equal((await fetch(path, { method: 'DELETE', headers })).status, 200, `${label}: remove`);
+  }
+  // Someone else's marker changes nothing.
+  assert.equal(await saveAll(await account(), ['1']), 200);
+});
+
+test('a batch of library saves still fits the limit on document reads', async () => {
+  // Every save checks the same marker. Counted once each, ten saves reach 20
+  // reads with an expired marker; the app sends one save at a time.
+  for (const marker of [null, { expiresAt: minutesFromNow(-1) }]) {
+    const user = await account();
+    if (marker) await setMarker(user, marker);
+    assert.equal(await saveAll(user, Array.from({ length: 10 }, (_, i) => String(i + 1))), 200);
+  }
+});

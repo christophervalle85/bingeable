@@ -308,6 +308,12 @@ nonisolated enum CatalogCredentialFailure {
         return isOffline(underlying, depth: depth + 1)
     }
 
+    /// The user no longer exists.
+    static func isDeletedUser(_ error: any Error) -> Bool {
+        let nsError = error as NSError
+        return nsError.domain == authErrorDomain && nsError.code == FirebaseAuthCode.userNotFound
+    }
+
     static func isStaleUser(_ error: any Error) -> Bool {
         let nsError = error as NSError
         return nsError.domain == authErrorDomain && staleUserCodes.contains(nsError.code)

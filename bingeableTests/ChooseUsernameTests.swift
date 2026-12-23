@@ -55,17 +55,45 @@ struct ChooseUsernameModelTests {
         let model = makeModel(service)
         await type("sam_99", into: model)
         #expect(model.check == .taken)
-        #expect(model.check.message == "Taken")
+        #expect(model.check.message == "That username is taken. Try another.")
         #expect(!model.canContinue)
 
         service.availability = .failure(.offline)
         await type("sam_98", into: model)
         #expect(model.check == .offline)
         #expect(model.isOffline)
-        #expect(model.canContinue, "The claim makes the final call")
+        #expect(model.canContinue, "Continue checks again")
     }
 
-    @Test("A claim refused as permission denied shows Taken and checks again")
+    @Test("Continue goes on with a name that was just checked, without asking again")
+    func confirmsACheckedName() async {
+        let service = FakeUsernameService()
+        let model = makeModel(service)
+        await type("sam_99", into: model)
+        #expect(await model.confirm())
+        #expect(service.checked == ["sam_99"])
+        #expect(service.claims.isEmpty, "Nothing is claimed yet")
+    }
+
+    @Test("Continue checks a name that has no answer yet, and stops unless it is free")
+    func confirmChecksFirst() async {
+        let service = FakeUsernameService()
+        service.availability = .failure(.offline)
+        let model = makeModel(service)
+        await type("sam_99", into: model)
+        #expect(await model.confirm() == false)
+        #expect(model.isOffline)
+        service.availability = .success(.taken)
+        #expect(await model.confirm() == false)
+        #expect(model.check == .taken)
+        #expect(await model.confirm() == false)
+        #expect(service.checked.count == 3, "A taken name isn't asked about again")
+        service.availability = .success(.available)
+        await type("sam_98", into: model)
+        #expect(await model.confirm())
+    }
+
+    @Test("A claim refused as permission denied shows Taken")
     func refusedClaimShowsTaken() async {
         let service = FakeUsernameService()
         service.claimError = UsernameServiceError.from(
@@ -77,35 +105,40 @@ struct ChooseUsernameModelTests {
         await type("sam_99", into: model)
         service.availability = .success(.taken)
 
-        #expect(await model.claim() == false)
-        #expect(model.claimMessage == "That username is taken.")
-        #expect(model.check == .taken)
-        await model.pendingCheck?.value
+        #expect(await model.claim("sam_99") == false)
         #expect(service.checked == ["sam_99", "sam_99"], "Checked again after the refusal")
+        #expect(model.check == .taken)
+        #expect(model.claimMessage == nil, "The line under the field says it")
         #expect(store.storedSettings(for: scope)?.username ?? "" == "")
         #expect(gate.status == .checking)
     }
 
-    @Test("Offline claims say a connection is needed")
-    func offlineClaim() async {
+    @Test("Claims that got no answer say why, and can be sent again")
+    func unansweredClaims() async {
         let service = FakeUsernameService()
         service.claimError = .offline
         let model = makeModel(service)
         await type("sam_99", into: model)
-        #expect(await model.claim() == false)
+        #expect(await model.claim("sam_99") == false)
         #expect(model.claimMessage == ChooseUsernameModel.offlineMessage)
-        #expect(model.isOffline)
+        service.claimError = .failed
+        #expect(await model.claim("sam_99") == false)
+        #expect(model.claimMessage == ChooseUsernameModel.failedMessage)
+        service.claimError = nil
+        #expect(await model.claim("sam_99"))
+        #expect(model.claimMessage == nil)
     }
 
-    @Test("A successful claim stores the username, lets the account in and saves the name")
+    @Test("A successful claim stores the username and keeps the account's name")
     func successfulClaim() async throws {
         let service = FakeUsernameService()
         let store = ProfileTestSupport.makeStore()
         let gate = AccountUsernameGate()
+        store.applySynced(ProfileSettings(displayName: "Sam Lee", avatarStyle: .classic, bio: "",
+                                          subscribedProviderIDs: []), scope: scope)
         let model = makeModel(service, store: store, gate: gate)
         await type("Sam_99", into: model)
-        model.displayName = "  Sam   Lee "
-        #expect(await model.claim())
+        #expect(await model.claim("sam_99"))
         #expect(service.claims == ["sam_99"])
         let saved = try #require(store.storedSettings(for: scope))
         #expect(saved.username == "sam_99")
@@ -115,16 +148,21 @@ struct ChooseUsernameModelTests {
         #expect(gate.claimedUsername(for: uid) == "sam_99")
     }
 
-    @Test("A display name that breaks the rules blocks Continue")
-    func badDisplayNameBlocks() async {
+    @Test("A claim whose answer was lost counts once the server says the name is this account's")
+    func lostAnswer() async {
         let service = FakeUsernameService()
-        let model = makeModel(service)
+        service.claimError = .offline
+        let gate = AccountUsernameGate()
+        let store = ProfileTestSupport.makeStore()
+        let model = makeModel(service, store: store, gate: gate)
         await type("sam_99", into: model)
-        model.displayName = "sam@home"
-        #expect(model.displayNameProblem == .atSign)
-        #expect(!model.canContinue)
-        #expect(await model.claim() == false)
-        #expect(service.claims.isEmpty)
+        #expect(await model.claim("sam_99") == false)
+        // A username can't be claimed twice, so the server refuses the second try.
+        service.claimError = .taken
+        service.availability = .success(.yours)
+        #expect(await model.claim("sam_99"))
+        #expect(gate.claimedUsername(for: uid) == "sam_99")
+        #expect(store.storedSettings(for: scope)?.username == "sam_99")
     }
 }
 
@@ -148,11 +186,44 @@ struct ChooseUsernameRaceTests {
         model.username = "sam_99"
         model.usernameDidChange()
         await model.pendingCheck?.value
-        #expect(await model.claim() == false)
-        #expect(model.claimMessage == ChooseUsernameModel.takenMessage)
-        await model.pendingCheck?.value
+        #expect(await model.claim("sam_99") == false)
         #expect(model.check == .available)
-        #expect(model.claimMessage == "Couldn't save that name. Try again.")
+        #expect(model.claimMessage == "Your profile wasn\u{2019}t created. Try again.")
+        #expect(model.canContinue)
+    }
+
+    @Test("A refused claim is only called Taken if the server says whose the name is", arguments: [
+        (UsernameServiceError.taken, nil),
+        (.offline, "You\u{2019}re offline. Creating your profile needs a connection."),
+        (.failed, "Your profile wasn\u{2019}t created. Try again.")
+    ])
+    func refusedThenNoAnswer(_ error: UsernameServiceError, message: String?) async {
+        let service = FakeUsernameService()
+        service.claimError = .taken
+        let model = makeModel(service)
+        model.username = "sam_99"
+        model.usernameDidChange()
+        await model.pendingCheck?.value
+        service.availability = .failure(error)
+        #expect(await model.claim("sam_99") == false)
+        #expect((model.check == .taken) == (error == .taken))
+        #expect(model.claimMessage == message)
+    }
+
+    @Test("A name edited while Continue checks it doesn't go on")
+    func editedWhileConfirming() async {
+        let service = GatedUsernameService()
+        let model = makeModel(service)
+        model.username = "sam_99"
+        model.usernameDidChange()
+        let confirmation = Task { await model.confirm() }
+        #expect(await ProfileTestSupport.waitUntil { model.isConfirming && service.waiting >= 1 })
+        let asked = service.waiting
+        model.username = "sam_98"
+        model.usernameDidChange()
+        #expect(await ProfileTestSupport.waitUntil { service.waiting == asked + 1 })
+        for index in 0..<service.waiting { service.answer(index, .available) }
+        #expect(await confirmation.value == false)
     }
 
     @Test("A check for a name that has since changed is dropped")
@@ -181,11 +252,25 @@ struct ChooseUsernameRaceTests {
         model.usernameDidChange()
         #expect(await ProfileTestSupport.waitUntil { service.waiting == 1 })
         #expect(model.canContinue)
-        #expect(await model.claim())
+        #expect(await model.claim("sam_99"))
         #expect(model.pendingCheck == nil)
         service.answer(0, .taken)
         try? await Task.sleep(for: .milliseconds(30))
         #expect(model.check != .taken)
+    }
+
+    @Test("A claim answered after signing out saves nothing on the device")
+    func answeredAfterSignOut() async {
+        let gate = AccountUsernameGate()
+        gate.begin(uid: uid, knownUsername: "")
+        let store = ProfileTestSupport.makeStore()
+        let service = FakeUsernameService()
+        service.onClaim = { gate.end() }
+        let model = ChooseUsernameModel(uid: uid, scope: scope, service: service, store: store, gate: gate)
+        #expect(await model.claim("sam_99") == false)
+        #expect(service.claims == ["sam_99"])
+        #expect(store.storedSettings(for: scope) == nil)
+        #expect(gate.status == .notRequired)
     }
 
     @Test("Until the server has answered for the account, Continue stays off")
@@ -199,7 +284,8 @@ struct ChooseUsernameRaceTests {
         #expect(model.check == .available)
         #expect(!model.canContinue)
         #expect(model.isOffline)
-        #expect(await model.claim() == false)
+        #expect(await model.confirm() == false)
+        #expect(await model.claim("sam_99") == false)
         #expect(service.claims.isEmpty)
         model.isAccountConfirmed = true
         #expect(model.canContinue)
@@ -240,6 +326,102 @@ struct AccountUsernameGateTests {
         #expect(gate.status == .notRequired)
     }
 
+    @Test("Set up your profile follows a picked name and stays through its claim until it is done")
+    func setUpProfileFollowsAPickedName() {
+        let state = SessionManager.AuthState.signedIn(uid: "uid-sam", email: nil)
+        let gate = AccountUsernameGate()
+        func screen(deletion: SessionManager.AccountDeletionState = .none) -> LaunchGateView.Screen {
+            LaunchGateView.screen(for: state, gate: gate.status, isSettingUpProfile: gate.isSettingUpProfile,
+                                  deletion: deletion)
+        }
+        gate.begin(uid: "uid-sam", knownUsername: "")
+        gate.beginProfileSetUp(uid: "uid-sam")
+        #expect(!gate.isSettingUpProfile, "Not before the account is known to have no username")
+        gate.accountReported(username: "", fromServer: true, uid: "uid-sam")
+        gate.beginProfileSetUp(uid: "someone-else")
+        #expect(screen() == .chooseUsername(uid: "uid-sam", email: nil))
+        gate.beginProfileSetUp(uid: "uid-sam")
+        #expect(screen() == .setUpProfile(uid: "uid-sam", email: nil))
+        #expect(screen(deletion: .checking) == .accountCheck(email: nil))
+        #expect(screen(deletion: .unfinished) == .unfinishedDeletion(email: nil))
+        gate.endProfileSetUp(uid: "uid-sam")
+        #expect(screen() == .chooseUsername(uid: "uid-sam", email: nil), "Back")
+
+        gate.beginProfileSetUp(uid: "uid-sam")
+        gate.willClaim("sam_99", uid: "uid-sam")
+        gate.didClaim("sam_99", uid: "uid-sam")
+        gate.accountReported(username: "sam_99", fromServer: true, uid: "uid-sam")
+        #expect(screen() == .setUpProfile(uid: "uid-sam", email: nil), "The profile still has to be saved")
+        gate.endProfileSetUp(uid: "someone-else")
+        #expect(gate.isSettingUpProfile)
+        gate.endProfileSetUp(uid: "uid-sam")
+        #expect(screen() == .app)
+    }
+
+    @Test("Set up your profile doesn't outlive the session it belongs to")
+    func setUpProfileEndsWithTheSession() {
+        let gate = AccountUsernameGate()
+        func pick() {
+            gate.begin(uid: "uid-sam", knownUsername: "")
+            gate.accountReported(username: "", fromServer: true, uid: "uid-sam")
+            gate.beginProfileSetUp(uid: "uid-sam")
+        }
+        pick()
+        #expect(gate.isSettingUpProfile)
+        gate.begin(uid: "uid-sam", knownUsername: "")
+        #expect(!gate.isSettingUpProfile, "The next launch asks for the username again")
+        pick()
+        gate.end()
+        #expect(!gate.isSettingUpProfile)
+    }
+
+    @Test("The account's copy arriving before the claim's answer keeps Set up your profile open")
+    func copyArrivesBeforeTheAnswer() {
+        let gate = AccountUsernameGate()
+        gate.begin(uid: "uid-sam", knownUsername: "")
+        gate.accountReported(username: "", fromServer: true, uid: "uid-sam")
+        gate.beginProfileSetUp(uid: "uid-sam")
+        gate.willClaim("sam_99", uid: "uid-sam")
+        gate.accountReported(username: "sam_99", fromServer: true, uid: "uid-sam")
+        #expect(gate.status == .satisfied)
+        #expect(gate.claimedUsername(for: "uid-sam") == "sam_99")
+        #expect(gate.isSettingUpProfile)
+
+        gate.endProfileSetUp(uid: "uid-sam")
+        gate.didClaim("sam_99", uid: "uid-sam")
+        gate.accountReported(username: "sam_99", fromServer: true, uid: "uid-sam")
+        #expect(!gate.isSettingUpProfile, "The late answer doesn't bring it back")
+    }
+
+    @Test("A username chosen on another device goes straight to the app")
+    func usernameFromAnotherDevice() {
+        let gate = AccountUsernameGate()
+        gate.begin(uid: "uid-sam", knownUsername: "")
+        gate.accountReported(username: "", fromServer: true, uid: "uid-sam")
+        gate.beginProfileSetUp(uid: "uid-sam")
+        gate.willClaim("sam_99", uid: "uid-sam")
+        gate.accountReported(username: "sam_lee", fromServer: true, uid: "uid-sam")
+        #expect(gate.status == .satisfied)
+        #expect(!gate.isSettingUpProfile)
+    }
+
+    @Test("A name claimed here before going back still leads to Set up your profile")
+    func earlierClaimTurnsUp() {
+        let gate = AccountUsernameGate()
+        gate.begin(uid: "uid-sam", knownUsername: "")
+        gate.accountReported(username: "", fromServer: true, uid: "uid-sam")
+        gate.beginProfileSetUp(uid: "uid-sam")
+        gate.willClaim("sam_99", uid: "uid-sam")
+        gate.endProfileSetUp(uid: "uid-sam")
+        gate.beginProfileSetUp(uid: "uid-sam")
+        gate.willClaim("sam_lee", uid: "uid-sam")
+        gate.endProfileSetUp(uid: "uid-sam")
+        gate.accountReported(username: "sam_99", fromServer: true, uid: "uid-sam")
+        #expect(gate.status == .satisfied)
+        #expect(gate.isSettingUpProfile)
+        #expect(gate.claimedUsername(for: "uid-sam") == "sam_99")
+    }
+
     @Test("A cached copy without a username asks only after a short wait")
     func cachedCopyWaits() async {
         let sleeper = ManualGateSleep()
@@ -257,6 +439,36 @@ struct AccountUsernameGateTests {
     func guestsAreNeverAsked(status: AccountUsernameGate.Status) {
         #expect(LaunchGateView.screen(for: .guestLocal, gate: status) == .app)
         #expect(LaunchGateView.screen(for: .signedOut, gate: status) == .auth)
+    }
+
+    @Test("An unfinished deletion wins over every username state", arguments: [
+        AccountUsernameGate.Status.notRequired, .checking, .required, .satisfied
+    ])
+    func unfinishedDeletionWins(status: AccountUsernameGate.Status) {
+        let state = SessionManager.AuthState.signedIn(uid: "uid-sam", email: "sam@example.com")
+        #expect(LaunchGateView.screen(for: state, gate: status, deletion: .unfinished)
+                == .unfinishedDeletion(email: "sam@example.com"))
+        #expect(LaunchGateView.screen(for: .signedOut, gate: status, deletion: .unfinished) == .auth)
+        #expect(LaunchGateView.screen(for: .guestLocal, gate: status, deletion: .unfinished) == .app)
+    }
+
+    @Test("While the account may have been deleted elsewhere, no username is asked for")
+    func checkingDeletionNeverAsks() {
+        let state = SessionManager.AuthState.signedIn(uid: "uid-sam", email: nil)
+        #expect(LaunchGateView.screen(for: state, gate: .required, deletion: .checking) == .accountCheck(email: nil))
+        #expect(LaunchGateView.screen(for: state, gate: .satisfied, deletion: .checking) == .app)
+    }
+
+    @Test("The message about an unfinished deletion points to where the account can be deleted again")
+    func deleteAgainPlaces() {
+        #expect(LaunchGateView.Screen.app.deleteAgain == .inSettings)
+        #expect(LaunchGateView.Screen.chooseUsername(uid: "uid-sam", email: nil).deleteAgain == .below)
+        #expect(LaunchGateView.Screen.auth.deleteAgain == nil)
+        #expect(LaunchGateView.Screen.accountCheck(email: nil).deleteAgain == nil)
+        #expect(LaunchGateView.Screen.setUpProfile(uid: "uid-sam", email: nil).deleteAgain == nil)
+        #expect(LaunchGateView.Screen.unfinishedDeletion(email: nil).deleteAgain == nil)
+        #expect(IncompleteDeletionBanner.text(.inSettings).hasSuffix("You can delete it again in Settings."))
+        #expect(IncompleteDeletionBanner.text(.below).hasSuffix("You can delete it again below."))
     }
 
     @Test("A listener failure shows the screen in its offline state")
@@ -334,6 +546,8 @@ struct AccountUsernameGateTests {
 final class FakeUsernameService: UsernameServicing {
     var availability: Result<UsernameAvailability, UsernameServiceError> = .success(.available)
     var claimError: UsernameServiceError?
+    /// Runs before a claim is answered.
+    var onClaim: () -> Void = {}
     private(set) var checked: [String] = []
     private(set) var claims: [String] = []
 
@@ -343,6 +557,7 @@ final class FakeUsernameService: UsernameServicing {
     }
 
     func claim(_ name: String, for _: String) async throws(UsernameServiceError) {
+        onClaim()
         if let claimError { throw claimError }
         claims.append(name)
     }

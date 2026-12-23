@@ -48,7 +48,7 @@ enum SettingsRoute: Hashable {
 ///
 /// Done closes it, and so does swiping the list back toward the leading edge or the
 /// VoiceOver escape gesture. The swipe only works on the list itself, so it can't fight
-/// the controls on the pages behind it.
+/// the controls on the pages behind it. While an account is being deleted, nothing closes it.
 private struct SettingsPanel: View {
     /// Removes the panel once its closing animation has finished.
     let close: () -> Void
@@ -70,6 +70,7 @@ private struct SettingsPanel: View {
     /// The password reset in progress. Kept here because the rows change with the account.
     @State private var passwordReset: PasswordResetModel?
     @State private var passwordChanged = false
+    @State private var deletion = AccountDeletionModel()
     /// Shown under Contact support when no mail app could take the message.
     @State private var supportNote: String?
 
@@ -146,6 +147,16 @@ private struct SettingsPanel: View {
         )
     }
 
+    /// Nothing in Settings can be used until this ends. Afterwards the welcome screen or
+    /// "Deletion didn't finish" may have taken the place of the tabs, and Settings goes with them.
+    private func deleteAccount() {
+        Task {
+            await deletion.delete(using: appContainer.accountDeletionClient, session: sessionManager)
+            if case .signedIn = sessionManager.authState, sessionManager.accountDeletion != .unfinished { return }
+            close()
+        }
+    }
+
     // MARK: List
 
     private var list: some View {
@@ -163,7 +174,8 @@ private struct SettingsPanel: View {
                     }
                     SettingsAccountSection(
                         closeThen: { animateOut(then: $0) }, closeNow: close,
-                        passwordChanged: passwordChanged, resetPassword: resetPassword
+                        passwordChanged: passwordChanged, resetPassword: resetPassword,
+                        deletion: deletion, deleteAccount: deleteAccount
                     )
                     privacySection
                     supportSection
@@ -187,6 +199,7 @@ private struct SettingsPanel: View {
                     #endif
                 }
                 .buttonStyle(.plain)
+                .disabled(deletion.isDeleting)
                 .frame(maxWidth: 500)
                 .padding(.horizontal, 20)
                 // The first section's own top space stands in for most of the top padding.
@@ -220,6 +233,7 @@ private struct SettingsPanel: View {
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .disabled(deletion.isDeleting)
             .accessibilityIdentifier("settings-done")
         }
         .font(.body)
@@ -358,7 +372,7 @@ private struct SettingsPanel: View {
 
     /// Closes the page, then runs `action` once it has been removed.
     private func animateOut(then action: @escaping () -> Void) {
-        guard !isClosing else { return }
+        guard !isClosing, !deletion.isDeleting else { return }
         isClosing = true
         let animation: Animation = reduceMotion
             ? .easeIn(duration: 0.2)
@@ -378,14 +392,14 @@ private struct SettingsPanel: View {
             .updating($drag) { value, drag, _ in
                 if drag.isHorizontal == nil {
                     drag.isHorizontal = abs(value.translation.width) > abs(value.translation.height)
-                        && path.isEmpty
+                        && path.isEmpty && !deletion.isDeleting
                 }
                 guard drag.isHorizontal == true, !isClosing, !reduceMotion else { return }
                 drag.offset = min(0, value.translation.width)
             }
             .onEnded { value in
                 guard abs(value.translation.width) > abs(value.translation.height),
-                      path.isEmpty, !isClosing else { return }
+                      path.isEmpty, !isClosing, !deletion.isDeleting else { return }
                 let travelled = -min(0, value.translation.width)
                 let projected = -min(0, value.predictedEndTranslation.width)
                 guard travelled > width / 3 || projected > width * 0.6 else { return }
