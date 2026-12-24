@@ -38,10 +38,10 @@ firebase emulators:start --only auth,firestore
 Run the functions and Firestore rules tests against the local emulators from the repository root:
 
 ```bash
-firebase emulators:exec --project demo-bingeable --only auth,firestore "npm --prefix functions test && node --test firebase/library-rules.test.cjs && node --test firebase/profile-rules.test.cjs && node --test firebase/password-reset-rules.test.cjs && node --test scripts/migrate-usernames.test.cjs"
+firebase emulators:exec --project demo-bingeable --only auth,firestore "npm --prefix functions test && node --test firebase/library-rules.test.cjs && node --test firebase/profile-rules.test.cjs && node --test firebase/password-reset-rules.test.cjs && node --test firebase/season-alerts-rules.test.cjs && node --test scripts/migrate-usernames.test.cjs"
 ```
 
-`profile-rules.test.cjs` covers the profile fields on `users/{uid}`, the photo at `users/{uid}/profile/photo`, username claims in `usernames/{name}` and the account deletion marker in `deletions/{uid}`. `password-reset-rules.test.cjs` checks that clients can't read, list or write the password reset records or `config/passwordReset`. `migrate-usernames.test.cjs` covers the username migration script. It needs the functions dependencies installed (`npm --prefix functions ci`).
+`profile-rules.test.cjs` covers the profile fields on `users/{uid}`, the photo at `users/{uid}/profile/photo`, username claims in `usernames/{name}` and the account deletion marker in `deletions/{uid}`. `password-reset-rules.test.cjs` checks that clients can't read, list or write the password reset records or `config/passwordReset`. `season-alerts-rules.test.cjs` does the same for the followed shows in `alertShows`, their schedule and `config/seasonAlerts`. `migrate-usernames.test.cjs` covers the username migration script. It needs the functions dependencies installed (`npm --prefix functions ci`).
 
 ## Deploy rules/indexes
 
