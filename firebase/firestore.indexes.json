@@ -1,6 +1,16 @@
 {
-  "indexes": [],
+  "indexes": [
+    {
+      "collectionGroup": "alertShows",
+      "queryScope": "COLLECTION",
+      "fields": [
+        {"fieldPath": "eventDay", "order": "ASCENDING"},
+        {"fieldPath": "nextCheckAt", "order": "ASCENDING"}
+      ]
+    }
+  ],
   "fieldOverrides": [
+    {"collectionGroup": "alertShows", "fieldPath": "tracked", "indexes": []},
     {"collectionGroup": "catalogSearchCache", "fieldPath": "purgeAt", "ttl": true, "indexes": []},
     {"collectionGroup": "catalogSearchCache", "fieldPath": "matches", "indexes": []},
     {"collectionGroup": "catalogDetailCache", "fieldPath": "purgeAt", "ttl": true, "indexes": []},

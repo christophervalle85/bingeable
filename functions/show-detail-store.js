@@ -302,6 +302,7 @@ function createShowDetailStore(db, {limits = DETAIL_LIMITS} = {}) {
 // Show Detail checks inside its claim and Catalog Search reads before a miss.
 // While `retryAt > now`, misses don't call TMDB. Either function trips it
 // when TMDB answers 429, and so does the catalog job, which doesn't read it.
+// The season alert checks trip it and stop while it's open.
 
 const breakerRef = db => db.collection(BUDGETS).doc("breaker");
 
