@@ -39,12 +39,14 @@ struct DiscoverView: View {
                     .accessibilityAddTraits(.isHeader)
                     .padding(.horizontal, edge)
 
+#if DEBUG
                 if !usesSharedCatalog, !appContainer.hasTMDBAPIKey, !catalog.shows.isEmpty {
                     Text(sampleCatalogLabel)
                         .font(.subheadline)
                         .foregroundStyle(WatchGuide.muted)
                         .padding(.horizontal, edge)
                 }
+#endif
 
                 if let message = errorMessage {
                     errorBanner(message: message, showingSavedCatalog: hasCachedCatalog)
@@ -236,10 +238,12 @@ struct DiscoverView: View {
         .accessibilityIdentifier("discover-featured")
     }
 
+#if DEBUG
     private var sampleCatalogLabel: String {
         guard let capture = PilotCatalog.capturedAt else { return "Sample catalog" }
         return "Sample catalog · \(capture.formatted(date: .abbreviated, time: .omitted))"
     }
+#endif
 
     private func featuredShows(_ catalog: DiscoverGuideCatalog, shelves: [Int: LibraryShelf]) -> some View {
         let singleFeature = catalog.features.count == 1

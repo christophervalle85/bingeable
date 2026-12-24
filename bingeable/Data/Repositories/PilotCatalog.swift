@@ -1,7 +1,9 @@
 import Foundation
 
-/// A dated TMDB capture for the explicitly labeled sample catalog.
+/// A dated TMDB capture for the explicitly labeled sample catalog. Debug builds only: Release has
+/// neither the capture nor its pictures, so there it is empty.
 nonisolated enum PilotCatalog {
+#if DEBUG
     private struct Snapshot: Decodable {
         let capturedAt: Date
         let titles: [Title]
@@ -49,4 +51,8 @@ nonisolated enum PilotCatalog {
         }
         return result
     }()
+#else
+    static let shows: [Show] = []
+    static let episodes: [Int: [Int: [ShowEpisode]]] = [:]
+#endif
 }

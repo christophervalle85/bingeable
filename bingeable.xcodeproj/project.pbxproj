@@ -504,6 +504,10 @@
 				ENABLE_APP_SANDBOX = YES;
 				ENABLE_PREVIEWS = YES;
 				ENABLE_USER_SELECTED_FILES = readonly;
+				EXCLUDED_SOURCE_FILE_NAMES = (
+					"pilot-catalog.json",
+					SampleArtwork.xcassets,
+				);
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = bingeable/Info.plist;
 				"INFOPLIST_KEY_UIApplicationSceneManifest_Generation[sdk=iphoneos*]" = YES;

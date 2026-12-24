@@ -16,12 +16,20 @@ struct WatchGuideArtwork: View {
 
     /// Bundled sample art, a TMDB URL for a valid path (see `ArtworkURL`), or nothing.
     static func source(path: String?, wide: Bool, pixelWidth: Int) -> Source {
-        if let path, path.hasPrefix("sample:") {
-            let asset = "sample-" + path.dropFirst("sample:".count)
-            return .asset(wide ? asset + "-wide" : asset)
-        }
+        if let asset = sampleAsset(path: path, wide: wide) { return .asset(asset) }
         guard let url = ArtworkURL.remote(path: path, pixelWidth: pixelWidth, wide: wide) else { return .none }
         return .remote(url)
+    }
+
+    /// The bundled picture for a `sample:` path. Always nil in Release, which has no sample art.
+    static func sampleAsset(path: String?, wide: Bool) -> String? {
+#if DEBUG
+        guard let path, path.hasPrefix("sample:") else { return nil }
+        let asset = "sample-" + path.dropFirst("sample:".count)
+        return wide ? asset + "-wide" : asset
+#else
+        return nil
+#endif
     }
 
     var body: some View {
