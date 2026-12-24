@@ -37,7 +37,7 @@ case "$pictures" in *'"sample-'*) fail "Sample show pictures are in Assets.car. 
 # Only finds texts of 16 characters or more: the compiler hides shorter ones inside the code. So
 # give a new test switch a longer name.
 LC_ALL=C grep -aq "GoogleService-Info" "$app/bingeable" || fail "Couldn't search the program"
-for text in UI_TEST_ FIREBASE_CONFIG_NAME "Sample catalog"; do
+for text in UI_TEST_ FIREBASE_CONFIG_NAME "Sample catalog" "TMDB API key"; do
   if LC_ALL=C grep -aq "$text" "$app/bingeable"; then
     fail "The program contains \"$text\". Put the code that uses it inside #if DEBUG"
   fi
