@@ -282,7 +282,7 @@ exports.showDetail = onRequest({
   log: {
     info: outcome => logger.info("Show detail request", outcome),
     refused: refusal => logger.warn("Show detail miss refused", refusal),
-    storeFailure: failure => logger.warn("Show detail store write failed", failure),
+    storeFailure: failure => logger.warn("Show detail store call failed", failure),
     creditsFallback: show => logger.warn("Show detail too large with credits, fetching without cast", show),
   },
 })));
