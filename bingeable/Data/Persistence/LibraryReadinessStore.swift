@@ -74,7 +74,10 @@ import Synchronization
         for (id, entry) in snapshot.entries where entry.show.id == id {
             entries[id] = Self.withValidArtwork(entry)
         }
-        return LibraryReadinessSnapshot(version: snapshot.version, scopeKey: scopeID, entries: entries)
+        return LibraryReadinessSnapshot(
+            version: snapshot.version, scopeKey: scopeID, entries: entries, openedAt: snapshot.openedAt,
+            newsKnownAt: snapshot.newsKnownAt
+        )
     }
 
     /// Encodes now and writes later on the background queue. The write is dropped if `remove`

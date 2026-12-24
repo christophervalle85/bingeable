@@ -2,7 +2,7 @@ import Foundation
 import Combine
 import SwiftData
 
-private extension Date {
+nonisolated extension Date {
     // Firebase converts Date through Unix seconds and stores whole microseconds.
     // Keep the local value when a server echo differs only by that conversion.
     func preservingPrecision(of local: Date) -> Date {
@@ -45,7 +45,7 @@ final class LibraryStore: ObservableObject {
     /// A change the person made that couldn't be saved on this device, and so didn't happen: not
     /// here, and not in their account either.
     struct FailedChange: Equatable, Identifiable {
-        enum Kind { case save, move, remove }
+        enum Kind { case save, move, remove, addGuestShows, deleteGuestShows }
 
         let id = UUID()
         let kind: Kind
@@ -59,7 +59,35 @@ final class LibraryStore: ObservableObject {
     // were persisted. Preserve those rows on their first successful sync.
     enum SyncState: String {
         case confirmed, pendingCreate, pendingEdit, pendingRemoval
+        /// Saved without an account and added to this one since, which as far as is known here has
+        /// never had it. If the account turns out to have the show, its own copy stays, whichever
+        /// is newer. If the account is gone first, the show is a guest's again.
+        case pendingAdd
+        /// One of those, removed before it was sent. Saved again, it is what it was.
+        case pendingAddRemoval
+
+        var isRemoval: Bool { self == .pendingRemoval || self == .pendingAddRemoval }
     }
+
+    /// Shows saved without an account, for the signed-in account to add or delete.
+    struct GuestShows: Identifiable {
+        let id = UUID()
+        /// The account that is asked about them.
+        let accountScopeID: String
+        /// Each show once, even if it has several rows.
+        let count: Int
+        fileprivate let rowIDs: Set<PersistentIdentifier>
+    }
+
+    /// Runs right after a guest's shows were added to an account or deleted, with the ones that were
+    /// added.
+    var didClearGuestShows: ((_ added: Set<Int>) -> Void)?
+    /// Whether the signed-in account was asked about the guest's shows since it signed in or the
+    /// app was opened.
+    @Published private(set) var hasAskedAboutGuestShows = false
+    /// The last answer couldn't be saved, and the person was told when the question comes again.
+    private var couldNotClearGuestShows = false
+    private var wasInBackground = false
 
     private var storedItems: [TrackedShowEntity] = []
     /// Whose shows `storedItems` are. Nil before any were read.
@@ -75,7 +103,7 @@ final class LibraryStore: ObservableObject {
     /// Set when something from the account couldn't be saved here. Nothing is sent until saving
     /// works again: every send would end the same way. The account is then read again, for what
     /// was missed.
-    private var isSyncOnHold = false
+    @Published private var isSyncOnHold = false
     private var syncService: (any LibrarySyncServicing)?
     private var syncTask: Task<Void, Never>?
     private var bootstrapTask: Task<Void, Never>?
@@ -83,8 +111,9 @@ final class LibraryStore: ObservableObject {
     private var visibleSources: Set<UUID> = []
     private var session = UUID()
     private var reader = UUID()
-    private var hasRestoredSession = false
-    private var pausedScopeID: String?
+    /// Whether the active account's shows were read from the server since it became active.
+    @Published private var hasRestoredSession = false
+    @Published private var pausedScopeID: String?
 
     // A listener can deliver a newer server edit while a transaction is suspended.
     // Retain only that show's observations for the lifetime of its transaction.
@@ -158,9 +187,10 @@ final class LibraryStore: ObservableObject {
         accountLoad != nil && !storedItems.contains { $0.cloudSyncState == SyncState.confirmed.rawValue }
     }
 
-    /// Reads the account's shows again after they couldn't be loaded.
+    /// Reads the account's shows again after they couldn't be loaded, and sends again what couldn't
+    /// be sent.
     func retryAccountLoad() {
-        guard accountLoad == .unavailable else { return }
+        guard accountLoad == .unavailable else { return enqueueSync() }
         stopReading()
         startReader()
     }
@@ -178,6 +208,8 @@ final class LibraryStore: ObservableObject {
 
         activeScopeID = normalized
         failedChange = nil
+        hasAskedAboutGuestShows = false
+        couldNotClearGuestShows = false
         refresh()
         restartSession()
     }
@@ -336,7 +368,7 @@ final class LibraryStore: ObservableObject {
             storedItems = try writer.fetch(context, descriptor)
             storedScopeID = scopeID
             migrateLoadedItemsIfNeeded()
-            items = storedItems.filter { $0.cloudSyncState != SyncState.pendingRemoval.rawValue }
+            items = storedItems.filter { Self.syncState(of: $0)?.isRemoval != true }
         } catch {
             NSLog("Unable to fetch tracked shows: %@", LibraryWriter.describe(error))
             // On a full device a failed save can be followed by failed reads. The shows are still
@@ -371,12 +403,8 @@ final class LibraryStore: ObservableObject {
 
         if let existing = storedItems.first(where: { $0.showID == show.id }) {
             if shouldSync(scopeID: scopeID) {
-                if existing.cloudSyncState == SyncState.pendingRemoval.rawValue {
-                    existing.addedAt = addedAt
-                    existing.cloudSyncState = SyncState.pendingCreate.rawValue
-                } else {
-                    markEdited(existing)
-                }
+                if existing.cloudSyncState == SyncState.pendingRemoval.rawValue { existing.addedAt = addedAt }
+                markSaved(existing)
             }
             existing.scopeID = scopeID
             existing.scopedShowID = TrackedShowEntity.makeScopedShowID(scopeID: scopeID, showID: show.id)
@@ -413,7 +441,8 @@ final class LibraryStore: ObservableObject {
             && existing.cloudSyncState == SyncState.pendingCreate.rawValue
         perform(.remove) { context in
             if shouldSync(scopeID: scopeID), !isUnread {
-                existing.cloudSyncState = SyncState.pendingRemoval.rawValue
+                existing.cloudSyncState = (Self.syncState(of: existing) == .pendingAdd
+                    ? SyncState.pendingAddRemoval : .pendingRemoval).rawValue
                 existing.updatedAt = .now
             } else {
                 context.delete(existing)
@@ -431,8 +460,137 @@ final class LibraryStore: ObservableObject {
         perform(.move) { _ in
             existing.shelf = shelf
             existing.updatedAt = .now
-            if shouldSync(scopeID: scopeID) { markEdited(existing) }
+            if shouldSync(scopeID: scopeID) { markSaved(existing) }
         }
+    }
+
+    // MARK: - A guest's shows
+
+    /// Whether a guest's shows can be added to the active account or deleted now. Not before the
+    /// account's own shows are known, nor while they can't be saved here or the account may be gone.
+    var canClearGuestShows: Bool {
+        shouldSync(scopeID: activeScopeID) && hasRestoredSession && accountLoad == nil
+            && !isSyncOnHold && pausedScopeID != activeScopeID
+    }
+
+    /// The guest's shows, if the account is to be asked about them now. It is asked once, so say so
+    /// when the question is on screen.
+    func guestShowsToAskAbout() -> GuestShows? {
+        guard canClearGuestShows, !hasAskedAboutGuestShows, let context,
+              let rows = try? writer.fetch(context, FetchDescriptor<TrackedShowEntity>()).filter(LibraryMerge.isGuest),
+              !rows.isEmpty else { return nil }
+        return GuestShows(
+            accountScopeID: activeScopeID, count: Set(rows.map(\.showID)).count,
+            rowIDs: Set(rows.map(\.persistentModelID))
+        )
+    }
+
+    func guestShowsQuestionWasShown() {
+        hasAskedAboutGuestShows = true
+    }
+
+    /// The question went away before it was answered, so it is asked again.
+    func guestShowsQuestionWasWithdrawn() {
+        hasAskedAboutGuestShows = false
+    }
+
+    func appDidEnterBackground() {
+        wasInBackground = true
+    }
+
+    /// Asks again when the app comes back, but only after an answer that couldn't be saved. Someone
+    /// who closed the question isn't asked at every return.
+    func appDidBecomeActive() {
+        if wasInBackground, couldNotClearGuestShows {
+            couldNotClearGuestShows = false
+            hasAskedAboutGuestShows = false
+        }
+        wasInBackground = false
+    }
+
+    /// Adds the shows the account lacks to it. Its own copy of any other show stays as it is.
+    /// Returns whether that worked.
+    @discardableResult
+    func addGuestShows(_ shows: GuestShows) -> Bool {
+        clear(shows, kind: .addGuestShows) { context, guestRows, accountRows in
+            var added: Set<Int> = []
+            for rows in Dictionary(grouping: guestRows, by: \.showID).values {
+                var rows = rows.sorted { $0.updatedAt > $1.updatedAt }
+                let newest = rows[0]
+                // The account's rules refuse a show that was changed before it was added.
+                let updatedAt = max(newest.updatedAt, newest.addedAt)
+                if let existing = accountRows[newest.showID] {
+                    switch Self.syncState(of: existing) {
+                    case .pendingRemoval, .pendingAddRemoval:
+                        // The account may still have the copy that was being removed, so this has
+                        // to count as newer than the removal, and keeps the save time by which that
+                        // copy is recognized. The row is reused: another one with its key would be
+                        // merged into it.
+                        existing.cloudSyncState = SyncState.pendingAdd.rawValue
+                        existing.shelfRawValue = newest.shelfRawValue
+                        existing.name = newest.name
+                        existing.posterPath = newest.posterPath
+                        existing.overview = newest.overview
+                        existing.updatedAt = max(updatedAt, existing.updatedAt)
+                        added.insert(newest.showID)
+                    case .confirmed, .pendingCreate, .pendingEdit, .pendingAdd, nil:
+                        // The account may have lost the show, or be gone, since it was last read.
+                        // Nobody is to lose it who just chose to add it.
+                        existing.cloudSyncState = SyncState.pendingAdd.rawValue
+                    }
+                } else {
+                    rows.removeFirst()
+                    newest.scopeID = shows.accountScopeID
+                    newest.scopedShowID = TrackedShowEntity.makeScopedShowID(
+                        scopeID: shows.accountScopeID, showID: newest.showID
+                    )
+                    newest.cloudSyncState = SyncState.pendingAdd.rawValue
+                    newest.updatedAt = updatedAt
+                    added.insert(newest.showID)
+                }
+                for row in rows { context.delete(row) }
+            }
+            return added
+        }
+    }
+
+    func deleteGuestShows(_ shows: GuestShows) {
+        _ = clear(shows, kind: .deleteGuestShows) { context, rows, _ in
+            for row in rows { context.delete(row) }
+            return []
+        }
+    }
+
+    /// Changes only the rows that were counted, and only while the same account is signed in. If
+    /// they aren't the ones that are there now, nothing changes and the question is asked again.
+    /// `change` also gets the account's own row for each show, and returns the shows it added.
+    private func clear(
+        _ shows: GuestShows, kind: FailedChange.Kind,
+        _ change: (ModelContext, [TrackedShowEntity], [Int: TrackedShowEntity]) -> Set<Int>
+    ) -> Bool {
+        guard shows.accountScopeID == activeScopeID, canClearGuestShows else {
+            guestShowsQuestionWasWithdrawn()
+            return false
+        }
+        var added: Set<Int>?
+        perform(kind) { context in
+            let rows = try writer.fetch(context, FetchDescriptor<TrackedShowEntity>())
+            let guestRows = rows.filter(LibraryMerge.isGuest)
+            guard Set(guestRows.map(\.persistentModelID)) == shows.rowIDs else { return }
+            let accountRows = Dictionary(
+                rows.filter { $0.scopeID == shows.accountScopeID }.map { ($0.showID, $0) },
+                uniquingKeysWith: { $0.updatedAt >= $1.updatedAt ? $0 : $1 }
+            )
+            added = change(context, guestRows, accountRows)
+        }
+        couldNotClearGuestShows = failedChange != nil
+        guard failedChange == nil else { return false }
+        guard let added else {
+            guestShowsQuestionWasWithdrawn()
+            return false
+        }
+        didClearGuestShows?(added)
+        return true
     }
 
     func dismissFailedChange() {
@@ -445,30 +603,34 @@ final class LibraryStore: ObservableObject {
         }
     }
 
-    /// Deletes every row of one account, unsent edits included. Call it once the account is no
-    /// longer the active scope. Returns whether they are gone from storage.
+    /// Deletes every row of one account, unsent edits included. What was still to be added to an
+    /// account that wasn't deleted from this device is a guest's again. Call it once the account is
+    /// no longer the active scope. Returns whether they are gone from storage.
     @discardableResult
-    func removeAllRows(ofAccount uid: String) -> Bool {
-        removeRows(ofAccount: uid) { _ in true }
+    func removeAllRows(ofAccount uid: String, wasDeletedHere: Bool) -> Bool {
+        removeRows(ofAccount: uid) { context in
+            try LibraryMerge.deleteRows(
+                ofDeletedAccounts: [uid], requestedHere: wasDeletedHere ? [uid] : [], in: context
+            )
+        }
     }
 
     /// Deletes the rows the account's cloud library already has. Unsent edits stay. Returns whether
     /// it worked.
     @discardableResult
     func removeConfirmedRows(ofAccount uid: String) -> Bool {
-        removeRows(ofAccount: uid) { $0.cloudSyncState == SyncState.confirmed.rawValue }
-    }
-
-    @discardableResult
-    private func removeRows(ofAccount uid: String, where matches: (TrackedShowEntity) -> Bool) -> Bool {
-        // Guest rows, and older rows saved without a scope, belong to no account.
-        guard Self.normalizeScopeID(uid) != Self.guestScopeID else { return true }
-        return write { context in
+        removeRows(ofAccount: uid) { context in
             let rows = try context.fetch(FetchDescriptor<TrackedShowEntity>(
                 predicate: #Predicate<TrackedShowEntity> { $0.scopeID == uid }
             ))
-            for row in rows where matches(row) { context.delete(row) }
-        }.error == nil
+            for row in rows where row.cloudSyncState == SyncState.confirmed.rawValue { context.delete(row) }
+        }
+    }
+
+    private func removeRows(ofAccount uid: String, _ change: (ModelContext) throws -> Void) -> Bool {
+        // Guest rows, and older rows saved without a scope, belong to no account.
+        guard Self.normalizeScopeID(uid) != Self.guestScopeID else { return true }
+        return write(change).error == nil
     }
 
     /// Holds back writes for one scope while its account may be gone, and sends them when it is
@@ -491,7 +653,7 @@ final class LibraryStore: ObservableObject {
     }
 
     /// Makes a change the person asked for, and says so if it couldn't be saved.
-    private func perform(_ kind: FailedChange.Kind, _ change: (ModelContext) -> Void) {
+    private func perform(_ kind: FailedChange.Kind, _ change: (ModelContext) throws -> Void) {
         failedChange = nil
         switch write(change) {
         case let .failed(error):
@@ -546,9 +708,20 @@ final class LibraryStore: ObservableObject {
     }
 
     private func migrateLoadedItemsIfNeeded() {
+        guard let context else { return }
         var didMutate = false
+        var rows: [TrackedShowEntity] = []
+        var showIDs: Set<Int> = []
 
         for item in storedItems {
+            // Newest first. Giving a second row the same key would merge the two, and either
+            // could be the one that stays.
+            guard showIDs.insert(item.showID).inserted else {
+                context.delete(item)
+                didMutate = true
+                continue
+            }
+            rows.append(item)
             let normalizedScopeID = Self.normalizeScopeID(item.scopeID)
             if normalizedScopeID != item.scopeID {
                 item.scopeID = normalizedScopeID
@@ -566,10 +739,9 @@ final class LibraryStore: ObservableObject {
             return
         }
 
-        guard let context else { return }
         do {
             try writer.save(context)
-            storedItems.sort { $0.updatedAt > $1.updatedAt }
+            storedItems = rows
         } catch {
             NSLog("Unable to migrate scoped library items: %@", LibraryWriter.describe(error))
             context.rollback()
@@ -588,11 +760,19 @@ final class LibraryStore: ObservableObject {
         scopeID != Self.guestScopeID
     }
 
-    private func markEdited(_ item: TrackedShowEntity) {
-        if item.cloudSyncState != SyncState.pendingCreate.rawValue {
-            item.cloudSyncState = item.cloudSyncState == nil
-                ? SyncState.pendingCreate.rawValue : SyncState.pendingEdit.rawValue
+    private static func syncState(of item: TrackedShowEntity) -> SyncState? {
+        item.cloudSyncState.flatMap(SyncState.init(rawValue:))
+    }
+
+    /// Notes that a show was saved again or changed.
+    private func markSaved(_ item: TrackedShowEntity) {
+        let state: SyncState = switch Self.syncState(of: item) {
+        // The account may not have the show yet, or not any more.
+        case .pendingCreate, .pendingRemoval, nil: .pendingCreate
+        case .pendingAdd, .pendingAddRemoval: .pendingAdd
+        case .confirmed, .pendingEdit: .pendingEdit
         }
+        item.cloudSyncState = state.rawValue
     }
 
     // Serialize cloud work. Each task observes the latest edits on this device
@@ -607,13 +787,15 @@ final class LibraryStore: ObservableObject {
         syncTask = Task { [weak self] in
             await previous?.value
             guard let self, self.session == session else { return }
-            for item in self.storedItems where self.needsWrite(item) {
+            // By show, as the rows of the others can be deleted while one is being sent.
+            for showID in self.storedItems.filter(self.needsWrite).map(\.showID) {
                 guard self.session == session, scope != self.pausedScopeID, !self.isSyncOnHold, !Task.isCancelled else { return }
+                guard let item = self.storedItems.first(where: { $0.showID == showID }), self.needsWrite(item) else { continue }
                 do {
                     try await self.flush(item, scope: scope, session: session, service: syncService)
                 } catch {
                     guard self.session == session else { return }
-                    NSLog("Unable to synchronize show %d: %@", item.showID, error.localizedDescription)
+                    NSLog("Unable to synchronize show %d: %@", showID, error.localizedDescription)
                 }
             }
         }
@@ -648,7 +830,7 @@ final class LibraryStore: ObservableObject {
             // Says nothing about whether saving works again.
             break
         }
-        hasRestoredSession = true
+        if !hasRestoredSession { hasRestoredSession = true }
         accountLoadDidFinish()
     }
 
@@ -665,8 +847,12 @@ final class LibraryStore: ObservableObject {
                 }
                 item.cloudSyncState = SyncState.confirmed.rawValue
             }
-            if isFirstRead, other != nil, item.cloudSyncState == SyncState.pendingCreate.rawValue {
-                // Saved again only because it hadn't loaded yet. The account's copy counts.
+            // This very show, changed here after it was sent. The change is still to be sent.
+            let isOwnOlderCopy = other.map { $0.addedAt == local.addedAt && $0.updatedAt < local.updatedAt } ?? false
+            if other != nil, item.cloudSyncState == SyncState.pendingAdd.rawValue && !isOwnOlderCopy
+                || isFirstRead && item.cloudSyncState == SyncState.pendingCreate.rawValue {
+                // Saved without the account, or again only because it hadn't loaded yet. The
+                // account's copy counts.
                 item.cloudSyncState = SyncState.confirmed.rawValue
             }
             guard item.cloudSyncState == SyncState.confirmed.rawValue else { continue }
@@ -691,8 +877,9 @@ final class LibraryStore: ObservableObject {
         let mutation: LibraryMutation
         switch state.flatMap(SyncState.init(rawValue:)) {
         case .confirmed: return
-        case .pendingRemoval: mutation = .remove(id: show.id, date: show.updatedAt)
+        case .pendingRemoval, .pendingAddRemoval: mutation = .remove(id: show.id, date: show.updatedAt)
         case .pendingEdit: mutation = .save(show, createIfMissing: false)
+        case .pendingAdd: mutation = .add(show)
         case .pendingCreate, nil: mutation = .save(show, createIfMissing: true)
         }
 
@@ -700,8 +887,14 @@ final class LibraryStore: ObservableObject {
         defer { if self.session == session { observedWrite = nil } }
         let acknowledged = try await service.apply(mutation, for: scope)
         guard self.session == session, let observedWrite,
-              let current = storedItems.first(where: { $0.showID == show.id }),
-              current.cloudSyncState == state, current.updatedAt == show.updatedAt else { return }
+              let current = storedItems.first(where: { $0.showID == show.id }) else { return }
+        guard current.cloudSyncState == state, current.updatedAt == show.updatedAt else {
+            // Changed or removed here while it was being added. It did reach the account, so from
+            // now on it is one of the account's shows.
+            if case .add = mutation, let acknowledged, acknowledged.preservingDates(of: show).addedAt == show.addedAt,
+               write({ _ in noteReachedAccount(current) }).error != nil { isSyncOnHold = true }
+            return
+        }
 
         let result = observedWrite.resolve(acknowledged, mutationDate: show.updatedAt)
         let written = write { context in
@@ -712,6 +905,14 @@ final class LibraryStore: ObservableObject {
             }
         }
         if written.error != nil { isSyncOnHold = true }
+    }
+
+    private func noteReachedAccount(_ item: TrackedShowEntity) {
+        switch Self.syncState(of: item) {
+        case .pendingAdd: item.cloudSyncState = SyncState.pendingEdit.rawValue
+        case .pendingAddRemoval: item.cloudSyncState = SyncState.pendingRemoval.rawValue
+        case .confirmed, .pendingCreate, .pendingEdit, .pendingRemoval, nil: break
+        }
     }
 
     private func applyRemoteTrackedShow(_ trackedShow: TrackedShow, scopeID: String) {

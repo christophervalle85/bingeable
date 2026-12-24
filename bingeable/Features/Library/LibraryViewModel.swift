@@ -138,10 +138,11 @@ final class LibraryViewModel: ObservableObject {
 
     enum GuideGroup: String, CaseIterable {
         /// Display order. Finished stays last: the view shows it as a collapsed section at the end.
-        case readyNow, watching, unknown, notYet, finished
+        case newUpdates, readyNow, watching, unknown, notYet, finished
 
         var title: String {
             switch self {
+            case .newUpdates: "New updates"
             case .readyNow: "Ready to watch"
             case .watching: "In progress"
             case .unknown: "Awaiting updates"
@@ -154,7 +155,7 @@ final class LibraryViewModel: ObservableObject {
     struct GuideItem: Identifiable, Equatable {
         let show: Show
         let shelf: LibraryShelf
-        /// Nil for finished shows, which carry no release caption.
+        /// Nil for finished shows, which carry no release caption outside New updates.
         let release: String?
         let isReady: Bool
         let nextDate: Date?
@@ -210,9 +211,22 @@ final class LibraryViewModel: ObservableObject {
     /// Called on the main actor after each successful refresh of one show, for saving.
     var onEntryRefreshed: ((Int, LibraryReadinessEntry) -> Void)?
 
+    /// Called when a saved show's page is opened. The flag says whether the show was under New updates.
+    var onOpened: ((_ wasNew: Bool) -> Void)?
+
     private var trackedShows: [TrackedShow] = []
     private var hydratedShowsByID: [Int: Show] = [:]
     private var completedSeasonsByID: [Int: Set<Int>] = [:]
+    /// The day the latest of those became complete.
+    private var latestCompletedOnByID: [Int: Date] = [:]
+    /// When each show's page was last opened.
+    private(set) var openedAt: [Int: Date] = [:]
+    /// By show, when each of its `LibraryNews.topics` was first known.
+    private(set) var newsKnownAt: [Int: [String: Date]] = [:]
+    /// By show, the latest season alert that reached this device.
+    var arrivedAlerts: [Int: ArrivedSeasonAlert] = [:] {
+        didSet { if oldValue != arrivedAlerts { dayMayHaveChanged() } }
+    }
     private var failedHydrationIDs: Set<Int> = []
     private var expiriesDuringHydration = Set<Int>()
     private var hydrationTask: Task<Void, Never>?
@@ -260,7 +274,7 @@ final class LibraryViewModel: ObservableObject {
         let show: Show?
         let seasons: WatchGuideRelease.SeasonVerification?
         let refresh: ShowDetailRefresh?
-        /// The saved completed seasons were kept because the detail didn't change.
+        /// The saved completed seasons were kept, and are as old as they were.
         var reusedSeasons = false
     }
 
@@ -326,6 +340,7 @@ final class LibraryViewModel: ObservableObject {
             // Saved entries carry no overview; the library row has it.
             hydratedShowsByID[show.id] = entry.show.overview.isEmpty ? entry.show.with(overview: show.overview) : entry.show
             completedSeasonsByID[show.id] = entry.completedSeasons
+            latestCompletedOnByID[show.id] = entry.latestCompletedOn
             seasonsVerifiedAt[show.id] = entry.seasonsVerifiedAt
             lastHydratedAt[show.id] = entry.lastCheckedAt
             savedDisplay[show.id] = SavedDisplay(state: entry.savedState, release: entry.savedRelease)
@@ -340,6 +355,12 @@ final class LibraryViewModel: ObservableObject {
         rebuildSections()
     }
 
+    /// Adds what was saved about opened pages to what is known already. It shows with the next `seed`.
+    func restore(openedAt: [Int: Date], newsKnownAt: [Int: [String: Date]]) {
+        self.openedAt.merge(openedAt, uniquingKeysWith: max)
+        for (id, known) in newsKnownAt { self.newsKnownAt[id, default: [:]].merge(known, uniquingKeysWith: min) }
+    }
+
     /// Forgets everything shown and stops any refresh (sign-out or account switch). A Retry-After
     /// hold is kept: it applies to the install, not the account.
     func reset() {
@@ -351,6 +372,9 @@ final class LibraryViewModel: ObservableObject {
         trackedShows = []
         hydratedShowsByID = [:]
         completedSeasonsByID = [:]
+        latestCompletedOnByID = [:]
+        openedAt = [:]
+        newsKnownAt = [:]
         failedHydrationIDs = []
         expiriesDuringHydration = []
         lastHydratedAt = [:]
@@ -430,8 +454,8 @@ final class LibraryViewModel: ObservableObject {
         let seasons = completedSeasonsByID[showID]
         let display = savedDisplay[showID] ?? liveDisplay(for: showID)
         return LibraryReadinessEntry(
-            show: show, completedSeasons: seasons, seasonsVerifiedAt: seasonsVerifiedAt[showID],
-            lastCheckedAt: checked, savedState: display.state, savedRelease: display.release
+            show: show, completedSeasons: seasons, latestCompletedOn: latestCompletedOnByID[showID],
+            seasonsVerifiedAt: seasonsVerifiedAt[showID], lastCheckedAt: checked, savedState: display.state, savedRelease: display.release
         )
     }
 
@@ -470,6 +494,7 @@ final class LibraryViewModel: ObservableObject {
         store.remove(showID: showID)
         hydratedShowsByID[showID] = nil
         completedSeasonsByID[showID] = nil
+        latestCompletedOnByID[showID] = nil
         failedHydrationIDs.remove(showID)
         failedAt[showID] = nil
         waitingForHoldIDs.remove(showID)
@@ -588,11 +613,10 @@ final class LibraryViewModel: ObservableObject {
             await withTaskGroup(of: HydrationResult.self) { group in
                 for entry in chunk {
                     let showID = entry.id
-                    let shouldCheckSeasons = entry.shelf != .finished
+                    let isFinished = entry.shelf == .finished
                     // A saved copy shown after a failed fetch, or a due show, is refetched, not reused.
                     let cached = savedCopyIDs.contains(showID) || dueIDs.contains(showID) ? nil : hydratedShowsByID[showID]
                     let saved = self.entry(for: showID)
-                    let time = now()
                     group.addTask {
                         do {
                             let detail: Show
@@ -603,11 +627,16 @@ final class LibraryViewModel: ObservableObject {
                                 refresh = try await repository.refreshShowDetail(showID: showID)
                                 detail = refresh!.show
                             }
+                            // After the fetch: evidence from later than this would count as not valid.
+                            let time = await self.now()
+                            // A finished show only needs it for news.
+                            let justFinished = await WatchGuideRelease.seasonThatMayHaveJustFinished(detail, asOf: time)
+                            let shouldCheckSeasons = !isFinished || justFinished != nil
                             if let fallbackError = refresh?.fallbackError {
                                 // Not a refresh: retry next time, and honor a 429's Retry-After.
                                 let refused = ShowDetailRefusal.stopsSeasonLoop(fallbackError)
                                 var seasons = shouldCheckSeasons && !refused
-                                    ? await WatchGuideRelease.verifySeasons(for: detail, using: repository)
+                                    ? await WatchGuideRelease.verifySeasons(for: detail, using: repository, asOf: time)
                                     : WatchGuideRelease.SeasonVerification(completed: [], needsRetry: true, refused: false, retryAfter: nil)
                                 seasons.needsRetry = true
                                 seasons.refused = seasons.refused || refused
@@ -619,14 +648,20 @@ final class LibraryViewModel: ObservableObject {
                             guard shouldCheckSeasons else {
                                 return HydrationResult(showID: showID, show: detail, seasons: nil, refresh: refresh)
                             }
-                            // An unchanged detail keeps recently verified seasons without season calls.
+                            // An unchanged detail keeps recently verified seasons without season calls. So
+                            // does one with evidence that has expired, which says nothing about them.
+                            let isFresh = await WatchGuideRelease.hasFreshEvidence(detail, asOf: time)
                             if refresh != nil, let saved, let completed = saved.completedSeasons,
-                               LibraryRefreshPolicy.canReuseSeasons(saved: saved, refreshed: detail, asOf: time) {
+                               !isFresh || LibraryRefreshPolicy.canReuseSeasons(
+                                   saved: saved, refreshed: detail, justFinished: justFinished, asOf: time
+                               ) {
                                 return HydrationResult(
-                                    showID: showID, show: detail, seasons: .init(completed: completed), refresh: refresh, reusedSeasons: true
+                                    showID: showID, show: detail,
+                                    seasons: .init(completed: completed, latestCompletedOn: saved.latestCompletedOn),
+                                    refresh: refresh, reusedSeasons: true
                                 )
                             }
-                            let seasons = await WatchGuideRelease.verifySeasons(for: detail, using: repository)
+                            let seasons = await WatchGuideRelease.verifySeasons(for: detail, using: repository, asOf: time)
                             return HydrationResult(showID: showID, show: detail, seasons: seasons, refresh: refresh)
                         } catch {
                             let refusal = WatchGuideRelease.SeasonVerification(
@@ -702,20 +737,14 @@ final class LibraryViewModel: ObservableObject {
             // A detail fetched before its seasons failed is kept as checked, so the retry
             // checks only the seasons instead of fetching the detail again.
             if let refresh = result.refresh { noteRefresh(refresh, for: showID) }
-            if let hydratedShow = result.show {
-                hydratedShowsByID[showID] = hydratedShow
-                completedSeasonsByID[showID] = seasons?.completed
-            }
+            if let hydratedShow = result.show { keep(hydratedShow, seasons) }
             // The current data decides from now on, as before saved state.
             savedDisplay[showID] = nil
             return true
         }
 
         if let refresh = result.refresh { noteRefresh(refresh, for: showID) }
-        if let hydratedShow = result.show {
-            hydratedShowsByID[showID] = hydratedShow
-            completedSeasonsByID[showID] = seasons?.completed
-        }
+        if let hydratedShow = result.show { keep(hydratedShow, seasons) }
         // It may have been marked by an earlier refusal in this run while in flight.
         failedHydrationIDs.remove(showID)
         failedAt[showID] = nil
@@ -727,6 +756,31 @@ final class LibraryViewModel: ObservableObject {
         savedDisplay[showID] = display
         if let entry = entry(for: showID) { onEntryRefreshed?(showID, entry) }
         return false
+    }
+
+    private func keep(_ show: Show, _ seasons: WatchGuideRelease.SeasonVerification?) {
+        hydratedShowsByID[show.id] = show
+        completedSeasonsByID[show.id] = seasons?.completed
+        latestCompletedOnByID[show.id] = seasons?.latestCompletedOn
+        noteTopics(of: show.id)
+    }
+
+    /// Notes what is known about a show from now on. `shown` is what its own page says, which can
+    /// be more than was known here.
+    private func noteTopics(of showID: Int, shown: Set<String> = []) {
+        let time = now()
+        var topics = shown
+        if let show = hydratedShowsByID[showID] {
+            topics.formUnion(LibraryNews.topics(
+                for: show, latestComplete: completedSeasonsByID[showID]?.max(), completedOn: latestCompletedOnByID[showID],
+                asOf: time
+            ))
+        }
+        // One that is gone for a moment, as when a check failed, is no news when it is back.
+        let oldest = time.addingTimeInterval(-Double(LibraryNews.days + 1) * 86_400)
+        var known = (newsKnownAt[showID] ?? [:]).filter { topics.contains($0.key) || $0.value > oldest }
+        for topic in topics where known[topic] == nil { known[topic] = time }
+        newsKnownAt[showID] = known.isEmpty ? nil : known
     }
 
     private func noteRefresh(_ refresh: ShowDetailRefresh, for showID: Int) {
@@ -800,10 +854,18 @@ final class LibraryViewModel: ObservableObject {
 
     private func rebuildGuideSections() -> Bool {
         var groups: [GuideGroup: [GuideItem]] = [:]
+        var newsKinds: [Int: LibraryNews.Kind] = [:]
         let now = Date.now
 
         for tracked in trackedShows {
             let show = hydratedShowsByID[tracked.id] ?? tracked.asSeedShow
+            if let news = news(for: tracked.id, show: show) {
+                newsKinds[tracked.id] = news.kind
+                groups[.newUpdates, default: []].append(GuideItem(
+                    show: show, shelf: tracked.shelf, release: news.caption, isReady: news.kind == .isOut, nextDate: nil
+                ))
+                continue
+            }
             // Finished shows skip the readiness lookup: their group doesn't depend on it.
             if tracked.shelf == .finished {
                 groups[.finished, default: []].append(GuideItem(
@@ -811,7 +873,7 @@ final class LibraryViewModel: ObservableObject {
                 ))
                 continue
             }
-            let upcoming = show.nextEpisodeAirDate.flatMap { $0 > now ? $0 : nil }
+            let upcoming = WatchGuideRelease.upcomingEpisode(of: show, asOf: now)
             let display = guideDisplay(for: tracked.id, show: show, now: now)
 
             let group: GuideGroup
@@ -832,9 +894,17 @@ final class LibraryViewModel: ObservableObject {
 
         let rebuilt = GuideGroup.allCases.compactMap { group -> GuideSection? in
             guard let items = groups[group] else { return nil }
-            let ordered = group == .notYet
-                ? items.sorted { ($0.nextDate ?? .distantFuture) < ($1.nextDate ?? .distantFuture) }
-                : items
+            let ordered = switch group {
+            case .newUpdates:
+                items.sorted {
+                    let left = newsKinds[$0.id]?.rawValue ?? 0, right = newsKinds[$1.id]?.rawValue ?? 0
+                    return left != right ? left < right : $0.show.name.localizedStandardCompare($1.show.name) == .orderedAscending
+                }
+            case .notYet:
+                items.sorted { ($0.nextDate ?? .distantFuture) < ($1.nextDate ?? .distantFuture) }
+            case .readyNow, .watching, .unknown, .finished:
+                items
+            }
             return GuideSection(group: group, items: ordered)
         }
         guard rebuilt != guideSections else { return false }
@@ -842,12 +912,47 @@ final class LibraryViewModel: ObservableObject {
         return true
     }
 
-    /// The saved group and caption while the evidence is fresh, the show is queued in a running
-    /// refresh, or it is waiting for the scope's first run; otherwise what the current data supports.
+    /// What puts a show under New updates, or nil. The one place that decides it.
+    private func news(for showID: Int, show: Show) -> LibraryNews? {
+        // Not `hasFreshEvidence`, which ends when the next episode airs: a season that starts then
+        // is just the news here.
+        if keepsSavedState(showID) || WatchGuideRelease.isWithinLease(show, asOf: now()), let latest = LibraryNews.latest(
+            for: show, latestComplete: completedSeasonsByID[showID]?.max(), completedOn: latestCompletedOnByID[showID],
+            openedAt: openedAt[showID], knownAt: newsKnownAt[showID] ?? [:], asOf: now()
+        ) { return latest }
+        return LibraryNews.arrived(arrivedAlerts[showID], about: show, openedAt: openedAt[showID], asOf: now())
+    }
+
+    func isTracking(_ showID: Int) -> Bool {
+        trackedShows.contains { $0.id == showID }
+    }
+
+    /// Notes that a saved show's page was opened, or shows more than when it was, which takes the
+    /// show out of New updates. `shown` is what the page says, by `LibraryNews.topics`.
+    func showWasOpened(_ showID: Int, shown: Set<String> = []) {
+        guard isTracking(showID) else { return }
+        let wasNew = guideSections.first { $0.group == .newUpdates }?.items.contains { $0.id == showID } == true
+        noteTopics(of: showID, shown: shown)
+        openedAt[showID] = now()
+        if rebuildGuideSections() { refreshRevision += 1 }
+        onOpened?(wasNew)
+    }
+
+    /// Captions such as "starts tomorrow" depend on the day. Needs no network.
+    func dayMayHaveChanged() {
+        if rebuildGuideSections() { refreshRevision += 1 }
+    }
+
+    /// Whether a show is queued in a running refresh or waiting for the scope's first run.
+    private func keepsSavedState(_ showID: Int) -> Bool {
+        queuedInRun.contains(showID) || awaitingFirstRun.contains(showID)
+    }
+
+    /// The saved group and caption while the evidence is fresh, or the show `keepsSavedState`;
+    /// otherwise what the current data supports.
     private func guideDisplay(for showID: Int, show: Show, now: Date) -> SavedDisplay {
         if let saved = savedDisplay[showID],
-           queuedInRun.contains(showID) || awaitingFirstRun.contains(showID)
-            || WatchGuideRelease.hasFreshEvidence(show, asOf: self.now()) {
+           keepsSavedState(showID) || WatchGuideRelease.hasFreshEvidence(show, asOf: self.now()) {
             return saved
         }
         return liveDisplay(for: show, completedSeasons: completedSeasonsByID[showID] ?? [], now: now)
@@ -862,7 +967,7 @@ final class LibraryViewModel: ObservableObject {
     /// The group (as a `BingeableState`) and caption the current data supports.
     private func liveDisplay(for show: Show, completedSeasons: Set<Int>, now: Date) -> SavedDisplay {
         let ready = BingeableEvaluator.evaluate(show: show, completedSeasons: completedSeasons) == .ready
-        let upcoming = show.nextEpisodeAirDate.flatMap { $0 > now ? $0 : nil }
+        let upcoming = WatchGuideRelease.upcomingEpisode(of: show, asOf: now)
         let release = WatchGuideRelease.description(for: show, completedSeasons: completedSeasons)
             ?? upcoming.map { "Next episode \(DateParsing.mediumDateFormatter.string(from: $0))" }
             ?? "Schedule unconfirmed"

@@ -42,6 +42,19 @@ private actor FakeRepository: ShowRepository {
     private(set) var detailCalls: [Int] = []
     private(set) var seasonCalls: [Int] = []
     private(set) var clearCacheCalls = 0
+    /// When every episode of a show's seasons aired, if not long ago.
+    private var airDates: [Int: Date] = [:]
+    func air(_ showID: Int, on date: Date) { airDates[showID] = date }
+    /// Shows whose last episodes aren't marked as finales, or whose others aired a week earlier.
+    private var unmarked: Set<Int> = []
+    private var weekly: Set<Int> = []
+    func markFinale(_ showID: Int, _ isMarked: Bool) { if isMarked { unmarked.remove(showID) } else { unmarked.insert(showID) } }
+    func airWeekly(_ showID: Int, endingOn date: Date) {
+        airDates[showID] = date
+        weekly.insert(showID)
+    }
+    /// What the source says about a show from now on. Its seasons stay as they were.
+    func update(_ show: Show, id: Int) { details[id] = show }
     /// Gated calls that went on to return (or throw their configured failure) after the gate opened.
     private(set) var gatedReturns = 0
     /// Gated calls that had to be let through by the deadline.
@@ -164,8 +177,11 @@ private actor FakeRepository: ShowRepository {
         if let failure = seasonFailures[showID] { throw failure }
         guard let count = airedSeasons[showID]?[seasonNumber] else { return [] }
         return (1...count).map { number in
-            ShowEpisode(episodeNumber: number, name: "Episode \(number)", airDate: .distantPast, overview: "",
-                        runtimeMinutes: 40, seasonNumber: seasonNumber, episodeType: number == count ? "finale" : "standard")
+            var date = airDates[showID] ?? .distantPast
+            if weekly.contains(showID), number < count { date -= 7 * day }
+            return ShowEpisode(episodeNumber: number, name: "Episode \(number)", airDate: date, overview: "",
+                               runtimeMinutes: 40, seasonNumber: seasonNumber,
+                               episodeType: number == count && !unmarked.contains(showID) ? "finale" : "standard")
         }
     }
 }
@@ -291,7 +307,9 @@ final class LibraryRefreshCoordinatorTests {
     func airingShowRefreshedOnActivation() async throws {
         let checked = start - 25 * hour
         let airing = airingShow(7, fetched: checked)
-        let persistence = persisted("uid-alice", [entry(airing, checked: checked, completed: [1])])
+        var known = entry(airing, checked: checked, completed: [1])
+        known.latestCompletedOn = start - day
+        let persistence = persisted("uid-alice", [known])
         track("uid-alice", [airing], shelf: .waiting)
         let refreshed = airingShow(7, fetched: start - 60)
         let repository = FakeRepository([refreshed])
@@ -1457,6 +1475,427 @@ final class LibraryRefreshCoordinatorTests {
         await idle(coordinator)
         #expect(await repository.detailCalls == [9, 9])
         #expect(viewModel.hydrationErrorMessage == nil)
+    }
+
+    // MARK: - New updates
+
+    /// Midnight UTC of a day counted from the person's today, as air dates are stored.
+    private func airDate(_ days: Int) -> Date {
+        let local = Calendar(identifier: .gregorian).dateComponents([.year, .month, .day], from: start)
+        var utc = Calendar(identifier: .gregorian)
+        utc.timeZone = .gmt
+        return utc.date(from: local)!.addingTimeInterval(Double(days) * day)
+    }
+
+    /// Its only season came out in one day, three days ago.
+    private func justOut(_ id: Int, fetched: Date) -> Show {
+        makeShow(id, status: .returningSeries, lastAired: airDate(-3), next: nil, seasonAired: airDate(-3), fetched: fetched)
+    }
+
+    /// Its first season starts in `days` days.
+    private func starting(_ id: Int, in days: Int, fetched: Date) -> Show {
+        makeShow(id, status: .returningSeries, lastAired: start - 400 * day, next: airDate(days), seasonAired: airDate(days), fetched: fetched)
+    }
+
+    @Test("Shows with news come first and nowhere else, whatever their shelf: seasons that are out, then ones that start, then by name")
+    func newUpdatesComeFirst() async throws {
+        let shows = [
+            starting(1, in: 1, fetched: start - 60), justOut(2, fetched: start - 60), justOut(3, fetched: start - 60),
+            // Not today, which hasn't begun everywhere yet.
+            starting(4, in: -1, fetched: start - 60), endedShow(5, fetched: start - 60), endedShow(6, fetched: start - 60)
+        ]
+        let repository = FakeRepository(shows)
+        for id in [2, 3] { await repository.air(id, on: airDate(-3)) }
+        track("uid-alice", [shows[1], shows[5]], shelf: .finished)
+        track("uid-alice", [shows[2]], shelf: .watching)
+        track("uid-alice", [shows[0], shows[3], shows[4]], shelf: .waiting)
+        let (viewModel, coordinator) = make(repository: repository, persistence: persisted("uid-alice", []))
+        coordinator.scopeDidChange(to: "uid-alice")
+        coordinator.scenePhaseDidChange(.active)
+        await idle(coordinator)
+
+        #expect(groups(viewModel) == [.newUpdates: [2, 3, 1, 4], .readyNow: [5], .finished: [6]])
+        #expect(viewModel.guideSections.first?.group == .newUpdates)
+        #expect(item(3, in: viewModel)?.release == "Season 1 is out")
+        #expect(item(3, in: viewModel)?.isReady == true)
+        #expect(item(1, in: viewModel)?.release == "Season 1 starts tomorrow")
+        #expect(item(1, in: viewModel)?.isReady == false)
+        // Nothing to look up for a season that starts tomorrow, or a show finished long ago.
+        #expect(await repository.seasonCalls.sorted() == [2, 3, 4, 5])
+    }
+
+    @Test("A finished show's season is looked up once, not at each refresh")
+    func finishedShowIsCheckedOnce() async throws {
+        let show = justOut(1, fetched: start - 60)
+        let repository = FakeRepository([show])
+        await repository.air(1, on: airDate(-3))
+        track("uid-alice", [show], shelf: .finished)
+        let (viewModel, coordinator) = make(repository: repository, persistence: persisted("uid-alice", []))
+        coordinator.scopeDidChange(to: "uid-alice")
+        coordinator.scenePhaseDidChange(.active)
+        await idle(coordinator)
+        clock.advance(25 * hour)
+        coordinator.scenePhaseDidChange(.background)
+        coordinator.scenePhaseDidChange(.active)
+        await idle(coordinator)
+        #expect(await repository.detailCalls == [1, 1])
+        #expect(await repository.seasonCalls == [1])
+        #expect(groups(viewModel) == [.newUpdates: [1]])
+    }
+
+    @Test("Opening a show's page takes it out of New updates, also after the app was stopped right then, and only for that account")
+    func openingEndsTheNews() async throws {
+        let show = justOut(1, fetched: start - 60)
+        var saved = entry(show, checked: start - 60, completed: [1])
+        saved.latestCompletedOn = airDate(-3)
+        let persistence = persisted("uid-alice", [saved])
+        track("uid-alice", [show], shelf: .waiting)
+        let repository = FakeRepository([show])
+        let (viewModel, coordinator) = make(repository: repository, persistence: persistence)
+        coordinator.scopeDidChange(to: "uid-alice")
+        #expect(groups(viewModel) == [.newUpdates: [1]])
+        #expect(await repository.detailCalls.isEmpty)
+
+        viewModel.showWasOpened(1)
+        #expect(groups(viewModel) == [.readyNow: [1]])
+        persistence.store.flushForTesting()
+
+        let relaunched = RecordingPersistence(directory: directory)
+        #expect(relaunched.store.load(scopeID: "uid-alice").openedAt == [1: start])
+        let (nextModel, next) = make(repository: repository, persistence: relaunched)
+        next.scopeDidChange(to: "uid-alice")
+        #expect(groups(nextModel) == [.readyNow: [1]])
+
+        // Leaving the account forgets it.
+        track("uid-bob", [show], shelf: .waiting)
+        next.scopeDidChange(to: "uid-bob")
+        #expect(nextModel.openedAt.isEmpty)
+        #expect(!fileExists("uid-alice"))
+    }
+
+    @Test("A finished show opened from New updates goes back under Finished")
+    func finishedShowOpened() async throws {
+        let show = justOut(1, fetched: start - 60)
+        var saved = entry(show, checked: start - 60, completed: [1])
+        saved.latestCompletedOn = airDate(-3)
+        track("uid-alice", [show], shelf: .finished)
+        let (viewModel, coordinator) = make(repository: FakeRepository([show]), persistence: persisted("uid-alice", [saved]))
+        coordinator.scopeDidChange(to: "uid-alice")
+        #expect(groups(viewModel) == [.newUpdates: [1]])
+        viewModel.showWasOpened(1)
+        #expect(groups(viewModel) == [.finished: [1]])
+        #expect(item(1, in: viewModel)?.release == nil)
+    }
+
+    @Test("News leaves by itself after seven days")
+    func newsLeaves() async throws {
+        let show = justOut(1, fetched: start - 60)
+        var saved = entry(show, checked: start - 60, completed: [1])
+        saved.latestCompletedOn = airDate(-6)
+        track("uid-alice", [show], shelf: .waiting)
+        let (viewModel, coordinator) = make(repository: FakeRepository([show]), persistence: persisted("uid-alice", [saved]))
+        coordinator.scopeDidChange(to: "uid-alice")
+        #expect(groups(viewModel) == [.newUpdates: [1]])
+        clock.advance(day)
+        viewModel.dayMayHaveChanged()
+        #expect(groups(viewModel) == [.readyNow: [1]])
+    }
+
+    @Test("With the app open at midnight, the captions change then")
+    func midnight() async throws {
+        let show = starting(1, in: 2, fetched: start - 60)
+        track("uid-alice", [show], shelf: .waiting)
+        let (viewModel, coordinator) = make(
+            repository: FakeRepository([show]), persistence: persisted("uid-alice", [entry(show, checked: start - 60, completed: [])])
+        )
+        coordinator.scopeDidChange(to: "uid-alice")
+        #expect(groups(viewModel) == [.notYet: [1]])
+        clock.advance(day)
+        NotificationCenter.default.post(name: UIApplication.significantTimeChangeNotification, object: nil)
+        #expect(item(1, in: viewModel)?.release == "Season 1 starts tomorrow")
+    }
+
+    @Test("A page opened before the news was known doesn't hide it, also after a relaunch; one that said it already does", arguments: [true, false])
+    func openedTooEarly(pageSaidIt: Bool) async throws {
+        let show = justOut(1, fetched: start - 60)
+        let persistence = persisted("uid-alice", [entry(show, checked: start - 25 * hour, completed: [])])
+        track("uid-alice", [show], shelf: .waiting)
+        let repository = FakeRepository([show])
+        await repository.air(1, on: airDate(-3))
+        let (viewModel, coordinator) = make(repository: repository, persistence: persistence)
+        coordinator.scopeDidChange(to: "uid-alice")
+        viewModel.showWasOpened(1, shown: pageSaidIt ? ["out-1"] : [])
+        #expect(viewModel.openedAt == [1: start])
+
+        clock.advance(60)
+        coordinator.scenePhaseDidChange(.active)
+        await idle(coordinator)
+        #expect(groups(viewModel) == (pageSaidIt ? [.readyNow: [1]] : [.newUpdates: [1]]))
+        persistence.store.flushForTesting()
+        let (nextModel, next) = make(repository: repository, persistence: RecordingPersistence(directory: directory))
+        next.scopeDidChange(to: "uid-alice")
+        #expect(groups(nextModel) == groups(viewModel))
+
+        clock.advance(60)
+        nextModel.showWasOpened(1)
+        #expect(groups(nextModel) == [.readyNow: [1]])
+    }
+
+    @Test("Opened in the evening when it already said the season is complete, a show isn't news the next day", arguments: [true, false])
+    func openedTheEveningBefore(isOpened: Bool) async throws {
+        let show = justOut(1, fetched: start - 60)
+        var saved = entry(show, checked: start - 60, completed: [1])
+        saved.latestCompletedOn = airDate(1)
+        track("uid-alice", [show], shelf: .waiting)
+        let (viewModel, coordinator) = make(repository: FakeRepository([show]), persistence: persisted("uid-alice", [saved]))
+        coordinator.scopeDidChange(to: "uid-alice")
+        #expect(groups(viewModel) == [.readyNow: [1]])
+        if isOpened { viewModel.showWasOpened(1) }
+        clock.advance(day)
+        viewModel.dayMayHaveChanged()
+        #expect(groups(viewModel) == (isOpened ? [.readyNow: [1]] : [.newUpdates: [1]]))
+    }
+
+    @Test("Only a saved show's page is noted, or one that is saved while it is open")
+    func openedWithoutSaving() async throws {
+        let show = justOut(1, fetched: start - 60)
+        let persistence = persisted("uid-alice", [])
+        libraryStore.setActiveScope("uid-alice")
+        let repository = FakeRepository([show])
+        await repository.air(1, on: airDate(-3))
+        let (viewModel, coordinator) = make(repository: repository, persistence: persistence)
+        coordinator.scopeDidChange(to: "uid-alice")
+        coordinator.scenePhaseDidChange(.active)
+        await idle(coordinator)
+
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        defer {
+            window.isHidden = true
+            window.rootViewController = nil
+        }
+        window.rootViewController = UIHostingController(
+            rootView: Text(verbatim: "Page").modifier(OpenedShowRecorder(showID: 1, shown: ["out-1"])).environmentObject(viewModel)
+        )
+        window.isHidden = false
+        try await Task.sleep(for: .milliseconds(200))
+        viewModel.showWasOpened(1, shown: ["out-1"])
+        #expect(viewModel.openedAt.isEmpty)
+        #expect(viewModel.newsKnownAt.isEmpty)
+
+        libraryStore.upsert(show: show, shelf: .waiting)
+        try await waitUntil("the page to be noted") { !viewModel.openedAt.isEmpty }
+        await idle(coordinator)
+        #expect(await repository.seasonCalls == [1])
+        #expect(groups(viewModel) == [.readyNow: [1]])
+    }
+
+    /// Its second season comes out on `airDate(-1)`, all at once, and is still listed as next.
+    private func secondSeason(_ id: Int, fetched: Date) -> Show {
+        Show(
+            id: id, name: "Show \(id)", posterPath: nil, overview: "", genres: [], status: .returningSeries,
+            lastAirDate: start - 400 * day, nextEpisodeAirDate: airDate(-1), airedEpisodeCount: 16,
+            seasons: [
+                ShowSeason(seasonNumber: 1, name: "Season 1", airDate: start - 500 * day, episodeCount: 8),
+                ShowSeason(seasonNumber: 2, name: "Season 2", airDate: airDate(-1), episodeCount: 8)
+            ],
+            declaredSeasonCount: 2, declaredEpisodeCount: 16,
+            nextEpisodeEvidence: .announced(seasonNumber: 2, episodeNumber: 1), evidenceFetchedAt: fetched
+        )
+    }
+
+    @Test("Evidence from the evening before the release says nothing about it, and the next refresh looks again")
+    func releaseDayWithOldEvidence() async throws {
+        let evening = airDate(-1) - 30 * 60
+        let show = secondSeason(1, fetched: evening)
+        let persistence = persisted("uid-alice", [entry(show, checked: evening + 60, completed: [1])])
+        track("uid-alice", [show], shelf: .watching)
+        let repository = FakeRepository([show])
+        await repository.air(1, on: airDate(-1))
+        let (viewModel, coordinator) = make(repository: repository, persistence: persistence)
+        coordinator.scopeDidChange(to: "uid-alice")
+        coordinator.scenePhaseDidChange(.active)
+        await idle(coordinator)
+        #expect(await repository.detailCalls == [1])
+        #expect(await repository.seasonCalls.isEmpty)
+        persistence.store.flushForTesting()
+        let kept = try #require(persistence.store.load(scopeID: "uid-alice").entries[1])
+        #expect(kept.completedSeasons == [1])
+        #expect(kept.seasonsVerifiedAt == evening + 60)
+        #expect(kept.lastCheckedAt == start)
+
+        clock.advance(7 * hour)
+        await repository.update(secondSeason(1, fetched: clock.now), id: 1)
+        coordinator.scenePhaseDidChange(.background)
+        coordinator.scenePhaseDidChange(.active)
+        await idle(coordinator)
+        #expect(await repository.detailCalls == [1, 1])
+        #expect(groups(viewModel) == [.newUpdates: [1]])
+        #expect(item(1, in: viewModel)?.release == "Season 2 is out")
+    }
+
+    @Test("Seasons are looked up with a detail that was fetched while the refresh ran", arguments: [true, false])
+    func evidenceFromDuringTheRefresh(isSaved: Bool) async throws {
+        let show = secondSeason(1, fetched: start - 25 * hour)
+        let saved = entry(show, checked: start - 25 * hour, completed: [1])
+        track("uid-alice", [show], shelf: .waiting)
+        let repository = FakeRepository([show])
+        await repository.air(1, on: airDate(-1))
+        await repository.closeGate()
+        let (viewModel, coordinator) = make(
+            repository: repository, persistence: persisted("uid-alice", isSaved ? [saved] : [])
+        )
+        coordinator.scopeDidChange(to: "uid-alice")
+        coordinator.scenePhaseDidChange(.active)
+        try await waitUntil("the detail call") { await repository.detailCalls == [1] }
+        clock.advance(2)
+        await repository.update(secondSeason(1, fetched: clock.now - 1), id: 1)
+        await repository.openGate()
+        await idle(coordinator)
+        #expect(item(1, in: viewModel)?.release == "Season 2 is out")
+    }
+
+    enum LateNews: CaseIterable { case finaleMarkedLater, weeklyFinale, savedByAnOlderVersion }
+
+    @Test("A season that turns out to be complete later is news, with nothing else about the show changed",
+          arguments: LateNews.allCases, [LibraryShelf.waiting, .finished])
+    func completeLater(why: LateNews, shelf: LibraryShelf) async throws {
+        // The weekly one ends tomorrow.
+        let last = airDate(why == .weeklyFinale ? 1 : -3)
+        func show(fetched: Date) -> Show {
+            makeShow(1, status: .returningSeries, lastAired: last, next: nil, seasonAired: airDate(-3), fetched: fetched)
+        }
+        let persistence = persisted("uid-alice", why == .savedByAnOlderVersion
+            ? [entry(show(fetched: start - 60), checked: start - 60, completed: [1])] : [])
+        track("uid-alice", [show(fetched: start - 60)], shelf: shelf)
+        let repository = FakeRepository([show(fetched: start - 60)])
+        if why == .weeklyFinale { await repository.airWeekly(1, endingOn: last) } else { await repository.air(1, on: last) }
+        await repository.markFinale(1, why != .finaleMarkedLater)
+        let (viewModel, coordinator) = make(repository: repository, persistence: persistence)
+        coordinator.scopeDidChange(to: "uid-alice")
+        coordinator.scenePhaseDidChange(.active)
+        await idle(coordinator)
+        #expect(item(1, in: viewModel)?.release != "Season 1 is out")
+
+        clock.advance((why == .weeklyFinale ? 3 : 1) * day + hour)
+        await repository.markFinale(1, true)
+        await repository.update(show(fetched: clock.now), id: 1)
+        coordinator.scenePhaseDidChange(.background)
+        coordinator.scenePhaseDidChange(.active)
+        await idle(coordinator)
+        #expect(item(1, in: viewModel)?.release == "Season 1 is out")
+        #expect(groups(viewModel) == [.newUpdates: [1]])
+
+        // Known now, so it isn't looked up again.
+        let calls = await repository.seasonCalls.count
+        clock.advance(day + hour)
+        await repository.update(show(fetched: clock.now), id: 1)
+        coordinator.scenePhaseDidChange(.background)
+        coordinator.scenePhaseDidChange(.active)
+        await idle(coordinator)
+        #expect(await repository.seasonCalls.count == calls)
+        #expect(groups(viewModel) == [.newUpdates: [1]])
+    }
+
+    @Test("In a month, a hundred finished shows are each checked once, and only the season that just came out is looked up")
+    func requestsForFinishedShows() async throws {
+        let ids = Array(1...100)
+        func show(_ id: Int, fetched: Date) -> Show { id == 1 ? justOut(id, fetched: fetched) : endedShow(id, fetched: fetched) }
+        // Last checked over the past month.
+        let saved = ids.map { id in
+            let checked = start - Double(id % 30) * day
+            return entry(show(id, fetched: checked), checked: checked, completed: nil)
+        }
+        track("uid-alice", saved.map(\.show), shelf: .finished)
+        let repository = FakeRepository(saved.map(\.show))
+        await repository.air(1, on: airDate(-3))
+        await repository.markFinale(1, false)
+        let (_, coordinator) = make(repository: repository, persistence: persisted("uid-alice", saved))
+        coordinator.scopeDidChange(to: "uid-alice")
+        for _ in 1...30 {
+            clock.advance(day)
+            for id in ids { await repository.update(show(id, fetched: clock.now), id: id) }
+            coordinator.scenePhaseDidChange(.active)
+            await idle(coordinator)
+            coordinator.scenePhaseDidChange(.background)
+        }
+        let details = await repository.detailCalls, seasons = await repository.seasonCalls
+        #expect(details.filter { $0 != 1 }.count <= 99)
+        #expect(Set(seasons) == [1])
+        #expect(seasons.count <= LibraryNews.days)
+    }
+
+    @Test("What was opened is kept a little longer than any news lasts")
+    func openedDatesAreDropped() async throws {
+        let persistence = persisted("uid-alice", [])
+        track("uid-alice", [endedShow(1, fetched: start), endedShow(2, fetched: start)], shelf: .waiting)
+        let (viewModel, coordinator) = make(repository: FakeRepository([]), persistence: persistence)
+        coordinator.scopeDidChange(to: "uid-alice")
+        viewModel.showWasOpened(1)
+        clock.advance(8 * day + 60)
+        viewModel.showWasOpened(2)
+        coordinator.scenePhaseDidChange(.background)
+        persistence.store.flushForTesting()
+        #expect(persistence.store.load(scopeID: "uid-alice").openedAt?.keys.sorted() == [2])
+    }
+
+    @Test("Coming back to the app on another day updates the captions without the network")
+    func anotherDay() async throws {
+        let show = starting(1, in: 2, fetched: start - 60)
+        let persistence = persisted("uid-alice", [entry(show, checked: start - 60, completed: [])])
+        track("uid-alice", [show], shelf: .waiting)
+        let repository = FakeRepository([show])
+        await repository.failEveryCall(with: URLError(.notConnectedToInternet))
+        let (viewModel, coordinator) = make(repository: repository, persistence: persistence)
+        coordinator.scopeDidChange(to: "uid-alice")
+        coordinator.scenePhaseDidChange(.active)
+        await idle(coordinator)
+        #expect(groups(viewModel) == [.notYet: [1]])
+
+        clock.advance(day)
+        coordinator.scenePhaseDidChange(.active)
+        #expect(item(1, in: viewModel)?.release == "Season 1 starts tomorrow")
+        #expect(await repository.detailCalls.isEmpty)
+        await idle(coordinator)
+    }
+
+    @Test("What was saved about a guest's shows goes with them to the account, or away", arguments: [true, false])
+    func guestShowsCleared(adds: Bool) async throws {
+        let shows = [endedShow(1, fetched: start - hour), justOut(2, fetched: start - hour), justOut(3, fetched: start - hour)]
+        var saved = shows.map { entry($0, checked: start - hour, completed: [1]) }
+        for index in [1, 2] { saved[index].latestCompletedOn = airDate(-3) }
+        let persistence = RecordingPersistence(directory: directory)
+        var guest = snapshot("guest", saved)
+        guest.openedAt = [2: start - 60]
+        guest.newsKnownAt = [2: ["out-1": start - hour], 3: ["out-1": start - hour]]
+        persistence.store.save(guest, scopeID: "guest")
+        persistence.store.flushForTesting()
+        track("guest", shows, shelf: .waiting)
+        let sync = MockLibrarySyncService()
+        // The account's own copy of this one stays, and nothing is known about it here.
+        sync.seedRemote([TrackedShow(id: 3, shelf: .finished, addedAt: start, updatedAt: start, name: "Show 3", posterPath: nil, overview: "")],
+                        for: "uid-alice")
+        libraryStore.configure(syncService: sync)
+        libraryStore.setActiveScope("uid-alice")
+        let repository = FakeRepository(shows)
+        let (viewModel, coordinator) = make(repository: repository, persistence: persistence)
+        coordinator.scopeDidChange(to: "uid-alice")
+        coordinator.scenePhaseDidChange(.active)
+        try await waitUntil("the account's shows") { libraryStore.canClearGuestShows }
+        await idle(coordinator)
+        #expect(fileExists("guest"))
+        #expect(await repository.detailCalls == [3])
+
+        let question = try #require(libraryStore.guestShowsToAskAbout())
+        if adds { libraryStore.addGuestShows(question) } else { libraryStore.deleteGuestShows(question) }
+        #expect(!fileExists("guest"))
+        await idle(coordinator)
+        #expect(await repository.detailCalls == [3], "Nothing is fetched that was known already.")
+        #expect(groups(viewModel)[.readyNow]?.sorted() == (adds ? [1, 2] : nil))
+        persistence.store.flushForTesting()
+        let account = persistence.store.load(scopeID: "uid-alice")
+        #expect(account.entries.keys.sorted() == (adds ? [1, 2, 3] : [3]))
+        #expect(account.openedAt == (adds ? [2: start - 60] : [:]))
     }
 
     // MARK: - AC 12: off under XCTest

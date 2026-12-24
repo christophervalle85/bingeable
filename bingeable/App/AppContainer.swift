@@ -21,6 +21,8 @@ final class AppContainer: ObservableObject {
     let discoverBrowseRepository: (any DiscoverBrowseServing)?
     let searchCatalogRepository: (any SearchCatalogServing)?
     let hasTMDBAPIKey: Bool
+    /// Whether this build has season alerts: the question, the row in Settings and the calls.
+    let hasSeasonAlerts: Bool
     /// Tokens for the catalog functions, shared by Search and Show Detail so a 401 refresh
     /// is shared too.
     let catalogCredentials: CatalogRequestCredentials
@@ -80,6 +82,10 @@ final class AppContainer: ObservableObject {
         let catalogCredentials = CatalogRequestCredentials(provider: provider)
         self.catalogCredentials = catalogCredentials
 
+        hasSeasonAlerts = Self.hasSeasonAlerts(
+            showDetailUsesCatalog: detail, localOnly: useLocalOnlySync || localCredentials,
+            runningUnderXCTest: AppConfiguration.isRunningUnderXCTest
+        )
         self.discoverCatalogRepository = discover ? FirestoreDiscoverCatalogRepository() : nil
         self.discoverBrowseRepository = discover ? FirestoreDiscoverBrowseRepository() : nil
         self.searchCatalogRepository = search
@@ -124,6 +130,13 @@ final class AppContainer: ObservableObject {
         self.usernameService = usernameService
 #endif
 
+#if DEBUG
+        if let scripted = LibraryStorageUITestScript.current?.makeRepository() {
+            showRepository = scripted
+            hasTMDBAPIKey = false
+            return
+        }
+#endif
         if useFixtureRepositoryForUITests
             || (AppConfiguration.isRunningInPreviewHost && AppConfiguration.discoverPreviewUseFixtureRepository) {
             self.showRepository = PreviewShowRepository(
@@ -187,6 +200,28 @@ final class AppContainer: ObservableObject {
             return NoCatalogCredentials()
         }
         return FirebaseCatalogCredentialProvider(session: session)
+    }
+
+    /// Season alerts come with the catalog functions: they need the same sign-in, and a show's
+    /// page to open. Off in previews, fixture runs and unit tests.
+    nonisolated static func hasSeasonAlerts(showDetailUsesCatalog: Bool, localOnly: Bool, runningUnderXCTest: Bool) -> Bool {
+        showDetailUsesCatalog && !localOnly && !runningUnderXCTest
+    }
+
+    /// The app's own, or a UI test's.
+    func makeSeasonAlerts(libraryStore: LibraryStore, isLibraryOpen: @escaping () -> Bool) -> SeasonAlerts {
+#if DEBUG
+        if let script = SeasonAlertsUITestScript.current {
+            return script.makeSeasonAlerts(session: sessionManager, libraryStore: libraryStore, isLibraryOpen: isLibraryOpen)
+        }
+#endif
+        let system = SeasonAlertsSystem()
+        let alerts = SeasonAlerts(
+            isAvailable: hasSeasonAlerts, session: sessionManager, libraryStore: libraryStore, isLibraryOpen: isLibraryOpen,
+            client: SeasonAlertsClient(credentials: catalogCredentials), center: system, push: system
+        )
+        if hasSeasonAlerts { system.start(for: alerts) }
+        return alerts
     }
 
     /// Makes sure the install has a catalog identity and a cached App Check token, in the

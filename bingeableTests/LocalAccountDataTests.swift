@@ -38,6 +38,19 @@ struct LocalAccountDataTests {
         #expect(device.defaults.bool(forKey: FirestoreCacheReset.key))
     }
 
+    @Test("Shows still to be added to it stay as a guest's, unless it was deleted from this device", arguments: [true, false])
+    func showsNeverSent(wasRequestedHere: Bool) throws {
+        let device = try DeviceData()
+        try device.insert(["uid-a"])
+        try #require(device.rows().first { $0.cloudSyncState == "pendingCreate" }).cloudSyncState = "pendingAdd"
+        try device.container.mainContext.save()
+        var account = a
+        account.wasRequestedHere = wasRequestedHere
+        #expect(device.data.accountDidEnd(account))
+        #expect(try device.scopes() == (wasRequestedHere ? [] : ["guest"]))
+        #expect(device.defaults.stringArray(forKey: "library.accountsDeletedHere") == nil)
+    }
+
     @Test("Removing a deleted account's data again changes nothing")
     func repeatedWipe() async throws {
         let device = try DeviceData()
@@ -85,7 +98,7 @@ struct LocalAccountDataTests {
     func refusesSharedScopes(uid: String) throws {
         let device = try DeviceData()
         try device.insert(["guest", "", "uid-b"])
-        device.library.removeAllRows(ofAccount: uid)
+        device.library.removeAllRows(ofAccount: uid, wasDeletedHere: true)
         device.library.removeConfirmedRows(ofAccount: uid)
         #expect(try device.scopes().count == 12)
     }

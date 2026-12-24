@@ -822,7 +822,7 @@ final class MockLibrarySyncService: LibrarySyncServicing {
     func apply(_ mutation: LibraryMutation, for userID: String) async throws -> TrackedShow? {
         try checkOnline()
         switch mutation {
-        case let .save(show, _):
+        case let .save(show, _), let .add(show):
             upsertCalls.append(UpsertCall(userID: userID, showID: show.id, shelf: show.shelf))
         case let .remove(id, _):
             removeCalls.append(RemoveCall(userID: userID, showID: id))

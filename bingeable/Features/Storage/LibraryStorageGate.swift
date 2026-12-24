@@ -71,6 +71,12 @@ extension LibraryStore.FailedChange {
         case .save: "Couldn\u{2019}t save this show."
         case .move: "Couldn\u{2019}t move this show."
         case .remove: "Couldn\u{2019}t remove this show."
+        case .addGuestShows: "Couldn\u{2019}t add your shows."
+        case .deleteGuestShows: "Couldn\u{2019}t delete the shows."
+        }
+        if kind == .addGuestShows || kind == .deleteGuestShows {
+            return whatFailed + (isDeviceFull ? " Your \(deviceName) may be full." : "")
+                + " You\u{2019}ll be asked again the next time you open Bingeable."
         }
         return whatFailed + (isDeviceFull ? " Your \(deviceName) may be full." : " Try again.")
     }

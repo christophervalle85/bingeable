@@ -11,6 +11,7 @@
 		9D691EB02F42D46600ABB9EF /* FirebaseCore in Frameworks */ = {isa = PBXBuildFile; productRef = 9D691EAF2F42D46600ABB9EF /* FirebaseCore */; };
 		9D691EB82F430E0E00ABB9EF /* FirebaseFirestore in Frameworks */ = {isa = PBXBuildFile; productRef = 9D691EB72F430E0E00ABB9EF /* FirebaseFirestore */; };
 		9D691EC12F5B000100ABB9EF /* FirebaseAppCheck in Frameworks */ = {isa = PBXBuildFile; productRef = 9D691EC22F5B000100ABB9EF /* FirebaseAppCheck */; };
+		9D691EC32F5B000200ABB9EF /* FirebaseMessaging in Frameworks */ = {isa = PBXBuildFile; productRef = 9D691EC42F5B000200ABB9EF /* FirebaseMessaging */; };
 		9D691ED32F6A000100ABB9EF /* Nuke in Frameworks */ = {isa = PBXBuildFile; productRef = 9D691ED12F6A000100ABB9EF /* Nuke */; };
 		9D691ED42F6A000100ABB9EF /* NukeUI in Frameworks */ = {isa = PBXBuildFile; productRef = 9D691ED22F6A000100ABB9EF /* NukeUI */; };
 /* End PBXBuildFile section */
@@ -78,6 +79,7 @@
 				9D691EAE2F42D46600ABB9EF /* FirebaseAuth in Frameworks */,
 				9D691EB82F430E0E00ABB9EF /* FirebaseFirestore in Frameworks */,
 				9D691EC12F5B000100ABB9EF /* FirebaseAppCheck in Frameworks */,
+				9D691EC32F5B000200ABB9EF /* FirebaseMessaging in Frameworks */,
 				9D691ED32F6A000100ABB9EF /* Nuke in Frameworks */,
 				9D691ED42F6A000100ABB9EF /* NukeUI in Frameworks */,
 			);
@@ -145,6 +147,7 @@
 				9D691EAF2F42D46600ABB9EF /* FirebaseCore */,
 				9D691EB72F430E0E00ABB9EF /* FirebaseFirestore */,
 				9D691EC22F5B000100ABB9EF /* FirebaseAppCheck */,
+				9D691EC42F5B000200ABB9EF /* FirebaseMessaging */,
 				9D691ED12F6A000100ABB9EF /* Nuke */,
 				9D691ED22F6A000100ABB9EF /* NukeUI */,
 			);
@@ -457,7 +460,6 @@
 				ENABLE_USER_SELECTED_FILES = readonly;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = bingeable/Info.plist;
-				INFOPLIST_KEY_FirebaseAppDelegateProxyEnabled = false;
 				"INFOPLIST_KEY_UIApplicationSceneManifest_Generation[sdk=iphoneos*]" = YES;
 				"INFOPLIST_KEY_UIApplicationSceneManifest_Generation[sdk=iphonesimulator*]" = YES;
 				"INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents[sdk=iphoneos*]" = YES;
@@ -504,7 +506,6 @@
 				ENABLE_USER_SELECTED_FILES = readonly;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = bingeable/Info.plist;
-				INFOPLIST_KEY_FirebaseAppDelegateProxyEnabled = false;
 				"INFOPLIST_KEY_UIApplicationSceneManifest_Generation[sdk=iphoneos*]" = YES;
 				"INFOPLIST_KEY_UIApplicationSceneManifest_Generation[sdk=iphonesimulator*]" = YES;
 				"INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents[sdk=iphoneos*]" = YES;
@@ -717,6 +718,11 @@
 			isa = XCSwiftPackageProductDependency;
 			package = 9D691EAC2F42D46600ABB9EF /* XCRemoteSwiftPackageReference "firebase-ios-sdk" */;
 			productName = FirebaseAppCheck;
+		};
+		9D691EC42F5B000200ABB9EF /* FirebaseMessaging */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 9D691EAC2F42D46600ABB9EF /* XCRemoteSwiftPackageReference "firebase-ios-sdk" */;
+			productName = FirebaseMessaging;
 		};
 		9D691ED12F6A000100ABB9EF /* Nuke */ = {
 			isa = XCSwiftPackageProductDependency;

@@ -17,6 +17,8 @@ final class ShowDetailViewModel: ObservableObject {
     @Published private(set) var providerLookupFailed = false
     @Published private(set) var isLoadingProviders = false
     @Published private(set) var selectedSeasonNumber: Int?
+    /// The season a tapped alert was about, until the person looks at something else.
+    @Published private(set) var alertSeason: Int?
     @Published private(set) var seasonEpisodesByNumber: [Int: [ShowEpisode]] = [:]
     @Published private(set) var isLoading = false
     @Published private(set) var failedSeasons: Set<Int> = []
@@ -156,7 +158,7 @@ final class ShowDetailViewModel: ObservableObject {
     }
 
     var releasedSeasons: [ShowSeason] {
-        WatchGuideRelease.regularSeasons(for: show).filter { $0.airDate.map { $0 <= .now } != false }
+        WatchGuideRelease.regularSeasons(for: show).filter { $0.airDate.map { AirDay.isOut($0, asOf: .now) } != false }
     }
 
     var verifiedSeasons: [AiredSeason] {
@@ -173,6 +175,15 @@ final class ShowDetailViewModel: ObservableObject {
                 runtimeMinutes: runtimes.count == episodes.count ? runtimes.reduce(0, +) : nil
             )
         }
+    }
+
+    /// What the page says that would be news in the Library, by `LibraryNews.topics`.
+    var newsTopics: Set<String> {
+        let latest = verifiedSeasons.last?.number
+        return LibraryNews.topics(
+            for: show, latestComplete: latest,
+            completedOn: latest.flatMap { seasonEpisodesByNumber[$0] }.flatMap(WatchGuideRelease.completionDay), asOf: now()
+        )
     }
 
     var isFullSeries: Bool {
@@ -277,9 +288,10 @@ final class ShowDetailViewModel: ObservableObject {
         if !listed.contains(selectedSeasonNumber ?? -1) {
             selectedSeasonNumber = ShowDetailPresentation.defaultSeason(for: show, now: now())
         }
+        selectAlertSeason()
 
         // Fetch the latest seasons and season 1 first. A bounded batch keeps long-running shows responsive.
-        let prioritized = Array(Set(seasonNumbers.suffix(3)).union(seasonNumbers.prefix(1))).sorted(by: >)
+        let prioritized = Array(Set(seasonNumbers.suffix(3)).union(seasonNumbers.filter { $0 == seasonNumbers.first || $0 == alertSeason })).sorted(by: >)
         var refused = await withTaskGroup(of: Bool.self) { group in
             for number in prioritized {
                 group.addTask { await self.loadEpisodes(for: number, using: repository, force: refetch) }
@@ -323,8 +335,31 @@ final class ShowDetailViewModel: ObservableObject {
     }
 
     func selectSeason(_ number: Int, using repository: any ShowRepository) async {
+        alertSeason = nil
         selectedSeasonNumber = number
         await loadEpisodes(for: number, using: repository, force: failedSeasons.contains(number))
+    }
+
+    /// Selects the season a tapped alert was about, now or once the details list it. The number
+    /// comes from outside the app, so one the show doesn't list changes nothing.
+    func openAlertSeason(_ number: Int, using repository: any ShowRepository) async {
+        alertSeason = number
+        guard selectAlertSeason() else { return }
+        // In a task of its own, or leaving the page or tapping the next alert would cancel the request.
+        _ = await Task { await self.loadEpisodes(for: number, using: repository, force: self.failedSeasons.contains(number)) }.value
+    }
+
+    @discardableResult
+    private func selectAlertSeason() -> Bool {
+        guard let alertSeason, WatchGuideRelease.regularSeasons(for: show).contains(where: { $0.seasonNumber == alertSeason })
+        else { return false }
+        selectedSeasonNumber = alertSeason
+        return true
+    }
+
+    /// The person moved the page. A season they may be looking at by now isn't changed any more.
+    func pageWasScrolled() {
+        if alertSeason != nil, selectedSeasonNumber != nil { alertSeason = nil }
     }
 
     func loadWatchAvailability(using repository: any ShowRepository, force: Bool = false) async {

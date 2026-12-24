@@ -9,9 +9,7 @@ struct LibraryPosterCard: View {
     var onChangeShelf: (LibraryShelf?) -> Void = { _ in }
 
     var body: some View {
-        NavigationLink {
-            ShowDetailView(seedShow: show)
-        } label: {
+        NavigationLink(value: show) {
             VStack(alignment: .leading, spacing: 5) {
                 Color.clear
                     .aspectRatio(2.0 / 3.0, contentMode: .fit)

@@ -116,14 +116,16 @@ struct LibraryMergeTests {
         #expect(store.shelf(for: 1) == .finished)
     }
 
-    @Test("A newer choice wins over an earlier save that was never sent")
-    func unsentSave() throws {
+    @Test("A newer choice wins over an earlier save that was never sent", arguments: ["pendingCreate", "pendingAdd", "pendingAddRemoval"])
+    func unsentSave(state: String) throws {
         let library = try Self.context()
         let newer = try Self.context()
-        Self.insert(1, .waiting, day: 1, scope: "uid-a", state: "pendingCreate", into: library)
+        Self.insert(1, .waiting, day: 1, scope: "uid-a", state: state, into: library)
         Self.insert(1, .watching, day: 5, scope: "uid-a", state: "pendingCreate", into: newer)
         _ = try LibraryMerge.add(newer, to: library)
         #expect(try Self.shelves(in: library)["uid-a#1"] == .watching)
+        // A guest's show that the account never had is still one.
+        #expect(try Self.states(in: library)["uid-a#1"] == (state == "pendingCreate" ? "pendingCreate" : "pendingAdd"))
     }
 
     @Test("Recent searches join, newest first, up to the usual number")

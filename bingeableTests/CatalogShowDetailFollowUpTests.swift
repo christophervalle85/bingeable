@@ -61,6 +61,8 @@ private final class FollowUpFunction: @unchecked Sendable {
             status = airDate == nil ? "Ended" : "Returning Series"
         }
     }
+    /// The server looks at the shows again at `date`, and finds the same.
+    func checkAgain(at date: Date) { lock.withLock { checkedAt = date } }
     func failDetailOffline(_ offline: Bool) { lock.withLock { detailOffline = offline } }
     /// Lets the next seasons request through unchanged, then answers every later one with `status`.
     func failSeasonsAfterFirst(_ status: Int) { lock.withLock { failAfterFirst = (status, recordedSeasons) } }
@@ -546,8 +548,9 @@ struct AirDateRefreshTests {
 struct LibraryBatchIsolationTests {
     @Test("Library: one season the server always 404s doesn't fail the others or bring the retry banner back")
     func librarySkipsTheBadSeason() async throws {
-        let clock = TestClock()
-        let function = FollowUpFunction(showID: 8701, seasons: 3)
+        // From the past up to now: the repository takes no evidence from the future.
+        let clock = TestClock(.now.addingTimeInterval(-33 * 86400))
+        let function = FollowUpFunction(showID: 8701, seasons: 3, checkedAt: clock.now)
         function.rejectSeasons(containing: 2)
         let repository = repository(for: function)
         let model = LibraryViewModel(now: { clock.now })
@@ -564,6 +567,7 @@ struct LibraryBatchIsolationTests {
         // Past the closed tier's 32-day lease it re-hydrates. Seasons 1 and 3 are still cached
         // (the repository's cache follows the real clock), and season 2 is asked for once, not twice.
         clock.advance(33 * 86400)
+        function.checkAgain(at: clock.now)
         model.load(tracked: tracked(8701), repository: repository)
         await model.waitForHydrationForTesting()
         #expect(function.detailCalls == 2)

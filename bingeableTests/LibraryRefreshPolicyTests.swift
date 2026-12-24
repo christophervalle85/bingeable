@@ -5,7 +5,7 @@ import Testing
 /// Spec R3: when a saved Library show is due, and when saved season checks can be reused.
 @MainActor
 struct LibraryRefreshPolicyTests {
-    private static let day: TimeInterval = 86_400
+    fileprivate static let day: TimeInterval = 86_400
     private static let hour: TimeInterval = 3_600
     /// The last check, `T` in the spec's acceptance criteria. Mid-day UTC.
     private let checked = Date(timeIntervalSince1970: 1_797_000_000)
@@ -110,6 +110,49 @@ struct LibraryRefreshPolicyTests {
         #expect(LibraryRefreshPolicy.dueAt(saved, shelf: shelf, now: now) <= now)
     }
 
+    @Test("A season checked in the evening before its release day here is due once that day begins", arguments: [
+        // Nothing scheduled, still listed as next, and more episodes to come.
+        (NextListed.nothing, LibraryShelf.waiting, true), (.sameDay, .watching, true), (.nextWeek, .waiting, false),
+        (.nothing, .finished, true)
+    ])
+    func releaseDayBeginsLater(next: NextListed, shelf: LibraryShelf, checksAtMidnight: Bool) {
+        // 7 p.m. in Chicago is already the release day in UTC.
+        let central = TimeZone(secondsFromGMT: -6 * 3_600)!
+        let releaseDay = Date(timeIntervalSince1970: 1_797_120_000)
+        let evening = releaseDay.addingTimeInterval(Self.hour)
+        let midnight = releaseDay.addingTimeInterval(6 * Self.hour)
+        let base = airingShow(fetched: evening, lastAired: longAgo)
+        let show = copy(
+            base, seasons: (base.seasons ?? []) + [ShowSeason(seasonNumber: 3, name: "Season 3", airDate: releaseDay, episodeCount: 8)],
+            next: .some(next.date(from: releaseDay)),
+            evidence: .some(next == .nothing ? .noneScheduled : .announced(seasonNumber: 3, episodeNumber: next == .sameDay ? 1 : 2)),
+            fetched: evening
+        )
+        let saved = entry(show, checked: evening)
+        let due = LibraryRefreshPolicy.dueAt(saved, shelf: shelf, now: evening, timeZone: central)
+        #expect((due == midnight) == checksAtMidnight)
+        #expect(LibraryRefreshPolicy.dueAt(saved, shelf: shelf, now: evening, timeZone: .gmt) > midnight)
+
+        // The unchanged detail doesn't stand in for looking at the season again.
+        func canReuse(at time: Date) -> Bool {
+            LibraryRefreshPolicy.canReuseSeasons(saved: saved, refreshed: copy(show, fetched: time), justFinished: nil, asOf: time, timeZone: central)
+        }
+        #expect(canReuse(at: midnight.addingTimeInterval(-1)))
+        #expect(canReuse(at: midnight) != checksAtMidnight)
+    }
+
+    enum NextListed {
+        case nothing, sameDay, nextWeek
+
+        func date(from releaseDay: Date) -> Date? {
+            switch self {
+            case .nothing: nil
+            case .sameDay: releaseDay
+            case .nextWeek: releaseDay.addingTimeInterval(7 * LibraryRefreshPolicyTests.day)
+            }
+        }
+    }
+
     @Test("dueAt doesn't move as time passes before it")
     func dueIsStable() {
         let saved = entry(openShow(fetched: checked), checked: checked)
@@ -133,7 +176,7 @@ struct LibraryRefreshPolicyTests {
         let asOf = checked.addingTimeInterval(Self.day)
         // A refresh brings a new evidence time and may change text and artwork; none of that touches seasons.
         let refreshed = copy(saved, name: "Renamed", posterPath: "/newPoster.jpg", fetched: asOf)
-        #expect(LibraryRefreshPolicy.canReuseSeasons(saved: entry(saved, checked: checked), refreshed: refreshed, asOf: asOf))
+        #expect(LibraryRefreshPolicy.canReuseSeasons(saved: entry(saved, checked: checked), refreshed: refreshed, justFinished: nil, asOf: asOf))
     }
 
     @Test("Seasons verified 13 days ago are reused; 15 days ago they aren't", arguments: [
@@ -143,17 +186,46 @@ struct LibraryRefreshPolicyTests {
         let verifiedAt = checked.addingTimeInterval(-days * Self.day)
         let saved = entry(openShow(fetched: checked), checked: checked, seasonsVerifiedAt: verifiedAt)
         let refreshed = copy(saved.show, fetched: checked)
-        #expect(LibraryRefreshPolicy.canReuseSeasons(saved: saved, refreshed: refreshed, asOf: checked) == reusable)
+        #expect(LibraryRefreshPolicy.canReuseSeasons(saved: saved, refreshed: refreshed, justFinished: nil, asOf: checked) == reusable)
     }
 
     @Test("Never-verified or future-dated season checks aren't reused")
     func missingOrFutureVerification() {
         let show = openShow(fetched: checked)
         let never = entry(show, checked: checked, seasonsVerified: false)
-        #expect(!LibraryRefreshPolicy.canReuseSeasons(saved: never, refreshed: show, asOf: checked))
+        #expect(!LibraryRefreshPolicy.canReuseSeasons(saved: never, refreshed: show, justFinished: nil, asOf: checked))
 
         let future = entry(show, checked: checked, seasonsVerifiedAt: checked.addingTimeInterval(Self.hour))
-        #expect(!LibraryRefreshPolicy.canReuseSeasons(saved: future, refreshed: show, asOf: checked))
+        #expect(!LibraryRefreshPolicy.canReuseSeasons(saved: future, refreshed: show, justFinished: nil, asOf: checked))
+    }
+
+    @Test("A season that may have just finished is looked at again until it is known to be complete, and since when")
+    func justFinishedSeason() {
+        let show = airingShow(fetched: checked, lastAired: checked.addingTimeInterval(-Self.day))
+        let asOf = checked.addingTimeInterval(Self.day)
+        func canReuse(_ season: Int?, completed: Set<Int>, on day: Date?) -> Bool {
+            var saved = entry(show, checked: checked)
+            saved.completedSeasons = completed
+            saved.latestCompletedOn = day
+            return LibraryRefreshPolicy.canReuseSeasons(
+                saved: saved, refreshed: copy(show, fetched: asOf), justFinished: season, asOf: asOf
+            )
+        }
+        #expect(!canReuse(2, completed: [1], on: longAgo))
+        #expect(!canReuse(2, completed: [1, 2], on: nil))
+        #expect(canReuse(2, completed: [1, 2], on: checked))
+        #expect(canReuse(nil, completed: [1], on: nil))
+    }
+
+    @Test("What was checked with evidence that had expired already isn't reused", arguments: [(-1.0, false), (1, true)])
+    func expiredEvidence(hoursLeft: Double, isReusable: Bool) {
+        // Its evidence ends when the next episode airs.
+        let next = checked.addingTimeInterval(hoursLeft * Self.hour)
+        let show = airingShow(fetched: checked.addingTimeInterval(-2 * Self.hour), lastAired: longAgo, next: next)
+        let asOf = checked.addingTimeInterval(6 * Self.hour)
+        #expect(LibraryRefreshPolicy.canReuseSeasons(
+            saved: entry(show, checked: checked), refreshed: copy(show, fetched: asOf), justFinished: nil, asOf: asOf
+        ) == isReusable)
     }
 
     enum DetailChange: String, CaseIterable, Sendable {
@@ -185,7 +257,7 @@ struct LibraryRefreshPolicyTests {
         case .declaredEpisodeCount:
             refreshed = copy(saved, declaredEpisodes: .some(17), fetched: asOf)
         }
-        #expect(!LibraryRefreshPolicy.canReuseSeasons(saved: entry(saved, checked: checked), refreshed: refreshed, asOf: asOf))
+        #expect(!LibraryRefreshPolicy.canReuseSeasons(saved: entry(saved, checked: checked), refreshed: refreshed, justFinished: nil, asOf: asOf))
     }
 
     // MARK: - Helpers

@@ -1,6 +1,9 @@
 import SwiftUI
 
 struct LibraryView: View {
+    /// Goes to the top each time this changes.
+    let topVisits: Int
+
     @EnvironmentObject private var libraryStore: LibraryStore
     @EnvironmentObject private var storage: LibraryStorage
     /// App-level: `LibraryRefreshCoordinator` keeps it current even while the Library is closed.
@@ -9,6 +12,7 @@ struct LibraryView: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ScaledMetric(relativeTo: .largeTitle) private var headingSize: CGFloat = 49
+    @State private var position = ScrollPosition()
     @State private var pendingUndo: ShelfChange?
     /// Not persisted: Finished starts collapsed on each launch.
     @State private var isFinishedExpanded = false
@@ -67,6 +71,8 @@ struct LibraryView: View {
             .padding(.vertical, 12)
             .frame(maxWidth: .infinity)
         }
+        .scrollPosition($position)
+        .onChange(of: topVisits) { position.scrollTo(edge: .top) }
         .foregroundStyle(WatchGuide.ink)
         .background(WatchGuide.paper.ignoresSafeArea())
         .accessibilityIdentifier("library-list")

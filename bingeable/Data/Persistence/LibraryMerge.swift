@@ -32,13 +32,14 @@ enum LibraryMerge {
             }
             // The account still has it and it was shown here since, so an older removal that was
             // never sent no longer counts.
-            let outlivedRemoval = isConfirmed(row) && state(existing) == .pendingRemoval
+            let wasRemoved = state(existing)?.isRemoval == true
+            let outlivedRemoval = isConfirmed(row) && wasRemoved
             guard row.updatedAt > existing.updatedAt || outlivedRemoval else { continue }
             // Saved again only because the account's shows hadn't loaded yet: the shelf it was
             // already on stays. It is still sent, with its old date, so that the account gets it
             // back if it was removed there and keeps its own copy if not.
             if state(row) == .pendingCreate, !accountsRead.contains(row.scopeID),
-               state(existing) != .pendingRemoval, state(existing) != .pendingCreate {
+               !wasRemoved, state(existing) != .pendingCreate, state(existing) != .pendingAdd {
                 existing.cloudSyncState = LibraryStore.SyncState.pendingCreate.rawValue
                 continue
             }
@@ -48,7 +49,10 @@ enum LibraryMerge {
             existing.overview = row.overview
             existing.addedAt = min(existing.addedAt, row.addedAt)
             existing.updatedAt = row.updatedAt
-            existing.cloudSyncState = row.cloudSyncState
+            // Saved again before the account had it: still a show that was added to the account.
+            let isStillToBeAdded = state(row) == .pendingCreate
+                && (state(existing) == .pendingAdd || state(existing) == .pendingAddRemoval)
+            existing.cloudSyncState = isStillToBeAdded ? LibraryStore.SyncState.pendingAdd.rawValue : row.cloudSyncState
         }
         // Recent searches are a convenience: they never keep the shows from being added.
         try? addRecentSearches(newer, to: library)
@@ -60,11 +64,45 @@ enum LibraryMerge {
     /// `onlyConfirmed`, changes that were never sent stay.
     static func removeRows(ofAccounts uids: [String], onlyConfirmed: Bool = false, from context: ModelContext) throws {
         guard !uids.isEmpty else { return }
-        do {
+        try save(context) {
             for row in try context.fetch(FetchDescriptor<TrackedShowEntity>())
             where isRow(row, ofAccounts: uids, onlyConfirmed: onlyConfirmed) {
                 context.delete(row)
             }
+        }
+    }
+
+    /// Does what `deleteRows` does and saves, or changes nothing.
+    static func removeRows(
+        ofDeletedAccounts uids: [String], requestedHere: [String], from context: ModelContext
+    ) throws {
+        guard !uids.isEmpty else { return }
+        try save(context) { try deleteRows(ofDeletedAccounts: uids, requestedHere: requestedHere, in: context) }
+    }
+
+    /// Deletes everything of accounts that no longer exist. A show that was still waiting to be added
+    /// to one was never in it, so it is a guest's again, unless the account was deleted from this
+    /// device: then the person was told that it goes too.
+    static func deleteRows(
+        ofDeletedAccounts uids: [String], requestedHere: [String], in context: ModelContext
+    ) throws {
+        let rows = try context.fetch(FetchDescriptor<TrackedShowEntity>())
+        var guestShows = Set(rows.filter(isGuest).map(\.showID))
+        for row in rows.sorted(by: { $0.updatedAt > $1.updatedAt }) where isRow(row, ofAccounts: uids) {
+            // A second row with the same key would be merged into the guest's own.
+            if state(row) == .pendingAdd, !isRow(row, ofAccounts: requestedHere), guestShows.insert(row.showID).inserted {
+                row.scopeID = LibraryStore.guestScopeID
+                row.scopedShowID = key(row)
+                row.cloudSyncState = nil
+            } else {
+                context.delete(row)
+            }
+        }
+    }
+
+    private static func save(_ context: ModelContext, after change: () throws -> Void) throws {
+        do {
+            try change()
             if context.hasChanges { try context.save() }
         } catch {
             context.rollback()

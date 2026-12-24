@@ -5,6 +5,7 @@ struct ShowDetailSeasonsSection: View {
     @EnvironmentObject private var appContainer: AppContainer
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ObservedObject var viewModel: ShowDetailViewModel
+    let focusedSeason: AccessibilityFocusState<Int?>.Binding
     /// Seasons whose full list was asked for with "Show all".
     @State private var showAllSeasons: Set<Int> = []
 
@@ -26,7 +27,7 @@ struct ShowDetailSeasonsSection: View {
                     .font(.subheadline)
                     .foregroundStyle(WatchGuide.muted)
             } else {
-                SeasonChipRow(chips: chips, selected: viewModel.selectedSeasonNumber) { number in
+                SeasonChipRow(chips: chips, selected: viewModel.selectedSeasonNumber, focused: focusedSeason) { number in
                     Task { await viewModel.selectSeason(number, using: appContainer.showRepository) }
                 }
                 if let number = viewModel.selectedSeasonNumber,
@@ -135,8 +136,11 @@ struct ShowDetailSeasonsSection: View {
 
 /// Horizontally scrolling season chips. The selected chip is filled with ink.
 private struct SeasonChipRow: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     let chips: [ShowDetailPresentation.SeasonChip]
     let selected: Int?
+    let focused: AccessibilityFocusState<Int?>.Binding
     let select: (Int) -> Void
 
     var body: some View {
@@ -146,6 +150,7 @@ private struct SeasonChipRow: View {
                     ForEach(chips) { chip in
                         chipButton(chip)
                             .id(chip.number)
+                            .accessibilityFocused(focused, equals: chip.number)
                     }
                 }
             }
@@ -153,15 +158,25 @@ private struct SeasonChipRow: View {
             .onAppear {
                 if let selected { proxy.scrollTo(selected) }
             }
+            // One that was only partly in sight moves all the way in.
+            .onChange(of: selected) {
+                withAnimation(reduceMotion ? nil : .smooth(duration: 0.25)) {
+                    if let selected { proxy.scrollTo(selected) }
+                }
+            }
         }
     }
 
     private func chipButton(_ chip: ShowDetailPresentation.SeasonChip) -> some View {
         let isSelected = chip.number == selected
+        // Side by side, the largest text would make the chip wider than the screen.
+        let isStacked = dynamicTypeSize.isAccessibilitySize && chip.badge != nil
+        let layout = isStacked ? AnyLayout(VStackLayout(spacing: 0)) : AnyLayout(HStackLayout(spacing: 6))
+        let shape = isStacked ? AnyShape(RoundedRectangle(cornerRadius: 24)) : AnyShape(Capsule())
         return Button {
             select(chip.number)
         } label: {
-            HStack(spacing: 6) {
+            layout {
                 Text(chip.title)
                 if let badge = chip.badge {
                     // A word rather than an icon, so it needs no explaining. VoiceOver hears it
@@ -179,12 +194,18 @@ private struct SeasonChipRow: View {
             .font(.subheadline.weight(.semibold))
             .foregroundStyle(isSelected ? WatchGuide.paper : WatchGuide.ink)
             .padding(.horizontal, 14)
+            .padding(.vertical, isStacked ? 8 : 0)
             .frame(minHeight: 44)
-            .background(isSelected ? WatchGuide.ink : Color.clear, in: Capsule())
+            .background(isSelected ? WatchGuide.ink : Color.clear, in: shape)
             .overlay {
-                Capsule().strokeBorder(WatchGuide.ink.opacity(isSelected ? 0 : 0.22))
+                let color = WatchGuide.ink.opacity(isSelected ? 0 : 0.22)
+                if isStacked {
+                    RoundedRectangle(cornerRadius: 24).strokeBorder(color)
+                } else {
+                    Capsule().strokeBorder(color)
+                }
             }
-            .contentShape(Capsule())
+            .contentShape(shape)
         }
         .buttonStyle(.plain)
         .accessibilityLabel(chip.title)

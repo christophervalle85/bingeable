@@ -285,11 +285,11 @@ struct FailedSaveTests {
         store.upsert(show: Device.show(2), shelf: .waiting)
         store.setActiveScope("guest")
         device.saveError = CocoaError(.fileWriteUnknown)
-        #expect(!store.removeAllRows(ofAccount: uid))
+        #expect(!store.removeAllRows(ofAccount: uid, wasDeletedHere: true))
         #expect(store.failedChange == nil)
         #expect(try device.savedShelves().count == 2)
         device.saveError = nil
-        #expect(store.removeAllRows(ofAccount: uid))
+        #expect(store.removeAllRows(ofAccount: uid, wasDeletedHere: true))
         #expect(try device.savedShelves() == [1: .waiting])
     }
 
@@ -434,7 +434,7 @@ private final class Device {
 }
 
 /// Files that take up all the space there is, down to the last block.
-private struct Filler {
+struct Filler {
     private let files: [URL]
 
     init(in disk: URL) throws {

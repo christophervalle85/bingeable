@@ -32,7 +32,8 @@ enum ShowDetailPresentation {
         verifiedSeasons: Set<Int>,
         isFullSeries: Bool,
         isChecking: Bool,
-        now: Date = .now
+        now: Date = .now,
+        timeZone: TimeZone = .current
     ) -> String {
         if isFullSeries { return "The whole series is out." }
         let lifecycle = lifecycle(for: show.status)
@@ -42,7 +43,7 @@ enum ShowDetailPresentation {
         if isChecking {
             return ["Checking seasons", lifecycle].compactMap { $0 }.joined(separator: " · ")
         }
-        if let next = show.nextEpisodeAirDate, next > now {
+        if let next = WatchGuideRelease.upcomingEpisode(of: show, asOf: now, timeZone: timeZone) {
             return "Next episode \(DateParsing.mediumDateFormatter.string(from: next))"
         }
         return [lifecycle, "Season readiness unconfirmed"].compactMap { $0 }.joined(separator: " · ")
@@ -130,7 +131,8 @@ extension ShowDetailPresentation {
         episodesBySeason: [Int: [ShowEpisode]],
         verifiedSeasons: Set<Int>,
         failedSeasons: Set<Int>,
-        now: Date = .now
+        now: Date = .now,
+        timeZone: TimeZone = .current
     ) -> [SeasonChip] {
         WatchGuideRelease.regularSeasons(for: show).map { season in
             let number = season.seasonNumber
@@ -139,12 +141,12 @@ extension ShowDetailPresentation {
                 state = .failed
             } else if verifiedSeasons.contains(number) {
                 state = .complete
-            } else if let premiere = season.airDate, premiere > now {
+            } else if let premiere = season.airDate, !AirDay.isOut(premiere, asOf: now, in: timeZone) {
                 // A season with no date counts as released, as in `releasedSeasons`; its
                 // episodes decide whether it's airing.
                 state = .upcoming
             } else if let episodes = episodesBySeason[number] {
-                let aired = episodes.filter { isAired($0, now: now) }
+                let aired = episodes.filter { isAired($0, now: now, timeZone: timeZone) }
                 state = !aired.isEmpty && aired.count < episodes.count ? .airing : .released
             } else if case let .announced(next, _)? = show.nextEpisodeEvidence, next == number {
                 state = .airing
@@ -156,21 +158,23 @@ extension ShowDetailPresentation {
     }
 
     /// Season 1 when it's listed, otherwise the first released season, otherwise the first one.
-    static func defaultSeason(for show: Show, now: Date = .now) -> Int? {
+    static func defaultSeason(for show: Show, now: Date = .now, timeZone: TimeZone = .current) -> Int? {
         let regular = WatchGuideRelease.regularSeasons(for: show)
         if regular.contains(where: { $0.seasonNumber == 1 }) { return 1 }
-        return (regular.first { $0.airDate.map { $0 <= now } != false } ?? regular.first)?.seasonNumber
+        return (regular.first { $0.airDate.map { AirDay.isOut($0, asOf: now, in: timeZone) } != false } ?? regular.first)?.seasonNumber
     }
 
     /// "10 episodes", "Premieres Mar 1" before an upcoming season's episodes are loaded, or both.
     /// The season itself isn't named: its chip is selected right above. Nil when there's nothing
     /// to say.
-    static func seasonSummary(_ season: ShowSeason, episodes: [ShowEpisode]?, now: Date = .now) -> String? {
+    static func seasonSummary(
+        _ season: ShowSeason, episodes: [ShowEpisode]?, now: Date = .now, timeZone: TimeZone = .current
+    ) -> String? {
         var parts: [String] = []
         if let count = episodes?.count ?? season.episodeCount, count > 0 {
             parts.append(count == 1 ? "1 episode" : "\(count) episodes")
         }
-        if episodes == nil, let premiere = season.airDate, premiere > now {
+        if episodes == nil, let premiere = season.airDate, !AirDay.isOut(premiere, asOf: now, in: timeZone) {
             parts.append("Premieres \(DateParsing.mediumDateFormatter.string(from: premiere))")
         }
         return parts.isEmpty ? nil : parts.joined(separator: " · ")
@@ -192,8 +196,8 @@ extension ShowDetailPresentation {
         let overview: String
     }
 
-    static func episodeRow(_ episode: ShowEpisode, now: Date = .now) -> EpisodeRow {
-        let aired = isAired(episode, now: now)
+    static func episodeRow(_ episode: ShowEpisode, now: Date = .now, timeZone: TimeZone = .current) -> EpisodeRow {
+        let aired = isAired(episode, now: now, timeZone: timeZone)
         let name = episode.name.trimmingCharacters(in: .whitespacesAndNewlines)
         let title = name.isEmpty ? "E\(episode.episodeNumber)" : "E\(episode.episodeNumber) · \(name)"
         let detail: String
@@ -230,8 +234,8 @@ extension ShowDetailPresentation {
         min(season.episodeCount ?? reservedRowLimit, reservedRowLimit)
     }
 
-    static func isAired(_ episode: ShowEpisode, now: Date) -> Bool {
-        episode.airDate.map { $0 <= now } == true
+    static func isAired(_ episode: ShowEpisode, now: Date, timeZone: TimeZone = .current) -> Bool {
+        episode.airDate.map { AirDay.isOut($0, asOf: now, in: timeZone) } == true
     }
 }
 

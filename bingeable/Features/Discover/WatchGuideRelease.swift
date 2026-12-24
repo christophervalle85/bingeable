@@ -4,6 +4,8 @@ import Foundation
 enum WatchGuideRelease {
     struct SeasonVerification: Sendable {
         var completed = Set<Int>()
+        /// The day the latest of them became complete, as an air date.
+        var latestCompletedOn: Date?
         var needsRetry = false
         /// The source refused (429 or 503), so verification stopped early.
         var refused = false
@@ -15,14 +17,17 @@ enum WatchGuideRelease {
         await verifySeasons(for: show, using: repository).completed
     }
 
-    static func verifySeasons(for show: Show, using repository: any ShowRepository) async -> SeasonVerification {
+    static func verifySeasons(
+        for show: Show, using repository: any ShowRepository, asOf: Date = .now
+    ) async -> SeasonVerification {
         var result = SeasonVerification()
-        let reference = show.sampleSnapshotDate ?? .now
+        let reference = show.sampleSnapshotDate ?? asOf
         guard canVerify(show, asOf: reference) else { return result }
         let cutoff = startOfUTCDay(reference)
         let candidates = regularSeasons(for: show).filter { season in
-            (season.episodeCount ?? 0) > 0 && season.airDate.map { $0 < cutoff } != false
-                && canVerifySchedule(for: season.seasonNumber, show: show)
+            (season.episodeCount ?? 0) > 0
+                && season.airDate.map { $0 < cutoff || AirDay.isOut($0, asOf: reference) } != false
+                && canVerifySchedule(for: season.seasonNumber, show: show, releasedOn: season.airDate)
         }
         // Bound each response and keep only one request in flight per title.
         let batchSize = 8
@@ -46,19 +51,25 @@ enum WatchGuideRelease {
                 }
                 if isComplete(season, episodes: episodes, for: show, asOf: reference) {
                     result.completed.insert(season.seasonNumber)
+                    if season.seasonNumber == result.completed.max() {
+                        result.latestCompletedOn = completionDay(of: episodes)
+                    }
                 }
             }
         }
         return result
     }
 
+    /// A season that came out in one day is complete on that day. Any other is from the day after
+    /// its last episode, which may only air in the evening.
     static func isComplete(
-        _ season: ShowSeason, episodes: [ShowEpisode], for show: Show, asOf: Date = .now
+        _ season: ShowSeason, episodes: [ShowEpisode], for show: Show, asOf: Date = .now, timeZone: TimeZone = .current
     ) -> Bool {
         let reference = show.sampleSnapshotDate ?? asOf
         let cutoff = startOfUTCDay(reference)
+        let releaseDay = singleAirDate(of: episodes).flatMap { AirDay.isOut($0, asOf: reference, in: timeZone) ? $0 : nil }
         guard season.seasonNumber > 0, canVerify(show, asOf: reference),
-              canVerifySchedule(for: season.seasonNumber, show: show),
+              canVerifySchedule(for: season.seasonNumber, show: show, releasedOn: releaseDay),
               let count = season.episodeCount, count > 0, episodes.count == count else { return false }
 
         let numbers = Set(episodes.map(\.episodeNumber))
@@ -82,9 +93,38 @@ enum WatchGuideRelease {
             guard episode.seasonNumber == season.seasonNumber,
                   episode.sourceShowID == nil || episode.sourceShowID == show.id,
                   episode.sourceSeasonID == nil || season.sourceSeasonID == nil || episode.sourceSeasonID == season.sourceSeasonID,
-                  let date = episode.airDate, date < cutoff else { return false }
+                  let date = episode.airDate, date < cutoff || releaseDay != nil else { return false }
             return (episode.episodeType == "finale") == (episode.episodeNumber == last)
         }
+    }
+
+    /// The day a complete season became complete, as `isComplete` goes by it.
+    static func completionDay(of episodes: [ShowEpisode]) -> Date? {
+        singleAirDate(of: episodes) ?? episodes.compactMap(\.airDate).max()?.addingTimeInterval(86_400)
+    }
+
+    /// The latest season that has started, if it may have come out in full so recently that it is
+    /// still news. Its episodes decide.
+    static func seasonThatMayHaveJustFinished(
+        _ show: Show, asOf now: Date = .now, timeZone: TimeZone = .current
+    ) -> Int? {
+        guard show.sampleSnapshotDate == nil,
+              let latest = regularSeasons(for: show).last(where: { $0.airDate.map { AirDay.isOut($0, asOf: now, in: timeZone) } == true }),
+              let started = latest.airDate, canVerifySchedule(for: latest.seasonNumber, show: show, releasedOn: started)
+        else { return nil }
+        let last = max(started, show.lastAirDate ?? started)
+        return (0...LibraryNews.days).contains(-AirDay.days(from: now, to: last, in: timeZone)) ? latest.seasonNumber : nil
+    }
+
+    /// The day of the next episode, until it is out.
+    static func upcomingEpisode(of show: Show, asOf now: Date = .now, timeZone: TimeZone = .current) -> Date? {
+        show.nextEpisodeAirDate.flatMap { AirDay.isOut($0, asOf: now, in: timeZone) ? nil : $0 }
+    }
+
+    /// The date all the episodes share, if they do.
+    private static func singleAirDate(of episodes: [ShowEpisode]) -> Date? {
+        guard let date = episodes.first?.airDate, episodes.allSatisfy({ $0.airDate == date }) else { return nil }
+        return date
     }
 
     // Source identifiers and counts must fit the same integer range used by the catalog worker.
@@ -156,6 +196,12 @@ enum WatchGuideRelease {
         return reference < freshnessDeadline(show, fetched: fetched)
     }
 
+    /// Whether the evidence is recent enough, also when the next episode has aired since.
+    static func isWithinLease(_ show: Show, asOf now: Date) -> Bool {
+        guard let fetched = show.evidenceFetchedAt, fetched <= now else { return false }
+        return now < fetched.addingTimeInterval(freshnessWindow(show))
+    }
+
     static func evidenceExpiry(_ show: Show) -> Date? {
         guard show.sampleSnapshotDate == nil, let fetched = show.evidenceFetchedAt else { return nil }
         return freshnessDeadline(show, fetched: fetched)
@@ -202,13 +248,15 @@ enum WatchGuideRelease {
         show.status != .planned && show.status != .pilot && hasFreshEvidence(show, asOf: reference)
     }
 
-    private static func canVerifySchedule(for season: Int, show: Show) -> Bool {
+    /// `releaseDay` is the one day the season came out, if it did. Its episodes can still be listed
+    /// as the next ones on that day.
+    private static func canVerifySchedule(for season: Int, show: Show, releasedOn releaseDay: Date?) -> Bool {
         switch show.nextEpisodeEvidence {
         case .noneScheduled:
             return show.nextEpisodeAirDate == nil
         case let .announced(nextSeason, _):
             guard let nextSeason, nextSeason > 0 else { return false }
-            return nextSeason != season
+            return nextSeason != season || (releaseDay != nil && show.nextEpisodeAirDate == releaseDay)
         case nil:
             return false
         }
