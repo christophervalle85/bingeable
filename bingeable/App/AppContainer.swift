@@ -45,8 +45,8 @@ final class AppContainer: ObservableObject {
         librarySyncService: (any LibrarySyncServicing)? = nil,
         profileSyncService: (any ProfileSyncServicing)? = nil
     ) {
-        let environment = ProcessInfo.processInfo.environment
 #if DEBUG
+        let environment = ProcessInfo.processInfo.environment
         let resetScript = PasswordResetUITestScript(environment: environment)
         let deletionScript = AccountDeletionUITestScript(environment: environment)
         let sessionManager = injectedSession ?? deletionScript?.makeSessionManager()
@@ -55,10 +55,10 @@ final class AppContainer: ObservableObject {
         let sessionManager = injectedSession ?? SessionManager()
 #endif
         self.sessionManager = sessionManager
-        let useFixtureRepositoryForUITests = environment["UI_TEST_USE_FIXTURE_REPOSITORY"] == "1"
-        let useLocalOnlySync = useFixtureRepositoryForUITests || AppConfiguration.isRunningInPreviewHost
 
 #if DEBUG
+        let useFixtureRepositoryForUITests = environment["UI_TEST_USE_FIXTURE_REPOSITORY"] == "1"
+        let useLocalOnlySync = useFixtureRepositoryForUITests || AppConfiguration.isRunningInPreviewHost
         let launch = CatalogLaunch.current
         catalogLaunch = launch
         let discover = launch.discover
@@ -66,6 +66,7 @@ final class AppContainer: ObservableObject {
         let detail = launch.detail
         let localCredentials = launch.preferencesLocked
 #else
+        let useLocalOnlySync = AppConfiguration.isRunningInPreviewHost
         let discover = false
         let search = false
         let detail = false
@@ -136,36 +137,34 @@ final class AppContainer: ObservableObject {
             hasTMDBAPIKey = false
             return
         }
-#endif
         if useFixtureRepositoryForUITests
             || (AppConfiguration.isRunningInPreviewHost && AppConfiguration.discoverPreviewUseFixtureRepository) {
-            self.showRepository = PreviewShowRepository(
+            showRepository = PreviewShowRepository(
                 includeRegionalOffers: useFixtureRepositoryForUITests && environment["UI_TEST_REGIONAL_OFFERS"] == "1"
             )
-            self.hasTMDBAPIKey = false
-        } else {
-#if DEBUG
-            if let local = launch.localRepository() {
-                showRepository = local
-                hasTMDBAPIKey = false
-                return
-            }
-#endif
-            let apiKey = localCredentials ? nil : AppConfiguration.tmdbAPIKey
-            let detailCache = ShowDetailCache(inMemory: localCredentials)
-            let client = TMDBClient(apiKey: apiKey)
-            self.showRepository = TMDBShowRepository(
-                client: client,
-                detailSource: Self.makeDetailSource(
-                    usesCatalog: detail,
-                    regionProvider: regionProvider,
-                    credentials: catalogCredentials
-                ),
-                detailCache: detailCache,
-                regionProvider: regionProvider
-            )
-            self.hasTMDBAPIKey = apiKey?.isEmpty == false
+            hasTMDBAPIKey = false
+            return
         }
+        if let local = launch.localRepository() {
+            showRepository = local
+            hasTMDBAPIKey = false
+            return
+        }
+#endif
+        let apiKey = localCredentials ? nil : AppConfiguration.tmdbAPIKey
+        let detailCache = ShowDetailCache(inMemory: localCredentials)
+        let client = TMDBClient(apiKey: apiKey)
+        self.showRepository = TMDBShowRepository(
+            client: client,
+            detailSource: Self.makeDetailSource(
+                usesCatalog: detail,
+                regionProvider: regionProvider,
+                credentials: catalogCredentials
+            ),
+            detailCache: detailCache,
+            regionProvider: regionProvider
+        )
+        self.hasTMDBAPIKey = apiKey?.isEmpty == false
     }
 
     /// The `showDetail` function when the flag is on; nil keeps the repository on its TMDB client.

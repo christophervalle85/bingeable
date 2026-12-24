@@ -86,20 +86,20 @@ struct bingeableApp: App {
         }
         let profileSettingsStore = injectedSettingsStore ?? ProfileSettingsStore()
         let regionSettings = RegionSettings()
-        let environment = ProcessInfo.processInfo.environment
 
         libraryStore.configure(syncService: appContainer.librarySyncService)
 
         let libraryViewModel = LibraryViewModel(retryHold: appContainer.retryAfterHold)
 #if DEBUG
+        let environment = ProcessInfo.processInfo.environment
         let readinessStore = LibraryReadinessStore(directory: appContainer.catalogLaunch.readinessDirectory)
-#else
-        let readinessStore = LibraryReadinessStore()
-#endif
         if environment["UI_TEST_RESET_LIBRARY"] == "1" {
             readinessStore.removeAll(except: nil)
             readinessStore.remove(scopeID: LibraryStore.guestScopeID)
         }
+#else
+        let readinessStore = LibraryReadinessStore()
+#endif
         let libraryRefreshCoordinator = LibraryRefreshCoordinator(
             viewModel: libraryViewModel,
             libraryStore: libraryStore,
@@ -128,6 +128,7 @@ struct bingeableApp: App {
                 libraryRefreshCoordinator.scopeDidChange(to: libraryStore.activeScopeID)
             }
 
+#if DEBUG
         if environment["UI_TEST_RESET_LIBRARY"] == "1" {
             libraryStore.clearAll()
         }
@@ -140,6 +141,7 @@ struct bingeableApp: App {
             profileSettingsStore.clearAll()
             regionSettings.reset()
         }
+#endif
 
         // After the UI-test reset, so a reset run starts from empty settings. The first value
         // arrives during init: the current account's profile loads before the first frame, so
@@ -208,11 +210,13 @@ struct bingeableApp: App {
                 }
         ]
 
+#if DEBUG
         if let rawSeedCount = environment["UI_TEST_LIBRARY_SEED_COUNT"],
            let seedCount = Int(rawSeedCount),
            seedCount > 0 {
             Self.seedLibraryForUITests(count: seedCount, store: libraryStore)
         }
+#endif
         _appContainer = StateObject(wrappedValue: appContainer)
         _libraryStorage = StateObject(wrappedValue: libraryStorage)
         _libraryStore = StateObject(wrappedValue: libraryStore)
@@ -278,6 +282,7 @@ struct bingeableApp: App {
         }
     }
 
+#if DEBUG
     private static func seedLibraryForUITests(count: Int, store: LibraryStore) {
         for index in 0..<count {
             let show = Show(
@@ -306,4 +311,5 @@ struct bingeableApp: App {
             store.upsert(show: show, shelf: shelf)
         }
     }
+#endif
 }
