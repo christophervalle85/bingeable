@@ -1,22 +1,54 @@
 import SwiftUI
 
+/// The season a tapped alert is about, for the show's page. Two taps are never the same, so the
+/// second also works while that page is open.
+struct AlertSeason: Equatable {
+    let id = UUID()
+    let showID: Int
+    let number: Int
+}
+
 /// Show Detail, opened from Discover, Search and Library. Reads the snapshot store from the
 /// container so the screen's view model can start from a recently loaded copy of the show.
 struct ShowDetailView: View {
     @EnvironmentObject private var appContainer: AppContainer
     @EnvironmentObject private var regionSettings: RegionSettings
     let seedShow: Show
+    let alertSeason: AlertSeason?
 
-    init(seedShow: Show) {
+    init(seedShow: Show, alertSeason: AlertSeason? = nil) {
         self.seedShow = seedShow
+        self.alertSeason = alertSeason
     }
 
     var body: some View {
         ShowDetailScreen(
             seedShow: seedShow,
             snapshots: appContainer.showDetailSnapshots,
-            region: regionSettings.effectiveRegion
+            region: regionSettings.effectiveRegion,
+            alertSeason: alertSeason
         )
+    }
+}
+
+/// Tells the Library that the page was opened, and what it says once it has loaded or the show was
+/// saved from it. A modifier of its own, so that the Library's refreshes don't update the whole
+/// screen.
+struct OpenedShowRecorder: ViewModifier {
+    let showID: Int
+    let shown: Set<String>
+    @EnvironmentObject private var libraryViewModel: LibraryViewModel
+
+    func body(content: Content) -> some View {
+        let isSaved = libraryViewModel.isTracking(showID)
+        content
+            .onAppear(perform: record)
+            .onChange(of: shown) { record() }
+            .onChange(of: isSaved) { record() }
+    }
+
+    private func record() {
+        libraryViewModel.showWasOpened(showID, shown: shown)
     }
 }
 
@@ -44,6 +76,15 @@ private struct ShowDetailScreen: View {
     @State private var barColor: Color?
     /// The system refresh spinner sits behind the cover, so the cover shows its own.
     @State private var isRefreshing = false
+    private let alertSeason: AlertSeason?
+    /// Whether the page still goes to the alert's season as it fills in. Ends once it has, or the
+    /// person moves the page.
+    @State private var followsAlert = false
+    /// The last alert the page went to, so that coming back from another tab doesn't go there again.
+    @State private var followedAlert: UUID?
+    /// Changes as the sections above the seasons fill in. Only kept while following an alert.
+    @State private var contentHeight: CGFloat = 0
+    @AccessibilityFocusState private var focusedSeason: Int?
 
     private nonisolated struct Viewport: Equatable {
         var width: CGFloat = 0
@@ -76,7 +117,8 @@ private struct ShowDetailScreen: View {
 
     /// The view model is made once per screen; a fresh snapshot, if any, is read at that moment.
     /// `region` seeds it once; later changes reach it through `regionDidChange`.
-    init(seedShow: Show, snapshots: ShowDetailSnapshotStore, region: String) {
+    init(seedShow: Show, snapshots: ShowDetailSnapshotStore, region: String, alertSeason: AlertSeason?) {
+        self.alertSeason = alertSeason
         _viewModel = StateObject(wrappedValue: ShowDetailViewModel(seedShow: seedShow, snapshots: snapshots, region: region))
     }
 
@@ -87,6 +129,54 @@ private struct ShowDetailScreen: View {
     }
 
     var body: some View {
+        ScrollViewReader { proxy in
+            page
+                .onScrollPhaseChange { _, phase in
+                    guard phase != .idle else { return }
+                    followsAlert = false
+                    viewModel.pageWasScrolled()
+                }
+                .onScrollGeometryChange(for: CGFloat.self) { $0.contentSize.height } action: { _, height in
+                    if followsAlert { contentHeight = height }
+                }
+                .task(id: alertSeason) {
+                    guard let alertSeason, alertSeason.id != followedAlert else { return }
+                    followedAlert = alertSeason.id
+                    followsAlert = true
+                    await viewModel.openAlertSeason(alertSeason.number, using: appContainer.showRepository)
+                }
+                .task(id: alertPlace) {
+                    guard let alertPlace else { return }
+                    // Without animation: the sections only appear at this moment.
+                    proxy.scrollTo(ShowDetailSection.seasons, anchor: .top)
+                    // VoiceOver goes to the top of a new page by itself, and would undo an earlier move.
+                    guard alertPlace.isFilledIn, (try? await Task.sleep(for: .milliseconds(700))) != nil else { return }
+                    focusedSeason = alertPlace.season
+                    followsAlert = false
+                }
+        }
+    }
+
+    /// Where the page goes for an alert. Each change of it may have moved the seasons.
+    private struct AlertPlace: Equatable {
+        let season: Int
+        let contentHeight: CGFloat
+        let viewport: Viewport
+        let isFilledIn: Bool
+    }
+
+    /// Nil when the page stays where it is.
+    private var alertPlace: AlertPlace? {
+        guard followsAlert, viewModel.isRevealed, let season = viewModel.alertSeason,
+              season == viewModel.selectedSeasonNumber else { return nil }
+        let hasEpisodes = viewModel.seasonEpisodesByNumber[season] != nil || viewModel.failedSeasons.contains(season)
+        return AlertPlace(
+            season: season, contentHeight: contentHeight, viewport: viewport,
+            isFilledIn: hasEpisodes && !viewModel.isCheckingDetails && !viewModel.isLoadingProviders
+        )
+    }
+
+    private var page: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 0) {
                 ShowDetailHeroSection(
@@ -177,6 +267,7 @@ private struct ShowDetailScreen: View {
         // white chevron that blends in (swipe-back stays on, see SwipeBackGesture.swift).
         .navigationBarBackButtonHidden(true)
         .keepsBackButtonClear()
+        .modifier(OpenedShowRecorder(showID: viewModel.show.id, shown: viewModel.newsTopics))
         // The screen keeps its name for VoiceOver and the back menu; only the visible title waits
         // until the cover has scrolled away.
         .navigationTitle(viewModel.show.name)
@@ -237,7 +328,7 @@ private struct ShowDetailScreen: View {
         case .whereToWatch:
             ShowDetailWhereToWatchSection(viewModel: viewModel, selectedServices: selectedServices)
         case .seasons:
-            ShowDetailSeasonsSection(viewModel: viewModel)
+            ShowDetailSeasonsSection(viewModel: viewModel, focusedSeason: $focusedSeason)
         case .cast:
             ShowDetailCastSection(cast: viewModel.show.cast ?? [])
         case .footer:

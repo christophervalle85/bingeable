@@ -170,6 +170,125 @@ struct WatchGuideReleaseTests {
         #expect(WatchGuideRelease.evidenceExpiry(open) == fetched.addingTimeInterval(9 * Self.day))
     }
 
+    // MARK: - Seasons that come out in one day
+
+    /// Midnight UTC of the release day, as every air date is stored.
+    private let releaseDay = Date(timeIntervalSince1970: 1_728_000_000)
+    private static let hour: TimeInterval = 3_600
+    private let central = TimeZone(secondsFromGMT: -6 * 3_600)!
+    private let tokyo = TimeZone(secondsFromGMT: 9 * 3_600)!
+
+    @Test("A season that came out in one day is complete from the start of that day where the person is")
+    func oneDaySeason() {
+        let show = streamed(at: releaseDay)
+        func isComplete(_ time: Date, _ zone: TimeZone) -> Bool {
+            WatchGuideRelease.isComplete(show.seasons![1], episodes: dropped([0, 0, 0]), for: show, asOf: time, timeZone: zone)
+        }
+        #expect(!isComplete(releaseDay.addingTimeInterval(-1), .gmt))
+        #expect(isComplete(releaseDay, .gmt))
+        // The evening before in Chicago.
+        #expect(!isComplete(releaseDay.addingTimeInterval(6 * Self.hour - 1), central))
+        #expect(isComplete(releaseDay.addingTimeInterval(6 * Self.hour), central))
+        // Already the release day in Tokyo, but not yet in UTC.
+        #expect(!isComplete(releaseDay.addingTimeInterval(-Self.hour), tokyo))
+        #expect(isComplete(releaseDay, tokyo))
+    }
+
+    @Test("It is complete too while its episodes are still listed as the next ones, but not with a later one scheduled")
+    func oneDaySeasonStillListedAsNext() {
+        let now = releaseDay.addingTimeInterval(12 * Self.hour)
+        for (next, episode, isComplete) in [(0.0, 1, true), (0, 3, true), (7, 4, false)] {
+            let show = streamed(
+                at: now, next: releaseDay.addingTimeInterval(next * Self.day),
+                evidence: .announced(seasonNumber: 2, episodeNumber: episode)
+            )
+            #expect(WatchGuideRelease.isComplete(
+                show.seasons![1], episodes: dropped([0, 0, 0]), for: show, asOf: now, timeZone: .gmt
+            ) == isComplete)
+        }
+    }
+
+    @Test("Any other season is complete only from the day after its last episode", arguments: [[-14, -7, 0], [-1, -1, 0], [0, 0, 7]])
+    func otherSeasons(days: [Double]) {
+        let last = releaseDay.addingTimeInterval(days[2] * Self.day)
+        let show = streamed(at: last)
+        func isComplete(_ time: Date) -> Bool {
+            WatchGuideRelease.isComplete(show.seasons![1], episodes: dropped(days), for: show, asOf: time, timeZone: .gmt)
+        }
+        #expect(!isComplete(last.addingTimeInterval(24 * Self.hour - 1)))
+        #expect(isComplete(last.addingTimeInterval(24 * Self.hour)))
+    }
+
+    @Test("A first episode listed alone isn't a season that came out in one day")
+    func onlyTheFirstEpisodeListed() {
+        let show = streamed(at: releaseDay, episodeCount: 1)
+        let premiere = ShowEpisode(
+            episodeNumber: 1, name: "Premiere", airDate: releaseDay, overview: "", runtimeMinutes: 40,
+            seasonNumber: 2, episodeType: "standard"
+        )
+        #expect(!WatchGuideRelease.isComplete(show.seasons![1], episodes: [premiere], for: show, asOf: releaseDay, timeZone: .gmt))
+    }
+
+    @Test("A season is looked up on its release day, and marked complete on the show's page")
+    func releaseDayOnTheShowPage() async {
+        // Noon UTC, when the day has begun almost everywhere.
+        let show = streamed(at: releaseDay.addingTimeInterval(12 * Self.hour), isSample: true)
+        let repository = EpisodeRepository(show: show, episodes: [1: airedEpisodes(season: 1), 2: dropped([0, 0, 0])])
+        let viewModel = ShowDetailViewModel(seedShow: show)
+        await viewModel.load(using: repository)
+        #expect(viewModel.verifiedSeasons.map(\.number) == [1, 2])
+        #expect(await WatchGuideRelease.verifySeasons(for: show, using: repository).completed == [1, 2])
+    }
+
+    @Test("The page tells the Library that a season is complete, once it says so")
+    func pageTopics() async {
+        let today = Date(timeIntervalSince1970: (Date.now.timeIntervalSince1970 / Self.day).rounded(.down) * Self.day)
+        let finale = today.addingTimeInterval(-2 * Self.day)
+        let show = Show(
+            id: 1, name: "Weekly", posterPath: nil, overview: "", genres: [], status: .returningSeries,
+            lastAirDate: finale, nextEpisodeAirDate: nil, airedEpisodeCount: nil,
+            seasons: [ShowSeason(seasonNumber: 1, name: "Season 1", airDate: finale.addingTimeInterval(-40 * Self.day), episodeCount: 2)],
+            nextEpisodeEvidence: .noneScheduled, evidenceFetchedAt: .now
+        )
+        let episodes = [finale.addingTimeInterval(-7 * Self.day), finale].enumerated().map { index, date in
+            ShowEpisode(
+                episodeNumber: index + 1, name: "", airDate: date, overview: "", runtimeMinutes: 40, seasonNumber: 1,
+                episodeType: index == 1 ? "finale" : "standard"
+            )
+        }
+        let viewModel = ShowDetailViewModel(seedShow: show)
+        #expect(viewModel.newsTopics == [])
+        await viewModel.load(using: EpisodeRepository(show: show, episodes: [1: episodes]))
+        #expect(viewModel.newsTopics == ["out-1"])
+    }
+
+    private func streamed(
+        at time: Date, next: Date? = nil, evidence: NextEpisodeEvidence = .noneScheduled, episodeCount: Int = 3,
+        isSample: Bool = false
+    ) -> Show {
+        Show(
+            id: 1, name: "Streamed", posterPath: nil, overview: "", genres: [], status: .returningSeries,
+            lastAirDate: releaseDay, nextEpisodeAirDate: next, airedEpisodeCount: nil,
+            seasons: [
+                ShowSeason(seasonNumber: 1, name: "Season 1", airDate: past, episodeCount: 2),
+                ShowSeason(seasonNumber: 2, name: "Season 2", airDate: releaseDay, episodeCount: episodeCount)
+            ],
+            declaredSeasonCount: 2, declaredEpisodeCount: nil, nextEpisodeEvidence: evidence,
+            evidenceFetchedAt: time.addingTimeInterval(-11 * Self.hour), sampleSnapshotDate: isSample ? time : nil
+        )
+    }
+
+    /// Season 2, each episode this many days after the release.
+    private func dropped(_ days: [Double]) -> [ShowEpisode] {
+        days.enumerated().map { index, day in
+            ShowEpisode(
+                episodeNumber: index + 1, name: "Episode \(index + 1)",
+                airDate: releaseDay.addingTimeInterval(day * Self.day), overview: "", runtimeMinutes: 40,
+                seasonNumber: 2, episodeType: index == days.count - 1 ? "finale" : "standard"
+            )
+        }
+    }
+
     /// `evidence` defaults to `.noneScheduled` without a next date and an announced episode with one;
     /// pass `.some(nil)` for a show whose source didn't say.
     private func tierShow(status: ShowStatus, lastAirDate: Date, next: Date? = nil, fetched: Date,

@@ -166,6 +166,104 @@ struct ShowDetailSeasonsTests {
         #expect(model.seasonEpisodesByNumber[1]?.map(\.name) == ["Pilot"])
     }
 
+    // MARK: - From an alert
+
+    /// Six seasons out and a seventh from tomorrow, as the details list them.
+    private var listed: Show {
+        let today = Date.now
+        return show(seasons: (1...7).map { number in
+            season(number, airDate: today.addingTimeInterval(number == 7 ? 2 * day : Double(number - 7) * 100 * day))
+        })
+    }
+
+    @Test("A tapped alert opens its season, whether the details come first or later", arguments: [3, 6, 7], [true, false])
+    func alertSeason(number: Int, isKnown: Bool) async {
+        let repository = SeasonsRepository(show: listed)
+        let model = ShowDetailViewModel(seedShow: isKnown ? listed : show(seasons: []))
+        await model.openAlertSeason(number, using: repository)
+        #expect(model.selectedSeasonNumber == (isKnown ? number : nil))
+        #expect((model.seasonEpisodesByNumber[number] != nil) == isKnown)
+        await model.load(using: repository)
+        #expect(model.selectedSeasonNumber == number)
+        #expect(model.alertSeason == number)
+        #expect(model.seasonEpisodesByNumber[number] != nil)
+    }
+
+    @Test("The season of an alert is among the first to load")
+    func alertSeasonLoadsFirst() async {
+        let repository = SeasonsRepository(show: listed)
+        let model = ShowDetailViewModel(seedShow: show(seasons: []))
+        await model.openAlertSeason(2, using: repository)
+        await model.load(using: repository)
+        #expect(Set(await repository.requests.prefix(5)) == [1, 2, 4, 5, 6])
+    }
+
+    @Test("A season that the show doesn't list changes nothing", arguments: [0, 8, 999_999_999])
+    func alertSeasonNotListed(number: Int) async {
+        let repository = SeasonsRepository(show: listed)
+        let model = ShowDetailViewModel(seedShow: listed)
+        await model.openAlertSeason(number, using: repository)
+        #expect(model.selectedSeasonNumber == 1)
+        #expect(await repository.requests.isEmpty)
+        await model.load(using: repository)
+        #expect(model.selectedSeasonNumber == 1)
+        #expect(await !repository.requests.contains(number))
+    }
+
+    @Test("With the show already open, the next alert changes its season")
+    func alertWhileOpen() async {
+        let repository = SeasonsRepository(show: listed)
+        let model = ShowDetailViewModel(seedShow: listed)
+        await model.load(using: repository)
+        model.pageWasScrolled()
+        #expect(model.selectedSeasonNumber == 1)
+        await model.openAlertSeason(7, using: repository)
+        #expect(model.selectedSeasonNumber == 7)
+        #expect(model.seasonEpisodesByNumber[7] != nil)
+    }
+
+    @Test("The episodes of an alert's season still arrive after leaving the page or tapping the alert again", arguments: [false, true])
+    func alertSeasonAfterLeaving(tapsAgain: Bool) async {
+        let repository = SeasonsRepository(show: listed)
+        let model = ShowDetailViewModel(seedShow: listed)
+        await model.load(using: repository)
+        await repository.hold(true)
+        // The page cancels its own work in both cases.
+        let first = Task { await model.openAlertSeason(7, using: repository) }
+        #expect(await ProfileTestSupport.waitUntil { model.selectedSeasonNumber == 7 })
+        while await !repository.requests.contains(7) { await Task.yield() }
+        first.cancel()
+        let second = tapsAgain ? Task { await model.openAlertSeason(7, using: repository) } : nil
+        try? await Task.sleep(for: .milliseconds(20))
+        await repository.hold(false)
+        await first.value
+        await second?.value
+        #expect(model.seasonEpisodesByNumber[7] != nil)
+        #expect(await repository.requests.filter { $0 == 7 }.count == 1)
+    }
+
+    @Test("Someone who picked a season, or is reading one, keeps it when the details arrive", arguments: [true, false])
+    func alertAfterMoving(picks: Bool) async {
+        let older = show(seasons: [season(1, airDate: now.addingTimeInterval(-900 * day)), season(2, airDate: now.addingTimeInterval(-800 * day))])
+        let repository = SeasonsRepository(show: listed)
+        let model = ShowDetailViewModel(seedShow: older)
+        await model.openAlertSeason(6, using: repository)
+        if picks { await model.selectSeason(2, using: repository) } else { model.pageWasScrolled() }
+        await model.load(using: repository)
+        #expect(model.selectedSeasonNumber == (picks ? 2 : 1))
+        #expect(model.alertSeason == nil)
+    }
+
+    @Test("Someone who scrolled before any season was listed still gets the alert's")
+    func alertAfterScrollingAnEmptyPage() async {
+        let repository = SeasonsRepository(show: listed)
+        let model = ShowDetailViewModel(seedShow: show(seasons: []))
+        await model.openAlertSeason(6, using: repository)
+        model.pageWasScrolled()
+        await model.load(using: repository)
+        #expect(model.selectedSeasonNumber == 6)
+    }
+
     // MARK: - Fixtures
 
     private func show(seasons: [ShowSeason]) -> Show {
@@ -175,12 +273,66 @@ struct ShowDetailSeasonsTests {
         )
     }
 
+    @Test("The evening before a release in Chicago, the page says it is still to come, as the Library does")
+    func eveningBefore() {
+        let central = TimeZone(secondsFromGMT: -6 * 3_600)!
+        let releaseDay = Date(timeIntervalSince1970: 1_797_120_000)
+        let midnight = releaseDay.addingTimeInterval(6 * 3_600)
+        let show = Show(
+            id: 1, name: "Harbor Nine", posterPath: nil, overview: "", genres: [], status: .returningSeries,
+            lastAirDate: nil, nextEpisodeAirDate: releaseDay, airedEpisodeCount: nil,
+            seasons: [season(2, airDate: releaseDay), season(3, airDate: releaseDay.addingTimeInterval(-90 * day))],
+            nextEpisodeEvidence: .announced(seasonNumber: 2, episodeNumber: 1), evidenceFetchedAt: nil
+        )
+        let first = ShowEpisode(episodeNumber: 1, name: "", airDate: releaseDay, overview: "", runtimeMinutes: nil)
+        for (now, isOut) in [(midnight.addingTimeInterval(-1), false), (midnight, true)] {
+            let chips = ShowDetailPresentation.seasonChips(
+                show: show, episodesBySeason: [:], verifiedSeasons: [], failedSeasons: [], now: now, timeZone: central
+            )
+            #expect((chips.first?.state == .upcoming) == !isOut)
+            #expect(ShowDetailPresentation.defaultSeason(for: show, now: now, timeZone: central) == (isOut ? 2 : 3))
+            #expect(ShowDetailPresentation.episodeRow(first, now: now, timeZone: central).isAired == isOut)
+            let summary = ShowDetailPresentation.seasonSummary(show.seasons![0], episodes: nil, now: now, timeZone: central)
+            #expect(summary?.contains("Premieres") == !isOut)
+            let line = ShowDetailPresentation.statusLine(
+                show: show, verifiedSeasons: [], isFullSeries: false, isChecking: false, now: now, timeZone: central
+            )
+            #expect(line.hasPrefix("Next episode") == !isOut)
+            #expect(WatchGuideRelease.upcomingEpisode(of: show, asOf: now, timeZone: central) == (isOut ? nil : releaseDay))
+            let onlyNew = self.show(seasons: [season(1, airDate: releaseDay)])
+            #expect((ShowFacts.yearsAired(for: onlyNew, now: now, timeZone: central) == "Upcoming") == !isOut)
+        }
+    }
+
     private func season(_ number: Int, airDate: Date?, episodes: Int? = 2) -> ShowSeason {
         ShowSeason(seasonNumber: number, name: "Season \(number)", airDate: airDate, episodeCount: episodes)
     }
 
     private func episode(_ number: Int, aired date: Date?) -> ShowEpisode {
         ShowEpisode(episodeNumber: number, name: "Episode \(number)", airDate: date, overview: "", runtimeMinutes: 45)
+    }
+}
+
+private actor SeasonsRepository: ShowRepository {
+    let show: Show
+    private(set) var requests: [Int] = []
+    private var isHeld = false
+
+    init(show: Show) { self.show = show }
+
+    /// While held, episodes don't arrive.
+    func hold(_ isHeld: Bool) { self.isHeld = isHeld }
+
+    func trendingShows() async throws -> [Show] { [] }
+    func popularShows() async throws -> [Show] { [] }
+    func searchShows(query: String) async throws -> [Show] { [] }
+    func showDetail(showID: Int) async throws -> Show { show }
+    func watchProviders(showID: Int) async throws -> [WatchProvider] { [] }
+    func clearCache() async {}
+    func seasonEpisodes(showID: Int, seasonNumber: Int) async throws -> [ShowEpisode] {
+        requests.append(seasonNumber)
+        while isHeld { await Task.yield() }
+        return [ShowEpisode(episodeNumber: 1, name: "One", airDate: nil, overview: "", runtimeMinutes: nil)]
     }
 }
 
