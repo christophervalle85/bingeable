@@ -92,8 +92,9 @@ struct StoredDataView: View {
 
     /// An account's list of shows is never deleted by turning alerts off, so it can't be put back.
     static func scrambledCode(isGuest: Bool, deviceName: String) -> String {
-        "For about two days, a scrambled code stays too. It stops a late message from this \(deviceName) from "
+        "After you turn alerts off or sign out, a scrambled code stays for about two days. It stops a late message from this \(deviceName) from "
             + (isGuest ? "putting your list back." : "turning alerts back on.")
+            + " Deleting your account doesn\u{2019}t add one."
     }
 
     private func heading(_ text: String) -> some View {
