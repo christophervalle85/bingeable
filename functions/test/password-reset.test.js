@@ -28,14 +28,14 @@ const users = () => [
 
 // Each case runs against the in-memory database, and against the Firestore
 // emulator when one is running.
-function both(name, body) {
-  test(name, async () => body(await resetHarness({db: memoryFirestore(), auth: memoryAuth(users())})));
+function both(name, body, options = {}) {
+  test(name, async () => body(await resetHarness({db: memoryFirestore(), auth: memoryAuth(users()), ...options})));
   test(name + " (Firestore emulator)", {
     skip: offline ? false : "Set FIRESTORE_EMULATOR_HOST to a loopback Firestore emulator",
   }, async () => {
     const db = new Firestore({projectId: "demo-reset-" + randomBytes(5).toString("hex")});
     try {
-      await body(await resetHarness({db, auth: memoryAuth(users())}));
+      await body(await resetHarness({db, auth: memoryAuth(users()), ...options}));
     } finally {
       await db.terminate();
     }
@@ -43,6 +43,12 @@ function both(name, body) {
 }
 
 const network = i => `203.0.113.${i}`;
+
+/** Requests and checks a code; resolves to what completing needs. */
+async function verified(h, email, options) {
+  const {challengeId, code} = await h.start(email, options);
+  return {challengeId, ticket: (await h.verify(challengeId, code, options)).body.ticket};
+}
 const challenges = async h => (await h.db.collection(CHALLENGES).get()).docs.map(doc => doc.data());
 
 both("a code sent by email changes the password once, signs other sessions out and sends a notice", async h => {
@@ -531,8 +537,158 @@ test("refused calls never read the limits everyone shares", async () => {
   for (let i = 0; i < 30; i++) await h.complete(challengeId, "x".repeat(43), undefined, {network: network(4)});
   h.clock.now += MINUTE;
   assert.deepEqual(await shared(() => h.complete(challengeId, ticket, undefined, {network: network(4)})), [429, false, false]);
-  assert.deepEqual(await shared(() => h.complete(challengeId, ticket)), [200, false, true]);
+  assert.deepEqual(await shared(() => h.complete(challengeId, ticket)), [200, true, true]);
 });
+
+const addAccount = (h, uid) => h.auth.accounts.set(uid, {uid, email: `${uid}@example.test`, disabled: false,
+  providerData: [{providerId: "password"}]});
+/** How many events the limit on new requests and the day's sends hold. */
+const counted = async h => Promise.all([GLOBAL, SENDS].map(async path => (await h.db.doc(path).get()).data()?.at.length ?? 0));
+
+both("finished resets stop new requests before the day's emails run out, so nobody waits for a code in vain", async h => {
+  const outcomes = [];
+  for (let i = 0; i < 26; i++) {
+    addAccount(h, `person${i}`);
+    const sent = h.mailer.outbox.length;
+    const options = {network: network(i)};
+    const {code, body} = await h.post("requestPasswordReset", {email: `person${i}@example.test`}, options);
+    await h.work();
+    outcomes.push([code, h.mailer.outbox.length - sent]);
+    if (code !== 202) {
+      assert.deepEqual(body, UNAVAILABLE);
+      continue;
+    }
+    const {ticket} = (await h.verify(body.challengeId, h.lastCode(), options)).body;
+    assert.equal((await h.complete(body.challengeId, ticket, undefined, options)).code, 200);
+  }
+  // Every accepted request got its code; the rest were told straight away.
+  assert.deepEqual(outcomes, [...Array(20).fill([202, 1]), ...Array(6).fill([503, 0])]);
+  assert.equal(h.mailer.outbox.length, 40);
+  // The same for an address without an account.
+  assert.deepEqual((await h.post("requestPasswordReset", {email: "nobody@example.test"}, {network: network(99)})).body, UNAVAILABLE);
+}, {dailySends: "50"});
+
+both("a reset under way can be finished after new requests have stopped", async h => {
+  // Four are allowed. One has a ticket, one a code, and two are waiting for theirs.
+  const first = await verified(h, "known@example.test");
+  const second = await h.start("second@example.test");
+  for (const uid of ["third", "fourth"]) {
+    addAccount(h, uid);
+    assert.equal((await h.post("requestPasswordReset", {email: `${uid}@example.test`})).code, 202);
+  }
+  h.clock.now += MINUTE;
+  assert.deepEqual((await h.post("requestPasswordReset", {email: "nobody@example.test"})).body, UNAVAILABLE);
+  assert.deepEqual((await h.post("requestPasswordReset", {challengeId: second.challengeId})).body, UNAVAILABLE);
+  assert.equal((await h.complete(first.challengeId, first.ticket, "first new password")).code, 200);
+  await h.work();
+  assert.deepEqual(h.mailer.outbox.map(({to}) => to.split("@")[0]).toSorted(), ["fourth", "known", "known", "second", "third"]);
+  // The day's emails are used up, and the others still finish.
+  const {ticket} = (await h.verify(second.challengeId, second.code)).body;
+  assert.equal((await h.complete(second.challengeId, ticket, "second new password")).code, 200);
+  assert.deepEqual(["known", "second"].map(uid => h.auth.accounts.get(uid).password), ["first new password", "second new password"]);
+}, {dailySends: "5"});
+
+both("a password Firebase refuses counts nothing towards the day, however often", async h => {
+  const {challengeId, ticket} = await verified(h, "known@example.test");
+  assert.deepEqual(await counted(h), [1, 1]);
+  h.auth.fail.updateUser = failure("auth/weak-password");
+  for (let i = 0; i < 3; i++) {
+    assert.equal((await h.complete(challengeId, ticket)).code, 400);
+    assert.deepEqual(await counted(h), [1, 1]);
+  }
+  h.auth.fail = {};
+  assert.equal((await h.complete(challengeId, ticket)).code, 200);
+  assert.deepEqual(await counted(h), [2, 2]);
+});
+
+both("release takes back only what its own consume counted, once", async h => {
+  const store = createPasswordResetStore(h.db, {hashKey: HASH_KEY, dailySends: 1000, now: () => h.clock.now,
+    retry: {sleep: async () => {}}});
+  const read = async () => Promise.all([GLOBAL, SENDS].map(async path => (await h.db.doc(path).get()).data()));
+  const holds = async times => {
+    for (const {at} of await read()) assert.deepEqual(at.map(time => time - asked), times);
+  };
+  const asked = h.clock.now;
+  addAccount(h, "third");
+  const [known, second, third] = [await verified(h, "known@example.test"), await verified(h, "second@example.test"),
+    await verified(h, "third@example.test")];
+  // Two at the same millisecond, one a second later, and the release later still.
+  h.clock.now = asked + 1000;
+  const {call} = await store.consume({...known, network: null});
+  await store.consume({...second, network: null});
+  h.clock.now = asked + 2000;
+  await store.consume({...third, network: null});
+  h.clock.now = asked + 3000;
+  await store.release({challengeId: known.challengeId, call: "another call"});
+  await holds([0, 0, 0, 1000, 1000, 2000]);
+  const purge = (await read()).map(({purgeAt}) => purgeAt.toMillis());
+  for (let i = 0; i < 3; i++) {
+    await store.release({challengeId: known.challengeId, call});
+    await holds([0, 0, 0, 1000, 2000]);
+  }
+  assert.deepEqual((await read()).map(({purgeAt}) => purgeAt.toMillis()), purge);
+  // Late, after the ticket was spent again.
+  const again = await store.consume({...known, network: null});
+  await store.release({challengeId: known.challengeId, call});
+  await holds([0, 0, 0, 1000, 2000, 3000]);
+  // Nothing left to take back: the counters have been cleaned up.
+  for (const path of [GLOBAL, SENDS]) await h.db.doc(path).delete();
+  await store.release({challengeId: known.challengeId, call: again.call});
+  assert.deepEqual(await read(), [undefined, undefined]);
+});
+
+test("nothing is taken back once another reset of the same account has finished", async () => {
+  const h = await memory();
+  const first = await verified(h, "known@example.test");
+  const update = h.auth.updateUser;
+  // The second one starts and finishes while Firebase is refusing the first one's password.
+  h.auth.updateUser = async () => {
+    h.auth.updateUser = update;
+    const second = await verified(h, "known@example.test");
+    assert.equal((await h.complete(second.challengeId, second.ticket, "the second password")).code, 200);
+    throw failure("auth/weak-password");
+  };
+  assert.equal((await h.complete(first.challengeId, first.ticket)).code, 400);
+  assert.equal(h.auth.accounts.get("known").password, "the second password");
+  assert.deepEqual(await counted(h), [4, 4]);
+});
+
+test("a release whose reply was lost takes back one count", async () => {
+  const h = await memory({retry: {sleep: async () => {}}});
+  const {challengeId, ticket} = await verified(h, "known@example.test");
+  h.auth.fail.updateUser = failure("auth/weak-password");
+  // The first transaction is the consume, the second the release.
+  h.db.hooks.push(() => {}, stage => { if (stage === "after") throw failure(14); });
+  assert.equal((await h.complete(challengeId, ticket)).code, 400);
+  assert.equal(h.db.hooks.length, 0);
+  assert.deepEqual(await counted(h), [1, 1]);
+});
+
+test("resets finished at the same moment are each counted once", async () => {
+  const h = await memory();
+  const ready = [];
+  for (let i = 0; i < 8; i++) {
+    addAccount(h, `person${i}`);
+    ready.push(await verified(h, `person${i}@example.test`, {network: network(i)}));
+  }
+  const results = await Promise.all(ready.map(({challengeId, ticket}, i) =>
+    h.complete(challengeId, ticket, undefined, {network: network(i)})));
+  assert.deepEqual(results.map(({code}) => code), Array(8).fill(200));
+  assert.ok(h.db.aborted > 0);
+  assert.deepEqual(await counted(h), [16, 16]);
+});
+
+both("a finished reset stops counting exactly 24 hours later", async h => {
+  const ready = [await verified(h, "known@example.test"), await verified(h, "second@example.test")];
+  h.clock.now += MINUTE;
+  for (const {challengeId, ticket} of ready) assert.equal((await h.complete(challengeId, ticket)).code, 200);
+  const ask = async i => (await h.post("requestPasswordReset", {email: `nobody${i}@example.test`}, {network: network(i)})).code;
+  // The two requests have expired and the two finished resets haven't.
+  h.clock.now += DAY - 1;
+  assert.deepEqual([await ask(1), await ask(2), await ask(3)], [202, 202, 503]);
+  h.clock.now += 1;
+  assert.deepEqual([await ask(4), await ask(5), await ask(6)], [202, 202, 503]);
+}, {dailySends: "5"});
 
 test("a flood is answered from memory, before Firestore or Auth", async () => {
   const h = await memory();
@@ -722,21 +878,20 @@ test("email goes only to allowed recipients, under the account and daily caps", 
   await h.work();
   assert.equal(h.mailer.outbox.length, 0);
 
-  // Four requests are allowed. Two finished resets add two notices, so the
-  // sixth email would be the last request's code.
+  // Four requests are allowed. Two resets finish before the last two codes are
+  // sent, so the sixth email would be the last request's code.
   const daily = await memory({dailySends: "5"});
-  for (const email of ["known@example.test", "second@example.test"]) {
-    const {challengeId, code} = await daily.start(email);
-    await daily.complete(challengeId, (await daily.verify(challengeId, code)).body.ticket);
+  const ready = [await verified(daily, "known@example.test"), await verified(daily, "second@example.test")];
+  for (const uid of ["third", "fourth"]) {
+    addAccount(daily, uid);
+    assert.equal((await daily.post("requestPasswordReset", {email: `${uid}@example.test`})).code, 202);
   }
-  for (const email of ["known@example.test", "second@example.test"]) {
-    assert.equal((await daily.post("requestPasswordReset", {email})).code, 202);
-    await daily.work();
-  }
+  for (const {challengeId, ticket} of ready) assert.equal((await daily.complete(challengeId, ticket)).code, 200);
+  await daily.work();
   assert.equal(daily.mailer.outbox.length, 5);
   assert.equal(daily.logs.filter(({message}) => message === "Password reset emails reached the daily limit").length, 1);
   // The account is recorded even so, for a resend.
-  assert.deepEqual((await challenges(daily)).map(({uid}) => uid).sort(), ["known", "known", "second", "second"]);
+  assert.deepEqual((await challenges(daily)).map(({uid}) => uid).sort(), ["fourth", "known", "second", "third"]);
 
   // An account keeps its own six a day when its address changes.
   const moved = await memory();

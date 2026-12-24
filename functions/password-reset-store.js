@@ -33,8 +33,8 @@ const GLOBAL_DAILY = 500;
 const ACCOUNT_CHALLENGES = [[HOUR, 3], [DAY, 6]];
 const ACCOUNT_EMAILS = [[DAY, 6]];
 const MAX_DAILY_SENDS = 10_000;
-// The day's accepted requests stop at this share of the day's emails, which
-// leaves room for the "password changed" ones.
+// New requests stop at this share of the day's emails, which leaves room for
+// the resets still in progress.
 const REQUEST_SHARE = 0.8;
 const MAX_RETRY_AFTER_SECONDS = 3600;
 
@@ -85,8 +85,8 @@ function createPasswordResetStore(db, {hashKey, dailySends, now = Date.now, retr
   const ticketFor = (ref, data) => mac("ticket", ref.id, data.uid, data.generation, data.verifiedAt);
   const sends = {scope: "sends", key: "all", windows: [[DAY, dailySends]]};
   const dailyRequests = Math.max(1, Math.min(GLOBAL_DAILY, Math.floor(dailySends * REQUEST_SHARE)));
-  // Counts accepted requests only, whoever they are for, so reaching it says
-  // nothing about an address.
+  // Counts accepted requests, whoever they are for, and finished resets, which
+  // send a second email. Reaching it says nothing about an address.
   const requests = {scope: "global", key: "requests", windows: [[HOUR, GLOBAL_HOURLY], [DAY, dailyRequests]]};
 
   const isOn = snapshot => snapshot.data()?.enabled === true;
@@ -112,6 +112,13 @@ function createPasswordResetStore(db, {hashKey, dailySends, now = Date.now, retr
         for (const {ref, windows, events} of states) {
           const oldest = at - Math.max(...windows.map(([ms]) => ms));
           tx.set(ref, {at: [...events.filter(time => time > oldest), at], purgeAt: new Date(at + PURGE_MS)});
+        }
+      },
+      /** Undoes one `record` made at `time`, where it is still counted. */
+      takeBack(time) {
+        for (const {ref, events} of states) {
+          const i = events.indexOf(time);
+          if (i >= 0) tx.set(ref, {at: events.toSpliced(i, 1)}, {merge: true});
         }
       },
     };
@@ -241,8 +248,9 @@ function createPasswordResetStore(db, {hashKey, dailySends, now = Date.now, retr
         .map(([field, value]) => tx.get(db.collection(CHALLENGES).where(field, "==", value))));
       const others = new Map(found.flatMap(({docs}) => docs).map(doc => [doc.id, doc]));
       others.delete(ref.id);
-      // The "password changed" email counts towards the day's sends but is never held back.
-      const daily = await readLimits(tx, [sends], at);
+      // The "password changed" email counts towards the day's sends and the limit
+      // on new requests, but is never held back.
+      const daily = await readLimits(tx, [requests, sends], at);
       caller.record();
       daily.record();
       // Clearing closedBy keeps `release` from reopening one of these.
@@ -256,13 +264,20 @@ function createPasswordResetStore(db, {hashKey, dailySends, now = Date.now, retr
 
   /**
    * Reopens the ticket that `call` spent, after Firebase refused the password
-   * itself, so nothing was changed. A ticket spent again since stays spent.
+   * itself, so nothing was changed and no email is due. Repeating this changes
+   * nothing. A ticket spent again since, or closed by another reset, stays
+   * closed, and what this call counted then stays counted.
    */
   function release({challengeId, call}) {
     const ref = challengeRef(challengeId);
-    return run(async tx => {
+    return run(async (tx, at) => {
       const data = (await tx.get(ref)).data();
-      if (data?.closedBy === call) tx.set(ref, {closedAt: null, closedBy: null}, {merge: true});
+      if (data?.closedBy === call) {
+        const daily = await readLimits(tx, [requests, sends], at);
+        // `consume` recorded both at the time it closed the challenge.
+        daily.takeBack(data.closedAt);
+        tx.set(ref, {closedAt: null, closedBy: null}, {merge: true});
+      }
       return {outcome: "released"};
     });
   }

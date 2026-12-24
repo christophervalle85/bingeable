@@ -134,6 +134,24 @@ test("the right code sent at once gives one ticket, and the ticket works once", 
   assert.equal((await signIn(h.email, passwords[completed.findIndex(res => res.code === 200)])).ok, true);
 });
 
+test("resets finished at once on two instances stop new requests", {skip}, async t => {
+  const h = await setUp(t, {dailySends: "10"});
+  const ready = [];
+  for (let i = 0; i < 4; i++) {
+    const email = `finish-${randomUUID()}@example.test`;
+    await h.auth.createUser({email, password: randomUUID()});
+    const {challengeId, code} = await h.start(email);
+    ready.push({challengeId, ticket: (await h.verify(challengeId, code)).body.ticket});
+  }
+  // Eight are allowed: four requests, and now four finished resets.
+  const finished = await Promise.all(ready.map(({challengeId, ticket}, i) =>
+    h.complete(challengeId, ticket, randomUUID(), {via: i % 2 ? h.second : h.api, network: `203.0.113.${i + 1}`})));
+  assert.deepEqual(finished.map(({code}) => code), Array(4).fill(200));
+  assert.equal(h.mailer.outbox.length, 8);
+  const refused = await h.post("requestPasswordReset", {email: h.email}, {network: "203.0.113.50"});
+  assert.deepEqual([refused.code, refused.body], [503, {error: "unavailable"}]);
+});
+
 test("requests sent at once to two instances stay within the network and account limits", {skip}, async t => {
   const h = await setUp(t);
   const ask = (email, i, network) => h.post("requestPasswordReset", {email}, {via: i % 2 ? h.second : h.api, network});

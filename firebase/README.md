@@ -390,12 +390,12 @@ The emails go out through [Resend](https://resend.com/docs/api-reference/emails/
 
 Reset requests are rate limited. Past a limit, `requestPasswordReset` answers 429 or 503 until older requests expire.
 
-Resend's free plan allows 100 emails a day, counted from midnight UTC, and 3,000 a month (checked on 2026-12-23). The quota belongs to the Resend account, so all projects share it. Code emails and "password changed" emails both count, there and towards `PASSWORD_RESET_DAILY_SENDS`. Reaching our limit holds back codes but not "password changed" emails, so keep the projects' limits together well below 100.
+Resend's free plan allows 100 emails a day, counted from midnight UTC, and 3,000 a month (checked on 2026-12-23). The quota belongs to the Resend account, so all projects share it. Code emails and "password changed" emails both count, there and towards `PASSWORD_RESET_DAILY_SENDS`. A finished reset also counts towards the limit on new requests, because it sends a second email. "Password changed" emails are never held back, so keep the projects' limits together well below 100.
 
 What a person sees when the emails run out:
 
-- New requests stop a little before the daily limit. From then on the app says that codes can't be sent and offers the link.
-- If "password changed" emails use up the rest first, or Resend refuses the email, the request has already been accepted. The app says a code is on its way, but none arrives.
+- New requests stop a little before the daily limit. From then on the app says that codes can't be sent and offers the link. Someone who already has a code can still finish, but "Send again" counts as a new request.
+- If Resend refuses the email, or many resets finish just before it is sent, the request has already been accepted. The app says a code is on its way, but none arrives.
 
 The code reads these from the environment instead of declaring them as Firebase parameters, so the other functions still deploy where they aren't set. The CLI doesn't prompt for them or report a missing `.env` value.
 
