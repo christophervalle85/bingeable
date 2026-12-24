@@ -12,6 +12,8 @@ const MAX_PASSWORD_BYTES = 1024;
 const STORE_TIMEOUT_MS = 10_000;
 const CODE_MAIL_TIMEOUT_MS = 20_000;
 const NOTICE_TIMEOUT_MS = 3_000;
+// How much longer to wait for a mailer to stop after its time is up.
+const MAIL_GRACE_MS = 250;
 // Completing has to finish within the function's 20 s. These count from the
 // start of the request: when the password must be set, and when the other
 // sessions must be revoked. The notice and the reply come after them.
@@ -26,6 +28,9 @@ const REFUSED_PASSWORDS = new Set(["auth/invalid-password", "auth/weak-password"
 const STATUS = Object.freeze({invalid_request: 400, invalid_email: 400, weak_password: 400, unauthorized: 401,
   method_not_allowed: 405, unsupported_media_type: 415, expired: 410, start_again: 410, wrong_code: 422,
   too_many_tries: 429, rate_limited: 429, unavailable: 503});
+
+/** Runs `send(signal)`, which has `ms` to get the email accepted. */
+const sendWithin = (ms, send) => withDeadline(send(AbortSignal.timeout(ms)), ms + MAIL_GRACE_MS);
 
 function requireShape(value, pattern) {
   if (!pattern.test(value)) throw invalid();
@@ -185,7 +190,7 @@ function createPasswordReset({db, auth, hashKey, mailer, recipients, dailySends,
         return false;
       });
     if (!deleted && policy.allows(user.email)) {
-      await withDeadline(mailer.sendPasswordChanged({to: user.email, signedOut}), NOTICE_TIMEOUT_MS)
+      await sendWithin(NOTICE_TIMEOUT_MS, signal => mailer.sendPasswordChanged({to: user.email, signedOut, signal}))
         .catch(error => stepFailed("notice", error));
     }
     return [200, {status: "changed"}];
@@ -212,8 +217,8 @@ function createPasswordReset({db, auth, hashKey, mailer, recipients, dailySends,
       if (claim.outcome === "daily_cap") log.error("Password reset emails reached the daily limit");
       if (claim.outcome !== "send") return reporter.count("send." + claim.outcome);
       try {
-        await withDeadline(mailer.sendResetCode({to: recipient.email, code, expiresMinutes: claim.expiresMinutes}),
-          CODE_MAIL_TIMEOUT_MS);
+        const {expiresMinutes} = claim;
+        await sendWithin(CODE_MAIL_TIMEOUT_MS, signal => mailer.sendResetCode({to: recipient.email, code, expiresMinutes, signal}));
         reporter.count("send.sent");
       } catch (error) {
         // Not tried again: the provider may have accepted it. "Send again" gets a new code.
@@ -230,4 +235,4 @@ function createPasswordReset({db, auth, hashKey, mailer, recipients, dailySends,
   return {requestPasswordReset, verifyPasswordResetCode, completePasswordReset, sendPasswordResetCode};
 }
 
-module.exports = {createPasswordReset, recipientPolicy, errorCode};
+module.exports = {createPasswordReset, recipientPolicy, errorCode, CODE_MAIL_TIMEOUT_MS};

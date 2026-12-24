@@ -26,6 +26,7 @@ const {createShowDetailHandler, createTMDBDetail} = require("./show-detail");
 const {createAccountDeletion} = require("./account-deletion");
 const {createPasswordReset} = require("./password-reset");
 const {createResetMailer} = require("./reset-mail");
+const {createResendTransport} = require("./resend-transport");
 
 initializeApp();
 const tmdbKey = defineSecret("TMDB_API_KEY");
@@ -378,7 +379,7 @@ exports.deleteAccount = onRequest({
 // Separate from the catalog guard and its kill switch: `config/passwordReset`
 // must hold `enabled: true`, or the endpoints answer 503.
 //
-// These settings are plain environment variables and the secret is bound by
+// These settings are plain environment variables and the secrets are bound by
 // name, not declared with define*. The CLI resolves every declared parameter
 // and secret on every deploy, so declaring them would stop the other functions
 // from deploying until they are set.
@@ -387,16 +388,23 @@ exports.deleteAccount = onRequest({
 //                               or * outside development
 //   PASSWORD_RESET_DAILY_SENDS  emails a day (default 50, the development maximum)
 const RESET_HASH_KEY = "PASSWORD_RESET_HASH_KEY";
+// Resend's key. Only two of the functions send email, but all four have it:
+// without a key the endpoints answer 503.
+const RESEND_KEY = "RESEND_API_KEY";
+const RESET_SECRETS = [RESET_HASH_KEY, RESEND_KEY];
 
 let resetInstance;
 function passwordReset() {
+  const misconfigured = setting => () => logger.error("Password reset is misconfigured: check " + setting);
   resetInstance ??= createPasswordReset({
     db: getFirestore(),
     auth: adminAuth,
     hashKey: process.env[RESET_HASH_KEY],
-    // No email provider yet, so there is no mailer and every request gets 503.
-    mailer: createResetMailer({from: process.env.PASSWORD_RESET_FROM, transport: null,
-      onInvalidFrom: () => logger.error("Password reset is misconfigured: check PASSWORD_RESET_FROM")}),
+    mailer: createResetMailer({
+      from: process.env.PASSWORD_RESET_FROM,
+      transport: createResendTransport({apiKey: process.env[RESEND_KEY], onInvalidKey: misconfigured(RESEND_KEY)}),
+      onInvalidFrom: misconfigured("PASSWORD_RESET_FROM"),
+    }),
     recipients: process.env.PASSWORD_RESET_RECIPIENTS,
     dailySends: process.env.PASSWORD_RESET_DAILY_SENDS,
     development: projectID !== PRODUCTION_PROJECT,
@@ -409,7 +417,7 @@ function passwordReset() {
 
 const RESET_ENDPOINT = {
   region: "us-central1", invoker: "public", timeoutSeconds: 20,
-  memory: "256MiB", maxInstances: 2, concurrency: 8, secrets: [RESET_HASH_KEY],
+  memory: "256MiB", maxInstances: 2, concurrency: 8, secrets: RESET_SECRETS,
 };
 
 exports.requestPasswordReset = onRequest(RESET_ENDPOINT, (req, res) => passwordReset().requestPasswordReset(req, res));
@@ -420,5 +428,5 @@ exports.completePasswordReset = onRequest(RESET_ENDPOINT, (req, res) => password
 // be delivered more than once; it is deleted before its email is sent.
 exports.sendPasswordResetCode = onDocumentCreated({
   document: "passwordResetJobs/{jobId}", region: "us-central1", retry: true,
-  memory: "256MiB", timeoutSeconds: 60, maxInstances: 2, concurrency: 1, secrets: [RESET_HASH_KEY],
+  memory: "256MiB", timeoutSeconds: 60, maxInstances: 2, concurrency: 1, secrets: RESET_SECRETS,
 }, event => passwordReset().sendPasswordResetCode(event.params.jobId));

@@ -1,5 +1,6 @@
 "use strict";
 
+require("./loopback-only.cjs");
 const {Timestamp} = require("firebase-admin/firestore");
 const {createMemoryMailer} = require("../reset-mail");
 const {createPasswordReset} = require("../password-reset");

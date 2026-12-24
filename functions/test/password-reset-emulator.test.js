@@ -8,6 +8,9 @@ const {getAuth} = require("firebase-admin/auth");
 const {Firestore} = require("firebase-admin/firestore");
 const {resetHarness, wrong} = require("./password-reset-fixture.cjs");
 const {CHALLENGES} = require("../password-reset-store");
+const {createResetMailer} = require("../reset-mail");
+const {createResendTransport} = require("../resend-transport");
+const {resendServer, refusal, KEY} = require("./resend-server.cjs");
 
 const loopback = /^127\.0\.0\.1:\d+$/;
 const authHost = process.env.FIREBASE_AUTH_EMULATOR_HOST;
@@ -37,7 +40,7 @@ async function identity(method, body) {
 }
 const signIn = (email, password) => identity("accounts:signInWithPassword", {email, password, returnSecureToken: true});
 
-async function setUp(t) {
+async function setUp(t, options = {}) {
   const app = initializeApp({projectId: process.env.GCLOUD_PROJECT || "demo-bingeable"}, randomUUID());
   const projectId = "demo-reset-" + randomBytes(5).toString("hex");
   const databases = [];
@@ -51,7 +54,7 @@ async function setUp(t) {
     await deleteApp(app);
   });
   const auth = getAuth(app);
-  const h = await resetHarness({db: database(), auth});
+  const h = await resetHarness({db: database(), auth, ...options});
   const email = `reset-${randomUUID()}@example.test`;
   const password = randomUUID();
   const {uid} = await auth.createUser({email, password});
@@ -149,4 +152,68 @@ test("a job delivered to two instances at once sends one working code", {skip}, 
   await Promise.all([h.api, h.second, h.api, h.second].map(instance => instance.sendPasswordResetCode(id)));
   assert.equal(h.mailer.outbox.length, 1);
   assert.equal((await h.verify(challengeId, h.lastCode())).code, 200);
+});
+
+/** The flow with its emails going to a pretend Resend. */
+async function setUpWithResend(t) {
+  const resend = await resendServer(t);
+  const transport = createResendTransport({apiKey: KEY, url: resend.url, retryWaitMs: 5});
+  const h = await setUp(t, {mailer: createResetMailer({from: "codes@example.test", transport})});
+  const emails = () => resend.requests.map(({body}) => body);
+  const lastCode = () => /^\d{8}$/m.exec(emails().at(-1).text)[0];
+  /** The codes of the failed steps. */
+  const failures = () => h.logs.filter(({message}) => message === "Password reset step failed").map(({fields}) => fields);
+  return {...h, resend, emails, lastCode, failures};
+}
+
+test("a password is reset with the code that Resend was given, and the notice follows", {skip}, async t => {
+  const h = await setUpWithResend(t);
+  const {body: {challengeId}} = await h.post("requestPasswordReset", {email: h.email});
+  await h.work();
+  const code = h.lastCode();
+  const {ticket} = (await h.verify(challengeId, code)).body;
+  const next = randomUUID();
+  // The notice is refused once and then accepted.
+  h.resend.answers.push(refusal(429, "rate_limit_exceeded", h.email));
+  assert.equal((await h.complete(challengeId, ticket, next)).code, 200);
+  assert.equal((await signIn(h.email, next)).ok, true);
+  assert.deepEqual(h.emails().map(({from, to, subject}) => [from, to, subject]), [
+    ["codes@example.test", [h.email], "Your Bingeable code"],
+    ["codes@example.test", [h.email], "Your password was changed"],
+    ["codes@example.test", [h.email], "Your password was changed"]]);
+  const keys = h.resend.requests.map(({headers}) => headers["idempotency-key"]);
+  assert.deepEqual([keys[0] === keys[1], keys[1] === keys[2]], [false, true]);
+  assert.deepEqual(h.failures(), []);
+  const logged = JSON.stringify(h.logs);
+  for (const secret of [h.email, "example.test", code, challengeId, ticket, next, KEY, "Your ", h.uid]) {
+    assert.equal(logged.includes(secret), false, secret);
+  }
+});
+
+test("an email Resend refuses is logged by its code only, never sent again, and Send again works", {skip}, async t => {
+  const h = await setUpWithResend(t);
+  const {body: {challengeId}} = await h.post("requestPasswordReset", {email: h.email});
+  const [{id}] = await h.jobs();
+  // The reply repeats everything that must stay out of the logs.
+  h.resend.answers.push((req, res) => {
+    const {headers, body} = h.resend.requests.at(-1);
+    refusal(429, "daily_quota_exceeded", JSON.stringify([headers.authorization, body]))(req, res);
+  });
+  await h.api.sendPasswordResetCode(id);
+  await h.api.sendPasswordResetCode(id);
+  assert.equal(h.resend.requests.length, 1);
+  assert.deepEqual([h.failures(), await h.jobs()], [[{step: "send", code: "mail/daily-quota"}], []]);
+  const lost = h.lastCode();
+  h.clock.now += 60_000;
+  assert.equal((await h.post("requestPasswordReset", {challengeId})).code, 202);
+  await h.work();
+  const {ticket} = (await h.verify(challengeId, h.lastCode())).body;
+  // A notice that can't be sent doesn't undo the change.
+  h.resend.answers.push(refusal(403, "validation_error", h.email));
+  assert.deepEqual((await h.complete(challengeId, ticket)).body, {status: "changed"});
+  assert.deepEqual(h.failures().at(-1), {step: "notice", code: "mail/sender-refused"});
+  const logged = JSON.stringify(h.logs);
+  for (const secret of [h.email, "example.test", lost, challengeId, ticket, KEY, "quota_exceeded", h.uid]) {
+    assert.equal(logged.includes(secret), false, secret);
+  }
 });

@@ -1,9 +1,10 @@
 "use strict";
 
 // The password reset emails and the adapter that sends them. The adapter is
-// `{sendResetCode({to, code, expiresMinutes}), sendPasswordChanged({to, signedOut})}`.
-// A transport is `async ({from, to, subject, text, html}) => void` and rejects
-// when the provider didn't accept the message.
+// `{sendResetCode({to, code, expiresMinutes, signal}), sendPasswordChanged({to, signedOut, signal})}`.
+// A transport is `async ({from, to, subject, text, html}, {signal}) => void`. It
+// rejects when the provider didn't accept the message, and stops trying when
+// `signal` aborts. resend-transport.js is the real one.
 
 const MAX_ADDRESS_LENGTH = 254;
 // One plain address: no display name, list, quoting, whitespace, control or
@@ -47,13 +48,15 @@ function createResetMailer({from, transport, onInvalidFrom} = {}) {
     return null;
   }
   if (typeof transport !== "function") return null;
-  const send = (to, message) => {
+  const send = (to, message, signal) => {
     if (!isAddress(to)) throw new TypeError("An email needs one plain recipient");
-    return transport({from, to, ...message});
+    return transport({from, to, ...message}, {signal});
   };
   return {
-    sendResetCode: async ({to, code, expiresMinutes}) => { await send(to, resetCodeMessage({code, expiresMinutes})); },
-    sendPasswordChanged: async ({to, signedOut}) => { await send(to, passwordChangedMessage({signedOut})); },
+    sendResetCode: async ({to, code, expiresMinutes, signal}) => {
+      await send(to, resetCodeMessage({code, expiresMinutes}), signal);
+    },
+    sendPasswordChanged: async ({to, signedOut, signal}) => { await send(to, passwordChangedMessage({signedOut}), signal); },
   };
 }
 

@@ -5,7 +5,8 @@ const {createHmac, randomBytes} = require("node:crypto");
 const test = require("node:test");
 const {Firestore} = require("firebase-admin/firestore");
 const {memoryAuth, memoryFirestore, resetHarness, token, failure, wrong, HASH_KEY} = require("./password-reset-fixture.cjs");
-const {recipientPolicy, errorCode} = require("../password-reset");
+const {recipientPolicy, errorCode, CODE_MAIL_TIMEOUT_MS} = require("../password-reset");
+const {LONGEST_SEND_MS} = require("../resend-transport");
 const {createResetGate} = require("../password-reset-gate");
 const {createPasswordResetStore, newCode, waitFor, CHALLENGES, JOBS, LIMITS, SWITCH_DOC} = require("../password-reset-store");
 const {createResetMailer, createMemoryMailer, isAddress} = require("../reset-mail");
@@ -468,6 +469,37 @@ test("a lookup failure keeps the job for another delivery; a send failure does n
   assert.deepEqual([(await h.jobs()).length, h.auth.calls.length], [0, 0]);
 });
 
+test("a mailer that never finishes is told to stop, and the password change still gets its answer", async () => {
+  const h = await memory();
+  const {challengeId, code} = await h.start("known@example.test");
+  const {ticket} = (await h.verify(challengeId, code)).body;
+  let signal;
+  const via = h.build({mailer: {sendPasswordChanged: options => { ({signal} = options); return new Promise(() => {}); }}});
+  const startedAt = performance.now();
+  const res = await h.complete(challengeId, ticket, undefined, {via});
+  assert.deepEqual([res.code, res.body], [200, {status: "changed"}]);
+  assert.ok(performance.now() - startedAt < 4_000);
+  assert.equal(signal.aborted, true);
+  assert.deepEqual(h.logs.filter(({level}) => level === "error").map(({fields}) => fields), [{step: "notice", code: "ETIMEDOUT"}]);
+});
+
+test("each email's time limit reaches the transport, and a code email has time for a second attempt", async () => {
+  const signals = [];
+  const outbox = [];
+  const mailer = createResetMailer({from: "codes@example.test", transport: async (message, {signal}) => {
+    outbox.push(message);
+    signals.push(signal);
+  }});
+  const h = await memory({mailer});
+  const {body: {challengeId}} = await h.post("requestPasswordReset", {email: "known@example.test"});
+  await h.work();
+  const {ticket} = (await h.verify(challengeId, /^\d{8}$/m.exec(outbox[0].text)[0])).body;
+  assert.equal((await h.complete(challengeId, ticket)).code, 200);
+  assert.deepEqual(signals.map(signal => [signal instanceof AbortSignal, signal.aborted]), [[true, false], [true, false]]);
+  assert.notEqual(signals[0], signals[1]);
+  assert.ok(LONGEST_SEND_MS < CODE_MAIL_TIMEOUT_MS);
+});
+
 const limitPath = (scope, key) => LIMITS + "/" +
   createHmac("sha256", HASH_KEY).update(JSON.stringify(["limit", scope, key])).digest("base64url");
 const GLOBAL = limitPath("global", "requests");
@@ -764,7 +796,8 @@ test("nothing stored or logged reveals an address, code, ID, ticket, password or
     if ([CHALLENGES, JOBS, LIMITS].includes(path.split("/")[0])) assert.ok(data.purgeAt instanceof Date, path);
   }
   assert.equal(errorCode({code: "known@example.test"}), "unknown");
-  assert.deepEqual([errorCode({code: 14}), errorCode({code: "auth/internal-error"}), errorCode(null)], [14, "auth/internal-error", "unknown"]);
+  assert.deepEqual([errorCode({code: 14}), errorCode({code: "auth/internal-error"}), errorCode({code: "mail/timeout"}), errorCode(null)],
+    [14, "auth/internal-error", "mail/timeout", "unknown"]);
 });
 
 test("rolling windows count an event until exactly one window later", () => {
