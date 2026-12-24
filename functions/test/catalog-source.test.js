@@ -190,6 +190,32 @@ test("seasons rejects invalid shows and season lists without a request", async (
   assert.equal(source.requestCount, 0);
 });
 
+test("showWithSeasons returns the show and its seasons from one request", async () => {
+  const body = {id: 7, name: "Fixture", status: "Ended", seasons: [], "season/2": season(2)};
+  const {source, requests} = streamingSource([json(body), json({id: 7, seasons: []})]);
+  const {show, seasons} = await source.showWithSeasons(7, [3, 2]);
+  assert.equal(show.status, "Ended");
+  assert.deepEqual([...seasons], [[2, season(2)], [3, null]]);
+  assert.equal(requests[0].url.searchParams.get("append_to_response"), "season/2,season/3");
+  // Without seasons it asks for the show alone.
+  assert.equal((await source.showWithSeasons(7, [])).seasons.size, 0);
+  assert.equal(requests[1].url.searchParams.has("append_to_response"), false);
+  assert.equal(source.requestCount, 2);
+});
+
+test("showWithSeasons refuses a bad list, another show and a second request after a 429", async () => {
+  const {source, requests} = streamingSource([json({id: 8}), json({}, 429)]);
+  for (const numbers of [[0], [1, 1], Array.from({length: 21}, (_, i) => i + 1), null]) {
+    await assert.rejects(source.showWithSeasons(7, numbers), error => error.code === "SEASON_BATCH_INVALID");
+  }
+  await assert.rejects(source.showWithSeasons(0, [1]), /Invalid TMDB ID/);
+  assert.equal(requests.length, 0);
+  await assert.rejects(source.showWithSeasons(7, [1]), error => error.code === "SEASON_BATCH_MISMATCH");
+  await assert.rejects(source.showWithSeasons(7, [1]), error => error.status === 429);
+  await assert.rejects(source.showWithSeasons(7, [1]), /budget/);
+  assert.equal(requests.length, 2);
+});
+
 test("twenty seasons fit in one batch", async () => {
   const numbers = Array.from({length: 20}, (_, i) => i + 1);
   const body = {id: 7, seasons: []};

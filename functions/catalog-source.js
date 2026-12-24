@@ -236,12 +236,12 @@ function createCatalogSource({apiKey, language = "en-US", fetchImpl = globalThis
     }
   }
 
-  // One request for up to 20 regular seasons of one show. Returns each
-  // requested number mapped to its season object, or null when TMDB left it
-  // out, plus the decompressed size of the response.
-  async function seasons(id, numbers) {
+  // One request for a show together with up to 20 of its regular seasons.
+  // Returns the show, each requested number mapped to its season object, or
+  // null when TMDB left it out, and the decompressed size of the response.
+  async function showWithSeasons(id, numbers) {
     positiveID(id);
-    if (!Array.isArray(numbers) || numbers.length < 1 || numbers.length > SEASON_BATCH_MAX_SEASONS ||
+    if (!Array.isArray(numbers) || numbers.length > SEASON_BATCH_MAX_SEASONS ||
         numbers.some(number => !Number.isSafeInteger(number) || number <= 0) ||
         new Set(numbers).size !== numbers.length) {
       // A local bug, never a TMDB fault: no message the campaign treats as invalid data.
@@ -249,7 +249,7 @@ function createCatalogSource({apiKey, language = "en-US", fetchImpl = globalThis
     }
     const sorted = [...numbers].sort((a, b) => a - b);
     const {data, bytes} = await get(`/tv/${id}`,
-      {language, append_to_response: sorted.map(n => "season/" + n).join(",")},
+      {language, ...(sorted.length ? {append_to_response: sorted.map(n => "season/" + n).join(",")} : {})},
       {timeoutMs: SEASON_BATCH_TIMEOUT_MS, batch: true,
         read: response => readLimitedJSON(response, SEASON_BATCH_MAX_BYTES, BATCH_READ)});
     if (!isObject(data) || data.id !== id) {
@@ -260,6 +260,16 @@ function createCatalogSource({apiKey, language = "en-US", fetchImpl = globalThis
       const season = appendedSeason(data["season/" + number]);
       found.set(number, season && withSeasonID(season, data.seasons, number));
     }
+    return {show: data, seasons: found, bytes};
+  }
+
+  // The same request for the seasons alone; it needs at least one.
+  async function seasons(id, numbers) {
+    positiveID(id);
+    if (Array.isArray(numbers) && !numbers.length) {
+      throw batchError("SEASON_BATCH_INVALID", "Season batch request rejected before sending");
+    }
+    const {seasons: found, bytes} = await showWithSeasons(id, numbers);
     return {seasons: found, bytes};
   }
 
@@ -331,6 +341,7 @@ function createCatalogSource({apiKey, language = "en-US", fetchImpl = globalThis
       return get(`/tv/${positiveID(id)}/season/${positiveID(number)}`, {language}, {read: readSingle});
     },
     seasons,
+    showWithSeasons,
   };
 }
 
