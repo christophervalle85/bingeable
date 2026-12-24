@@ -7,6 +7,7 @@ const {markerRef, newMarker} = require("./deletion-marker");
 const {withTransientRetry} = require("./firestore-retry");
 const {createResetGate} = require("./password-reset-gate");
 const {CHALLENGES, JOBS} = require("./password-reset-store");
+const {DEVICES, ownerLimitRef} = require("./season-alerts-devices");
 
 const CONFIRM = "delete-account";
 const MINUTE = 60_000;
@@ -79,14 +80,22 @@ function createAccountDeletion({db, auth, keyHealth, acceptTokens = true, log, n
         const {job} = doc.data();
         return job ? [doc.ref, db.collection(JOBS).doc(job)] : [doc.ref];
       }));
+    // The account's phones, and what it used of the daily limits.
+    const deleteSeasonAlerts = () => deleteFound(async tx => {
+      const {docs} = await tx.get(db.collection(DEVICES).where("uid", "==", uid));
+      const used = await tx.get(ownerLimitRef(db, uid));
+      return [...docs.map(doc => doc.ref), ...(used.exists ? [used.ref] : [])];
+    });
     return [
       ["marker", () => retried(() => markerRef(db, uid).set(newMarker(now())))],
+      ["season_alerts", deleteSeasonAlerts],
       ["usernames", releaseUsernames],
       ["library", () => db.recursiveDelete(user.collection("library"))],
       ["profile", () => db.recursiveDelete(user.collection("profile"))],
       ["resets", deleteResets],
       // Again, for writes that were on their way when the marker was written.
       ["usernames_again", releaseUsernames],
+      ["season_alerts_again", deleteSeasonAlerts],
       ["document", () => db.recursiveDelete(user)],
       ["auth_user", () => auth().deleteUser(uid).catch(error => {
         if (error?.code !== "auth/user-not-found") throw error;
