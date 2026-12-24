@@ -1,4 +1,4 @@
-// Run with firebase emulators:exec --only auth,firestore --project demo-bingeable 'node --test firebase/profile-rules.test.cjs'
+// Run with firebase emulators:exec --only auth,firestore --project demo-bingeable 'node firebase/profile-rules.test.cjs'
 const assert = require('node:assert/strict');
 const { randomUUID } = require('node:crypto');
 const { readFileSync } = require('node:fs');

@@ -1,4 +1,4 @@
-// Run with firebase emulators:exec --only auth,firestore --project demo-bingeable 'node --test firebase/library-rules.test.cjs'
+// Run with firebase emulators:exec --only auth,firestore --project demo-bingeable 'node firebase/library-rules.test.cjs'
 const assert = require('node:assert/strict');
 const { randomUUID } = require('node:crypto');
 const { before, test } = require('node:test');

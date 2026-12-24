@@ -6,7 +6,7 @@
   },
   "main": "index.js",
   "scripts": {
-    "test": "node --test test/*.test.js source.test.js",
+    "test": "node test/run.cjs",
     "serve": "firebase emulators:start --only functions"
   },
   "dependencies": {

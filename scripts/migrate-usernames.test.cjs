@@ -1,5 +1,5 @@
 // Unit tests run anywhere. The migration test needs the Firestore emulator:
-// firebase emulators:exec --project demo-bingeable --only auth,firestore 'node --test scripts/migrate-usernames.test.cjs'
+// firebase emulators:exec --project demo-bingeable --only auth,firestore 'node scripts/migrate-usernames.test.cjs'
 'use strict';
 
 const assert = require('node:assert/strict');
