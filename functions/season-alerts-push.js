@@ -33,19 +33,20 @@ function failureOf(error) {
  * "unknown" (it may have arrived), and `code` is safe to log. `messaging` is a
  * function returning the Admin Messaging instance.
  *
- * An alert is `{registration, to, id, title, body, data, expiresAt}`. The same
- * `id` replaces an alert that is still on the phone.
+ * An alert is `{registration, to, id, thread, title, body, data, expiresAt}`. The
+ * same `id` replaces an alert that is still on the phone, and the same `thread`
+ * puts it in one pile with those.
  */
 function createAlertSender({messaging}) {
   return {
-    async send({registration, to, id, title, body, data, expiresAt}) {
+    async send({registration, to, id, thread, title, body, data, expiresAt}) {
       try {
         // One at a time: in this SDK version a dropped connection during
         // sendEach is thrown where nobody can catch it, which ends the process.
         await messaging().send({token: registration, notification: {title, body}, data: {...data, to}, apns: {
           headers: {"apns-push-type": "alert", "apns-priority": "10", "apns-collapse-id": id,
             "apns-expiration": String(Math.floor(expiresAt / 1000))},
-          payload: {aps: {sound: "default"}},
+          payload: {aps: {sound: "default", "thread-id": thread}},
         }});
         return {ok: true};
       } catch (error) {
