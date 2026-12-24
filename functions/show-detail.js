@@ -4,6 +4,7 @@ const {createHash} = require("node:crypto");
 const {setTimeout: sleepFor} = require("node:timers/promises");
 const {lifecycleOf} = require("./catalog-readiness");
 const {clientPeer, wideNetwork} = require("./client-peer");
+const {isTransientFirestoreError, INVALID_ARGUMENT} = require("./firestore-retry");
 const {cacheKey, isCacheable, jsonBytes} = require("./memory-cache");
 const {MESSAGES} = require("./request-guard");
 
@@ -518,6 +519,21 @@ function checkedAtFor(entry, index, coverage, at) {
 
 // ---- Handler ---------------------------------------------------------------
 
+// Why a claim failed, for the log: a name from this list, never Firestore's own
+// message, which can hold document paths. The keys are gRPC status codes.
+const CLAIM_FAILURES = new Map([[1, "cancelled"], [4, "deadlineExceeded"], [5, "notFound"],
+  [7, "permissionDenied"], [8, "resourceExhausted"], [9, "failedPrecondition"], [10, "aborted"],
+  [13, "internal"], [14, "unavailable"], [16, "unauthenticated"]]);
+
+// `transactionEnded` is a transaction Firestore no longer accepts
+// (googleapis/google-cloud-node issue 9890). It comes as INVALID_ARGUMENT, like
+// a malformed request, so its message decides.
+function claimFailure(error) {
+  if (error?.code !== INVALID_ARGUMENT) return CLAIM_FAILURES.get(error?.code) ?? "unknown";
+  return isTransientFirestoreError(error) || /invalid transaction/i.test(String(error.message)) ?
+    "transactionEnded" : "invalidArgument";
+}
+
 const CACHE_RANK = {none: -1, hit: 0, miss: 1, stale: 2, notFound: 3};
 
 /**
@@ -546,8 +562,9 @@ async function loadEntries(ctx, {requests, companions = [], fetchTimeoutMs}, fet
     try {
       claim = await store.claim({requests, companions, showID: ctx.showID, peerBucket: ctx.peerBucket,
         wideBucket: ctx.wideBucket, installBucket: ctx.installBucket, pool: ctx.pool, now: now()});
-    } catch {
+    } catch (error) {
       // Fail closed: without a working admission check, TMDB is not called.
+      log.storeFailure({kind, operation: "claim", code: claimFailure(error)});
       throw new ShowDetailError(503, UNAVAILABLE);
     }
     if (claim.state === "hit") return {entries: claim.entries, cache: "hit", index: claim.index};
@@ -842,7 +859,8 @@ const JOIN_WINDOW_MS = 15_000;
  * guard let through (refusals are counted by the guard's aggregated stats);
  * `log.refused({kind, reason})` when a limit or the breaker refuses a
  * miss; `log.storeFailure({kind, operation})` when a best-effort
- * store write or read fails. None of them receive IDs, bodies, peers,
+ * store write or read fails, and with a `code` from claimFailure when a claim
+ * fails, which ends the request with a 503. None of them receive IDs, bodies, peers,
  * addresses or errors. The one exception is `log.creditsFallback({showID})`,
  * each time a show's detail with credits is over the byte cap and is fetched
  * again without them, so once per refresh of that show: the TMDB show ID

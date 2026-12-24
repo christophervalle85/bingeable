@@ -1462,12 +1462,45 @@ function seasonGate(store, behavior) {
 
 test("the seasons claim fails closed after a detail hit", async () => {
   const store = seasonGate(memoryStore(), () => { throw new Error("transaction failed"); });
-  const {handler, tmdb} = harness({store});
+  const {handler, tmdb, logs} = harness({store});
   assert.equal((await call(handler, detailBody())).code, 200);
   const response = await call(handler, seasonsBody([1, 2]));
   assert.equal(response.code, 503);
   assert.deepEqual(response.body, {error: "Show detail temporarily unavailable"});
   assert.equal(tmdb.calls.seasons.length, 0);
+  assert.deepEqual(logs.storeFailure, [{kind: "seasons", operation: "claim", code: "unknown"}]);
+});
+
+test("a failed claim is logged once with a fixed code, and the answer stays the same", async () => {
+  const coded = (code, message) => Object.assign(new Error(message), {code});
+  const secret = "catalogDetailCache/1399";
+  for (const [error, code] of [
+    [coded(3, "3 INVALID_ARGUMENT: The referenced transaction has expired or is no longer valid."), "transactionEnded"],
+    [coded(3, "3 INVALID_ARGUMENT: Invalid transaction."), "transactionEnded"],
+    [coded(3, "3 INVALID_ARGUMENT: Transaction is invalid or closed."), "transactionEnded"],
+    [coded(3, `3 INVALID_ARGUMENT: bad field in ${secret}`), "invalidArgument"],
+    [coded(10, `10 ABORTED: contention on ${secret}`), "aborted"],
+    [coded(14, "14 UNAVAILABLE"), "unavailable"],
+    [coded(9, "9 FAILED_PRECONDITION"), "failedPrecondition"],
+    // Anything not on the list, whatever it looks like.
+    [coded(99, secret), "unknown"],
+    [coded(secret, "The transaction has expired"), "unknown"],
+    [new Error(secret), "unknown"],
+    [undefined, "unknown"],
+  ]) {
+    for (const [kind, body] of [["detail", detailBody()], ["seasons", seasonsBody([1])]]) {
+      const store = memoryStore();
+      store.claim = async () => { throw error; };
+      const {handler, tmdb, logs} = harness({store});
+      const response = await call(handler, body);
+      assert.equal(response.code, 503);
+      assert.deepEqual(response.body, {error: "Show detail temporarily unavailable"});
+      assert.deepEqual(response.headers, {"Cache-Control": "no-store"});
+      assert.equal(tmdb.calls.detail.length + tmdb.calls.seasons.length, 0);
+      assert.deepEqual(logs.storeFailure, [{kind, operation: "claim", code}]);
+      assert.deepEqual(logs.info, [{kind, cache: "none", status: 503}]);
+    }
+  }
 });
 
 test("a refused seasons miss returns 429 with Retry-After and spends no TMDB call", async () => {
