@@ -14,6 +14,12 @@ final class FirebaseAppDelegate: NSObject, UIApplicationDelegate {
         FirebaseBootstrap.configureIfAvailable()
         return true
     }
+
+    /// Firebase would otherwise take this over from the app. Without the push capability,
+    /// registering fails and alerts just wait: nothing needs to handle that.
+    func application(_ application: UIApplication, didRegisterForRemoteNotificationsWithDeviceToken deviceToken: Data) {
+        SeasonAlertsSystem.current?.didRegister(deviceToken: deviceToken)
+    }
 }
 #endif
 
@@ -29,6 +35,7 @@ struct bingeableApp: App {
     @StateObject private var profileSettingsStore: ProfileSettingsStore
     @StateObject private var regionSettings: RegionSettings
     @StateObject private var libraryViewModel: LibraryViewModel
+    @StateObject private var seasonAlerts: SeasonAlerts
     @Environment(\.scenePhase) private var scenePhase
 
     private let libraryScopeSubscription: AnyCancellable
@@ -40,6 +47,7 @@ struct bingeableApp: App {
     private let sessionCheckScheduler: SessionCheckScheduler
     private let accountDeletionSubscriptions: [AnyCancellable]
     private let storageSubscriptions: [AnyCancellable]
+    private let arrivedAlertsSubscription: AnyCancellable
 
     init() {
         FirebaseBootstrap.configureIfAvailable()
@@ -177,9 +185,15 @@ struct bingeableApp: App {
 
         sessionCheckScheduler = SessionCheckScheduler(session: appContainer.sessionManager)
 
-        let connection = Task { [weak libraryStore] in
+        let seasonAlerts = appContainer.makeSeasonAlerts(
+            libraryStore: libraryStore, isLibraryOpen: { [weak libraryStorage] in libraryStorage?.isLibraryOpen == true }
+        )
+        arrivedAlertsSubscription = seasonAlerts.$arrived.sink { libraryViewModel.arrivedAlerts = $0 }
+
+        let connection = Task { [weak libraryStore, weak seasonAlerts] in
             for await isOnline in SessionCheckScheduler.networkPath() where isOnline {
                 libraryStore?.retryAccountLoad()
+                seasonAlerts?.connectionDidReturn()
             }
         }
         storageSubscriptions = [
@@ -189,6 +203,7 @@ struct bingeableApp: App {
                 .sink { _ in
                     MainActor.assumeIsolated {
                         libraryStorage.appDidBecomeActive()
+                        seasonAlerts.protectedDataDidBecomeAvailable()
                     }
                 }
         ]
@@ -205,6 +220,7 @@ struct bingeableApp: App {
         _profileSettingsStore = StateObject(wrappedValue: profileSettingsStore)
         _regionSettings = StateObject(wrappedValue: regionSettings)
         _libraryViewModel = StateObject(wrappedValue: libraryViewModel)
+        _seasonAlerts = StateObject(wrappedValue: seasonAlerts)
     }
 
     var body: some Scene {
@@ -219,6 +235,7 @@ struct bingeableApp: App {
                 .environmentObject(profileSettingsStore)
                 .environmentObject(regionSettings)
                 .environmentObject(libraryViewModel)
+                .environmentObject(seasonAlerts)
                 .onChange(of: scenePhase, initial: true) { _, phase in
                     scenePhaseDidChange(phase)
                 }
@@ -231,9 +248,13 @@ struct bingeableApp: App {
             libraryStorage.appDidBecomeActive()
             libraryStore.retryAfterFailedSave()
             libraryStore.retryAccountLoad()
+            libraryStore.appDidBecomeActive()
+        } else if phase == .background {
+            libraryStore.appDidEnterBackground()
         }
         libraryRefreshCoordinator.scenePhaseDidChange(phase)
         sessionCheckScheduler.scenePhaseDidChange(phase)
+        seasonAlerts.scenePhaseDidChange(phase)
     }
 
     /// After a password reset the account signs in again with no change of auth state, so the

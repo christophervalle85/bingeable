@@ -6,8 +6,10 @@ struct LaunchGateView: View {
     @EnvironmentObject private var usernameGate: AccountUsernameGate
     @EnvironmentObject private var storage: LibraryStorage
     @EnvironmentObject private var libraryStore: LibraryStore
+    @EnvironmentObject private var seasonAlerts: SeasonAlerts
     @StateObject private var router = AuthRouter()
     @State private var noticePlacement = NoticePlacement()
+    @State private var guestShowsAdded = 0
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.verticalSizeClass) private var verticalSizeClass
@@ -20,7 +22,7 @@ struct LaunchGateView: View {
         Group {
             switch screen {
             case .app:
-                MainTabView()
+                MainTabView(guestShowsAdded: guestShowsAdded)
             case .auth:
                 AuthEntryView()
             case let .accountCheck(email):
@@ -64,8 +66,21 @@ struct LaunchGateView: View {
             // A second failure drops in again, or the tap would seem to have done nothing.
             .animation(.easeOut(duration: 0.25), value: failedChange?.id)
         }
+        .onChange(of: screen == .app, initial: true) { _, isInApp in seasonAlerts.isInAppDidChange(isInApp) }
+        // This view is only shown with storage open, unless a deletion is unfinished.
+        .task(id: storage.place != nil) {
+            if storage.place != nil { await seasonAlerts.askIfNeverAnswered() }
+        }
         // Here, not on Sign in, which is replaced as soon as the new sign-in works.
         .passwordResetSheet($router.passwordReset)
+        .guestShowsQuestion(
+            isAllowed: GuestShowsQuestion.canBeAsked(
+                on: screen, for: sessionManager.authState, deletion: sessionManager.accountDeletion,
+                place: storage.place, problem: storage.problem
+            ),
+            isNoticeShown: libraryStore.failedChange != nil || sessionManager.showsIncompleteDeletionNotice,
+            didAdd: { guestShowsAdded += 1 }
+        )
     }
 
     enum Screen: Equatable {

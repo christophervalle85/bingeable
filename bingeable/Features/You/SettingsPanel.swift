@@ -59,6 +59,7 @@ private struct SettingsPanel: View {
     @Environment(\.openURL) private var openURL
     @EnvironmentObject private var appContainer: AppContainer
     @EnvironmentObject private var sessionManager: SessionManager
+    @EnvironmentObject private var seasonAlerts: SeasonAlerts
     @AccessibilityFocusState private var isTitleFocused: Bool
 
     private typealias Route = SettingsRoute
@@ -125,6 +126,14 @@ private struct SettingsPanel: View {
         }
         .tint(WatchGuide.green)
         .onAppear(perform: animateIn)
+        // Makes way for what a tapped alert opens, once nothing is open over it, such as a password
+        // reset, and no account is being deleted.
+        .task(id: seasonAlerts.tap) {
+            while seasonAlerts.tap != nil {
+                if PresentedScreens.count == 1, !deletion.isDeleting { return close() }
+                guard (try? await Task.sleep(for: .milliseconds(300))) != nil else { return }
+            }
+        }
         .fullScreenCover(item: $webPage) { page in
             SafariView(url: page.url) { webPage = nil }
                 .ignoresSafeArea()
@@ -177,6 +186,7 @@ private struct SettingsPanel: View {
                         passwordChanged: passwordChanged, resetPassword: resetPassword,
                         deletion: deletion, deleteAccount: deleteAccount
                     )
+                    if seasonAlerts.isAvailable { SeasonAlertsSection() }
                     privacySection
                     supportSection
                     SettingsSection(title: "About") {

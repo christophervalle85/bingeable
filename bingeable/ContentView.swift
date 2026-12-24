@@ -21,6 +21,7 @@ private final class PreviewDependencies: ObservableObject {
     let profileSettingsStore: ProfileSettingsStore
     let regionSettings = RegionSettings(defaults: UserDefaults(suiteName: "preview.region") ?? .standard)
     let libraryViewModel = LibraryViewModel()
+    let seasonAlerts: SeasonAlerts
 
     init() {
         self.appContainer = AppContainer()
@@ -35,6 +36,7 @@ private final class PreviewDependencies: ObservableObject {
         self.libraryStore = LibraryStore(context: modelContainer.mainContext)
         self.recentSearchStore = RecentSearchStore(context: modelContainer.mainContext)
         self.profileSettingsStore = ProfileSettingsStore()
+        self.seasonAlerts = appContainer.makeSeasonAlerts(libraryStore: libraryStore, isLibraryOpen: { true })
     }
 }
 
@@ -52,5 +54,6 @@ private struct ContentPreviewRoot: View {
             .environmentObject(deps.profileSettingsStore)
             .environmentObject(deps.regionSettings)
             .environmentObject(deps.libraryViewModel)
+            .environmentObject(deps.seasonAlerts)
     }
 }
