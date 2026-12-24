@@ -32,6 +32,19 @@ const refusalOf = result => {
 };
 const claimOf = (name, now = start, peerBucket = "abc") =>
   ({requests: [{key: hash(name), fresh: always}], peerBucket, now});
+// When two transactions want the same documents, the emulator (1.20.2) ends one
+// with ABORTED. If that answers a read, the client library first repeats the read
+// on the ended transaction, and the emulator then says INVALID_ARGUMENT,
+// "Transaction is invalid or closed." (see firestore-retry.js). The library runs a transaction again after
+// ABORTED, or when real Firestore calls it expired, but not for this wording. So
+// this gives that one error its ABORTED code back. All others pass unchanged.
+const CLOSED = /^3 INVALID_ARGUMENT: Transaction is invalid or closed\.$/;
+const withRealAborts = db => ({
+  collection: name => db.collection(name),
+  runTransaction: (body, options) => db.runTransaction(tx => body(tx).catch(error => {
+    throw error.code === 3 && CLOSED.test(error.message) ? Object.assign(error, {code: 10}) : error;
+  }), options),
+});
 const fields = (now, extra = {}) => ({v: 1, payload: {id: 1}, fetchedAt: now, expiresAt: now + 3600000, ...extra});
 
 test("Show Detail storage against the local Firestore emulator", {
@@ -52,7 +65,10 @@ test("Show Detail storage against the local Firestore emulator", {
 
   await t.test("two stores coalesce one miss, then share the hit", async () => {
     const claim = claimOf("detail:1399:en-US");
-    const [a, b] = await Promise.all([first.claim(claim), second.claim({...claim, peerBucket: "def"})]);
+    const racing = withRealAborts(db);
+    const one = createShowDetailStore(racing);
+    const two = createShowDetailStore(racing);
+    const [a, b] = await Promise.all([one.claim(claim), two.claim({...claim, peerBucket: "def"})]);
     assert.deepEqual([a.state, b.state].sort(), ["owner", "wait"]);
     const owner = a.state === "owner" ? a : b;
     const key = claim.requests[0].key;
