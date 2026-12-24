@@ -1,9 +1,11 @@
 import SwiftUI
+import UIKit
 
 /// A plain account of what the app keeps and where. It has to agree with
 /// `PrivacyInfo.xcprivacy` and with what the sync services write: update all three together.
 struct StoredDataView: View {
     @EnvironmentObject private var seasonAlerts: SeasonAlerts
+    @EnvironmentObject private var libraryStore: LibraryStore
 
     var body: some View {
         ScrollView {
@@ -81,9 +83,17 @@ struct StoredDataView: View {
         ])
         paragraph("If you\u{2019}re signed in, this is tied to your account, along with the time you last signed in. Your list of saved shows is sent too while alerts are on, but it isn\u{2019}t kept a second time, because your account already has it.")
         paragraph("Google and Apple deliver the alerts, so both receive an ID for this device, the text of each alert and which shows it\u{2019}s about. Google also gets this device\u{2019}s model, iOS version, language and time zone. Alerts can appear on your lock screen.")
-        paragraph("Turning season alerts off in Bingeable deletes this, along with the ID Google uses to deliver them. If you\u{2019}re offline, that happens the next time you open Bingeable with a connection. Signing out or deleting your account does the same. A scrambled code stays for about two days, and Google keeps an ID for this copy of the app.")
+        paragraph("Turning season alerts off in Bingeable deletes this, along with the ID Google uses to deliver them. If you\u{2019}re offline, that happens the next time you open Bingeable with a connection. Signing out or deleting your account does the same. "
+            + Self.scrambledCode(isGuest: libraryStore.activeScopeID == LibraryStore.guestScopeID, deviceName: UIDevice.current.model)
+            + " Google keeps an ID for this copy of the app.")
         paragraph("If you leave guest mode, your list stays, and so do the alerts, until someone signs in on this device or alerts are turned off.")
         paragraph("If you turn alerts off in your device\u{2019}s Settings, it\u{2019}s deleted the next time you open Bingeable with a connection. If you delete the app or stop opening it, it\u{2019}s deleted within 6 months, or 12 with an account. A random key and your account ID can stay on this device after you delete the app.")
+    }
+
+    /// An account's list of shows is never deleted by turning alerts off, so it can't be put back.
+    static func scrambledCode(isGuest: Bool, deviceName: String) -> String {
+        "For about two days, a scrambled code stays too. It stops a late message from this \(deviceName) from "
+            + (isGuest ? "putting your list back." : "turning alerts back on.")
     }
 
     private func heading(_ text: String) -> some View {

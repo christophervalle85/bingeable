@@ -18,9 +18,9 @@ enum GuestShowsQuestion: Equatable {
         case let .add(count, deviceName):
             "You saved \(Self.shows(count)) on this \(deviceName) before you signed in."
         case .delete(1, let deviceName):
-            "It was saved here without an account, and it won\u{2019}t be in yours. If this is someone else\u{2019}s \(deviceName), it may be that person\u{2019}s show. You can\u{2019}t undo this."
+            "It was saved here without an account, and it won\u{2019}t be in yours. If it\u{2019}s already in your account, it stays there. If this is someone else\u{2019}s \(deviceName), it may be that person\u{2019}s show. You can\u{2019}t undo this."
         case let .delete(_, deviceName):
-            "They were saved here without an account, and they won\u{2019}t be in yours. If this is someone else\u{2019}s \(deviceName), they may be that person\u{2019}s shows. You can\u{2019}t undo this."
+            "They were saved here without an account, and they won\u{2019}t be in yours. Any that are already in your account stay there. If this is someone else\u{2019}s \(deviceName), they may be that person\u{2019}s shows. You can\u{2019}t undo this."
         }
     }
 

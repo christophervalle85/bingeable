@@ -19,7 +19,7 @@ final class SeasonAlertsUITests: WatchGuideUITestCase {
 
         row.tap()
         assertValue(row, "0")
-        expectNote("Season alerts are off. Your list of shows was deleted from Bingeable\u{2019}s servers.")
+        expectNote("Season alerts are off. Your list of shows was deleted from Bingeable\u{2019}s servers. Your saved shows are still on this iPhone.")
         capture("Switch off", app)
 
         // Only said on the visit that turned them off.
@@ -35,7 +35,7 @@ final class SeasonAlertsUITests: WatchGuideUITestCase {
         launch(alerts: "allowed,offline")
         openSettings()
         app.switches["settings-season-alerts"].tap()
-        let text = "Season alerts are off. Your list of shows will be deleted from Bingeable\u{2019}s servers the next time you open Bingeable with a connection."
+        let text = "Season alerts are off. Your list of shows will be deleted from Bingeable\u{2019}s servers the next time you open Bingeable with a connection. Your saved shows are still on this iPhone."
         expectNote(text)
         capture("Finishes when online", app)
 

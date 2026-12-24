@@ -346,7 +346,7 @@ final class ShowDetailViewModel: ObservableObject {
         alertSeason = number
         guard selectAlertSeason() else { return }
         // In a task of its own, or leaving the page or tapping the next alert would cancel the request.
-        await Task { await self.loadEpisodes(for: number, using: repository, force: self.failedSeasons.contains(number)) }.value
+        _ = await Task { await self.loadEpisodes(for: number, using: repository, force: self.failedSeasons.contains(number)) }.value
     }
 
     @discardableResult

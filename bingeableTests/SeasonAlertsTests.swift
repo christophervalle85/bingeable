@@ -286,6 +286,43 @@ struct SeasonAlertsTests {
 
     // MARK: - The switch
 
+    @Test("After turning alerts off, a guest with shows also reads where those are")
+    func wordsAfterTurningOff() {
+        func text(_ farewell: SeasonAlerts.Farewell, hasGuestShows: Bool, deviceName: String = "iPhone") -> String {
+            farewell.message(hasGuestShows: hasGuestShows, deviceName: deviceName)
+        }
+        let deleted = "Season alerts are off. Your list of shows was deleted from Bingeable\u{2019}s servers."
+        let later = "Season alerts are off. Your list of shows will be deleted from Bingeable\u{2019}s servers the next time you open Bingeable with a connection."
+        #expect(text(.done(wasGuest: true), hasGuestShows: true) == deleted + " Your saved shows are still on this iPhone.")
+        #expect(text(.waitingForConnection(wasGuest: true), hasGuestShows: true, deviceName: "iPad")
+            == later + " Your saved shows are still on this iPad.")
+        #expect(text(.done(wasGuest: true), hasGuestShows: false) == deleted)
+        #expect(text(.waitingForConnection(wasGuest: true), hasGuestShows: false) == later)
+        for hasGuestShows in [true, false] {
+            #expect(text(.done(wasGuest: false), hasGuestShows: hasGuestShows) == "Season alerts are off.")
+            #expect(text(.waitingForConnection(wasGuest: false), hasGuestShows: hasGuestShows)
+                == "Season alerts are off. This finishes the next time you open Bingeable with a connection.")
+        }
+    }
+
+    @Test("Only a guest whose shows are kept on the device has shows that are still there")
+    func guestShowsThatStay() {
+        let guest = LibraryStore.guestScopeID
+        #expect(SeasonAlertsSection.hasGuestShows(scopeID: guest, count: 1, place: .library))
+        #expect(SeasonAlertsSection.hasGuestShows(scopeID: guest, count: 1, place: .newerShows))
+        #expect(!SeasonAlertsSection.hasGuestShows(scopeID: guest, count: 1, place: .memory))
+        #expect(!SeasonAlertsSection.hasGuestShows(scopeID: guest, count: 1, place: nil))
+        #expect(!SeasonAlertsSection.hasGuestShows(scopeID: guest, count: 0, place: .library))
+        #expect(!SeasonAlertsSection.hasGuestShows(scopeID: "ana", count: 1, place: .library))
+    }
+
+    @Test("What the scrambled code is for, as a guest and with an account")
+    func wordsAboutTheScrambledCode() {
+        let start = "For about two days, a scrambled code stays too. It stops a late message from this "
+        #expect(StoredDataView.scrambledCode(isGuest: true, deviceName: "iPhone") == start + "iPhone from putting your list back.")
+        #expect(StoredDataView.scrambledCode(isGuest: false, deviceName: "iPad") == start + "iPad from turning alerts back on.")
+    }
+
     @Test("Off removes the record and stops pushes; on again starts a new one with a new key")
     func offAndOn() async throws {
         let phone = try await guestPhone()

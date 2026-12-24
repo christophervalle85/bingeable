@@ -4,6 +4,8 @@ import UIKit
 /// "Notifications" in Settings: one switch for every show, on this device only.
 struct SeasonAlertsSection: View {
     @EnvironmentObject private var seasonAlerts: SeasonAlerts
+    @EnvironmentObject private var libraryStore: LibraryStore
+    @EnvironmentObject private var storage: LibraryStorage
     @Environment(\.dynamicTypeSize) private var typeSize
     @Environment(\.openURL) private var openURL
 
@@ -18,16 +20,29 @@ struct SeasonAlertsSection: View {
                     .padding(.top, 12)
                     .padding(.bottom, 8)
                 if let farewell = seasonAlerts.farewell {
-                    SettingsRowNote(text: farewell.message)
+                    SettingsRowNote(text: message(for: farewell))
                         .padding(.top, 3)
                         .accessibilityIdentifier("settings-season-alerts-note")
                 }
             }
         }
         .onChange(of: seasonAlerts.farewell) { _, farewell in
-            if let farewell { AccessibilityNotification.Announcement(farewell.message).post() }
+            if let farewell { AccessibilityNotification.Announcement(message(for: farewell)).post() }
         }
         .onDisappear { seasonAlerts.settingsDidClose() }
+    }
+
+    private func message(for farewell: SeasonAlerts.Farewell) -> String {
+        let hasGuestShows = Self.hasGuestShows(
+            scopeID: libraryStore.activeScopeID, count: libraryStore.items.count, place: storage.place
+        )
+        return farewell.message(hasGuestShows: hasGuestShows, deviceName: UIDevice.current.model)
+    }
+
+    /// Whether the person is a guest whose shows are kept on this device. The ones that are only in
+    /// memory are gone when the app closes.
+    static func hasGuestShows(scopeID: String, count: Int, place: LibraryStorage.Place?) -> Bool {
+        scopeID == LibraryStore.guestScopeID && count > 0 && (place == .library || place == .newerShows)
     }
 
     /// The whole row works, not only the switch. The switch itself takes no taps: one that can't be
@@ -71,14 +86,17 @@ struct SeasonAlertsSection: View {
 }
 
 extension SeasonAlerts.Farewell {
-    var message: String {
-        switch self {
+    /// A guest could take a deleted list for the saved shows themselves, so it also says where those
+    /// are, while there are any.
+    func message(hasGuestShows: Bool, deviceName: String) -> String {
+        let shows = hasGuestShows ? " Your saved shows are still on this \(deviceName)." : ""
+        return switch self {
         case .waitingForConnection(wasGuest: true):
-            "Season alerts are off. Your list of shows will be deleted from Bingeable\u{2019}s servers the next time you open Bingeable with a connection."
+            "Season alerts are off. Your list of shows will be deleted from Bingeable\u{2019}s servers the next time you open Bingeable with a connection." + shows
         case .waitingForConnection(wasGuest: false):
             "Season alerts are off. This finishes the next time you open Bingeable with a connection."
         case .done(wasGuest: true):
-            "Season alerts are off. Your list of shows was deleted from Bingeable\u{2019}s servers."
+            "Season alerts are off. Your list of shows was deleted from Bingeable\u{2019}s servers." + shows
         case .done(wasGuest: false):
             "Season alerts are off."
         }

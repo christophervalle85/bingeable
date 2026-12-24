@@ -965,7 +965,7 @@ struct GuestShowsTests {
         #expect([add.confirm, add.other] == ["Add 12 shows", "Start fresh"])
         let delete = GuestShowsQuestion.delete(count: 12, deviceName: "iPhone")
         #expect(delete.title == "Delete 12 shows from this iPhone?")
-        #expect(delete.text == "They were saved here without an account, and they won\u{2019}t be in yours. If this is someone else\u{2019}s iPhone, they may be that person\u{2019}s shows. You can\u{2019}t undo this.")
+        #expect(delete.text == "They were saved here without an account, and they won\u{2019}t be in yours. Any that are already in your account stay there. If this is someone else\u{2019}s iPhone, they may be that person\u{2019}s shows. You can\u{2019}t undo this.")
         #expect([delete.confirm, delete.other] == ["Delete 12 shows", "Go back"])
 
         let addOne = GuestShowsQuestion.add(count: 1, deviceName: "iPad")
@@ -974,7 +974,7 @@ struct GuestShowsTests {
         #expect(addOne.confirm == "Add 1 show")
         let deleteOne = GuestShowsQuestion.delete(count: 1, deviceName: "iPad")
         #expect(deleteOne.title == "Delete 1 show from this iPad?")
-        #expect(deleteOne.text == "It was saved here without an account, and it won\u{2019}t be in yours. If this is someone else\u{2019}s iPad, it may be that person\u{2019}s show. You can\u{2019}t undo this.")
+        #expect(deleteOne.text == "It was saved here without an account, and it won\u{2019}t be in yours. If it\u{2019}s already in your account, it stays there. If this is someone else\u{2019}s iPad, it may be that person\u{2019}s show. You can\u{2019}t undo this.")
         #expect(deleteOne.confirm == "Delete 1 show")
     }
 }
