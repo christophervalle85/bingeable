@@ -7,6 +7,8 @@ struct LibraryReadinessEntry: Codable, Equatable, Sendable {
     var show: Show
     /// Seasons verified complete, or nil when they were never checked.
     var completedSeasons: Set<Int>?
+    /// The day the latest of them became complete, as an air date. Nil in older files.
+    var latestCompletedOn: Date?
     var seasonsVerifiedAt: Date?
     var lastCheckedAt: Date
     var savedState: BingeableState
@@ -21,6 +23,10 @@ struct LibraryReadinessSnapshot: Codable, Equatable, Sendable {
     /// The scope ID the file belongs to; a file whose key doesn't match is discarded.
     var scopeKey: String
     var entries: [Int: LibraryReadinessEntry]
+    /// When each show's page was last opened, for "New updates". Nil in older files.
+    var openedAt: [Int: Date]?
+    /// By show, when each of its `LibraryNews.topics` was first known. Nil in older files.
+    var newsKnownAt: [Int: [String: Date]]?
 }
 
 extension Show {

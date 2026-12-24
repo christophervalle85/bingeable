@@ -3,6 +3,7 @@ import Foundation
 import Network
 import os
 import SwiftUI
+import UIKit
 
 /// Keeps the app-level Library current without the Library being open: loads the saved
 /// readiness for the active scope on the first frame, refreshes due shows while the app is
@@ -56,6 +57,7 @@ import SwiftUI
     private var timerTask: Task<Void, Never>?
     private var libraryChangeTask: Task<Void, Never>?
     private var itemsSubscription: AnyCancellable?
+    private var dayChangeSubscription: AnyCancellable?
     private let pathMonitor = NWPathMonitor()
     private let constrainedFlag = OSAllocatedUnfairLock(initialState: false)
 
@@ -82,6 +84,15 @@ import SwiftUI
             self?.entries[showID] = entry
             self?.hasUnsavedEntries = true
         }
+        viewModel.onOpened = { [weak self] wasNew in
+            self?.hasUnsavedEntries = true
+            // Otherwise it would be listed again if the app was stopped before the next save.
+            if wasNew { self?.saveIfNeeded() }
+        }
+        dayChangeSubscription = NotificationCenter.default
+            .publisher(for: UIApplication.significantTimeChangeNotification)
+            .sink { [weak viewModel] _ in MainActor.assumeIsolated { viewModel?.dayMayHaveChanged() } }
+        libraryStore.didClearGuestShows = { [weak self] added in self?.moveGuestEntries(of: added) }
         // @Published fires before the new items are set, so read them on the next turn.
         itemsSubscription = libraryStore.$items.dropFirst().sink { [weak self] _ in
             self?.libraryChangeTask = Task { @MainActor [weak self] in self?.libraryDidChange() }
@@ -130,6 +141,7 @@ import SwiftUI
         lastTracked = tracked
         knownIDs = Set(tracked.map(\.id))
         // Only shows in this scope's library are shown.
+        viewModel.restore(openedAt: snapshot.openedAt ?? [:], newsKnownAt: snapshot.newsKnownAt ?? [:])
         viewModel.seed(entries.filter { knownIDs.contains($0.key) }, tracked: tracked)
         Self.signposter.endInterval("First-frame readiness load", state)
 
@@ -151,6 +163,7 @@ import SwiftUI
         guard isEnabled, scopeID != nil else { return }
         switch phase {
         case .active:
+            viewModel.dayMayHaveChanged()
             guard passTask == nil else { return }
             if !passWasInterrupted, !passWaitsForHold, let lastPassAt,
                now() < lastPassAt.addingTimeInterval(Self.minimumPassGap) {
@@ -186,6 +199,23 @@ import SwiftUI
             if libraryChangeTask != nil { continue }
             return
         }
+    }
+
+    /// What was saved about a guest's shows goes with them: to the account for the ones added to
+    /// it, so that they aren't all fetched again, and away for the rest.
+    private func moveGuestEntries(of added: Set<Int>) {
+        if !added.isEmpty, scopeID != nil {
+            let guest = persistence.load(scopeID: LibraryStore.guestScopeID)
+            // Shown once the change to the library is, right after this.
+            entries.merge(guest.entries.filter { added.contains($0.key) }) { own, _ in own }
+            viewModel.restore(
+                openedAt: (guest.openedAt ?? [:]).filter { added.contains($0.key) },
+                newsKnownAt: (guest.newsKnownAt ?? [:]).filter { added.contains($0.key) }
+            )
+            hasUnsavedEntries = true
+            saveIfNeeded()
+        }
+        persistence.remove(scopeID: LibraryStore.guestScopeID)
     }
 
     // MARK: - Passes
@@ -282,8 +312,14 @@ import SwiftUI
         hasUnsavedEntries = false
         let tracked = Set(libraryStore.allTrackedShows().map(\.id))
         entries = entries.filter { tracked.contains($0.key) }
+        // Older ones no longer hide anything.
+        let oldest = now().addingTimeInterval(-Double(LibraryNews.days + 1) * 86_400)
         persistence.save(
-            LibraryReadinessSnapshot(version: LibraryReadinessSnapshot.currentVersion, scopeKey: scopeID, entries: entries),
+            LibraryReadinessSnapshot(
+                version: LibraryReadinessSnapshot.currentVersion, scopeKey: scopeID, entries: entries,
+                openedAt: viewModel.openedAt.filter { $0.value > oldest && tracked.contains($0.key) },
+                newsKnownAt: viewModel.newsKnownAt.filter { tracked.contains($0.key) }
+            ),
             scopeID: scopeID
         )
     }

@@ -40,6 +40,32 @@ import Testing
         #expect(relaunched.entries == saved.entries)
     }
 
+    @Test("What New updates needs is saved, and a file from before it still loads")
+    func newsFields() throws {
+        let store = LibraryReadinessStore(directory: directory)
+        var show = entry(id: 1)
+        show.latestCompletedOn = base
+        var saved = snapshot("uid-alice", [show])
+        saved.openedAt = [1: base, 5: base]
+        saved.newsKnownAt = [1: ["out-2": base]]
+        store.save(saved, scopeID: "uid-alice")
+        store.flushForTesting()
+        #expect(store.load(scopeID: "uid-alice") == saved)
+
+        let file = try #require(fileURL("uid-alice"))
+        var json = try #require(JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: Any])
+        json["openedAt"] = nil
+        json["newsKnownAt"] = nil
+        var entries = try #require(json["entries"] as? [String: [String: Any]])
+        entries["1"]?["latestCompletedOn"] = nil
+        json["entries"] = entries
+        try JSONSerialization.data(withJSONObject: json).write(to: file)
+        let loaded = store.load(scopeID: "uid-alice")
+        #expect(loaded.entries[1] == entry(id: 1))
+        #expect(loaded.openedAt == nil)
+        #expect(loaded.newsKnownAt == nil)
+    }
+
     @Test("Overviews aren't saved: the entry loads back with an empty overview and everything else intact")
     func overviewIsNotPersisted() throws {
         let store = LibraryReadinessStore(directory: directory)

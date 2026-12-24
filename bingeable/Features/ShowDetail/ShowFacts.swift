@@ -61,14 +61,14 @@ struct ShowFacts: Equatable {
     /// season's. "2008–2013" for a finished show, "2022–Present" for one still running, "2019" when it began
     /// and ended in one year, "From 2010" for a finished show with no end date, "Upcoming" before the
     /// first air date. Nil without any date.
-    static func yearsAired(for show: Show, now: Date = .now) -> String? {
+    static func yearsAired(for show: Show, now: Date = .now, timeZone: TimeZone = .current) -> String? {
         let regular = (show.seasons ?? []).filter { $0.seasonNumber > 0 }
         guard let start = show.firstAirDate ?? regular.compactMap(\.airDate).min() else { return nil }
-        if start > now { return "Upcoming" }
+        if !AirDay.isOut(start, asOf: now, in: timeZone) { return "Upcoming" }
         let startYear = year(of: start)
         let finished = show.status == .ended || show.status == .canceled
         guard finished else { return "\(startYear)–Present" }
-        let airedSeasonDates = regular.compactMap(\.airDate).filter { $0 <= now }
+        let airedSeasonDates = regular.compactMap(\.airDate).filter { AirDay.isOut($0, asOf: now, in: timeZone) }
         guard let end = show.lastAirDate ?? airedSeasonDates.max() else { return "From \(startYear)" }
         let endYear = year(of: max(end, start))
         return endYear == startYear ? "\(startYear)" : "\(startYear)–\(endYear)"
