@@ -31,9 +31,12 @@ struct LocalAccountData {
     func accountDidEnd(_ account: EndedAccount) -> Bool {
         switch account.reason {
         case .deleted:
-            // Unsent edits go too: there is no account left to send them to.
+            // Unsent edits go too: there is no account left to send them to. Shows that were still
+            // to be added to it may stay as a guest's.
             libraryStorage.accountWasDeleted(uid: account.uid, wasRequestedHere: account.wasRequestedHere)
-            let areRowsGone = libraryStore.removeAllRows(ofAccount: account.uid)
+            let areRowsGone = libraryStore.removeAllRows(
+                ofAccount: account.uid, wasDeletedHere: account.wasRequestedHere
+            )
             if areRowsGone { libraryStorage.accountRowsWereRemoved(uid: account.uid) }
             profileSettingsStore.removeDeviceCopy(
                 for: ProfileScopeKey(accountUID: account.uid, email: account.email), ownedBy: account.uid

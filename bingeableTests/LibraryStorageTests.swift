@@ -110,6 +110,7 @@ struct LibraryStorageTests {
         #expect(!storage.startFresh(), "The library is probably fine.")
         #expect(storage.continueInMemory())
         #expect(storage.place == .memory)
+        #expect(!storage.isLibraryOpen)
         #expect(storage.problem == .full)
 
         device.isFull = false
@@ -131,6 +132,7 @@ struct LibraryStorageTests {
         device.isUnlocked = true
         storage.start()
         #expect(storage.place == .library)
+        #expect(storage.isLibraryOpen)
         #expect(try device.names(in: storage) == ["Show 1"])
     }
 
@@ -144,6 +146,7 @@ struct LibraryStorageTests {
         var storage = device.launch()
         #expect(storage.continueWithoutLibrary())
         #expect(storage.place == .newerShows)
+        #expect(!storage.isLibraryOpen, "The earlier shows are missing from it.")
         try device.add(id: 11, "New one", to: storage)
 
         storage = device.launch()
@@ -668,6 +671,34 @@ struct LibraryStorageTests {
         #expect(device.accountsToRemove == nil)
     }
 
+    @Test(
+        "A library that opens later gives a guest back the shows a deleted account never got, unless it was deleted here",
+        arguments: [true, false], [true, false]
+    )
+    func deletedAccountsUnsentShows(isRequestedHere: Bool, goesOnWithout: Bool) throws {
+        let device = try Device()
+        try device.saveLibrary(guest: 1)
+        do {
+            let storage = device.launch()
+            try device.add(id: 11, "Added", scope: "uid-a", state: "pendingAdd", to: storage)
+            try device.add(id: 12, "Account's", scope: "uid-a", state: "confirmed", to: storage)
+        }
+        device.failsToOpen = ["default.store"]
+        let storage = device.launch()
+        if goesOnWithout { #expect(storage.continueWithoutLibrary()) }
+        #expect(device.delete("uid-a", from: storage, isRequestedHere: isRequestedHere))
+        #expect(device.accountsToRemove == ["uid-a"])
+        // Heard of again at a later launch, which may no longer know who asked.
+        #expect(device.launch().problem == .unreadable)
+
+        device.failsToOpen = []
+        let opened = device.launch()
+        #expect(try device.names(in: opened) == (isRequestedHere ? ["Show 1"] : ["Added", "Show 1"]))
+        #expect(try device.rows(in: opened).allSatisfy { $0.scopeID == "guest" && $0.cloudSyncState == nil })
+        #expect(device.accountsToRemove == nil)
+        #expect(device.defaults.stringArray(forKey: "library.accountsDeletedHere") == nil)
+    }
+
     // MARK: - Newer shows that no longer open when an account was deleted
 
     @Test("Started after the deletion, they are kept, also at later launches, and the removal is finished")
@@ -1093,9 +1124,13 @@ private final class Device {
         try #require(sqlite3_exec(database, "PRAGMA wal_checkpoint(TRUNCATE)", nil, nil, nil) == SQLITE_OK)
     }
 
-    func add(id: Int, _ name: String, scope: String = "guest", to storage: LibraryStorage) throws {
+    func add(
+        id: Int, _ name: String, scope: String = "guest", state: String? = nil, to storage: LibraryStorage
+    ) throws {
         let context = try #require(storage.container?.mainContext)
-        context.insert(Self.row(id, name, scope: scope))
+        let row = Self.row(id, name, scope: scope)
+        row.cloudSyncState = state
+        context.insert(row)
         try context.save()
     }
 

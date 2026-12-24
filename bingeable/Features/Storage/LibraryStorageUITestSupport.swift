@@ -13,7 +13,9 @@ import SwiftData
 ///   `noSpace`, because the device is full. With `savesFirst=1`, after that many that work
 /// - `cantMove`: files can't be moved, so starting fresh fails
 /// - `account`: the signed-in account has three shows. With `accountDown`, it can't be reached the
-///   first time
+///   first time. With `accountSlow`, it answers after eight seconds
+/// - `details`: the shows' seasons are known. With `news`, some have just come out or are about to.
+///   With `slowDetails`, they take two seconds to arrive, and those of the last show four
 /// - `keep`: keep the files of the last launch, as a real relaunch does
 struct LibraryStorageUITestScript {
     static let current = LibraryStorageUITestScript(environment: ProcessInfo.processInfo.environment)
@@ -38,6 +40,9 @@ struct LibraryStorageUITestScript {
             try? FileManager.default.removeItem(at: directory)
             defaults.removePersistentDomain(forName: suite)
             try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            let readiness = LibraryReadinessStore(directory: CatalogLaunch.current.readinessDirectory)
+            readiness.removeAll(except: nil)
+            readiness.remove(scopeID: LibraryStore.guestScopeID)
             seed("default.store", count: options["earlier"], from: 0, in: directory)
             seed("newer-shows.store", count: options["newer"], from: 4, in: directory)
         }
@@ -75,7 +80,14 @@ struct LibraryStorageUITestScript {
 
     func makeSyncService() -> (any LibrarySyncServicing)? {
         guard options["account"] != nil else { return nil }
-        return UITestLibrarySyncService(shows: Self.shows(count: 3, from: 0), isDown: options["accountDown"] != nil)
+        return UITestLibrarySyncService(
+            shows: Self.shows(count: 3, from: 0), isDown: options["accountDown"] != nil, isSlow: options["accountSlow"] != nil
+        )
+    }
+
+    func makeRepository() -> (any ShowRepository)? {
+        guard options["details"] != nil else { return nil }
+        return UITestShowRepository(shows: Self.shows(count: .max, from: 0), hasNews: options["news"] != nil, isSlow: options["slowDetails"] != nil)
     }
 
     private func seed(_ name: String, count: Int??, from start: Int, in directory: URL) {
@@ -89,7 +101,8 @@ struct LibraryStorageUITestScript {
     }
 
     private static func shows(count: Int, from start: Int) -> [TrackedShow] {
-        let names = ["Harbor Nine", "The Long Orchard", "Low Tide", "Salt Road", "Tin Comet", "Night Ferry", "Paper Lanterns"]
+        let names = ["Harbor Nine", "The Long Orchard", "Low Tide", "Salt Road", "Tin Comet", "Night Ferry", "Paper Lanterns",
+                     "Glass Meridian", "The Quiet Mile", "Northbound", "Ember Street", "Second Harbor"]
         return names.indices.dropFirst(start).prefix(count).map { index in
             TrackedShow(
                 id: 9_900_000 + index, shelf: index == 1 ? .watching : .waiting, addedAt: .now, updatedAt: .now,
@@ -102,14 +115,16 @@ struct LibraryStorageUITestScript {
 private final class UITestLibrarySyncService: LibrarySyncServicing {
     private var shows: [TrackedShow]
     private var isDown: Bool
+    private let isSlow: Bool
 
-    init(shows: [TrackedShow], isDown: Bool) {
+    init(shows: [TrackedShow], isDown: Bool, isSlow: Bool) {
         self.shows = shows
         self.isDown = isDown
+        self.isSlow = isSlow
     }
 
     func fetchLibrary(for _: String) async throws -> [TrackedShow] {
-        try await Task.sleep(for: .seconds(1))
+        try await Task.sleep(for: .seconds(isSlow ? 8 : 1))
         guard !isDown else { throw URLError(.notConnectedToInternet) }
         return shows
     }
@@ -121,7 +136,7 @@ private final class UITestLibrarySyncService: LibrarySyncServicing {
     ) throws -> LibraryObservation {
         let answer = Task { [weak self] in
             guard let self else { return }
-            try await Task.sleep(for: .seconds(isDown ? 15 : 3))
+            try await Task.sleep(for: .seconds(isDown ? 15 : isSlow ? 8 : 3))
             isDown = false
             onChange(.success(LibrarySnapshot(shows: shows, isFromCache: false, hasPendingWrites: false)))
         }
@@ -135,5 +150,88 @@ private final class UITestLibrarySyncService: LibrarySyncServicing {
         if let result { shows.append(result) }
         return result
     }
+}
+
+/// The fixtures, plus seasons for the script's shows with dates counted from today.
+private actor UITestShowRepository: ShowRepository {
+    private struct Season {
+        /// Days from today to the first and the last episode.
+        let first: Int
+        let last: Int
+        static let long = Season(first: -400, last: -350)
+    }
+
+    private let shows: [TrackedShow]
+    private let hasNews: Bool
+    private let isSlow: Bool
+    private let fixtures = PreviewShowRepository()
+
+    init(shows: [TrackedShow], hasNews: Bool, isSlow: Bool) {
+        self.shows = shows
+        self.hasNews = hasNews
+        self.isSlow = isSlow
+    }
+
+    private func seasons(of showID: Int) -> [Season] {
+        let past = [Season(first: -1200, last: -1150), Season(first: -800, last: -750), .long]
+        guard hasNews else { return past }
+        return switch showID - 9_900_000 {
+        // Weekly, and its last episode was yesterday.
+        case 1: past + [Season(first: -50, last: -1)]
+        // Weekly, from in three weeks.
+        case 2: [Season(first: 20, last: 69)]
+        // Weekly, from tomorrow.
+        case 3: [.long, Season(first: 1, last: 50)]
+        // All of it today.
+        case 4: [.long, Season(first: 0, last: 0)]
+        case 5: past + [Season(first: 1, last: 50)]
+        default: past
+        }
+    }
+
+    private func date(_ days: Int) -> Date {
+        let today = Calendar(identifier: .gregorian).dateComponents([.year, .month, .day], from: .now)
+        var utc = Calendar(identifier: .gregorian)
+        utc.timeZone = .gmt
+        return (utc.date(from: today) ?? .now).addingTimeInterval(Double(days) * 86_400)
+    }
+
+    func showDetail(showID: Int) async throws -> Show {
+        guard let show = shows.first(where: { $0.id == showID }) else { return try await fixtures.showDetail(showID: showID) }
+        if isSlow { try await Task.sleep(for: .seconds(showID == shows.last?.id ? 4 : 2)) }
+        let seasons = seasons(of: showID)
+        let next = seasons.firstIndex { $0.first > 0 }
+        return Show(
+            id: show.id, name: show.name, posterPath: show.posterPath, overview: show.overview, genres: [],
+            status: .returningSeries, lastAirDate: seasons.map(\.last).filter { $0 <= 0 }.max().map(date),
+            nextEpisodeAirDate: next.map { date(seasons[$0].first) }, airedEpisodeCount: nil,
+            seasons: seasons.enumerated().map { index, season in
+                ShowSeason(seasonNumber: index + 1, name: "Season \(index + 1)", airDate: date(season.first), episodeCount: 8)
+            },
+            nextEpisodeEvidence: next.map { .announced(seasonNumber: $0 + 1, episodeNumber: 1) } ?? .noneScheduled,
+            evidenceFetchedAt: .now
+        )
+    }
+
+    func seasonEpisodes(showID: Int, seasonNumber: Int) async throws -> [ShowEpisode] {
+        guard shows.contains(where: { $0.id == showID }) else {
+            return try await fixtures.seasonEpisodes(showID: showID, seasonNumber: seasonNumber)
+        }
+        let season = seasons(of: showID)[seasonNumber - 1]
+        return (1...8).map { number in
+            ShowEpisode(
+                episodeNumber: number, name: "Episode \(number)",
+                airDate: date(season.first + (season.last - season.first) * (number - 1) / 7), overview: "",
+                runtimeMinutes: 48, seasonNumber: seasonNumber, episodeType: number == 8 ? "finale" : "standard"
+            )
+        }
+    }
+
+    func trendingShows() async throws -> [Show] { try await fixtures.trendingShows() }
+    func popularShows() async throws -> [Show] { try await fixtures.popularShows() }
+    func searchShows(query: String) async throws -> [Show] { try await fixtures.searchShows(query: query) }
+    func watchProviders(showID: Int) async throws -> [WatchProvider] { try await fixtures.watchProviders(showID: showID) }
+    func watchAvailability(showID: Int) async throws -> WatchAvailability { try await fixtures.watchAvailability(showID: showID) }
+    func clearCache() async {}
 }
 #endif

@@ -43,6 +43,8 @@ final class LibraryStorage: ObservableObject {
     /// still launching. The library is tried again once the app is active or the device unlocked.
     @Published private(set) var place: Place?
     @Published private(set) var problem: Problem?
+    /// Whether the shows here are all of them. The ones saved while the library won't open aren't.
+    var isLibraryOpen: Bool { place == .library }
     /// Set when a guest's earlier shows are back, until `dismissRecovery()`.
     @Published private(set) var recovery: Recovery?
 
@@ -67,6 +69,7 @@ final class LibraryStorage: ObservableObject {
     private enum Keys {
         static let loadsFromAccount = "library.loadsFromAccount"
         static let accountsToRemove = "library.accountsToRemove"
+        static let accountsDeletedHere = "library.accountsDeletedHere"
         static let confirmedRemoval = "library.confirmedRemoval"
         static let endedAccounts = "library.endedAccounts"
         static let startedAfterDeletions = "library.startedAfterDeletions"
@@ -221,7 +224,7 @@ final class LibraryStorage: ObservableObject {
     /// nothing to add. Throws, with the newer shows still in place, if they couldn't be saved.
     /// Leaves out what accounts that have ended may no longer have here.
     private func addNewerShows(to library: ModelContainer) throws -> Recovery? {
-        try LibraryMerge.removeRows(ofAccounts: accountsToRemove, from: library.mainContext)
+        try removeDeletedAccounts(from: library)
         var stores: [ModelContainer] = []
         var lostNewerShows = false
         if place != .newerShows, exists(newerShowsURL) {
@@ -249,6 +252,12 @@ final class LibraryStorage: ObservableObject {
         return Recovery(newerShows: added.count, lostNewerShows: lostNewerShows)
     }
 
+    private func removeDeletedAccounts(from container: ModelContainer) throws {
+        try LibraryMerge.removeRows(
+            ofDeletedAccounts: accountsToRemove, requestedHere: accountsDeletedHere, from: container.mainContext
+        )
+    }
+
     /// If it can't be saved, it is done the next time. The library is fine without it: an
     /// account's shows are only shown to that account.
     private func removeEndedSessions(from library: ModelContainer) {
@@ -268,7 +277,7 @@ final class LibraryStorage: ObservableObject {
             let container = try access.open(url)
             _ = try ModelContext(container).fetch(FetchDescriptor<TrackedShowEntity>())
             do {
-                try LibraryMerge.removeRows(ofAccounts: accountsToRemove, from: container.mainContext)
+                try removeDeletedAccounts(from: container)
             } catch {
                 // The file opens, so it is used. These rows are left out when the library gets the rest.
                 note(error, opening: "shows to remove")
@@ -315,6 +324,12 @@ final class LibraryStorage: ObservableObject {
     private var accountsToRemove: [String] {
         get { defaults.stringArray(forKey: Keys.accountsToRemove) ?? [] }
         set { defaults.set(newValue.isEmpty ? nil : newValue, forKey: Keys.accountsToRemove) }
+    }
+
+    /// Those of them that were deleted from this device.
+    private var accountsDeletedHere: [String] {
+        get { defaults.stringArray(forKey: Keys.accountsDeletedHere) ?? [] }
+        set { defaults.set(newValue.isEmpty ? nil : newValue, forKey: Keys.accountsDeletedHere) }
     }
 
     /// The file numbers of stores that were started after every account in `accountsToRemove` was
@@ -369,6 +384,8 @@ final class LibraryStorage: ObservableObject {
         if !wasRequestedHere || place == .library { withdrawAccountDeletion() }
         // Told again, after everything of it was removed. Nothing here was used by it since.
         guard !removedAccounts.contains(uid) else { return }
+        // First, for the same reason as below.
+        if wasRequestedHere, !accountsDeletedHere.contains(uid) { accountsDeletedHere.append(uid) }
         if !accountsToRemove.contains(uid) {
             // Every file so far was started before this deletion. First, so that being cut off
             // here can't leave one listed.
@@ -436,6 +453,7 @@ final class LibraryStorage: ObservableObject {
     func accountRowsWereRemoved(uid: String) {
         guard place == .library, !exists(newerShowsURL), (try? earlierLibrariesToDelete().isEmpty) == true else { return }
         accountsToRemove.removeAll { $0 == uid }
+        accountsDeletedHere.removeAll { $0 == uid }
         if uid != activeUID { removedAccounts.insert(uid) }
         if accountsToRemove.isEmpty { startedAfterDeletions = [] }
     }

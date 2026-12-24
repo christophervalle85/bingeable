@@ -9,6 +9,8 @@ struct PaperQuestionSheet<Actions: View>: View {
     @ViewBuilder let actions: Actions
 
     @State private var height: CGFloat = 0
+    @State private var position = ScrollPosition()
+    @AccessibilityFocusState private var isTitleFocused: Bool
 
     var body: some View {
         ScrollView {
@@ -17,6 +19,7 @@ struct PaperQuestionSheet<Actions: View>: View {
                     .font(.system(.title, design: .serif))
                     .tracking(-0.8)
                     .accessibilityAddTraits(.isHeader)
+                    .accessibilityFocused($isTitleFocused)
                     .accessibilityIdentifier("\(identifier)-title")
                 ForEach(paragraphs, id: \.self) { paragraph in
                     Text(verbatim: paragraph)
@@ -36,11 +39,22 @@ struct PaperQuestionSheet<Actions: View>: View {
             .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height = $0 }
         }
         .scrollBounceBehavior(.basedOnSize)
+        .scrollPosition($position)
         .foregroundStyle(WatchGuide.ink)
         .tint(WatchGuide.green)
         .preferredColorScheme(.light)
         .presentationBackground(WatchGuide.paper)
         .presentationDetents([height > 0 ? .height(height) : .medium])
         .presentationDragIndicator(.visible)
+        // Another question in the same sheet is read from its title.
+        .onChange(of: title) {
+            position.scrollTo(edge: .top)
+            Task {
+                // Moving VoiceOver focus while the sheet resizes can be dropped; wait for it to settle.
+                try? await Task.sleep(for: .milliseconds(350))
+                AccessibilityNotification.ScreenChanged().post()
+                isTitleFocused = true
+            }
+        }
     }
 }

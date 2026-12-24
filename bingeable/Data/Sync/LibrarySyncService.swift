@@ -4,11 +4,14 @@ import Foundation
 // edit to a previously synced show must respect a deletion by another device.
 enum LibraryMutation: Sendable {
     case save(TrackedShow, createIfMissing: Bool)
+    /// Saves a show only if the account doesn't have it, whichever copy is newer. One with the same
+    /// save time is this very show, from a send whose answer never came, and then the newer counts.
+    case add(TrackedShow)
     case remove(id: Int, date: Date)
 
     nonisolated var showID: Int {
         switch self {
-        case let .save(show, _): show.id
+        case let .save(show, _), let .add(show): show.id
         case let .remove(id, _): id
         }
     }
@@ -21,6 +24,11 @@ enum LibraryMutation: Sendable {
             var updated = show
             updated.addedAt = remote.addedAt
             return updated
+        case let .add(show):
+            guard let remote else { return show }
+            guard remote.addedAt.preservingPrecision(of: show.addedAt) == show.addedAt,
+                  show.updatedAt > remote.updatedAt.preservingPrecision(of: show.updatedAt) else { return remote }
+            return show
         case let .remove(_, date):
             guard let remote, remote.updatedAt > date else { return nil }
             return remote
