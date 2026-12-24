@@ -32,7 +32,7 @@ struct StoredDataView: View {
                     "A copy of your profile and photo, when you\u{2019}re signed in",
                     "Show details and artwork you\u{2019}ve already loaded, so pages open faster"
                 ])
-                paragraph("If your saved shows ever can\u{2019}t be opened and you choose Start fresh, the old ones stay in a file on this device that Bingeable no longer opens. That file is deleted when you delete the app, or when an account that\u{2019}s signed in on this device is deleted, here or on another device.")
+                paragraph("If saved shows can\u{2019}t be opened, they may stay in a file on this device that Bingeable no longer opens. That file is deleted when you delete the app, or when an account that\u{2019}s signed in on this device is deleted, here or on another device.")
                 paragraph("As a guest, your saved shows and choices stay on this device. The app still gets an anonymous ID, with no name or email attached, so it can ask Bingeable\u{2019}s servers for show information.")
 
                 heading("If you delete your account")
