@@ -1,4 +1,4 @@
-// Run with firebase emulators:exec --only auth,firestore --project demo-bingeable 'node --test firebase/season-alerts-rules.test.cjs'
+// Run with firebase emulators:exec --only auth,firestore --project demo-bingeable 'node firebase/season-alerts-rules.test.cjs'
 const assert = require('node:assert/strict');
 const { randomUUID } = require('node:crypto');
 const { test } = require('node:test');
@@ -35,14 +35,16 @@ function send(method, path, headers, body) {
   });
 }
 
-test('clients cannot read, list or write followed shows, their schedule or the alerts switch', async () => {
+test('clients cannot read, list or write phone records, followed shows, their limits and schedule or the alerts switch', async () => {
   const account = await signUp({ email: `qa-${randomUUID()}@example.test`, password: randomUUID() });
   const guest = await signUp({});
   const bearer = user => ({ Authorization: `Bearer ${user.idToken}` });
   const callers = { 'signed out': {}, guest: bearer(guest), account: bearer(account) };
   // Naming the account in a record grants nothing either.
   const record = { fields: { uid: { stringValue: account.localId }, showID: { integerValue: '1396' }, enabled: { booleanValue: true } } };
-  for (const [collection, id] of [['alertShows', '1396'], ['catalogJobs', 'seasonAlerts'], ['config', 'seasonAlerts']]) {
+  const phone = 'a'.repeat(64);
+  for (const [collection, id] of [['alertShows', '1396'], ['catalogJobs', 'seasonAlerts'], ['config', 'seasonAlerts'],
+    ['alertDevices', phone], ['alertUsedKeys', phone], ['alertLimits', 'owner-' + phone]]) {
     const path = `/${collection}/${id}`;
     assert.equal((await send('PATCH', path, admin, record)).status, 200);
     for (const [caller, headers] of Object.entries(callers)) {

@@ -5,8 +5,8 @@ const test = require("node:test");
 const {setTimeout: sleep} = require("node:timers/promises");
 const {createCatalogSource} = require("../catalog-source");
 const {createTMDBLimiter} = require("../tmdb-limiter");
-const {runSeasonAlertChecks, checkedFields, failedFields, FIRST_LOOK, BATCH} = require("../season-alerts-check");
-const {CHECK_INTERVAL} = require("../season-alerts-events");
+const {runSeasonAlertChecks, checkedFields, failedFields, FIRST_LOOK, BATCH, MAX_NOT_FOUND, MAX_NEVER_FOUND} = require("../season-alerts-check");
+const {CHECK_INTERVAL, NO_DAY} = require("../season-alerts-events");
 const {HOUR, DAY, at, weekly, tmdbShow, tmdbAnswer} = require("./season-alerts-fixture.cjs");
 
 const NOW = at("2027-03-05T00:00:00Z");
@@ -147,7 +147,7 @@ test("one bad show never stops the rest", async () => {
   assert.deepEqual(report.failures, {HTTP_404: 1, HTTP_500: 1, TMDB_TRANSPORT: 1, SEASON_BATCH_MALFORMED: 1, UNKNOWN: 1,
     STORE_ERROR: 1});
   assert.deepEqual([...saved.keys()], [1, 2, 3, 4, 5, 7, 8]);
-  assert.deepEqual(saved.get(1), {failures: 1, nextCheckAt: NOW + HOUR});
+  assert.deepEqual(saved.get(1), {failures: 1, notFound: 1, nextCheckAt: NOW + HOUR, eventDay: NO_DAY});
   assert.deepEqual(report.reasons, ["checks_failed"]);
   assert.equal(logs[0][0], "warn");
   const text = JSON.stringify(logs);
@@ -161,6 +161,39 @@ test("a failing show waits longer each time, but never longer than its normal ch
   const near = checkedFields({record: {}, show, seasons, now: NOW}).fields;
   assert.equal(near.nextCheckAt, NOW + CHECK_INTERVAL.near);
   assert.equal(wait({...near, failures: 9}), CHECK_INTERVAL.near);
+});
+
+test("a new show whose check fails goes behind the dated ones, and a known one keeps its place", () => {
+  const code = "HTTP_500";
+  assert.equal(failedFields({record: {eventDay: "2027-03-13"}, code, now: NOW}).eventDay, NO_DAY);
+  assert.equal("eventDay" in failedFields({record: {checkedAt: NOW - DAY, eventDay: "2027-03-13", tracked: []}, code, now: NOW}), false);
+});
+
+test("a show TMDB no longer has is asked about once a week", () => {
+  const {show, seasons} = tmdbShow({next: [1, 1, "2027-03-06"], seasons: [{number: 1, days: weekly("2027-03-06", 4)}]});
+  let record = checkedFields({record: {}, show, seasons, now: NOW}).fields;
+  const fail = code => {
+    const fields = failedFields({record, code, now: NOW});
+    record = {...record, ...fields};
+    return fields.nextCheckAt - NOW;
+  };
+  for (let i = 1; i < MAX_NOT_FOUND; i++) assert.ok(fail("HTTP_404") <= CHECK_INTERVAL.near, String(i));
+  assert.equal(fail("HTTP_404"), 7 * DAY);
+  // Another kind of failure, or a good check, starts the count again.
+  assert.equal(fail("HTTP_500"), CHECK_INTERVAL.near);
+  assert.equal(fail("HTTP_404"), CHECK_INTERVAL.near);
+  // One that was never found gets there sooner, and other failures don't count.
+  const waits = codes => {
+    let unknown = {};
+    return codes.map(code => {
+      unknown = {...unknown, ...failedFields({record: unknown, code, now: NOW})};
+      return unknown.nextCheckAt - NOW;
+    });
+  };
+  assert.equal(MAX_NEVER_FOUND, 2);
+  assert.deepEqual(waits(["HTTP_404", "HTTP_404"]), [HOUR, 7 * DAY]);
+  assert.deepEqual(waits(["HTTP_404", "HTTP_500", "HTTP_404"]), [HOUR, 2 * HOUR, 4 * HOUR]);
+  assert.deepEqual([record.notFound, checkedFields({record, show, seasons, now: NOW}).fields.notFound], [1, 0]);
 });
 
 test("a show too big for a first look is looked at alone next time", () => {

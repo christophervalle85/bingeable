@@ -201,4 +201,4 @@ function alertDue({showID, event, savedAt, recordedAt, morning, sent}) {
 }
 
 module.exports = {seasonsToTrack, knownDay, listNeeded, trackSeasons, openEvents, planChecks, recentlyChecked, alertID, alertDue,
-  dayOf, addDays, CHECK_INTERVAL, NO_DAY, READY_WINDOW};
+  dayOf, addDays, CHECK_INTERVAL, NO_DAY, READY_WINDOW, SENDING_SPAN};

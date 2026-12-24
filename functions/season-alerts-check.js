@@ -7,10 +7,14 @@
 const {airDay, seasonsByNumber} = require("./catalog-readiness");
 const {SEASON_BATCH_MAX_SEASONS} = require("./catalog-source");
 const {refreshErrorCode} = require("./refresh-errors");
-const {CHECK_INTERVAL, knownDay, listNeeded, planChecks, seasonsToTrack, trackSeasons} = require("./season-alerts-events");
+const {CHECK_INTERVAL, NO_DAY, knownDay, listNeeded, planChecks, seasonsToTrack, trackSeasons} = require("./season-alerts-events");
 const {nextName} = require("./season-alerts-name");
 
 const HOUR = 3_600_000;
+// After this many 404s in a row, TMDB has probably dropped the show, or never
+// had it if no check worked yet.
+const MAX_NOT_FOUND = 5;
+const MAX_NEVER_FOUND = 2;
 // How many shows are checked before the off switch is read again.
 const BATCH = 20;
 // A new show's seasons aren't known yet. TMDB leaves out the ones that don't exist.
@@ -47,15 +51,22 @@ function checkedFields({record, show, seasons, now}) {
   };
   const {interval, eventDay, days} = planChecks({...schedule, now});
   return {complete: true, fields: {...schedule, ...nextName(record, show.name, now), ask, eventDay, days,
-    checkedAt: now, nextCheckAt: now + interval, failures: 0}};
+    checkedAt: now, nextCheckAt: now + interval, failures: 0, notFound: 0}};
 }
 
 // A failed check changes no dates and doesn't count as a check. The wait
-// doubles, up to the time between the show's normal checks.
+// doubles, up to the time between the show's normal checks, or a week for a
+// show that TMDB no longer has.
 function failedFields({record, code, now}) {
   const failures = (record.failures ?? 0) + 1;
-  const longest = record.checkedAt === undefined ? CHECK_INTERVAL.quiet : planChecks({...record, now}).interval;
-  return {failures, nextCheckAt: now + Math.min(longest, HOUR * 2 ** Math.min(failures - 1, 10)),
+  const isNew = record.checkedAt === undefined;
+  const notFound = code === "HTTP_404" ? (record.notFound ?? 0) + 1 : 0;
+  const longest = isNew ? CHECK_INTERVAL.quiet : planChecks({...record, now}).interval;
+  const wait = notFound >= (isNew ? MAX_NEVER_FOUND : MAX_NOT_FOUND) ? CHECK_INTERVAL.quiet :
+    Math.min(longest, HOUR * 2 ** Math.min(failures - 1, 10));
+  return {failures, notFound, nextCheckAt: now + wait,
+    // Behind every show with a date until a check works.
+    ...(isNew ? {eventDay: NO_DAY} : {}),
     // Too many seasons for one answer: look at the show alone and see which matter.
     ...(code === "SEASON_BATCH_TOO_LARGE" && record.ask === undefined ? {ask: []} : {})};
 }
@@ -162,4 +173,4 @@ async function runSeasonAlertChecks({store, createSource, limiter, deadline, log
   return report;
 }
 
-module.exports = {runSeasonAlertChecks, checkedFields, failedFields, FIRST_LOOK, BATCH};
+module.exports = {runSeasonAlertChecks, checkedFields, failedFields, FIRST_LOOK, BATCH, MAX_NOT_FOUND, MAX_NEVER_FOUND};

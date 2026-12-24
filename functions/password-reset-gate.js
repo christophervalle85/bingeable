@@ -7,7 +7,7 @@ const MINUTE = 60_000;
 // Per instance. Each endpoint is deployed as its own service, so in production
 // each has its own gate. The Firestore limits stay the authority across them.
 const NETWORK = [[MINUTE, 30], [60 * MINUTE, 120]];
-const INSTANCE = [[MINUTE, 300]];
+const INSTANCE_CALLS = 300;
 const MAX_NETWORKS = 2000;
 
 /**
@@ -15,10 +15,11 @@ const MAX_NETWORKS = 2000;
  * `admit(network)` counts the call and returns null, or returns the refusal:
  * "rate_limited" for a network over its limit, "unavailable" when only the
  * instance is full. `windows` replaces the usual limits, as [length, calls
- * allowed], and callers can be counted by any other key than their network.
+ * allowed], callers can be counted by any other key than their network, and
+ * `instanceCalls` is how many calls the instance takes in a minute.
  * Holds at most `maxNetworks` networks, dropping the least recently admitted.
  */
-function createResetGate({now = Date.now, maxNetworks = MAX_NETWORKS, windows = NETWORK} = {}) {
+function createResetGate({now = Date.now, maxNetworks = MAX_NETWORKS, windows = NETWORK, instanceCalls = INSTANCE_CALLS} = {}) {
   const wideWindows = windows.map(([ms, max]) => [ms, max * 3]);
   const networks = new Map();
   let instance = [];
@@ -29,8 +30,10 @@ function createResetGate({now = Date.now, maxNetworks = MAX_NETWORKS, windows = 
       const limits = [[network ?? "unknown", windows], ...(wide ? [[wide, wideWindows]] : [])];
       const wait = Math.max(...limits.map(([key, allowed]) => waitFor(networks.get(key) ?? [], allowed, at)));
       if (wait > 0) return limited(wait);
-      if (waitFor(instance, INSTANCE, at) > 0) return {outcome: "unavailable"};
-      instance = [...instance.filter(time => time > at - MINUTE), at];
+      if (instanceCalls !== Infinity) {
+        if (waitFor(instance, [[MINUTE, instanceCalls]], at) > 0) return {outcome: "unavailable"};
+        instance = [...instance.filter(time => time > at - MINUTE), at];
+      }
       for (const [key] of limits) {
         const events = (networks.get(key) ?? []).filter(time => time > at - 60 * MINUTE);
         networks.delete(key);

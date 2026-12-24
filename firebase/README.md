@@ -43,7 +43,7 @@ firebase emulators:exec --project demo-bingeable --only auth,firestore "npm --pr
 
 The files run with plain `node` because `node --test` can loop forever on Node 22 ([nodejs/node#62693](https://github.com/nodejs/node/issues/62693)). For the same reason `npm test` starts each functions test file on its own (`functions/test/run.cjs`) and stops one that takes more than 5 minutes.
 
-`profile-rules.test.cjs` covers the profile fields on `users/{uid}`, the photo at `users/{uid}/profile/photo`, username claims in `usernames/{name}` and the account deletion marker in `deletions/{uid}`. `password-reset-rules.test.cjs` checks that clients can't read, list or write the password reset records or `config/passwordReset`. `season-alerts-rules.test.cjs` does the same for the followed shows in `alertShows`, their schedule and `config/seasonAlerts`. `migrate-usernames.test.cjs` covers the username migration script. It needs the functions dependencies installed (`npm --prefix functions ci`).
+`profile-rules.test.cjs` covers the profile fields on `users/{uid}`, the photo at `users/{uid}/profile/photo`, username claims in `usernames/{name}` and the account deletion marker in `deletions/{uid}`. `password-reset-rules.test.cjs` checks that clients can't read, list or write the password reset records or `config/passwordReset`. `season-alerts-rules.test.cjs` does the same for the phones in `alertDevices`, their used keys and limits, the followed shows in `alertShows`, their schedule and `config/seasonAlerts`. `migrate-usernames.test.cjs` covers the username migration script. It needs the functions dependencies installed (`npm --prefix functions ci`).
 
 ## Deploy rules/indexes
 
@@ -301,7 +301,7 @@ While watching dev for three or more days (rollout step 9), look at:
 ### Rollback and emergency stop
 
 - Server: redeploy the previous commit by function name (see below). No index, rules, TTL or data changes are involved.
-- Emergency stop: set `searchCatalog` to `true` in the `config/catalogKillSwitch` document. `searchCatalog` then answers 503. Each instance re-reads the document at most every 30 seconds, so allow up to that long. Clients can't read or write `config/**`, and only an operator clears the flag. The `catalogBudgetShutoff` function sets this flag, along with `showDetail`, when the budget threshold is reached.
+- Emergency stop: set `searchCatalog` to `true` in the `config/catalogKillSwitch` document. `searchCatalog` then answers 503. Each instance re-reads the document at most every 30 seconds, so allow up to that long. Clients can't read or write `config/**`, and only an operator clears the flag. The `catalogBudgetShutoff` function sets this flag, along with `showDetail`, when the budget threshold is reached. It also turns season alerts off.
 
 ### Deploying a search change
 
@@ -349,15 +349,16 @@ The counters are in `catalogDetailBudgets`, server-only:
 The steps run in this order, and each one is safe to repeat:
 
 1. Write the marker `deletions/{uid}`, which holds `deletedAt` and `expiresAt`.
-2. Delete the account's `usernames` documents, which frees the name at once.
-3. Delete `users/{uid}/library` and `users/{uid}/profile`.
-4. Delete the password reset records tied to the account.
-5. Delete any username claimed since step 2, then `users/{uid}` and everything left under it.
-6. Delete the Auth user.
+2. Delete the account's phones in `alertDevices`, so none of them gets another season alert, and its counters in `alertLimits`.
+3. Delete the account's `usernames` documents, which frees the name at once.
+4. Delete `users/{uid}/library` and `users/{uid}/profile`.
+5. Delete the password reset records tied to the account.
+6. Repeat steps 2 and 3 for anything written since, then delete `users/{uid}` and everything left under it.
+7. Delete the Auth user.
 
 If a step fails, the answer is `500 {"error":"incomplete"}`. Send the request again and it starts from step 1. The Auth user goes last, so the same person can still sign in to do that. If the account no longer exists, the deletion had finished and only its answer was lost. `503 {"error":"unavailable"}` means this request deleted nothing, though an earlier one may have.
 
-Until `expiresAt`, the rules refuse to create or change anything under `users/{uid}` or to claim a username for that account, so a device that is still signed in can't write data back. Reads, and deletes of shows or the photo document, are still allowed. A marker without `expiresAt` never expires. Password reset uses the same test (`functions/deletion-marker.js`). Clients can't read or write markers, and a TTL policy on `expiresAt` removes old ones.
+Until `expiresAt`, the rules refuse to create or change anything under `users/{uid}` or to claim a username for that account, so a device that is still signed in can't write data back. Reads, and deletes of shows or the photo document, are still allowed. A marker without `expiresAt` never expires. Password reset and season alerts use the same test (`functions/deletion-marker.js`). Clients can't read or write markers, and a TTL policy on `expiresAt` removes old ones.
 
 ### Deploying it
 
@@ -453,19 +454,55 @@ When Resend is busy, failing or unreachable, the email is tried once more after 
 
 If the key, the sender or a quota is the problem, no code can be sent until it is fixed, but the app still says that codes are on their way. Set `enabled` to `false` until then, so that the app offers the link.
 
+## Season alerts
+
+Two alerts at 10 AM where the phone is: the day before a season starts, and the morning after its last episode, or on release day when it all comes out at once.
+
+- `seasonAlerts` takes `POST` from a phone. `set` stores the phone in `alertDevices` and follows its shows in `alertShows`. It needs an ID token from a guest or an email and password account. It also needs an App Check token. `remove` deletes the phone and needs only its key.
+- `runSeasonAlerts` runs every hour at three minutes past. It sends what is due through Firebase Cloud Messaging, then checks up to 200 followed shows with TMDB, and once a week drops the shows nobody follows any more. A phone is marked before its alerts are sent, so a crash can lose an alert but never repeats one.
+
+A guest's record goes 180 days after the app was last opened, an account's after 360. TTL policies on `purgeAt` remove those records, the hashes of keys that are no longer in use (`alertUsedKeys`, a day) and the counters behind the limits (`alertLimits`, a day). TTL can take another day or so.
+
+### The switch
+
+Alerts are off until `config/seasonAlerts` holds `enabled: true`. It is read before every batch, so turning it off stops a run within a hundred phones. While it's off, `set` answers `503` and stores nothing, and `remove` keeps working. `blockedShows`, a list of TMDB show IDs, keeps single shows out of the alerts. The budget shutoff turns `enabled` off, and only an operator turns it on again. After a budget shutoff, first set `clearedForInterval` in `config/catalogKillSwitch` to the `costIntervalStart` from the shutoff's log line, and `clearedAtCost` to the month's cost so far, or the next budget message turns alerts off again.
+
+### Deploying it
+
+Each step needs approval, development first, and production needs its own.
+
+1. `firebase deploy --only firestore:indexes --project <project-id>`. Wait until the `alertShows` index is ready. The rules don't change, because no rule matches these collections.
+2. `firebase deploy --only functions:deleteAccount --project <project-id>`, before any phone can be stored.
+3. `firebase deploy --only functions:catalogBudgetShutoff,functions:seasonAlerts,functions:runSeasonAlerts --project <project-id>`. The Firebase Cloud Messaging API has to be on, and iPhones need the APNs key uploaded in the Firebase console.
+4. Set `enabled` to `true`.
+
+To go back: turn `enabled` off, wait for the current run to end (30 minutes at most), delete `alertDevices` and `alertShows`, and only then deploy the earlier functions by name, `deleteAccount` last. Keep `seasonAlerts` deployed, because released apps still call it.
+
+### Logs
+
+Lines hold counts and fixed reasons, never an account, phone, time zone or show.
+
+- `Season alerts completed`, `Season alerts need attention` or `Season alerts failed`: one an hour. `reasons` says what is wrong: `no_recent_success` (no good run in the 3 hours before), `due_but_unsent`, `phones_failed`, `key_refused` (Apple didn't accept our key, or Google didn't accept our own credentials), `sends_failing` (phones failed and nothing got through), `deadline`, `store_failed`, `switch_invalid` or `switch_unreadable`. A missing line means the function didn't run at all.
+- `Season alert checks completed`, `need attention` or `failed`: the checks with TMDB. `checks_overdue` and `list_nearly_full` (60% of the followed-shows limit; the last 20% is for shows in our catalog) are the ones to act on.
+- `Season alert list updated`: the weekly pass. `waiting` counts the shows that didn't fit, which the next pass tries again.
+- `Season alerts limit reached`: a daily or hourly limit shared by many people is used up. `limit` is `new_records`, `network` (new records from one network), or `guests`, `recent` or `established` for the new shows of guests, recent sign-ins and other accounts.
+- `Season alerts step failed`: a call from a phone that failed, by `step`. `remove` means a phone couldn't be deleted yet; the app tries again.
+
 ## Deploy Cloud Functions
 
-`functions/index.js` defines nine functions, all in `us-central1`:
+`functions/index.js` defines eleven functions, all in `us-central1`:
 
 | Function | What it does |
 | --- | --- |
 | `syncCatalogScheduled` | The catalog job described above: every 6 hours in development and production, once a day at 12:00 UTC elsewhere. |
 | `searchCatalog` | Public HTTPS endpoint behind the app's Search. |
 | `showDetail` | Public HTTPS endpoint behind Show Detail, so the app holds no TMDB key. |
-| `catalogBudgetShutoff` | Listens on the Pub/Sub topic `catalog-budget-alerts` and switches off both catalog endpoints when the month's cost reaches the budget threshold. |
+| `catalogBudgetShutoff` | Listens on the Pub/Sub topic `catalog-budget-alerts` and switches off both catalog endpoints and season alerts when the month's cost reaches the budget threshold. |
 | `deleteAccount` | Public HTTPS endpoint that deletes the calling account and its data, described under Account deletion. |
 | `requestPasswordReset`, `verifyPasswordResetCode`, `completePasswordReset` | Public HTTPS endpoints for the app's password reset, described under Password reset. |
 | `sendPasswordResetCode` | Runs when a `passwordResetJobs` document is created and emails the code. |
+| `seasonAlerts` | Public HTTPS endpoint where a phone turns its season alerts on or off, described under Season alerts. |
+| `runSeasonAlerts` | Hourly job that sends season alerts and checks the followed shows with TMDB. |
 
 Deploy only the functions an approved release includes, by name, to one named project:
 
@@ -485,7 +522,7 @@ The Firebase CLI resolves every setting the code declares, even when you deploy 
 | `APP_CHECK_APP_ID` | Yes | The iOS app's Firebase app ID. App Check tokens from any other app are refused, and an empty value fails every App Check check. |
 | `BUDGET_ID`, `BILLING_ACCOUNT_ID` | Yes | The Cloud Billing budget whose alerts can trigger the shutoff. |
 | `DISCOVER_VERIFICATION_CAMPAIGN` | Yes, may be empty | Set it, even to an empty value, or non-interactive deploys can fail. Acts only in development. |
-| `BUDGET_THRESHOLD_USD` | No (25) | Monthly cost at which `catalogBudgetShutoff` switches the catalog endpoints off. Set it to 50 for production. |
+| `BUDGET_THRESHOLD_USD` | No (25) | Monthly cost at which `catalogBudgetShutoff` switches the catalog endpoints and season alerts off. Set it to 50 for production. |
 | `TMDB_LANGUAGE` | No (`en-US`) | Catalog language. |
 | `CATALOG_SYNC_LIMIT` | No (60) | Titles per run. It can only lower development's 60, and no other project reads it. |
 | `CATALOG_GENRE_INTAKE`, `DETAIL_CHANGE_INVALIDATION`, `CATALOG_FEED_MEASURE`, `CATALOG_SHOW_EVIDENCE`, `CATALOG_CONTINUE_VISIBLE` | No (false) | Development switches. No other project reads them; production's values are in the table under Settings per project. `CATALOG_FEED_MEASURE` turns on the change-feed measurement described under Catalog job. `CATALOG_SHOW_EVIDENCE` fences captions by each show's own last refresh, also described there; it needs both `syncCatalogScheduled` and `searchCatalog` deployed. |

@@ -122,5 +122,5 @@ test("markers expire through a TTL policy, and the fields accounts are found by 
   const {fieldOverrides} = require("../../firebase/firestore.indexes.json");
   const override = (group, field) => fieldOverrides.find(o => o.collectionGroup === group && o.fieldPath === field);
   assert.equal(override("deletions", "expiresAt")?.ttl, true);
-  for (const group of ["usernames", "passwordResetChallenges"]) assert.equal(override(group, "uid"), undefined, group);
+  for (const group of ["usernames", "passwordResetChallenges", "alertDevices"]) assert.equal(override(group, "uid"), undefined, group);
 });

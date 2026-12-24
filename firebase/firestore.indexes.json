@@ -10,6 +10,11 @@
     }
   ],
   "fieldOverrides": [
+    {"collectionGroup": "alertDevices", "fieldPath": "purgeAt", "ttl": true, "indexes": []},
+    {"collectionGroup": "alertDevices", "fieldPath": "shows", "indexes": []},
+    {"collectionGroup": "alertDevices", "fieldPath": "sent", "indexes": []},
+    {"collectionGroup": "alertUsedKeys", "fieldPath": "purgeAt", "ttl": true, "indexes": []},
+    {"collectionGroup": "alertLimits", "fieldPath": "purgeAt", "ttl": true, "indexes": []},
     {"collectionGroup": "alertShows", "fieldPath": "tracked", "indexes": []},
     {"collectionGroup": "catalogSearchCache", "fieldPath": "purgeAt", "ttl": true, "indexes": []},
     {"collectionGroup": "catalogSearchCache", "fieldPath": "matches", "indexes": []},

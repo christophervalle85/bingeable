@@ -7,6 +7,7 @@ const {Firestore} = require("firebase-admin/firestore");
 const {memoryAuth, memoryFirestore, resetHarness, token, failure, START} = require("./password-reset-fixture.cjs");
 const {deletionHarness, onCall, CONFIRM} = require("./account-deletion-fixture.cjs");
 const {CHALLENGES, JOBS} = require("../password-reset-store");
+const {ownerLimitRef} = require("../season-alerts-devices");
 
 const offline = /^127\.0\.0\.1:\d+$/.test(process.env.FIRESTORE_EMULATOR_HOST ?? "");
 const MINUTE = 60_000;
@@ -18,18 +19,22 @@ const DELETED = [200, {status: "deleted"}];
 const INCOMPLETE = [500, {error: "incomplete"}];
 const UNAUTHORIZED = [401, {error: "unauthorized"}];
 
+const alertLimits = uid => ownerLimitRef(memoryFirestore(), uid).path;
+
 const users = () => [{uid: UID, email: EMAIL}, {uid: "other", email: "other@example.test"},
   {uid: "guest", email: undefined, providerData: []}];
 
 const MINE = {
   [`users/${UID}`]: {username: USERNAME}, [`users/${UID}/profile/photo`]: {jpeg: "x"},
   ...Object.fromEntries([1, 2, 3].map(id => [`users/${UID}/library/${id}`, {showID: id}])),
+  "alertDevices/phone": {uid: UID}, "alertDevices/tablet": {uid: UID}, [alertLimits(UID)]: {lookups: {window: 1, count: 5}},
   [`usernames/${USERNAME}`]: {uid: UID}, [`${CHALLENGES}/mine`]: {uid: UID, job: "mine"}, [`${JOBS}/mine`]: {email: EMAIL},
 };
 const THEIRS = {
   "users/other": {username: "other_name"}, "users/other/library/1": {showID: 1}, "users/other/profile/photo": {jpeg: "y"},
   "usernames/other_name": {uid: "other"}, [`${CHALLENGES}/other`]: {uid: "other", job: "other"},
   [`${JOBS}/other`]: {email: "other@example.test"},
+  "alertDevices/other": {uid: "other"}, "alertDevices/guest": {shows: {1: 1}}, [alertLimits("other")]: {lookups: {window: 1, count: 5}},
   // Not tied to any account yet.
   [`${CHALLENGES}/pending`]: {uid: null, job: "pending"}, [`${JOBS}/pending`]: {email: "nobody@example.test"},
 };
@@ -79,7 +84,7 @@ function both(name, body) {
   });
 }
 
-both("deletes the profile, photo, library, username, reset records and Auth user, and nobody else's", async create => {
+both("deletes the profile, photo, library, username, phones, reset records and Auth user, and nobody else's", async create => {
   const h = await create();
   const res = await h.send(token(UID));
   assert.deepEqual([...answer(res), res.headers["Cache-Control"]], [...DELETED, "no-store"]);
@@ -93,8 +98,9 @@ both("deletes the profile, photo, library, username, reset records and Auth user
 
 // How to interrupt each step: the object it calls, the method and which call.
 const STEPS = {
-  marker: null, usernames: ["db", "runTransaction", 1], library: ["db", "recursiveDelete", 1],
-  profile: ["db", "recursiveDelete", 2], resets: ["db", "runTransaction", 2], usernames_again: ["db", "runTransaction", 3],
+  marker: null, season_alerts: ["db", "runTransaction", 1], usernames: ["db", "runTransaction", 2],
+  library: ["db", "recursiveDelete", 1], profile: ["db", "recursiveDelete", 2], resets: ["db", "runTransaction", 3],
+  usernames_again: ["db", "runTransaction", 4], season_alerts_again: ["db", "runTransaction", 5],
   document: ["db", "recursiveDelete", 3], auth_user: ["auth", "deleteUser", 1],
 };
 function interrupt(h, step, run) {
@@ -166,6 +172,16 @@ both("the marker comes first, the profile document just before the Auth user, an
   assert.deepEqual(seen, [true, true, false]);
 });
 
+both("what a phone's last call wrote about the limits during the deletion goes too", async create => {
+  const h = await create();
+  interrupt(h, "library", async original => {
+    await h.db.doc(alertLimits(UID)).set({shows: {window: 1, count: 2}});
+    return original();
+  });
+  assert.deepEqual(answer(await h.send(token(UID))), DELETED);
+  await assertAllGone(h);
+});
+
 both("a username held by someone else survives, whatever the profile says", async create => {
   const h = await create();
   await h.db.doc(`users/${UID}`).set({username: "other_name"});
@@ -176,7 +192,8 @@ both("a username held by someone else survives, whatever the profile says", asyn
 test("a username that changes hands while it is being released survives", async () => {
   const h = await memory();
   // The transaction reads the claim before this runs and commits after it.
-  h.db.hooks.push(stage => stage === "before" && queueMicrotask(() => h.db.docs.set(`usernames/${USERNAME}`, {uid: "other"})));
+  // The first transaction deletes the account's phones.
+  h.db.hooks.push(undefined, stage => stage === "before" && queueMicrotask(() => h.db.docs.set(`usernames/${USERNAME}`, {uid: "other"})));
   assert.deepEqual(answer(await h.send(token(UID))), DELETED);
   assert.equal(h.db.aborted, 1);
   assert.deepEqual(h.db.docs.get(`usernames/${USERNAME}`), {uid: "other"});
@@ -358,7 +375,8 @@ test("logs hold outcomes and counts, never an email, username, uid or token", as
   h.clock.now += MINUTE;
   await h.send(null);
   assert.deepEqual(h.logs.find(({message}) => message === "Account deletion finished"),
-    {level: "info", message: "Account deletion finished", fields: {usernames: 1, resets: 2, usernames_again: 0}});
+    {level: "info", message: "Account deletion finished", fields: {season_alerts: 3, usernames: 1, resets: 2, usernames_again: 0,
+      season_alerts_again: 0}});
   const outcomes = h.logs.filter(({message}) => message === "Account deletion outcomes").map(({fields}) => fields.outcome);
   for (const outcome of ["incomplete", "unavailable", "not_allowed", "deleted", "unauthorized"]) assert.ok(outcomes.includes(outcome), outcome);
   const logged = JSON.stringify(h.logs);

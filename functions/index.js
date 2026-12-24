@@ -27,6 +27,12 @@ const {createAccountDeletion} = require("./account-deletion");
 const {createPasswordReset} = require("./password-reset");
 const {createResetMailer} = require("./reset-mail");
 const {createResendTransport} = require("./resend-transport");
+const {runSeasonAlertChecks} = require("./season-alerts-check");
+const {createDeviceStore} = require("./season-alerts-devices");
+const {createSeasonAlertsEndpoint} = require("./season-alerts-endpoint");
+const {createAlertSender} = require("./season-alerts-push");
+const {runSeasonAlerts} = require("./season-alerts-run");
+const {createSeasonAlertsStore, switchOffSeasonAlerts} = require("./season-alerts-store");
 
 initializeApp();
 const tmdbKey = defineSecret("TMDB_API_KEY");
@@ -282,14 +288,15 @@ exports.showDetail = onRequest({
   log: {
     info: outcome => logger.info("Show detail request", outcome),
     refused: refusal => logger.warn("Show detail miss refused", refusal),
-    storeFailure: failure => logger.warn("Show detail store write failed", failure),
+    storeFailure: failure => logger.warn("Show detail store call failed", failure),
     creditsFallback: show => logger.warn("Show detail too large with credits, fetching without cast", show),
   },
 })));
 
 // ---- Automatic shutoff from the Cloud Billing budget (spec Layer 5) ----------
 // Only the billing service account publishes to this topic. The handler only
-// ever switches both catalog functions off; an operator clears the switch.
+// ever switches both catalog functions and season alerts off; an operator turns
+// them on again.
 
 // Bounded copy of a notification's costIntervalStart for logs; it is not
 // sensitive, and operators copy it into clearedForInterval.
@@ -322,6 +329,10 @@ function budgetNotificationHandler() {
           logger.error("Catalog kill switch tripped by budget", {reason: outcome.reason, costAmount, costIntervalStart});
         } else {
           logger.info("Catalog kill switch left as is", {reason: outcome.reason, costAmount, costIntervalStart});
+        }
+        // Also after an earlier attempt that got no further than the line above.
+        if (outcome.reason !== "cleared_for_interval" && await switchOffSeasonAlerts(getFirestore())) {
+          logger.error("Season alerts switched off by budget", {costAmount, costIntervalStart});
         }
       },
     });
@@ -430,3 +441,52 @@ exports.sendPasswordResetCode = onDocumentCreated({
   document: "passwordResetJobs/{jobId}", region: "us-central1", retry: true,
   memory: "256MiB", timeoutSeconds: 60, maxInstances: 2, concurrency: 1, secrets: RESET_SECRETS,
 }, event => passwordReset().sendPasswordResetCode(event.params.jobId));
+
+// ---- Season alerts -----------------------------------------------------------
+// Off until `config/seasonAlerts` holds `enabled: true`. Turning a phone's
+// alerts off works whatever that says.
+const seasonAlertStores = () => ({shows: createSeasonAlertsStore(getFirestore()),
+  devices: createDeviceStore(getFirestore(), {onLimitReached: limit => logger.warn("Season alerts limit reached", {limit})})});
+
+// Whether App Check accepts the caller. The endpoint checks the ID token itself.
+function appCheckTest() {
+  const mode = resolveCallerCheckMode(process.env.CALLER_CHECK_MODE, process.env);
+  if (mode === "off" || (mode === "monitor" && settings.profile === "development")) return async () => true;
+  const verifyCaller = createCallerVerifier({mode: "enforce", appId: appCheckAppId.value(),
+    verifyAppCheck: defaultVerifiers().verifyAppCheck, verifyIdToken: async () => ({uid: "unused"}),
+    keyHealth: defaultKeyHealth()});
+  return async req => (await verifyCaller(req)).appCheckKey !== null;
+}
+
+let seasonAlertsInstance;
+exports.seasonAlerts = onRequest({
+  region: "us-central1", invoker: "public", timeoutSeconds: 20,
+  memory: "256MiB", maxInstances: 2, concurrency: 8,
+}, (req, res) => {
+  seasonAlertsInstance ??= createSeasonAlertsEndpoint({...seasonAlertStores(), auth: adminAuth, acceptTokens: acceptTokens(),
+    keyHealth: defaultKeyHealth().auth, isGenuineApp: appCheckTest(), log: logger});
+  return seasonAlertsInstance(req, res);
+});
+
+// Sends the alerts that are due, then checks the followed shows with TMDB. Three
+// minutes past, because the catalog job starts on the hour.
+exports.runSeasonAlerts = onSchedule({
+  schedule: "3 * * * *",
+  timeZone: "Etc/UTC",
+  region: "us-central1",
+  // The longest Cloud Scheduler waits for a function. The next run starts later.
+  timeoutSeconds: 1800,
+  memory: "512MiB",
+  maxInstances: 1,
+  concurrency: 1,
+  secrets: [tmdbKey],
+}, async () => {
+  const {shows, devices} = seasonAlertStores();
+  await runSeasonAlerts({
+    shows, devices, log: logger, auth: adminAuth,
+    sender: createAlertSender({messaging: () => require("firebase-admin/messaging").getMessaging()}),
+    checkShows: deadline => runSeasonAlertChecks({store: shows, deadline, log: logger,
+      createSource: ({requestLimit}) => createCatalogSource({apiKey: tmdbKey.value(), language: language.value(), requestLimit}),
+      limiter: createTMDBLimiter({perSecond: searchLimits.tmdbPerSecond, inFlight: 1})}),
+  });
+});
