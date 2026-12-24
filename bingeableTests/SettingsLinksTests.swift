@@ -72,8 +72,8 @@ struct SettingsLinksTests {
     @Test func bundledAcknowledgementsMatchTheExpectedPackageNames() {
         let list = Acknowledgement.load()
         #expect(list.map(\.name) == [
-            "Abseil", "App Check Core", "BoringSSL", "Firebase Apple SDK", "Google Promises", "Google Utilities",
-            "gRPC", "GTM Session Fetcher", "Interop for Google SDKs", "LevelDB", "nanopb", "Nuke"
+            "Abseil", "App Check Core", "BoringSSL", "Firebase Apple SDK", "Google Data Transport", "Google Promises",
+            "Google Utilities", "gRPC", "GTM Session Fetcher", "Interop for Google SDKs", "LevelDB", "nanopb", "Nuke"
         ])
         #expect(list.allSatisfy { $0.license.count > 500 })
     }
@@ -104,7 +104,8 @@ struct SettingsLinksTests {
     }
 
     /// The manifest has to list what an account stores: the email, the account ID and username, the
-    /// name, the photo, and the rest of the profile and saved shows as other user content.
+    /// name, the photo, and the rest of the profile and saved shows as other user content. Season
+    /// alerts add an ID for the device.
     @Test func thePrivacyManifestListsWhatAnAccountStores() throws {
         let url = try #require(Bundle.main.url(forResource: "PrivacyInfo", withExtension: "xcprivacy"))
         let plist = try PropertyListSerialization.propertyList(from: Data(contentsOf: url), format: nil)
@@ -112,7 +113,7 @@ struct SettingsLinksTests {
         let types = try #require(manifest["NSPrivacyCollectedDataTypes"] as? [[String: Any]])
         let prefix = "NSPrivacyCollectedDataType"
         #expect(Set(types.compactMap { $0[prefix] as? String }) == Set([
-            "EmailAddress", "UserID", "Name", "PhotosorVideos", "OtherUserContent"
+            "EmailAddress", "UserID", "DeviceID", "ProductInteraction", "Name", "PhotosorVideos", "OtherUserContent"
         ].map { prefix + $0 }))
         #expect(types.allSatisfy { $0[prefix + "Linked"] as? Bool == true })
         #expect(types.allSatisfy { $0[prefix + "Tracking"] as? Bool == false })

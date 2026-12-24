@@ -59,6 +59,23 @@ nonisolated enum CatalogFunctionEndpoint {
         try await session.data(for: request, delegate: CatalogRedirectPolicy())
     }
 
+    /// Like `send`, but gives up once the whole answer has taken `limit`, or is longer than `bytes`.
+    @Sendable static func send(
+        _ request: URLRequest, within limit: Duration, upTo bytes: Int
+    ) async throws -> (Data, URLResponse) {
+        let configuration = makeConfiguration()
+        configuration.timeoutIntervalForResource = limit / .seconds(1)
+        let session = URLSession(configuration: configuration)
+        defer { session.invalidateAndCancel() }
+        let (stream, response) = try await session.bytes(for: request, delegate: CatalogRedirectPolicy())
+        var data = Data()
+        for try await byte in stream {
+            guard data.count < bytes else { throw URLError(.dataLengthExceedsMaximum) }
+            data.append(byte)
+        }
+        return (data, response)
+    }
+
     /// Attaches the caller's tokens just before `send`. On a 401 it retries at most once with
     /// force-refreshed tokens (one refresh shared by concurrent requests). It skips the retry
     /// when the refresh changes nothing or a refused retry is still cooling down, so a 401 in
@@ -85,14 +102,16 @@ nonisolated enum CatalogFunctionEndpoint {
         return second
     }
 
-    private static let session: URLSession = {
+    private static let session = URLSession(configuration: makeConfiguration())
+
+    private static func makeConfiguration() -> URLSessionConfiguration {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.httpShouldSetCookies = false
         configuration.httpCookieStorage = nil
         configuration.urlCredentialStorage = nil
         configuration.urlCache = nil
-        return URLSession(configuration: configuration)
-    }()
+        return configuration
+    }
 }
 
 /// Refuses every redirect, so a request never leaves the function's origin.
