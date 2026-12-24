@@ -376,18 +376,26 @@ If password reset is deployed in the project, deploy its four functions again to
 
 The app resets a password with an 8-digit code sent by email. `requestPasswordReset` queues an email job, `sendPasswordResetCode` sends the code, `verifyPasswordResetCode` exchanges it for a ticket, and `completePasswordReset` sets the new password and signs the account's sessions out.
 
-**The feature needs a mail transport, which doesn't exist yet.** `functions/index.js` passes `transport: null` to `createResetMailer` (`functions/reset-mail.js`), so the three endpoints answer 503 whatever the settings are. A transport is an async function that takes `{from, to, subject, text, html}` and rejects when the provider didn't accept the message.
+The emails go out through [Resend](https://resend.com/docs/api-reference/emails/send-email). `functions/reset-mail.js` writes them and `functions/resend-transport.js` sends them. While the key, the From address, the hash key or the switch below is missing, the three endpoints answer 503 and the app offers Firebase's emailed link instead. The other functions aren't affected.
 
 ### Settings
 
 | Key | Where | Purpose |
 | --- | --- | --- |
 | `PASSWORD_RESET_HASH_KEY` | Secret Manager | Random value of at least 32 bytes, different in each project. Changing it ends the resets in progress and restarts the limits. |
-| `PASSWORD_RESET_FROM` | `functions/.env.<project-id>` | The From address, as a plain address without a display name. Required. |
+| `RESEND_API_KEY` | Secret Manager | A Resend key with sending access only, limited to the sending domain. Use a different one in each project. |
+| `PASSWORD_RESET_FROM` | `functions/.env.<project-id>` | The From address, as a plain address without a display name. Its domain must be verified in Resend. Required. |
 | `PASSWORD_RESET_RECIPIENTS` | `functions/.env.<project-id>` | Comma-separated addresses that may receive email. Empty means nobody. `*` means everyone and works only in `bingeable-prod`. |
-| `PASSWORD_RESET_DAILY_SENDS` | `functions/.env.<project-id>` | Emails a day. Keep it below the provider's quota. Every project except `bingeable-prod` has a low fixed maximum. |
+| `PASSWORD_RESET_DAILY_SENDS` | `functions/.env.<project-id>` | Emails in any 24 hours, 50 if it isn't set. See below. Every project except `bingeable-prod` has a low fixed maximum. |
 
 Reset requests are rate limited. Past a limit, `requestPasswordReset` answers 429 or 503 until older requests expire.
+
+Resend's free plan allows 100 emails a day, counted from midnight UTC, and 3,000 a month (checked on 2026-12-23). The quota belongs to the Resend account, so all projects share it. Code emails and "password changed" emails both count, there and towards `PASSWORD_RESET_DAILY_SENDS`. A finished reset also counts towards the limit on new requests, because it sends a second email. "Password changed" emails are never held back, so keep the projects' limits together well below 100.
+
+What a person sees when the emails run out:
+
+- New requests stop a little before the daily limit. From then on the app says that codes can't be sent and offers the link. Someone who already has a code can still finish, but "Send again" counts as a new request.
+- If Resend refuses the email, or many resets finish just before it is sent, the request has already been accepted. The app says a code is on its way, but none arrives.
 
 The code reads these from the environment instead of declaring them as Firebase parameters, so the other functions still deploy where they aren't set. The CLI doesn't prompt for them or report a missing `.env` value.
 
@@ -399,10 +407,16 @@ The Firestore document `config/passwordReset` turns the feature on with the bool
 
 Each deploy needs approval, development first, and production needs its own.
 
-1. Add the mail transport and pass it to `createResetMailer`. Bind the provider's key by adding its name to the `secrets` of all four functions, next to `PASSWORD_RESET_HASH_KEY`.
+1. Set up Resend:
+   - Add the sending domain. Use a subdomain, such as `mail.example.com`, so that its reputation is separate from the main domain's.
+   - Add the DNS records that Resend shows for it, exactly as shown, and wait until Resend lists the domain as verified. This can take up to 72 hours. Add a [DMARC record](https://resend.com/docs/dashboard/domains/dmarc) too.
+   - Leave open and click tracking off in the domain's configuration. Both are off by default.
+   - Create one key per project, with "Sending access" and only this domain.
+
+   Resend keeps sent emails, including their text, for 30 days.
 2. Deploy the indexes: `firebase deploy --only firestore:indexes --project <project-id>`. This adds the TTL policies on `purgeAt` for `passwordResetChallenges`, `passwordResetJobs` and `passwordResetLimits`, and leaves the jobs' `email` and the limits' `at` out of the indexes. The rules don't change, because no rule matches these collections.
-3. Set both secrets before deploying, each with `firebase functions:secrets:set <NAME> --project <project-id>`: `PASSWORD_RESET_HASH_KEY` and the provider's key. `openssl rand -base64 48` prints a suitable hash key.
-4. Add the settings above to `functions/.env.<project-id>`.
+3. Set both secrets before deploying, each with `firebase functions:secrets:set <NAME> --project <project-id>`: `PASSWORD_RESET_HASH_KEY` and `RESEND_API_KEY`. `openssl rand -base64 48` prints a suitable hash key.
+4. Add the other settings above to `functions/.env.<project-id>`.
 5. Deploy the four functions by name, from an interactive terminal:
 
    ```bash
@@ -412,14 +426,30 @@ Each deploy needs approval, development first, and production needs its own.
    The first deploy of `sendPasswordResetCode` asks you to confirm that failed events are retried. Answer it there. Don't use `--force` to skip the question, because it also skips the confirmation before functions are deleted.
 
 6. Create `config/passwordReset` with `enabled` set to `true`.
+7. Ask for a code in the app with an address from `PASSWORD_RESET_RECIPIENTS` that has an account, and finish the reset. Check that both emails arrive and aren't marked as spam.
 
-To turn it off, set `enabled` to `false`. No deploy is needed. A new hash key or `.env` value takes effect only after the four functions are deployed again.
+To turn it off, set `enabled` to `false`. No deploy is needed. A new secret or `.env` value takes effect only after the four functions are deployed again. To replace the Resend key, create the new one, set it, deploy, and only then delete the old one in Resend.
 
 `sendPasswordResetCode` is a Firestore trigger, so every functions deploy also looks up the database's location, and the deploying account needs permission to read it.
 
 ### Logs
 
-`Password reset outcomes` gives counts by outcome, at most once a minute per instance. `Password reset step failed` names the step and an error code. `Password reset emails reached the daily limit` means the sending cap was reached. `Password reset is misconfigured` names the settings to check: `PASSWORD_RESET_FROM`, or the hash key and daily send limit. It is logged once per instance, and the endpoints answer 503 until it is fixed. None of them contain addresses, codes or account IDs.
+`Password reset outcomes` gives counts by outcome, at most once a minute per instance. `Password reset step failed` names the step and an error code. `Password reset emails reached the daily limit` means the sending cap was reached. `Password reset is misconfigured` names the settings to check: `RESEND_API_KEY`, `PASSWORD_RESET_FROM`, or the hash key and daily send limit. It is logged once per instance, and the endpoints answer 503 until it is fixed. None of them contain addresses, codes or account IDs.
+
+With the step `send` (a code) or `notice` (a "password changed" email), the error code says what went wrong at Resend:
+
+| Code | Meaning | What to do |
+| --- | --- | --- |
+| `mail/key-refused` | The key is wrong, deleted, suspended or not allowed to send | Check the key and its domain in Resend, or set a new one and deploy the four functions |
+| `mail/sender-refused` | The domain of `PASSWORD_RESET_FROM` isn't verified or isn't one the key may use | Check the domain and the key in Resend |
+| `mail/daily-quota`, `mail/monthly-quota` | Resend's quota is used up | Wait for midnight UTC or the next month, lower `PASSWORD_RESET_DAILY_SENDS`, or upgrade |
+| `mail/rate-limited`, `mail/provider-error`, `mail/timeout`, `mail/connection` | Resend was busy, failing or unreachable | Check [Resend's status](https://resend-status.com) if it continues |
+| `mail/in-progress` | The second attempt found the first still being handled | Nothing: the email was probably sent |
+| `mail/refused` | Resend refused the email for another reason | Look at the request in Resend's logs |
+
+When Resend is busy, failing or unreachable, the email is tried once more after a second, with the same idempotency key, so that Resend doesn't send it twice. A "password changed" email has three seconds in all, so it often gets one attempt only. No other failure is tried again. After a failed code email the person can tap "Send again", which sends a new code.
+
+If the key, the sender or a quota is the problem, no code can be sent until it is fixed, but the app still says that codes are on their way. Set `enabled` to `false` until then, so that the app offers the link.
 
 ## Deploy Cloud Functions
 
