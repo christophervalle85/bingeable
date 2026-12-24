@@ -35,27 +35,30 @@ test("one, two, three, four and fifty shows", () => {
   const several = "Bingeable | Several shows you follow have updates!";
   const titles = count => plan({shows: shows(count)}).alerts.map(alert => alert.title === "Bingeable" ? textOf(alert) : alert.title);
   assert.deepEqual(titles(1), ["Show 01"]);
-  assert.deepEqual(titles(2), ["Show 01", "Show 02"]);
-  assert.deepEqual(titles(3), ["Show 01", "Show 02", "Show 03"]);
-  assert.deepEqual(titles(4), ["Show 01", "Show 02", several]);
-  assert.deepEqual(titles(50), ["Show 01", "Show 02", several]);
+  // The last one sent is on top on the phone.
+  assert.deepEqual(titles(2), ["Show 02", "Show 01"]);
+  assert.deepEqual(titles(3), ["Show 03", "Show 02", "Show 01"]);
+  assert.deepEqual(titles(4), [several, "Show 02", "Show 01"]);
+  assert.deepEqual(titles(50), [several, "Show 02", "Show 01"]);
   const {alerts, update} = plan({shows: shows(60)});
-  assert.equal(alerts[2].data.shows.split(",").length, 50);
-  assert.equal(alerts[2].data.shows.split(",")[0], "3");
+  assert.equal(alerts[0].data.shows.split(",").length, 50);
+  assert.equal(alerts[0].data.shows.split(",")[0], "3");
+  // Alerts with the same thread end up in one pile.
+  assert.deepEqual(alerts.map(({thread}) => thread), ["several", "2", "1"]);
   // Every show counts as told, also the ones that aren't named.
   assert.equal(Object.keys(update.sent).length, 60);
   assert.deepEqual(update.morning, {day: "2027-03-10", count: 3});
 });
 
-test("ready goes first, then by name, and a show has one alert a morning", () => {
+test("ready is on top, then by name, and a show has one alert a morning", () => {
   const events = new Map([[1, {name: "Zebra", events: [ready(1, "2027-03-10T10:00:00Z"), starts(2, TOMORROW)]}],
     [2, {name: "alpha", events: [starts(5, TOMORROW)]}], [3, {name: "Beta", events: [starts(5, TOMORROW)]}],
     [4, {name: "Not followed", events: [starts(5, TOMORROW)]}]]);
   const due = dueAlerts({events, saved: new Map([[3, 0], [2, 0], [1, 0], [9, 0]]), recordedAt: 0, sent: [],
     morning: {day: "2027-03-10", tenAMs: [0, 1, 2].map(back => at("2027-03-10T15:00:00Z") - back * DAY)}});
   assert.deepEqual(due.map(({id}) => id), ["1-1-ready", "2-5-starts-" + TOMORROW, "3-5-starts-" + TOMORROW]);
-  assert.deepEqual(composeAlerts(due, {day: "2027-03-10"}).map(({data}) => data), [{kind: "ready", show: "1", season: "1"},
-    {kind: "starts", show: "2", season: "5"}, {kind: "starts", show: "3", season: "5"}]);
+  assert.deepEqual(composeAlerts(due, {day: "2027-03-10"}).map(({data}) => data), [{kind: "starts", show: "3", season: "5"},
+    {kind: "starts", show: "2", season: "5"}, {kind: "ready", show: "1", season: "1"}]);
   // A second try the same morning only gets what is left of the three.
   assert.deepEqual(composeAlerts(due, {day: "2027-03-10", already: 2}).map(({id}) => id), ["several-2027-03-10"]);
   assert.deepEqual(composeAlerts(due.slice(0, 1), {day: "2027-03-10", already: 2}).map(({id}) => id), ["1-1-ready"]);
@@ -171,14 +174,14 @@ test("only shows saved since the last call are looked up, unless the rest of the
 test("an alert reaches Google as agreed with the app", async () => {
   const messages = [];
   const sender = createAlertSender({messaging: () => ({send: async message => { messages.push(message); return "id"; }})});
-  assert.deepEqual(await sender.send({registration: "phone", to: "0123456789abcdef", id: "7-3-ready", title: "Harbor Nine is ready to binge!",
+  assert.deepEqual(await sender.send({registration: "phone", to: "0123456789abcdef", id: "7-3-ready", thread: "7", title: "Harbor Nine is ready to binge!",
     body: "Check out all the episodes from season 3.", data: {kind: "ready", show: "7", season: "3"}, expiresAt: at("2027-03-11T05:00:00Z")}),
   {ok: true});
   assert.deepEqual(messages, [{token: "phone",
     notification: {title: "Harbor Nine is ready to binge!", body: "Check out all the episodes from season 3."},
     data: {kind: "ready", show: "7", season: "3", to: "0123456789abcdef"},
     apns: {headers: {"apns-push-type": "alert", "apns-priority": "10", "apns-collapse-id": "7-3-ready",
-      "apns-expiration": "1804741200"}, payload: {aps: {sound: "default"}}}}]);
+      "apns-expiration": "1804741200"}, payload: {aps: {sound: "default", "thread-id": "7"}}}}]);
 });
 
 test("each answer from Google is told apart, and nothing but a fixed code comes back", async () => {

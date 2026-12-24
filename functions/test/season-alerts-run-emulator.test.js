@@ -110,9 +110,11 @@ test("the hourly run against the local Firestore emulator", {
     h.clock.now = YESTERDAY;
     await h.set("phone", {shows: {1: 1, 2: 1, 3: 1, 4: 1}});
     const {sent} = await h.run({now: MORNING});
-    assert.deepEqual(sent.map(textOf), ["Zulu is ready to binge! | Check out all the episodes from season 3.",
-      "Alpha | All of season 2 arrives tomorrow.", "Bingeable | Several shows you follow have updates!"]);
-    assert.deepEqual([sent[2].id, sent[2].data], ["several-2027-03-10", {kind: "several", shows: "3,1"}]);
+    // One at a time, so the last one is on top on the phone.
+    assert.deepEqual(sent.map(textOf), ["Bingeable | Several shows you follow have updates!",
+      "Alpha | All of season 2 arrives tomorrow.", "Zulu is ready to binge! | Check out all the episodes from season 3."]);
+    assert.deepEqual(sent.map(({thread}) => thread), ["several", "2", "4"]);
+    assert.deepEqual([sent[0].id, sent[0].data], ["several-2027-03-10", {kind: "several", shows: "3,1"}]);
     assert.equal(Object.keys((await h.record("phone")).sent).length, 4);
   });
 
@@ -218,8 +220,9 @@ test("the hourly run against the local Firestore emulator", {
     await h.startsOn(8, TOMORROW, "Tin Comet");
     h.clock.now = YESTERDAY;
     await h.set("phone", {shows: {7: 1, 8: 1}});
-    h.sender.answers = [TEMPORARY];
+    h.sender.answerFor = ({title}) => (title === "Harbor Nine" ? TEMPORARY : null);
     const {sent, report} = await h.run({now: MORNING});
+    h.sender.answerFor = () => null;
     assert.deepEqual([texts(sent), report.fields.retried, report.fields.unsent], [["Tin Comet | Season 3 starts tomorrow."], 1, 0]);
     const record = await h.record("phone");
     assert.deepEqual([Object.keys(record.sent), record.lastDay, record.nextAt, record.morning],
@@ -258,7 +261,7 @@ test("the hourly run against the local Firestore emulator", {
       const {fields} = (await h.run({now: MORNING + hours * HOUR})).report;
       counts.push([fields.retried, fields.unsent]);
     }
-    // Three alerts, and the third stands for two shows.
+    // Three alerts, and the first stands for two shows.
     assert.deepEqual(counts, [[3, 0], [3, 0], [0, 4]]);
   });
 
@@ -282,15 +285,44 @@ test("the hourly run against the local Firestore emulator", {
     h.clock.now = YESTERDAY;
     await h.set("phone", {shows: {1: 1, 2: 1, 3: 1, 4: 1, 5: 1, 6: 1}});
     const several = "Bingeable | Several shows you follow have updates!";
-    // The second alert fails, then the one that stands for the others.
-    h.sender.answers = [{ok: true}, TEMPORARY, fail("refused")];
+    // The alert that stands for the others fails, then the second show's.
+    h.sender.answers = [fail("refused"), TEMPORARY, {ok: true}];
     assert.deepEqual(texts((await h.run({now: MORNING})).sent), ["Alpha | Season 3 starts tomorrow."]);
     assert.deepEqual((await h.record("phone")).morning, {day: "2027-03-10", count: 1});
     await h.shows.saveCheck(6, {checkedAt: MORNING + 60_000});
-    assert.deepEqual((await h.run({now: MORNING + HOUR})).sent.map(textOf), ["Bravo | Season 3 starts tomorrow.", several]);
+    assert.deepEqual((await h.run({now: MORNING + HOUR})).sent.map(textOf), [several, "Bravo | Season 3 starts tomorrow."]);
     const {sent, morning, lastDay} = await h.record("phone");
     assert.deepEqual([Object.keys(sent).length, morning.count, lastDay], [6, 3, "2027-03-10"]);
     assert.deepEqual((await h.run({now: MORNING + 2 * HOUR})).sent, []);
+  });
+
+  await t.test("when only a named show fails, it comes alone an hour later and the general alert isn't repeated", async () => {
+    const h = await fresh({show: false});
+    h.clock.now = MORNING;
+    for (const [id, name] of ["Alpha", "Bravo", "Charlie", "Delta"].entries()) await h.startsOn(id + 1, TOMORROW, name);
+    h.clock.now = YESTERDAY;
+    await h.set("phone", {shows: {1: 1, 2: 1, 3: 1, 4: 1}});
+    h.sender.answers = [{ok: true}, {ok: true}, TEMPORARY];
+    const {sent, report} = await h.run({now: MORNING});
+    assert.deepEqual(sent.map(textOf), ["Bingeable | Several shows you follow have updates!", "Bravo | Season 3 starts tomorrow."]);
+    assert.deepEqual([report.fields.retried, (await h.record("phone")).morning.count], [1, 2]);
+    assert.deepEqual(texts((await h.run({now: MORNING + HOUR})).sent), ["Alpha | Season 3 starts tomorrow."]);
+    assert.equal((await h.record("phone")).morning.count, 3);
+    assert.deepEqual((await h.run({now: MORNING + 2 * HOUR})).sent, []);
+  });
+
+  await t.test("time runs out after the general alert: it stays recorded, and the named ones count as unsent", async () => {
+    const h = await fresh({show: false});
+    h.clock.now = MORNING;
+    for (const [id, name] of ["Alpha", "Bravo", "Charlie", "Delta"].entries()) await h.startsOn(id + 1, TOMORROW, name);
+    h.clock.now = YESTERDAY;
+    await h.set("phone", {shows: {1: 1, 2: 1, 3: 1, 4: 1}});
+    const lastMinute = at("2027-03-10T17:59:00Z");
+    h.sender.beforeSend = async () => { h.clock.now += 2 * 60_000; };
+    const {sent, report} = await h.run({now: lastMinute});
+    assert.deepEqual(sent.map(textOf), ["Bingeable | Several shows you follow have updates!"]);
+    assert.deepEqual([report.fields.unsent, report.fields.retried], [2, 0]);
+    assert.deepEqual(Object.keys((await h.record("phone")).sent).sort(), ["3-3-starts-" + TOMORROW, "4-3-starts-" + TOMORROW]);
   });
 
   await t.test("after a day without checks, what is ready goes out now and the rest an hour later", async () => {
@@ -386,9 +418,9 @@ test("the hourly run against the local Firestore emulator", {
     h.sender.beforeSend = async () => { if (h.sender.tried.length === 2) await h.ref("phone").update({registration: "new"}); };
     h.sender.answers = [{ok: true}, fail("gone", "messaging/registration-token-not-registered")];
     const {sent, report} = await h.run({now: MORNING});
-    assert.deepEqual([texts(sent), report.fields.removed, report.fields.retried], [[STARTS], 0, 2]);
+    assert.deepEqual([texts(sent), report.fields.removed, report.fields.retried], [["Show 9 | Season 3 starts tomorrow."], 0, 2]);
     const next = (await h.run({now: MORNING + HOUR})).sent;
-    assert.deepEqual(next.map(({registration, title}) => [registration, title]), [["new", "Show 8"], ["new", "Show 9"]]);
+    assert.deepEqual(next.map(({registration, title}) => [registration, title]), [["new", "Show 8"], ["new", "Harbor Nine"]]);
     assert.deepEqual((await h.run({now: MORNING + 2 * HOUR})).sent, []);
   });
 
