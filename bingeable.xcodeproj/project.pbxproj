@@ -505,6 +505,8 @@
 				ENABLE_PREVIEWS = YES;
 				ENABLE_USER_SELECTED_FILES = readonly;
 				EXCLUDED_SOURCE_FILE_NAMES = (
+					"GoogleService-Info-Dev.plist",
+					"GoogleService-Info-Prod.plist",
 					"pilot-catalog.json",
 					SampleArtwork.xcassets,
 				);
