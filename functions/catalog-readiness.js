@@ -1,6 +1,6 @@
 "use strict";
 
-const {inspectSeasonInventory} = require("./season-inventory");
+const {inspectSeasonInventory, seriesEpisodeOffset} = require("./season-inventory");
 
 const DAY = 86_400_000;
 const RULE_VERSION = 1;
@@ -74,6 +74,35 @@ function assessSeason(season, detail, show, today) {
   }
   if (pending) return "pending";
   return finale ? "complete" : "unknown";
+}
+
+// What a season's list says, whatever today's date is: `firstDay` is episode
+// 1's date, `lastDay` the latest one known, and `oneDay` says that every episode
+// has the same date. Null when the list belongs to another season.
+function seasonDates(show, header, season) {
+  const inventory = inspectSeasonInventory(show, header, season);
+  if (inventory.reason === "season_identity") return null;
+  const episodes = (Array.isArray(season.episodes) ? season.episodes : [])
+      .filter(episode => episode?.season_number === header.season_number);
+  // Some seasons carry on the previous one's numbers, so theirs don't start at 1.
+  const numbered = number => episodes.find(episode => episode.episode_number === number);
+  const first = numbered(1) ?? numbered((seriesEpisodeOffset(show, header) ?? 0) + 1);
+  const days = episodes.map(episode => airDay(episode.air_date));
+  const known = days.filter(day => day !== null).sort();
+  const finales = episodes.filter(episode => episode.episode_type === "finale");
+  const next = show.next_episode_to_air;
+  const lastListed = known.at(-1) ?? null;
+  // A next episode after the list's last one means the list isn't the whole season.
+  const continues = next?.season_number === header.season_number && !(airDay(next.air_date) <= lastListed);
+  return {
+    season: header.season_number,
+    firstDay: airDay(first?.air_date),
+    lastDay: continues ? airDay(next.air_date) ?? lastListed : lastListed,
+    oneDay: known.length === days.length && known.length > 0 && known[0] === lastListed,
+    listComplete: inventory.reason === null && known.length === days.length && !continues,
+    finaleMarked: inventory.reason === null && finales.length === 1 &&
+      finales[0].episode_number === inventory.terminalNumber,
+  };
 }
 
 function labelFor(fullSeries, fullSeasons, watchThroughSeason) {
@@ -178,4 +207,5 @@ function evaluateSeasonProofs(input, headerObservedAt, now, parts) {
   return evaluateInventory(input, headerObservedAt, now, parts);
 }
 
-module.exports = {evaluateReadiness, evaluateSeasonProofs, RULE_VERSION, lifecycleOf, labelFor};
+module.exports = {evaluateReadiness, evaluateSeasonProofs, seasonDates, airDay, seasonsByNumber, RULE_VERSION,
+  lifecycleOf, labelFor};
