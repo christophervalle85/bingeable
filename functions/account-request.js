@@ -31,7 +31,7 @@ const invalid = () => new RequestError("invalid_request");
 function errorCode(error) {
   const code = error?.code;
   if (Number.isSafeInteger(code)) return code;
-  return typeof code === "string" && (/^(?:auth|app)\/[a-z-]{1,60}$/.test(code) || /^E[A-Z]{2,20}$/.test(code)) ? code : "unknown";
+  return typeof code === "string" && (/^(?:auth|app|mail)\/[a-z-]{1,60}$/.test(code) || /^E[A-Z]{2,20}$/.test(code)) ? code : "unknown";
 }
 
 async function withDeadline(promise, ms) {
