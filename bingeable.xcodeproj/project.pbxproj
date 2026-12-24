@@ -129,6 +129,7 @@
 			isa = PBXNativeTarget;
 			buildConfigurationList = 9D08151C2F38728C00753936 /* Build configuration list for PBXNativeTarget "bingeable" */;
 			buildPhases = (
+				9D691EE12F7B000100ABB9EF /* Check App Store links */,
 				9D0814F72F38728C00753936 /* Sources */,
 				9D0814F82F38728C00753936 /* Frameworks */,
 				9D691EB52F42F21A00ABB9EF /* ShellScript */,
@@ -293,6 +294,26 @@
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/sh;
 			shellScript = "# Type a script or drag a script file from your workspace to insert its path.\nset -euo pipefail\n\n# Choose plist based on build configuration\nif [ \"${CONFIGURATION}\" = \"Debug\" ]; then\n  PLIST_SOURCE=\"${PROJECT_DIR}/bingeable/GoogleService-Info-Dev.plist\"\nelse\n  PLIST_SOURCE=\"${PROJECT_DIR}/bingeable/GoogleService-Info-Prod.plist\"\nfi\n\nPLIST_DEST=\"${BUILT_PRODUCTS_DIR}/${PRODUCT_NAME}.app/GoogleService-Info.plist\"\n\necho \"Firebase plist source: ${PLIST_SOURCE}\"\necho \"Firebase plist dest:   ${PLIST_DEST}\"\n\nif [ \"${CONFIGURATION}\" = \"Debug\" ]; then\n  PLIST_SOURCE=\"${SRCROOT}/bingeable/GoogleService-Info-Dev.plist\"\nelse\n  PLIST_SOURCE=\"${SRCROOT}/bingeable/GoogleService-Info-Prod.plist\"\nfi\n\ncp -f \"${PLIST_SOURCE}\" \"${PLIST_DEST}\"\n";
+		};
+		9D691EE12F7B000100ABB9EF /* Check App Store links */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 8;
+			files = (
+			);
+			inputFileListPaths = (
+			);
+			inputPaths = (
+				"$(SRCROOT)/scripts/check-app-store-links.sh",
+			);
+			name = "Check App Store links";
+			outputFileListPaths = (
+			);
+			outputPaths = (
+			);
+			runOnlyForDeploymentPostprocessing = 1;
+			shellPath = /bin/sh;
+			shellScript = "/bin/sh \"${SRCROOT}/scripts/check-app-store-links.sh\"\n";
 		};
 /* End PBXShellScriptBuildPhase section */
 
