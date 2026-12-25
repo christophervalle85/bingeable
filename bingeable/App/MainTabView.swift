@@ -88,7 +88,7 @@ struct MainTabView: View {
         discoverVisits.start(for: libraryStore.activeScopeID, genres: PersonalGenres(
             picked: profileSettingsStore.currentSettings.favoriteGenreIDs,
             saved: libraryRefreshCoordinator?.savedShowGenres() ?? []
-        ))
+        ), suggestions: libraryRefreshCoordinator?.suggestions.startVisit())
     }
 
     private func openLibraryAtTop() {
