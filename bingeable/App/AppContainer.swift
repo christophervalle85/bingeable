@@ -88,7 +88,13 @@ final class AppContainer: ObservableObject {
             runningUnderXCTest: AppConfiguration.isRunningUnderXCTest
         )
         self.discoverCatalogRepository = discover ? FirestoreDiscoverCatalogRepository() : nil
-        self.discoverBrowseRepository = discover ? FirestoreDiscoverBrowseRepository() : nil
+        let discoverBrowseRepository = discover ? FirestoreDiscoverBrowseRepository() : nil
+#if DEBUG
+        self.discoverBrowseRepository = DiscoverRowsUITestScript(environment: environment)?.makeRepository()
+            ?? discoverBrowseRepository
+#else
+        self.discoverBrowseRepository = discoverBrowseRepository
+#endif
         self.searchCatalogRepository = search
             ? SearchCatalogRepository(credentials: catalogCredentials)
             : nil

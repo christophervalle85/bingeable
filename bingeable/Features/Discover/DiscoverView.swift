@@ -2,6 +2,8 @@ import Network
 import SwiftUI
 
 struct DiscoverView: View {
+    let visit: DiscoverVisit
+
     @EnvironmentObject private var appContainer: AppContainer
     @EnvironmentObject private var libraryStore: LibraryStore
     @Environment(\.dynamicTypeSize) private var typeSize
@@ -9,6 +11,8 @@ struct DiscoverView: View {
     @StateObject private var viewModel = DiscoverViewModel()
     @StateObject private var browseModel = DiscoverBrowseViewModel()
     @State private var pendingUndo: BookmarkChange?
+    @State private var position = ScrollPosition()
+    @State private var rowOrder = DiscoverRowOrder()
 
     private struct BookmarkChange {
         let original: TrackedShow
@@ -95,6 +99,16 @@ struct DiscoverView: View {
         .background(WatchGuide.paper.ignoresSafeArea())
         .foregroundStyle(WatchGuide.ink)
         .scrollIndicators(.hidden)
+        .scrollPosition($position)
+        .onChange(of: visit) { previous, visit in
+            let rows = browseModel.entry?.manifest.rows ?? []
+            let shown = rowOrder.ordering(rows, for: previous, scopeID: previous.scopeID ?? "")
+            rowOrder.keep(for: visit, rows: rows)
+            if rowOrder.ordering(rows, for: visit, scopeID: visit.scopeID ?? "") != shown { position.scrollTo(edge: .top) }
+        }
+        .onChange(of: browseModel.entry?.manifest.rows, initial: true) { _, rows in
+            rowOrder.keep(for: visit, rows: rows ?? [])
+        }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             if let change = pendingUndo, change.scopeID == libraryStore.activeScopeID,
                shelves[change.original.id] == change.destination {
@@ -194,7 +208,8 @@ struct DiscoverView: View {
             if !manifest.featured.isEmpty {
                 browseFeatured(manifest.featured, shelves: shelves)
             }
-            let rows = manifest.rows.filter(browseModel.shouldShow)
+            let rows = rowOrder.ordering(manifest.rows, for: visit, scopeID: libraryStore.activeScopeID)
+                .filter(browseModel.shouldShow)
             let width: CGFloat = typeSize.isAccessibilitySize ? 188 : 136
             ForEach(rows) { row in
                 DiscoverBrowseRail(row: row, generation: browseModel.generation, progress: browseModel.rowProgress(row.id),

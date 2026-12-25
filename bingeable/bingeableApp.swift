@@ -240,6 +240,7 @@ struct bingeableApp: App {
                 .environmentObject(regionSettings)
                 .environmentObject(libraryViewModel)
                 .environmentObject(seasonAlerts)
+                .environment(\.libraryRefreshCoordinator, libraryRefreshCoordinator)
                 .onChange(of: scenePhase, initial: true) { _, phase in
                     scenePhaseDidChange(phase)
                 }
