@@ -52,6 +52,7 @@ test("defaults are the spec's starting values", () => {
   assert.deepEqual({...DEFAULT_LIMITS.network}, {perSecond: 20, burst: 100, perHour: 3000});
   assert.deepEqual({...DEFAULT_LIMITS.wide}, {perSecond: 60, burst: 300, perHour: 9000});
   assert.deepEqual({...DEFAULT_LIMITS.instance}, {perSecond: 20, burst: 40});
+  assert.deepEqual({...DEFAULT_LIMITS.recommendations}, {perSecond: 4, burst: 4});
   assert.equal(MAX_BUCKETS, 50_000);
   assert.equal(Object.values(TIER_SHARES).reduce((a, b) => a + b, 0), 1);
 });
@@ -271,6 +272,24 @@ test("guard(req) no longer spends the per-instance cap; admit() does, for reques
   let refilled = 0;
   for (let i = 0; i < 30; i++) if (guard.admit().ok) refilled += 1;
   assert.equal(refilled, 20);
+});
+
+test("recommendations have a per-instance cap of their own, and neither cap takes from the other", () => {
+  const {guard, clock} = setup();
+  const admitted = (cap, tries) => Array.from({length: tries}, () => guard.admit(cap)).filter(decision => decision.ok).length;
+  assert.equal(admitted("recommendations", 10), 4);
+  assert.deepEqual(guard.admit("recommendations"),
+    {ok: false, status: 429, body: LIMITED, retryAfterSeconds: 1, reason: "recommendations"});
+  assert.equal(guard.stats().counts.recommendations, 7);
+  // Show pages still have their whole cap, and using it up changes nothing here.
+  assert.equal(admitted("instance", 50), 40);
+  assert.equal(guard.stats().counts.instance, 10);
+  clock.t += 1000;
+  assert.equal(admitted("recommendations", 10), 4);
+  // Four a second, however long the quiet before.
+  clock.t += 60_000;
+  assert.equal(admitted("recommendations", 10), 4);
+  for (const cap of ["install", "network", "other", null]) assert.throws(() => guard.admit(cap), TypeError);
 });
 
 test("memory stays bounded: each tier's map is capped and idle buckets are swept", async () => {

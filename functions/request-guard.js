@@ -7,7 +7,7 @@ const {clientPeer: defaultClientPeer, wideNetwork} = require("./client-peer");
 // the body is parsed:
 //   1 kill switch -> 2 per-network limit (and the IPv6 /48 tier) -> 3/4 caller
 //   verification -> 5 per-install and per-App-Check-token limits.
-// guard.admit() is step 6, the per-instance cap. The handler calls it after
+// guard.admit(cap) is step 6, a per-instance cap. The handler calls it after
 // its in-memory answer cache and in-flight lookup, only for a request that
 // will reach Firestore, so cache hits never use it up.
 // The limits are per instance and reset on cold start: they are for fairness.
@@ -62,7 +62,13 @@ const DEFAULT_LIMITS = Object.freeze({
   // Spec Q7 leaves this to measurement; 20/s is a starting value. With
   // maxInstances 2 the read ceiling is 2 x 20 x 86,400 x reads per request.
   instance: Object.freeze({perSecond: 20, burst: 40}),
+  // showDetail's recommendations have a cap of their own instead, so they
+  // don't use up the one above. Their misses still count in the app-wide
+  // limits in show-detail-store.js, with those of show pages.
+  recommendations: Object.freeze({perSecond: 4, burst: 4}),
 });
+// The per-instance caps; every other limit above belongs to a caller.
+const INSTANCE_CAPS = Object.freeze(["instance", "recommendations"]);
 const TIERS = Object.freeze({network: "n:", wide: "w:", install: "i:", appCheck: "a:"});
 
 const isObject = value => value !== null && typeof value === "object" && !Array.isArray(value);
@@ -85,7 +91,7 @@ function validLimits(overrides = {}) {
   const limits = {};
   for (const tier of Object.keys(DEFAULT_LIMITS)) {
     const limit = {...DEFAULT_LIMITS[tier], ...overrides[tier]};
-    for (const field of tier === "instance" ? ["perSecond", "burst"] : ["perSecond", "burst", "perHour"]) {
+    for (const field of INSTANCE_CAPS.includes(tier) ? ["perSecond", "burst"] : ["perSecond", "burst", "perHour"]) {
       if (!Number.isFinite(limit[field]) || limit[field] <= 0) throw new TypeError(`limits.${tier}.${field} must be positive`);
     }
     if (limit.burst < 1 || (limit.perHour !== undefined && limit.perHour < 1)) {
@@ -153,14 +159,15 @@ const retryAfter = ms => Math.min(MAX_RETRY_AFTER_SECONDS, Math.max(1, Math.ceil
  *   {ok: false, status: 503 | 401 | 429, body: {error}, retryAfterSeconds?, reason}
  * `peer` is clientPeer(req): reuse it for the Firestore network bucket and
  * never log its network. `reason` ("killSwitch", "network", "wide",
- * "unauthorized", "verifyFailed", "install", "appCheck", "instance") is for
- * aggregated counts; never send it to the client. Set Retry-After from
- * retryAfterSeconds.
+ * "unauthorized", "verifyFailed", "install", "appCheck", "instance",
+ * "recommendations") is for aggregated counts; never send it to the client.
+ * Set Retry-After from retryAfterSeconds.
  *
- * guard.admit() is step 6, the per-instance cap, for a request the guard let
+ * guard.admit(cap) is step 6, a per-instance cap, for a request the guard let
  * through that will now reach Firestore (not a cache hit, not one waiting on
- * an identical request already in flight). It returns {ok: true} or the same
- * 429 shape with reason "instance".
+ * an identical request already in flight). `cap` is "instance" (the default)
+ * or "recommendations"; neither takes from the other. It returns {ok: true} or
+ * the same 429 shape with the cap as its reason.
  *
  * `maxBuckets` caps the bucket entries across all tiers; each tier gets a
  * fixed share of it (TIER_SHARES) with its own eviction order.
@@ -180,10 +187,11 @@ function createRequestGuard({name, killSwitch, verifyCaller, now = Date.now, cli
   const tiers = Object.keys(TIERS);
   const maps = Object.fromEntries(tiers.map(tier => [tier, new Map()]));
   const caps = Object.fromEntries(tiers.map(tier => [tier, Math.max(1, Math.floor(maxBuckets * TIER_SHARES[tier]))]));
-  let instance = null;
+  // The per-instance caps in use, by name.
+  const instanceBuckets = new Map();
   // unverified: requests served outside enforce mode without a verified uid.
   const counts = {allowed: 0, unverified: 0, killSwitch: 0, network: 0, wide: 0, unauthorized: 0, verifyFailed: 0,
-    install: 0, appCheck: 0, instance: 0};
+    install: 0, appCheck: 0, instance: 0, recommendations: 0};
 
   function bucketFor(tier, key, at) {
     const buckets = maps[tier];
@@ -231,11 +239,13 @@ function createRequestGuard({name, killSwitch, verifyCaller, now = Date.now, cli
     return {ok: true};
   }
 
-  function takeInstance(at) {
-    instance ??= newBucket(limits.instance, at);
-    refill(instance, limits.instance, at);
-    if (instance.short < 1) return {ok: false, retryMs: waitMs(instance, limits.instance)};
-    instance.short -= 1;
+  function takeInstance(cap, at) {
+    const limit = limits[cap];
+    if (!instanceBuckets.has(cap)) instanceBuckets.set(cap, newBucket(limit, at));
+    const bucket = instanceBuckets.get(cap);
+    refill(bucket, limit, at);
+    if (bucket.short < 1) return {ok: false, retryMs: waitMs(bucket, limit)};
+    bucket.short -= 1;
     return {ok: true};
   }
 
@@ -312,10 +322,11 @@ function createRequestGuard({name, killSwitch, verifyCaller, now = Date.now, cli
       newInstall: isNewInstall(identity.authTime, at), peer};
   }
 
-  /** Step 6: the per-instance cap, for a request about to reach Firestore. */
-  guard.admit = () => {
-    const capacity = takeInstance(now());
-    if (!capacity.ok) return limited("instance", capacity.retryMs);
+  /** Step 6: a per-instance cap, for a request about to reach Firestore. */
+  guard.admit = (cap = "instance") => {
+    if (!INSTANCE_CAPS.includes(cap)) throw new TypeError("Unknown per-instance cap");
+    const capacity = takeInstance(cap, now());
+    if (!capacity.ok) return limited(cap, capacity.retryMs);
     return {ok: true};
   };
 
