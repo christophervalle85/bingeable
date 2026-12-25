@@ -15,8 +15,12 @@ struct MainTabView: View {
 
     @EnvironmentObject private var appContainer: AppContainer
     @EnvironmentObject private var libraryStore: LibraryStore
+    @EnvironmentObject private var profileSettingsStore: ProfileSettingsStore
     @EnvironmentObject private var seasonAlerts: SeasonAlerts
+    @Environment(\.libraryRefreshCoordinator) private var libraryRefreshCoordinator
+    @Environment(\.scenePhase) private var scenePhase
     @State private var selection = Tab.discover
+    @State private var discoverVisits = DiscoverVisits()
     @State private var libraryPath: [Show] = []
     /// How often the Library was opened to show its first shows. Each time, it goes to its top.
     @State private var libraryTopVisits = 0
@@ -27,7 +31,7 @@ struct MainTabView: View {
 
     var body: some View {
         TabView(selection: $selection) {
-            root { DiscoverView() }
+            root { DiscoverView(visit: discoverVisits.current) }
                 .tabItem { Label("Discover", systemImage: "sparkles.tv") }
                 .tag(Tab.discover)
             root { SearchView() }
@@ -56,6 +60,13 @@ struct MainTabView: View {
         }
         .tint(WatchGuide.green)
         .preferredColorScheme(.light)
+        // At launch and when the account changes.
+        .onChange(of: libraryStore.activeScopeID, initial: true) { startDiscoverVisit() }
+        .onChange(of: selection) { if selection == .discover { startDiscoverVisit() } }
+        .onChange(of: scenePhase, initial: true) {
+            let isBack = discoverVisits.isBackAfterLongBreak(scenePhase)
+            if isBack, selection == .discover { startDiscoverVisit() }
+        }
         .onChange(of: libraryPath) { if libraryPath.isEmpty { alertSeason = nil } }
         .onChange(of: guestShowsAdded) { openLibraryAtTop() }
         // Also an alert tapped before the person got here.
@@ -71,6 +82,13 @@ struct MainTabView: View {
                 guard (try? await Task.sleep(for: .milliseconds(300))) != nil else { return }
             }
         }
+    }
+
+    private func startDiscoverVisit() {
+        discoverVisits.start(for: libraryStore.activeScopeID, genres: PersonalGenres(
+            picked: profileSettingsStore.currentSettings.favoriteGenreIDs,
+            saved: libraryRefreshCoordinator?.savedShowGenres() ?? []
+        ))
     }
 
     private func openLibraryAtTop() {
