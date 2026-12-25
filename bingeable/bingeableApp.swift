@@ -108,7 +108,8 @@ struct bingeableApp: App {
             isEnabled: !AppConfiguration.isRunningUnderXCTest && !AppConfiguration.isRunningInPreviewHost,
             now: { .now },
             sleep: { try await Task.sleep(nanoseconds: $0) },
-            pacer: RequestPacer()
+            pacer: RequestPacer(),
+            suggestionsClient: appContainer.suggestionsClient
         )
         self.libraryRefreshCoordinator = libraryRefreshCoordinator
 

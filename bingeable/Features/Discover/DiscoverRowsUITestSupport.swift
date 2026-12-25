@@ -7,6 +7,10 @@ import Foundation
 /// start a new visit. `UI_TEST_DISCOVER_NEW_ROWS` is the path of a file a test can add and remove
 /// while the app runs: while it is there, the rows after Comedy and Drama are published the other
 /// way round.
+///
+/// `UI_TEST_DISCOVER_SUGGESTIONS` stands in for the server's suggestions: `answers` gives made-up
+/// shows, `slow` the same after 8 seconds, `offline` no answer and `few` only two shows. The row
+/// "Because you saved …" needs `UI_TEST_DISCOVER_ROWS` too.
 struct DiscoverRowsUITestScript {
     static var longBreak: Duration? {
         let environment = ProcessInfo.processInfo.environment
@@ -20,6 +24,30 @@ struct DiscoverRowsUITestScript {
         guard environment["UI_TEST_USE_FIXTURE_REPOSITORY"] == "1", environment["UI_TEST_DISCOVER_ROWS"] == "1" else { return nil }
         newRowsFile = environment["UI_TEST_DISCOVER_NEW_ROWS"]
     }
+
+    @MainActor
+    static func makeSuggestionsClient(environment: [String: String]) -> (any ShowSuggestionsServing)? {
+        guard environment["UI_TEST_USE_FIXTURE_REPOSITORY"] == "1",
+              let suggestions = environment["UI_TEST_DISCOVER_SUGGESTIONS"] else { return nil }
+        let date = Date.now.formatted(Date.ISO8601FormatStyle(includingFractionalSeconds: true))
+        let shows = Self.suggestedNames.enumerated().map { index, name in
+            Show(id: 9_800_001 + index, name: name, posterPath: nil, overview: "", genres: [], status: nil,
+                 lastAirDate: nil, nextEpisodeAirDate: nil, airedEpisodeCount: nil)
+        }
+        // The server puts its own shows first. Only those have captions.
+        let cards = shows.enumerated().map { index, show in
+            index < 3 ? Self.card(show, date) : ["showID": show.id, "name": show.name]
+        }
+        let answer = try? JSONSerialization.data(withJSONObject: [
+            "schemaVersion": 1, "publishedAt": date, "stale": false, "cards": suggestions == "few" ? Array(cards.prefix(2)) : cards
+        ] as [String: Any])
+        return UITestSuggestions(answer: suggestions == "offline" ? nil : answer, delay: suggestions == "slow" ? .seconds(8) : .zero)
+    }
+
+    private static let suggestedNames = [
+        "Small Hours", "Glass Alibi", "The Remarkable Afterlife of Miss Adelaide Fairweather and Her Seven Brothers",
+        "Low Tide", "Salt Road", "Paper Suns"
+    ]
 
     @MainActor
     func makeRepository() -> any DiscoverBrowseServing {
@@ -75,6 +103,20 @@ struct DiscoverRowsUITestScript {
                 "sourceObservedAt": date, "verifiedAt": date, "expiresAt": NSNull()
             ] as [String: Any]
         ]
+    }
+}
+
+private nonisolated struct UITestSuggestions: ShowSuggestionsServing {
+    let answer: Data?
+    let delay: Duration
+
+    func suggestions(
+        for _: Int, scopeID _: String, if isCurrent: @escaping @MainActor @Sendable () -> Bool
+    ) async throws -> Data {
+        guard await isCurrent() else { throw CancellationError() }
+        try await Task.sleep(for: delay)
+        guard let answer else { throw CatalogShowDetailError.offline }
+        return answer
     }
 }
 #endif

@@ -6,6 +6,7 @@ struct DiscoverView: View {
 
     @EnvironmentObject private var appContainer: AppContainer
     @EnvironmentObject private var libraryStore: LibraryStore
+    @Environment(\.libraryRefreshCoordinator) private var libraryRefreshCoordinator
     @Environment(\.dynamicTypeSize) private var typeSize
     @Environment(\.scenePhase) private var scenePhase
     @StateObject private var viewModel = DiscoverViewModel()
@@ -33,6 +34,8 @@ struct DiscoverView: View {
         let deadlines = usesSharedCatalog
             ? browseModel.deadlines.union(usesBrowse ? [] : viewModel.catalogDeadlines)
             : Set(catalog.shows.compactMap { WatchGuideRelease.evidenceExpiry($0) })
+        let suggestions = usesBrowse ? visit.suggestions(for: libraryStore.activeScopeID) : nil
+        let suggestionDeadlines = suggestions?.cards.compactMap { latestCard($0, in: suggestions).expiresAt } ?? []
         let shelves = Dictionary(libraryStore.items.map { ($0.showID, $0.shelf) }, uniquingKeysWith: { first, _ in first })
 
         ScrollView {
@@ -63,7 +66,7 @@ struct DiscoverView: View {
                 }
 
                 if usesBrowse {
-                    browseContent(shelves: shelves)
+                    browseContent(suggestions: suggestions, shelves: shelves)
                 } else if catalog.shows.isEmpty {
                     if !hasCachedCatalog, viewModel.isLoading || (usesSharedCatalog && viewModel.errorMessage == nil) {
                         ProgressView("Loading Discover")
@@ -104,7 +107,10 @@ struct DiscoverView: View {
             let rows = browseModel.entry?.manifest.rows ?? []
             let shown = rowOrder.ordering(rows, for: previous, scopeID: previous.scopeID ?? "")
             rowOrder.keep(for: visit, rows: rows)
-            if rowOrder.ordering(rows, for: visit, scopeID: visit.scopeID ?? "") != shown { position.scrollTo(edge: .top) }
+            if usesBrowse && visit.suggestions != previous.suggestions
+                || rowOrder.ordering(rows, for: visit, scopeID: visit.scopeID ?? "") != shown {
+                position.scrollTo(edge: .top)
+            }
         }
         .onChange(of: browseModel.entry?.manifest.rows, initial: true) { _, rows in
             rowOrder.keep(for: visit, rows: rows ?? [])
@@ -130,7 +136,7 @@ struct DiscoverView: View {
             guard observesCatalogNetwork else { return }
             await observeCatalogNetwork()
         }
-        .refreshReadiness(at: deadlines, onActivation: {
+        .refreshReadiness(at: deadlines.union(suggestionDeadlines), onActivation: {
             guard !Task.isCancelled else { return }
             if let repository = appContainer.discoverBrowseRepository {
                 await browseModel.setActive(true, using: repository)
@@ -203,27 +209,19 @@ struct DiscoverView: View {
     }
 
     @ViewBuilder
-    private func browseContent(shelves: [Int: LibraryShelf]) -> some View {
+    private func browseContent(suggestions: DiscoverSuggestions?, shelves: [Int: LibraryShelf]) -> some View {
         if let manifest = browseModel.entry?.manifest, let repository = appContainer.discoverBrowseRepository {
             if !manifest.featured.isEmpty {
                 browseFeatured(manifest.featured, shelves: shelves)
             }
             let rows = rowOrder.ordering(manifest.rows, for: visit, scopeID: libraryStore.activeScopeID)
                 .filter(browseModel.shouldShow)
-            let width: CGFloat = typeSize.isAccessibilitySize ? 188 : 136
-            ForEach(rows) { row in
-                DiscoverBrowseRail(row: row, generation: browseModel.generation, progress: browseModel.rowProgress(row.id),
-                                   cards: browseModel.cards(in: row), width: width, edge: edge,
-                                   indexFailed: browseModel.errorMessage != nil,
-                                   visibilityChanged: { browseModel.setVisible($0, in: row.id) },
-                                   load: { retry in
-                                       await browseModel.loadNextPage(in: row.id, using: repository, retry: retry)
-                                       if browseModel.fallsBackToLegacy { await loadDiscover() }
-                                   }) { card in
-                    posterCard(card.show, fact: browseModel.fact(for: card), shelf: shelves[card.show.id],
-                               posterWidth: width, uniformRailCaption: true, idPrefix: "discover-\(row.id)")
-                }
+            let readyEnd = rows.firstIndex(where: \.isReady).map { $0 + 1 } ?? 0
+            browseRails(rows[..<readyEnd], using: repository, shelves: shelves)
+            if let suggestions {
+                suggestionsRail(suggestions, shelves: shelves)
             }
+            browseRails(rows[readyEnd...], using: repository, shelves: shelves)
             if manifest.featured.isEmpty, rows.isEmpty {
                 Text("No shows are available.")
                     .foregroundStyle(WatchGuide.muted)
@@ -234,6 +232,58 @@ struct DiscoverView: View {
             ProgressView("Loading Discover")
                 .padding(.horizontal, edge)
         }
+    }
+
+    private var railWidth: CGFloat { typeSize.isAccessibilitySize ? 188 : 136 }
+
+    private func browseRails(
+        _ rows: ArraySlice<DiscoverBrowseManifest.Row>, using repository: any DiscoverBrowseServing, shelves: [Int: LibraryShelf]
+    ) -> some View {
+        ForEach(rows) { row in
+            DiscoverBrowseRail(row: row, generation: browseModel.generation, progress: browseModel.rowProgress(row.id),
+                               cards: browseModel.cards(in: row), width: railWidth, edge: edge,
+                               indexFailed: browseModel.errorMessage != nil,
+                               visibilityChanged: { browseModel.setVisible($0, in: row.id) },
+                               load: { retry in
+                                   await browseModel.loadNextPage(in: row.id, using: repository, retry: retry)
+                                   if browseModel.fallsBackToLegacy { await loadDiscover() }
+                               }) { card in
+                posterCard(card.show, fact: browseModel.fact(for: card), shelf: shelves[card.show.id],
+                           posterWidth: railWidth, uniformRailCaption: true, idPrefix: "discover-\(row.id)")
+            }
+        }
+    }
+
+    private func suggestionsRail(_ suggestions: DiscoverSuggestions, shelves: [Int: LibraryShelf]) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            sectionTitle("Because you saved \(suggestions.showName)")
+                // At the largest sizes two lines wouldn't have room for the show's name.
+                .lineLimit(typeSize.isAccessibilitySize ? nil : 2)
+                .fixedSize(horizontal: false, vertical: true)
+            ScrollView(.horizontal) {
+                LazyHStack(alignment: .top, spacing: 12) {
+                    ForEach(suggestions.cards, id: \.show.id) { card in
+                        posterCard(card.show, fact: latestCard(card, in: suggestions).readinessFact(asOf: .now),
+                                   shelf: shelves[card.show.id], posterWidth: railWidth, uniformRailCaption: true,
+                                   idPrefix: "discover-suggestions")
+                            .frame(width: railWidth, alignment: .topLeading)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
+            .contentMargins(.horizontal, edge, for: .scrollContent)
+            .scrollIndicators(.hidden)
+            // Another show's suggestions start at the first one.
+            .id(suggestions.showID)
+            .accessibilityIdentifier("discover-rail-suggestions")
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("discover-section-suggestions")
+    }
+
+    /// The row stays the same for a visit, but its captions can fill in when a newer answer comes.
+    private func latestCard(_ card: DiscoverCatalogCard, in suggestions: DiscoverSuggestions?) -> DiscoverCatalogCard {
+        suggestions.flatMap { libraryRefreshCoordinator?.suggestions.card(card.show.id, inRowAbout: $0.showID) } ?? card
     }
 
     private func browseFeatured(_ cards: [DiscoverCatalogCard], shelves: [Int: LibraryShelf]) -> some View {

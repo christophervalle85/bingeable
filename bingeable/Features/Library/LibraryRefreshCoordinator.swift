@@ -27,6 +27,8 @@ import UIKit
     private let pacedRepository: any ShowRepository
     private let persistence: any LibraryReadinessPersisting
     private let isEnabled: Bool
+    /// For the row "Because you saved …" on Discover.
+    let suggestions: NewestSaveSuggestions
     private let now: () -> Date
     private let sleep: @Sendable (UInt64) async throws -> Void
 
@@ -65,7 +67,7 @@ import UIKit
         viewModel: LibraryViewModel, libraryStore: LibraryStore, repository: any ShowRepository,
         persistence: any LibraryReadinessPersisting, isEnabled: Bool,
         now: @escaping () -> Date, sleep: @escaping @Sendable (UInt64) async throws -> Void,
-        pacer: RequestPacer? = nil
+        pacer: RequestPacer? = nil, suggestionsClient: (any ShowSuggestionsServing)? = nil
     ) {
         self.viewModel = viewModel
         self.libraryStore = libraryStore
@@ -74,6 +76,10 @@ import UIKit
         pacedRepository = pacer.map { PacedShowRepository(base: repository, pacer: $0) } ?? repository
         self.persistence = persistence
         self.isEnabled = isEnabled
+        suggestions = NewestSaveSuggestions(
+            client: suggestionsClient, libraryStore: libraryStore, pacer: pacer, hold: viewModel.retryHold,
+            now: now, sleep: sleep
+        )
         self.now = now
         self.sleep = sleep
         let constrainedFlag = constrainedFlag
@@ -88,6 +94,10 @@ import UIKit
             self?.hasUnsavedEntries = true
             // Otherwise it would be listed again if the app was stopped before the next save.
             if wasNew { self?.saveIfNeeded() }
+        }
+        suggestions.onChange = { [weak self] in
+            self?.hasUnsavedEntries = true
+            self?.saveIfNeeded(cleansUp: false)
         }
         dayChangeSubscription = NotificationCenter.default
             .publisher(for: UIApplication.significantTimeChangeNotification)
@@ -143,6 +153,7 @@ import UIKit
         // Only shows in this scope's library are shown.
         viewModel.restore(openedAt: snapshot.openedAt ?? [:], newsKnownAt: snapshot.newsKnownAt ?? [:])
         viewModel.seed(entries.filter { knownIDs.contains($0.key) }, tracked: tracked)
+        suggestions.personDidChange(to: scopeID, saved: snapshot.suggestions)
         Self.signposter.endInterval("First-frame readiness load", state)
 
         // Settle clean-up: also removes files left by an app killed mid-sign-out.
@@ -163,6 +174,7 @@ import UIKit
         guard isEnabled, scopeID != nil else { return }
         switch phase {
         case .active:
+            suggestions.appDidBecomeActive()
             viewModel.dayMayHaveChanged()
             guard passTask == nil else { return }
             if !passWasInterrupted, !passWaitsForHold, let lastPassAt,
@@ -177,6 +189,7 @@ import UIKit
             passTask?.cancel()
             passTask = nil
             viewModel.pauseHydration()
+            suggestions.appDidEnterBackground()
             saveIfNeeded()
         default:
             timerTask?.cancel()
@@ -235,6 +248,7 @@ import UIKit
         let tracked = libraryStore.allTrackedShows()
         guard tracked != lastTracked else { return }
         lastTracked = tracked
+        suggestions.libraryDidChange()
 
         // Shows that joined the library show their saved state, if there is one, at once.
         let newIDs = Set(tracked.map(\.id)).subtracting(knownIDs)
@@ -316,18 +330,22 @@ import UIKit
         }
     }
 
-    private func saveIfNeeded() {
+    /// Cleaning up leaves out what is known about shows that aren't in the library. A change of the
+    /// suggestions alone doesn't: the library can be missing shows while its file can't be opened.
+    private func saveIfNeeded(cleansUp: Bool = true) {
         guard hasUnsavedEntries, let scopeID else { return }
         hasUnsavedEntries = false
         let tracked = Set(libraryStore.allTrackedShows().map(\.id))
-        entries = entries.filter { tracked.contains($0.key) }
+        let isKept = { (id: Int) in !cleansUp || tracked.contains(id) }
+        entries = entries.filter { isKept($0.key) }
         // Older ones no longer hide anything.
         let oldest = now().addingTimeInterval(-Double(LibraryNews.days + 1) * 86_400)
         persistence.save(
             LibraryReadinessSnapshot(
                 version: LibraryReadinessSnapshot.currentVersion, scopeKey: scopeID, entries: entries,
-                openedAt: viewModel.openedAt.filter { $0.value > oldest && tracked.contains($0.key) },
-                newsKnownAt: viewModel.newsKnownAt.filter { tracked.contains($0.key) }
+                openedAt: viewModel.openedAt.filter { $0.value > oldest && isKept($0.key) },
+                newsKnownAt: viewModel.newsKnownAt.filter { isKept($0.key) },
+                suggestions: suggestions.toKeep
             ),
             scopeID: scopeID
         )

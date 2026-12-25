@@ -20,6 +20,8 @@ final class AppContainer: ObservableObject {
     let discoverCatalogRepository: (any DiscoverCatalogServing)?
     let discoverBrowseRepository: (any DiscoverBrowseServing)?
     let searchCatalogRepository: (any SearchCatalogServing)?
+    /// For the row "Because you saved …" on Discover. Nil without the `showDetail` function.
+    let suggestionsClient: (any ShowSuggestionsServing)?
     let hasTMDBAPIKey: Bool
     /// Whether this build has season alerts: the question, the row in Settings and the calls.
     let hasSeasonAlerts: Bool
@@ -98,6 +100,12 @@ final class AppContainer: ObservableObject {
         self.searchCatalogRepository = search
             ? SearchCatalogRepository(credentials: catalogCredentials)
             : nil
+        let suggestionsClient = detail ? ShowSuggestionsClient(credentials: catalogCredentials) : nil
+#if DEBUG
+        self.suggestionsClient = DiscoverRowsUITestScript.makeSuggestionsClient(environment: environment) ?? suggestionsClient
+#else
+        self.suggestionsClient = suggestionsClient
+#endif
         // One provider for detail and providers, reading the Region choice at request time.
         let regionProvider = StoredRegionProvider()
 #if DEBUG

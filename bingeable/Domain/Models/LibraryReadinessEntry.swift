@@ -16,7 +16,7 @@ struct LibraryReadinessEntry: Codable, Equatable, Sendable {
 }
 
 /// One user scope's saved entries, keyed by show ID.
-struct LibraryReadinessSnapshot: Codable, Equatable, Sendable {
+struct LibraryReadinessSnapshot: Equatable, Sendable {
     static let currentVersion = 1
 
     var version: Int
@@ -27,6 +27,21 @@ struct LibraryReadinessSnapshot: Codable, Equatable, Sendable {
     var openedAt: [Int: Date]?
     /// By show, when each of its `LibraryNews.topics` was first known. Nil in older files.
     var newsKnownAt: [Int: [String: Date]]?
+    /// For the row "Because you saved …" on Discover. Nil in older files.
+    var suggestions: SavedSuggestions?
+}
+
+extension LibraryReadinessSnapshot: Codable {
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        version = try values.decode(Int.self, forKey: .version)
+        scopeKey = try values.decode(String.self, forKey: .scopeKey)
+        entries = try values.decode([Int: LibraryReadinessEntry].self, forKey: .entries)
+        openedAt = try values.decodeIfPresent([Int: Date].self, forKey: .openedAt)
+        newsKnownAt = try values.decodeIfPresent([Int: [String: Date]].self, forKey: .newsKnownAt)
+        // Bad ones are dropped. They mustn't take the rest of the file with them.
+        suggestions = try? values.decodeIfPresent(SavedSuggestions.self, forKey: .suggestions)
+    }
 }
 
 extension Show {

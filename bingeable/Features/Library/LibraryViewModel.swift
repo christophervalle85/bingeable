@@ -234,7 +234,7 @@ final class LibraryViewModel: ObservableObject {
     /// successful fetch, so this gates the next automatic re-hydration of that show.
     private var lastHydratedAt: [Int: Date] = [:]
     /// After a 429, automatic retries and expiry refreshes wait for this app-wide hold.
-    private let retryHold: RetryAfterHold
+    let retryHold: RetryAfterHold
     /// When each show's last attempted refresh failed. It isn't retried before its
     /// `refreshRetryWindow` has passed (a 429 is governed by the Retry-After hold instead).
     private var failedAt: [Int: Date] = [:]

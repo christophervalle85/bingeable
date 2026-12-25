@@ -8,8 +8,8 @@ nonisolated enum CatalogShowDetailError: LocalizedError, Equatable {
     case notConfigured
     /// 400: the function rejected the request body.
     case badRequest
-    /// 401: the App Check or ID token was missing or rejected (enforce mode). The client
-    /// retries once with refreshed tokens and reports a second 401 as `unavailable`.
+    /// 401: the App Check or ID token was missing or rejected (enforce mode), also after one
+    /// retry with refreshed tokens. For show details the client reports that as `unavailable`.
     case unauthorized
     /// 404: TMDB has no such show, or the detail doesn't list the season.
     case notFound
@@ -60,9 +60,10 @@ nonisolated enum CatalogShowDetailError: LocalizedError, Equatable {
     }
 
     /// `Retry-After` as delta-seconds. The function sends whole seconds; HTTP dates are ignored.
+    /// At most a day: waits are counted in nanoseconds, which a huge value would overflow.
     static func retryAfterSeconds(_ value: String?) -> TimeInterval? {
         guard let value, let seconds = Int(value.trimmingCharacters(in: .whitespaces)), seconds >= 0 else { return nil }
-        return TimeInterval(seconds)
+        return TimeInterval(min(seconds, 86_400))
     }
 }
 
