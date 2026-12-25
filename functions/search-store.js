@@ -1,10 +1,9 @@
 "use strict";
 
 const {randomUUID} = require("node:crypto");
-const {CONTROL, SHOWS, WORK, showPath, workPath} = require("./catalog-store");
+const {SHOWS, WORK, showPath, workPath} = require("./catalog-store");
 const {allowedAdmissions} = require("./catalog-capacity");
-
-const {servingContext} = require("./discover-page");
+const {readCatalogShows} = require("./catalog-cards");
 const {withTransientRetry} = require("./firestore-retry");
 const {SEARCH_LIMITS, validateSearchLimits} = require("./catalog-projects");
 const {readTMDBBreaker, tripTMDBBreaker} = require("./show-detail-store");
@@ -312,18 +311,7 @@ function createSearchStore(db, {admissionThreshold, limits = SEARCH_LIMITS, rand
       breakerOpenUntil = Math.max(breakerOpenUntil ?? 0, now + limit.breakerMs);
     },
 
-    async readShows(ids) {
-      if (!ids.length) return [];
-      const paths = [CONTROL, ...ids.map(showPath), ...ids.map(workPath)];
-      const [control, ...documents] = await db.getAll(...paths.map(path => db.doc(path)));
-      return ids.map((id, index) => {
-        const row = documents[index].data();
-        if (!row) return undefined;
-        const work = documents[ids.length + index].data();
-        // The fence, lease included, comes from the stored row alone.
-        return {...row, servingContext: servingContext(row, work, control.data(), {showEvidence})};
-      });
-    },
+    readShows: ids => readCatalogShows(db, ids, {showEvidence}),
 
     // Only admit missing TMDB matches. The scheduled worker owns all evidence.
     // Returns a status for info-level logging; a full catalog or a failed

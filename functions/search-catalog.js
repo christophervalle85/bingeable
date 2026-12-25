@@ -2,7 +2,7 @@
 
 const {createHash} = require("node:crypto");
 const {setTimeout: sleepFor} = require("node:timers/promises");
-const {makeCard} = require("./discover-page");
+const {matchCard, tmdbMatch, catalogCards} = require("./catalog-cards");
 const {clientPeer, wideNetwork} = require("./client-peer");
 const {cacheKey, isCacheable, jsonBytes} = require("./memory-cache");
 const {MESSAGES} = require("./request-guard");
@@ -79,16 +79,6 @@ function createTMDBSearch({apiKey, fetchImpl = globalThis.fetch}) {
   };
 }
 
-// Cached matches carry localized title metadata only. Re-project on a cache
-// hit too, so previously stored evidence cannot substitute for today's record.
-function matchCard(row) {
-  if (!Number.isSafeInteger(row?.showID) || row.showID < 1) throw new Error("Invalid search match");
-  const {showID, name, overview, posterPath, backdropPath, voteAverage, voteCount} = row;
-  const card = makeCard(showID, {showID, name, overview, posterPath, backdropPath, voteAverage, voteCount});
-  if (!card) throw new Error("Invalid search match");
-  return card;
-}
-
 function mapMatches(payload, requestedPage) {
   if (payload?.page !== requestedPage || !Array.isArray(payload.results)) throw new Error("Invalid search response");
   const {total_pages: pages, total_results: total, results} = payload;
@@ -101,8 +91,7 @@ function mapMatches(payload, requestedPage) {
       (requestedPage > 1 && requestedPage <= pages))) throw new Error("Incomplete search response");
   const matches = new Map();
   for (const row of payload.results.slice(0, MAX_MATCHES)) {
-    const match = matchCard({showID: row?.id, name: row?.name, overview: row?.overview,
-      posterPath: row?.poster_path, backdropPath: row?.backdrop_path, voteAverage: row?.vote_average, voteCount: row?.vote_count});
+    const match = tmdbMatch(row);
     if (!matches.has(match.showID)) matches.set(match.showID, match);
   }
   return [...matches.values()];
@@ -270,15 +259,8 @@ function createSearchHandler({store, searchTMDB, guard, cache = null, now = Date
     const {matches, cold} = await loadMatches(store, searchTMDB, input, key, admission, now, sleep, upstream);
     const ids = matches.map(match => match.showID);
     const rows = ids.length ? await store.readShows(ids) : [];
-    if (!Array.isArray(rows) || rows.length !== ids.length) throw new Error("Catalog read incomplete");
-
     const publishedAt = new Date(now()).toISOString();
-    const cards = matches.map((match, i) => {
-      const known = rows[i]?.showID === match.showID ? rows[i] : null;
-      // Search supplies the localized title and art. Only a matching catalog
-      // row can contribute counts, genre names, lifecycle and readiness.
-      return makeCard(match.showID, {...known, ...match, genres: known?.genres}, publishedAt, known?.servingContext);
-    });
+    const cards = catalogCards(matches, rows, publishedAt);
     if (cold) {
       const missing = ids.filter((_, i) => rows[i] == null).slice(0, 4);
       if (missing.length) {
