@@ -35,13 +35,14 @@ struct StoredDataView: View {
                     "Your region and the streaming services you picked",
                     "A copy of your profile and photo, when you\u{2019}re signed in",
                     "Show details and artwork you\u{2019}ve already loaded, so pages open faster",
-                    "Which shows you opened in the last 8 days, so your Library can list what\u{2019}s new"
+                    "Which shows you opened in the last 8 days, so your Library can list what\u{2019}s new",
+                    "Suggestions based on the last show you saved"
                 ] + (seasonAlerts.isAvailable
                     ? ["The season alerts that arrived in the last week, and a random key that stands for this device"] : []))
                 paragraph("If saved shows can\u{2019}t be opened, they may stay in a file on this device that Bingeable no longer opens. That file is deleted when you delete the app, or when an account that\u{2019}s signed in on this device is deleted, here or on another device.")
-                paragraph("As a guest, your saved shows and choices stay on this device"
+                paragraph("As a guest, your library is kept on this device"
                     + (seasonAlerts.isAvailable ? ", apart from the list kept while season alerts are on" : "")
-                    + ". The app still gets an anonymous ID, with no name or email attached, so it can ask Bingeable\u{2019}s servers for show information.")
+                    + ". The IDs of shows you open or save are sent to Bingeable\u{2019}s servers to get show information. The app gets an anonymous ID for that, with no name or email attached.")
 
                 if seasonAlerts.isAvailable { seasonAlertsPart }
 
@@ -52,7 +53,7 @@ struct StoredDataView: View {
                 paragraph("If a deletion stops partway, the app says \u{201C}Deletion didn\u{2019}t finish\u{201D} and lets you try again. If it still hasn\u{2019}t finished two hours after your last try, your account opens again once you\u{2019}re online, with whatever is left, and a short message says so. You can then delete it again in Settings.")
 
                 heading("When you look something up")
-                paragraph("Your searches, and the show and region for each page you open, are sent to Bingeable\u{2019}s servers to get the answer. Those requests carry your account ID, or an anonymous ID when you\u{2019}re a guest. They also arrive with your network (IP) address, which is used to limit abuse. To find shows by name, Bingeable\u{2019}s servers pass your search text to TMDB, without your account ID or IP address. Artwork loads from TMDB\u{2019}s image servers.")
+                paragraph("Your searches, the shows you open or save, and your region are sent to Bingeable\u{2019}s servers to get show information. Those requests carry your account ID, or an anonymous ID when you\u{2019}re a guest. They also arrive with your network (IP) address, which is used to limit abuse. Bingeable\u{2019}s servers pass your search text and show IDs to TMDB, without your account ID or IP address. Artwork loads directly from TMDB\u{2019}s image servers, which see your IP address.")
 
                 heading("Tracking")
                 paragraph("None. Bingeable doesn\u{2019}t follow you across other apps or websites, and it includes no advertising or analytics software.")

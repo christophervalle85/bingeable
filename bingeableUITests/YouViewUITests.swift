@@ -348,6 +348,15 @@ final class YouViewUITests: WatchGuideUITestCase {
         for heading in ["With your account", "On this device", "If you delete your account", "When you look something up", "Tracking"] {
             XCTAssertTrue(app.staticTexts[heading].exists, heading)
         }
+        for text in [
+            "Suggestions based on the last show you saved",
+            "As a guest, your library is kept on this device",
+            "The IDs of shows you open or save are sent to Bingeable\u{2019}s servers",
+            "Your searches, the shows you open or save, and your region are sent",
+            "pass your search text and show IDs to TMDB, without your account ID or IP address"
+        ] {
+            XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", text)).firstMatch.exists, text)
+        }
         capture("What Bingeable stores", app)
         back(app)
 
