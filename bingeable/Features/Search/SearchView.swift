@@ -76,12 +76,14 @@ struct SearchView: View {
                     Text("No shows found").accessibilityIdentifier("search-empty-no-results")
                 } else if !viewModel.shouldShowInitialPrompt {
                     let recent = viewModel.shouldShowRecents
+#if DEBUG
                     if !recent, appContainer.searchCatalogRepository == nil,
                        !appContainer.hasTMDBAPIKey, let sampleDate = PilotCatalog.capturedAt {
                         Text("Sample catalog · \(sampleDate.formatted(date: .abbreviated, time: .omitted))")
                             .font(.footnote)
                             .foregroundStyle(WatchGuide.muted)
                     }
+#endif
                     if recent {
                         HStack {
                             Text("Recently viewed")

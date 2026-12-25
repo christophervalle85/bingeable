@@ -1,16 +1,28 @@
 import Foundation
 
 enum AppConfiguration {
+    // Previews and tests always run Debug builds, so Release doesn't look for them.
     nonisolated static let isRunningInPreviewHost: Bool = {
+#if DEBUG
         let environment = ProcessInfo.processInfo.environment
         return environment["XCODE_RUNNING_FOR_PLAYGROUNDS"] == "1"
             || environment["XCODE_RUNNING_FOR_PREVIEWS"] == "1"
+#else
+        return false
+#endif
     }()
     nonisolated static let isRunningUnderXCTest: Bool = {
+#if DEBUG
         ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+#else
+        return false
+#endif
     }()
 
+    /// A key for asking TMDB directly while developing. Release never has one: an app's contents
+    /// are public.
     nonisolated static var tmdbAPIKey: String? {
+#if DEBUG
         if let fromEnvironment = ProcessInfo.processInfo.environment["TMDB_API_KEY"], !fromEnvironment.isEmpty {
             return fromEnvironment
         }
@@ -18,6 +30,7 @@ enum AppConfiguration {
         if let fromInfo = Bundle.main.object(forInfoDictionaryKey: "TMDBApiKey") as? String, !fromInfo.isEmpty {
             return fromInfo
         }
+#endif
 
         return nil
     }

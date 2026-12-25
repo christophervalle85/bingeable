@@ -1,3 +1,4 @@
+#if DEBUG
 import Foundation
 
 actor PreviewShowRepository: ShowRepository {
@@ -162,3 +163,4 @@ actor PreviewShowRepository: ShowRepository {
 
     func clearCache() async {}
 }
+#endif

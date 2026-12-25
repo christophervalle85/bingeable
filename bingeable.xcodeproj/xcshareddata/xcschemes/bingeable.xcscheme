@@ -165,13 +165,6 @@
             ReferencedContainer = "container:bingeable.xcodeproj">
          </BuildableReference>
       </BuildableProductRunnable>
-      <EnvironmentVariables>
-         <EnvironmentVariable
-            key = "FIREBASE_CONFIG_NAME"
-            value = "GoogleService-Info-Prod"
-            isEnabled = "YES">
-         </EnvironmentVariable>
-      </EnvironmentVariables>
    </ProfileAction>
    <AnalyzeAction
       buildConfiguration = "Debug">

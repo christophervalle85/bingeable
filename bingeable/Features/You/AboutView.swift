@@ -75,7 +75,7 @@ struct AboutView: View {
                 .accessibilityIdentifier("about-tmdb-logo")
             Text(verbatim: "Show details, seasons and artwork.")
                 .font(.subheadline.weight(.semibold))
-            Text("This product uses the [TMDB API](https://www.themoviedb.org/) but is not endorsed or certified by TMDB.")
+            Text("This product uses [TMDB](https://www.themoviedb.org/) and the TMDB APIs but is not endorsed, certified, or otherwise approved by TMDB.")
                 .font(.footnote)
                 .foregroundStyle(WatchGuide.muted)
                 .tint(WatchGuide.green)

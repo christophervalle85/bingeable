@@ -252,11 +252,13 @@ struct LibraryView: View {
                         changeShelf(for: item.id, to: destination)
                     }
 
+#if DEBUG
                     if let capture = item.show.sampleSnapshotDate {
                         Text("Sample catalog · \(capture.formatted(date: .abbreviated, time: .omitted))")
                             .font(.caption)
                             .foregroundStyle(WatchGuide.muted)
                     }
+#endif
                 }
                 .transition(cardTransition)
             }

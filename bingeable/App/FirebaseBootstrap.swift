@@ -71,17 +71,19 @@ enum FirebaseBootstrap {
 #endif
     }
 
+    /// The build copies the right project's file to `GoogleService-Info.plist`. Only Debug builds
+    /// can ask for another one.
     private static func configurationCandidates() -> [String] {
+#if DEBUG
         let env = ProcessInfo.processInfo.environment
         if let explicit = env["FIREBASE_CONFIG_NAME"]?.trimmingCharacters(in: .whitespacesAndNewlines),
            !explicit.isEmpty {
             return [explicit, "GoogleService-Info", "GoogleService-Info-Dev", "GoogleService-Info-Prod"]
         }
 
-#if DEBUG
         return ["GoogleService-Info", "GoogleService-Info-Dev", "GoogleService-Info-Prod"]
 #else
-        return ["GoogleService-Info", "GoogleService-Info-Prod", "GoogleService-Info-Dev"]
+        return ["GoogleService-Info"]
 #endif
     }
 }

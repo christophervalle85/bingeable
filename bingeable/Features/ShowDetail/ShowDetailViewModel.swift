@@ -432,7 +432,7 @@ final class ShowDetailViewModel: ObservableObject {
     /// A path the cover can actually load: bundled sample art or a valid TMDB path. An invalid
     /// backdrop falls through to the poster instead of leaving the cover blank.
     private static func usable(_ path: String?) -> String? {
-        path.flatMap { $0.hasPrefix("sample:") || TMDBImagePath.isValid($0) ? $0 : nil }
+        path.flatMap { WatchGuideArtwork.sampleAsset(path: $0, wide: true) != nil || TMDBImagePath.isValid($0) ? $0 : nil }
     }
 
     private func noteRateLimit(_ error: any Error) {

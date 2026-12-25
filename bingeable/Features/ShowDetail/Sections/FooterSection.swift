@@ -15,10 +15,12 @@ struct ShowDetailFooterSection: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             credits
+#if DEBUG
             if let sampleDate = viewModel.show.sampleSnapshotDate {
                 Text("Sample catalog · \(sampleDate.formatted(date: .abbreviated, time: .omitted))")
                     .foregroundStyle(WatchGuide.muted)
             }
+#endif
             if viewModel.detailLookupFailed {
                 HStack {
                     Text("Show details couldn’t refresh.")

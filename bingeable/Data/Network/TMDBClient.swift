@@ -8,7 +8,11 @@ enum TMDBError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .missingAPIKey:
+            #if DEBUG
             return "TMDB API key is missing. Set TMDB_API_KEY in your scheme environment or TMDBApiKey in Info.plist."
+            #else
+            return "TMDB isn't available."
+            #endif
         case .invalidResponse:
             return "Invalid response from TMDB."
         case let .requestFailed(statusCode):
