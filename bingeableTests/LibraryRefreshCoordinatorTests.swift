@@ -352,6 +352,51 @@ final class LibraryRefreshCoordinatorTests {
         #expect(await repository.detailCalls == [7])
     }
 
+    // MARK: - Saved shows' genres
+
+    @Test("Saved shows' genres are known at launch, on every shelf, and follow saves and removals once fetched")
+    func savedShowGenresFollowTheLibrary() async throws {
+        let waiting = endedShow(1, fetched: start - hour, genres: [80, 18])
+        let finished = endedShow(2, fetched: start - hour, genres: [80])
+        let removedBefore = endedShow(3, fetched: start - hour, genres: [35])
+        let persistence = persisted("guest", [waiting, finished, removedBefore].map { entry($0, checked: start - hour, completed: [1]) })
+        track("guest", [waiting], shelf: .waiting)
+        track("guest", [finished], shelf: .finished)
+        let new = endedShow(4, fetched: start, genres: [9648])
+        let (_, coordinator) = make(repository: FakeRepository([waiting, finished, new]), persistence: persistence)
+        #expect(coordinator.savedShowGenres() == [])
+
+        coordinator.scopeDidChange(to: "guest")
+        #expect(Set(coordinator.savedShowGenres()) == [[80, 18], [80]])
+
+        coordinator.scenePhaseDidChange(.active)
+        await idle(coordinator)
+        track("guest", [new], shelf: .waiting)
+        #expect(coordinator.savedShowGenres().count == 2, "Its details aren't here yet")
+        try await waitUntil("the new show's genres") { coordinator.savedShowGenres().contains([9648]) }
+
+        libraryStore.remove(showID: 1)
+        #expect(Set(coordinator.savedShowGenres()) == [[80], [9648]])
+    }
+
+    @Test("Another account, or a guest after signing out, never gets the old account's genres", arguments: ["guest", "uid-bob"])
+    func savedShowGenresLeaveWithTheAccount(next: String) async throws {
+        let alice = endedShow(1, fetched: start - hour, genres: [80])
+        let persistence = persisted("uid-alice", [entry(alice, checked: start - hour, completed: [1])])
+        track("uid-alice", [alice], shelf: .waiting)
+        // The next person saved the same show, but nothing is known about it for them yet.
+        track(next, [alice], shelf: .waiting)
+        libraryStore.setActiveScope("uid-alice")
+        let (_, coordinator) = make(repository: FakeRepository([alice]), persistence: persistence)
+        coordinator.scopeDidChange(to: "uid-alice")
+        #expect(coordinator.savedShowGenres() == [[80]])
+
+        libraryStore.setActiveScope(next)
+        #expect(coordinator.savedShowGenres() == [], "Also in the moment before the coordinator is told")
+        coordinator.scopeDidChange(to: next)
+        #expect(coordinator.savedShowGenres() == [])
+    }
+
     // MARK: - AC 5: clearing on account change (coordinator part)
 
     @Test("AC 5: uid → guest and A → B delete the old file and in-memory state; a save queued just before can't bring it back",
@@ -2040,8 +2085,9 @@ final class LibraryRefreshCoordinatorTests {
     }
 
     /// Ended long ago, one complete season: closed tier, Ready once its season is verified.
-    private func endedShow(_ id: Int, fetched: Date) -> Show {
-        makeShow(id, status: .ended, lastAired: start - 400 * day, next: nil, seasonAired: start - 500 * day, fetched: fetched)
+    private func endedShow(_ id: Int, fetched: Date, genres: [Int] = []) -> Show {
+        makeShow(id, status: .ended, lastAired: start - 400 * day, next: nil, seasonAired: start - 500 * day, fetched: fetched,
+                 genres: genres)
     }
 
     /// Returning, last episode two days ago, nothing scheduled: airing tier (refresh daily, 2-day lease).
@@ -2055,13 +2101,15 @@ final class LibraryRefreshCoordinatorTests {
                  seasonAired: start + 20 * day, fetched: fetched)
     }
 
-    private func makeShow(_ id: Int, status: ShowStatus, lastAired: Date, next: Date?, seasonAired: Date, fetched: Date) -> Show {
+    private func makeShow(
+        _ id: Int, status: ShowStatus, lastAired: Date, next: Date?, seasonAired: Date, fetched: Date, genres: [Int] = []
+    ) -> Show {
         Show(
             id: id,
             name: "Show \(id)",
             posterPath: nil,
             overview: "Overview \(id)",
-            genres: [],
+            genres: genres.map { Genre(id: $0, name: "Genre \($0)") },
             status: status,
             lastAirDate: lastAired,
             nextEpisodeAirDate: next,

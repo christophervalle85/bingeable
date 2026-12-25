@@ -183,6 +183,15 @@ import UIKit
         }
     }
 
+    /// The genre IDs of each saved show, on any shelf. A show is left out until its first complete
+    /// check, its seasons included.
+    func savedShowGenres() -> [Set<Int>] {
+        guard scopeID == libraryStore.activeScopeID else { return [] }
+        return libraryStore.allTrackedShows().compactMap { tracked in
+            entries[tracked.id].map { Set($0.show.genres.map(\.id)) }
+        }
+    }
+
     /// Waits until no refresh pass is running (pending tracked-list changes included). A timer
     /// waiting for the next due show doesn't count.
     func waitForIdleForTesting() async {
@@ -323,4 +332,9 @@ import UIKit
             scopeID: scopeID
         )
     }
+}
+
+extension EnvironmentValues {
+    /// The app's own. Nil in previews.
+    @Entry var libraryRefreshCoordinator: LibraryRefreshCoordinator?
 }
