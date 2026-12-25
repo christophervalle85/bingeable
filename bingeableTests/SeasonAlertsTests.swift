@@ -318,7 +318,7 @@ struct SeasonAlertsTests {
 
     @Test("What the scrambled code is for, as a guest and with an account")
     func wordsAboutTheScrambledCode() {
-        let start = "After you turn alerts off or sign out, a scrambled code stays for about two days. It stops a late message from this "
+        let start = "After you turn alerts off, sign in or sign out, a scrambled code stays for about two days. It stops a late message from this "
         let end = " Deleting your account doesn\u{2019}t add one."
         #expect(StoredDataView.scrambledCode(isGuest: true, deviceName: "iPhone") == start + "iPhone from putting your list back." + end)
         #expect(StoredDataView.scrambledCode(isGuest: false, deviceName: "iPad") == start + "iPad from turning alerts back on." + end)
