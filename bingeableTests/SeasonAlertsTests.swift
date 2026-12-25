@@ -1428,7 +1428,7 @@ struct SeasonAlertsTests {
     func movedAfterAlert(startsIn days: Int?, checkedSince: Bool, isNews: Bool) {
         let now = Date.now
         let arrived = now.addingTimeInterval(-3 * 86_400)
-        let firstDay = days.map { now.addingTimeInterval(Double($0) * 86_400) }
+        let firstDay = days.flatMap { Self.airDate(daysFromToday: $0, now: now) }
         let show = Self.show(1, startsOn: firstDay, checkedAt: checkedSince ? now.addingTimeInterval(-60) : arrived.addingTimeInterval(-60))
         let viewModel = LibraryViewModel()
         let saved = TrackedShow(id: 1, shelf: .waiting, addedAt: .now, updatedAt: .now, name: "Show 1", posterPath: nil, overview: "")
@@ -1443,6 +1443,15 @@ struct SeasonAlertsTests {
         // Every episode being out is another matter.
         viewModel.arrivedAlerts = [1: ArrivedSeasonAlert(kind: .ready, season: 1, arrivedAt: arrived)]
         #expect(viewModel.guideSections.first?.group == .newUpdates)
+    }
+
+    /// An air date as TMDB gives it: midnight UTC, here counted from the person's own today. Adding
+    /// days to the time now would be a day off in the evening west of Greenwich.
+    private static func airDate(daysFromToday days: Int, now: Date) -> Date? {
+        var utc = Calendar(identifier: .gregorian)
+        utc.timeZone = .gmt
+        let today = Calendar(identifier: .gregorian).dateComponents([.year, .month, .day], from: now)
+        return utc.date(from: today).flatMap { utc.date(byAdding: .day, value: days, to: $0) }
     }
 
     private static func show(_ id: Int, startsOn firstDay: Date? = nil, checkedAt: Date? = nil) -> Show {
