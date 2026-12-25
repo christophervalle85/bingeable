@@ -9,6 +9,13 @@ struct DiscoverVisit: Equatable {
     /// Whose visit it is.
     var scopeID: String?
     var genres = PersonalGenres()
+    /// The row "Because you saved …". Nil if there is none.
+    var suggestions: DiscoverSuggestions?
+
+    /// The row, if it is still theirs. The account can change a moment before the next visit starts.
+    func suggestions(for scopeID: String) -> DiscoverSuggestions? {
+        scopeID == self.scopeID ? suggestions : nil
+    }
 }
 
 /// Tells when a visit starts: when the app does, when the person comes from another tab or back
@@ -25,8 +32,8 @@ struct DiscoverVisits {
     private(set) var current = DiscoverVisit()
     private var leftAt: ContinuousClock.Instant?
 
-    mutating func start(for scopeID: String, genres: PersonalGenres) {
-        current = DiscoverVisit(number: current.number + 1, scopeID: scopeID, genres: genres)
+    mutating func start(for scopeID: String, genres: PersonalGenres, suggestions: DiscoverSuggestions? = nil) {
+        current = DiscoverVisit(number: current.number + 1, scopeID: scopeID, genres: genres, suggestions: suggestions)
     }
 
     /// Call with every scene phase. True when the person is back after a long time away.

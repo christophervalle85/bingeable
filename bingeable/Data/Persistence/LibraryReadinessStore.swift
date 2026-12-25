@@ -76,7 +76,7 @@ import Synchronization
         }
         return LibraryReadinessSnapshot(
             version: snapshot.version, scopeKey: scopeID, entries: entries, openedAt: snapshot.openedAt,
-            newsKnownAt: snapshot.newsKnownAt
+            newsKnownAt: snapshot.newsKnownAt, suggestions: snapshot.suggestions
         )
     }
 
@@ -142,8 +142,8 @@ import Synchronization
         directory.appendingPathComponent(fileName(for: scopeID))
     }
 
-    /// Saves no overviews (the library row keeps its own) and keeps the most recently checked
-    /// entries when the snapshot is still over either cap.
+    /// Saves no overviews (the library row keeps its own). When the snapshot is still over either
+    /// cap, the suggestions go first, then the entries checked longest ago.
     private static func encode(_ snapshot: LibraryReadinessSnapshot) -> Data? {
         let encoder = JSONEncoder()
         var snapshot = snapshot
@@ -158,6 +158,10 @@ import Synchronization
         while true {
             guard let data = try? encoder.encode(snapshot) else { return nil }
             if data.count <= maxFileSize { return data }
+            if snapshot.suggestions != nil {
+                snapshot.suggestions = nil
+                continue
+            }
             let target = snapshot.entries.count * maxFileSize / data.count * 9 / 10
             guard target > 0, target < snapshot.entries.count else { return nil }
             snapshot.entries = newest(snapshot.entries, count: target)
