@@ -60,7 +60,7 @@ const OPEN_DETAIL_LIMITS = Object.freeze({...DETAIL_LIMITS, widePerHour: 900, pe
 // titleSetting              CATALOG_SYNC_LIMIT may lower `titles` (never raise it)
 // rankedAdmissionLimit      catalog size at which popular shows stop being added; 0 adds none
 // searchAdmissionLimit      the same for shows found through Search; 0 adds none
-// showEvidence              captions backed by each show's own last refresh (job and Search)
+// showEvidence              captions backed by each show's own last refresh (job, Search and Show Detail)
 // continueVisible           let on-screen shows finish a long refresh within the run
 // genreIntake               add shows from TMDB's genre lists
 // detailChangeInvalidation  mark cached show pages that TMDB lists as changed

@@ -4,7 +4,7 @@
 // total is bounded by bytes, and every entry expires after a fixed TTL.
 //
 // The caller decides what is cacheable (see isCacheable): only 200 responses,
-// and for Show Detail only those with `stale: false`. Never errors, 404s, or
+// and for showDetail only those with `stale: false`. Never errors, 404s, or
 // stale copies served after a refusal.
 
 const MAX_BYTES = 16 * 1024 * 1024;
@@ -84,13 +84,14 @@ function createMemoryCache({maxBytes = MAX_BYTES, maxEntryBytes = MAX_ENTRY_BYTE
 const jsonBytes = value => Buffer.byteLength(JSON.stringify(value));
 
 /**
- * Whether a response may be cached. Search ("search") caches any 200; Show
- * Detail ("detail", "seasons") only a 200 whose body says `stale: false`.
+ * Whether a response may be cached. Search ("search") caches any 200; showDetail
+ * ("detail", "seasons", "recommendations") only a 200 whose body says
+ * `stale: false`.
  */
 function isCacheable(kind, status, body) {
   if (status !== 200 || !isObject(body)) return false;
   if (kind === "search") return true;
-  if (kind === "detail" || kind === "seasons") return body.stale === false;
+  if (kind === "detail" || kind === "seasons" || kind === "recommendations") return body.stale === false;
   return false;
 }
 
@@ -101,6 +102,7 @@ const isID = value => Number.isSafeInteger(value) && value >= 0;
  * A stable key from parsed input (never from the raw body):
  * - {kind: "detail", showID, language, region}
  * - {kind: "seasons", showID, language, seasonNumbers}; order doesn't matter
+ * - {kind: "recommendations", showID, language}
  * - {kind: "search", query, language, page}; Search's parseRequest output plus
  *   kind. The query is used as parsed (NFC, whitespace collapsed), case kept.
  * Throws TypeError for anything else: that is a wiring bug, not bad input.
@@ -114,6 +116,9 @@ function cacheKey(input) {
   if (kind === "seasons" && isID(showID) && isText(language) && Array.isArray(input.seasonNumbers) &&
       input.seasonNumbers.length && input.seasonNumbers.every(isID)) {
     return JSON.stringify(["seasons", showID, language, [...input.seasonNumbers].sort((a, b) => a - b)]);
+  }
+  if (kind === "recommendations" && isID(showID) && isText(language)) {
+    return JSON.stringify(["recommendations", showID, language]);
   }
   if (kind === "search" && isText(input.query) && isText(language) && isID(input.page)) {
     return JSON.stringify(["search", input.query, language, input.page]);

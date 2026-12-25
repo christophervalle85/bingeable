@@ -236,6 +236,22 @@ test("rejections are logged as one aggregated line per reason at most once a min
   assert.deepEqual(logs.find(l => l.message === "Catalog caller check mode").fields, {mode: "enforce"});
 });
 
+test("recommendations over their own limit are counted in the aggregated line, and show pages aren't refused", async t => {
+  t.mock.timers.enable({apis: ["Date"], now: Date.parse("2026-12-07T10:00:00Z")});
+  const {exported, logs, restore} = loadIndex({env: {CALLER_CHECK_MODE: "monitor"}});
+  t.after(restore);
+  // The fake database has no detail collections, so an admitted request ends in a 503.
+  const recommendations = {kind: "recommendations", showID: 1399};
+  const codes = [];
+  for (let i = 0; i < 6; i++) codes.push((await call(exported.showDetail, recommendations)).code);
+  assert.deepEqual(codes, [503, 503, 503, 503, 429, 429]);
+  assert.equal((await call(exported.showDetail, detail)).code, 503);
+  t.mock.timers.tick(60_000);
+  await call(exported.showDetail, detail);
+  assert.deepEqual(logs.filter(l => l.message === "Catalog caller rejected").map(l => l.fields),
+    [{function: "showDetail", reason: "recommendations", count: 2}]);
+});
+
 test("monitor mode serves unverified callers and logs only an aggregated unverified count", async t => {
   t.mock.timers.enable({apis: ["Date"], now: Date.parse("2026-12-07T10:00:00Z")});
   const {exported, db, logs, restore} = loadIndex({env: {CALLER_CHECK_MODE: "monitor"}});
@@ -610,6 +626,7 @@ test("development switches change nothing in production or an unknown project", 
       restore();
       assert.equal(stores.search.admissionThreshold, searchAdds, label);
       assert.equal(stores.search.showEvidence, expected.showEvidence, label);
+      assert.equal(stores.detail.showEvidence, expected.showEvidence, label);
       assert.equal(stores.search.limits, projectSettings(project).searchLimits, label);
       assert.equal(stores.detail.limits, projectSettings(project).detailLimits, label);
     }
@@ -681,7 +698,7 @@ test("CATALOG_FEED_MEASURE reaches the job only in development, and defaults to 
   assert.equal(param?.options?.default, false);
 });
 
-test("CATALOG_SHOW_EVIDENCE reaches the job and the search store alike in development, and defaults to false", async t => {
+test("CATALOG_SHOW_EVIDENCE reaches the job, the search store and the detail store alike in development, and defaults to false", async t => {
   const runs = [
     ["bingeable-b8e5e", "true", 18, true],
     ["bingeable-b8e5e", "false", 18, false],
@@ -689,6 +706,7 @@ test("CATALOG_SHOW_EVIDENCE reaches the job and the search store alike in develo
     [undefined, "true", 12, false],
   ];
   const realSearchStore = require("../search-store");
+  const realDetailStore = require("../show-detail-store");
   for (const [project, value, hour, expected] of runs) {
     const env = {GCLOUD_PROJECT: project, CATALOG_SYNC_LIMIT: "30", CATALOG_SHOW_EVIDENCE: value};
     const run = await scheduledRun(t, env, hour);
@@ -699,18 +717,24 @@ test("CATALOG_SHOW_EVIDENCE reaches the job and the search store alike in develo
     // The other switches are not affected by this one.
     assert.deepEqual(run.catalog.jobs.map(options => options.feedMeasure), [false], label);
 
-    // Search builds its store on the first request, with the real factory's validation.
+    // Search and Show Detail build theirs on the first request, with the real factory's validation.
     const stores = [];
+    const detailStores = [];
     const {exported, restore} = loadIndex({env: {FIREBASE_CONFIG: undefined, CALLER_CHECK_MODE: "monitor", ...env},
       extraStubs: {"./search-store": {...realSearchStore, createSearchStore: (db, options) => {
         stores.push(options);
         return realSearchStore.createSearchStore(db, options);
+      }}, "./show-detail-store": {...realDetailStore, createShowDetailStore: (db, options) => {
+        detailStores.push(options);
+        return realDetailStore.createShowDetailStore(db, options);
       }}}});
     t.after(restore);
     await call(exported.searchCatalog, search);
     await call(exported.searchCatalog, search);
+    await call(exported.showDetail, detail);
     restore();
     assert.deepEqual(stores.map(options => options.showEvidence), [expected], label);
+    assert.deepEqual(detailStores.map(options => options.showEvidence), [expected], label);
   }
   const param = require("firebase-functions/params").declaredParams.find(declared => declared.name === "CATALOG_SHOW_EVIDENCE");
   assert.equal(param?.options?.default, false);
