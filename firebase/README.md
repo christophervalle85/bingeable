@@ -117,7 +117,7 @@ A project gets a column only when its ID matches exactly. An unknown, misspelled
 
 1. Edit the project's column in `functions/catalog-projects.js`. For the refresh rate, change `runsPerDay` (1, 2 or 4), `titles` or `requests`.
 2. Update the expected values in `functions/test/catalog-projects.test.js` and run the tests.
-3. Deploy the functions that read it, by name: `syncCatalogScheduled` for the job settings, `searchCatalog` for the Search settings, `showDetail` for the Show Detail limits. `showEvidence` needs both `syncCatalogScheduled` and `searchCatalog`.
+3. Deploy the functions that read it, by name: `syncCatalogScheduled` for the job settings, `searchCatalog` for the Search settings, `showDetail` for the Show Detail limits. `showEvidence` needs `syncCatalogScheduled`, `searchCatalog` and `showDetail`.
 
 Every column is checked when the file loads. A missing, extra or invalid setting stops the functions from loading, and so does a number above the fixed ceilings at the top of the file (`RUN_CEILING`, `SEARCH_CEILING` and `DETAIL_CEILING`). Going past a ceiling means changing the ceiling and the setting together. Keep admissions below 1,000, because the shelves can't be published above that many shows.
 
@@ -168,7 +168,7 @@ With `CATALOG_FEED_MEASURE=true`, development runs also measure the change feed 
 - `catalogJobs/sixHour.feedMeasure` keeps, for each of the newest 4 days, the largest `total_results` seen on any valid change-list page, from both the regular reader and the shadow passes. A page counts only if it agrees with itself: at most 100 results per page, no results exactly when there are no pages, and 100 rows on every page but the last. The value is only ever raised. `feedMeasureSettled` records, for the same 4 days, whether the 12:00 settle confirmed the day; once true, it stays true. Both are written once per run, after the passes, in one transaction fenced by the lease. A failed write is counted in `feedMeasure.maxObservedFailures` and fails nothing else.
 - `feedMeasure.rejectedPages` counts the change-list pages, from the regular reader and the shadow passes, that were read and parsed but left out of `feedMeasure`. Each goes under one reason: `malformed` (the rows, IDs, page number or totals are unusable), `cap` (over 40 pages or 4,000 results), `zero_mismatch` (no pages but some results, or the reverse), `over_total` (more results than the pages can hold, or more rows than results) or `not_full` (an earlier page without exactly 100 rows, or a last page over 100). A day TMDB reports as 1 page with 0 results counts as `zero_mismatch`, so an empty day is never confirmed. If these counts keep rising, `maxObserved` and `confirmed` are built on fewer pages than were read, so look at them before trusting the Phase 2 numbers.
 
-With `showEvidence` on (always in production, through `CATALOG_SHOW_EVIDENCE=true` in development), the job stops treating TMDB's change list as complete. A caption is then backed by the show's own last refresh, and the list only brings a refresh forward. Two functions read it, `syncCatalogScheduled` and `searchCatalog`, because Discover, Browse and Search share one fence; deploy both, by name, when you change it. While it is on:
+With `showEvidence` on (always in production, through `CATALOG_SHOW_EVIDENCE=true` in development), the job stops treating TMDB's change list as complete. A caption is then backed by the show's own last refresh, and the list only brings a refresh forward. Three functions read it, `syncCatalogScheduled`, `searchCatalog` and `showDetail`, because Discover, Browse, Search and the recommendations share one fence; deploy all three, by name, when you change it. While it is on:
 
 - **Fence.** A caption is shown while the show's last refresh (`readinessV2.sourceObservedAt`) is inside its tier's lease, and `expiresAt` is the earlier of publish time plus 48 hours and the end of the lease. The change window, the gap cutoff (`lastChangeGap`) and the feed heartbeat (`feedCurrent`, `feedHealthyThrough`) aren't read. A pending refresh (`forceSeasonRefresh`, `dirtySeasons`, `stage.recheckThrough`), evidence older than proof version 2 and a missing second-version summary still hide the caption. A lease that can't be worked out counts as run out.
 - **Tiers.** Worked out from the stored show document as of its last refresh, by UTC day:
@@ -201,7 +201,7 @@ Four fixed strings can appear in `errors`, and any of them turns the run log int
 
 In the last three cases the rest of the run, including both publishes, still happens. A run that has lost its lease stops instead.
 
-To roll back, set `CATALOG_SHOW_EVIDENCE=false` in development, or `showEvidence: false` in production's column, and deploy both functions by name. The first run with it off finds `hintFeed`, records a change-feed gap through its own start time and removes `hintFeed`; if that write fails the run stops and the next one tries again. Captions then hide and come back as the gap repair reaches each show or its next refresh comes due, whichever is first: within a day for airing shows, a week for other ongoing ones, and up to about a month for finished ones, more slowly if the daily caps are the limit. The old reader picks up at the day of the last run made with the switch on. The old behaviour returns with its known flaw: a list-wide gap hides captions again. Don't run a verification campaign while the switch is on; it publishes with the old fence.
+To roll back, set `CATALOG_SHOW_EVIDENCE=false` in development, or `showEvidence: false` in production's column, and deploy the same three functions by name. The first run with it off finds `hintFeed`, records a change-feed gap through its own start time and removes `hintFeed`; if that write fails the run stops and the next one tries again. Captions then hide and come back as the gap repair reaches each show or its next refresh comes due, whichever is first: within a day for airing shows, a week for other ongoing ones, and up to about a month for finished ones, more slowly if the daily caps are the limit. The old reader picks up at the day of the last run made with the switch on. The old behaviour returns with its known flaw: a list-wide gap hides captions again. Don't run a verification campaign while the switch is on; it publishes with the old fence.
 
 With `showEvidence` off, a verified ended series keeps its full-series label without routine rechecks. A relevant source change triggers a recheck. If the worker detects a gap in TMDB’s change feed, it records the gap and scans up to eight catalog titles per run, saving its place. As it reaches titles whose evidence predates the end of the gap, it clears their readiness claims and queues them for rechecking within the usual run limits.
 
@@ -332,6 +332,17 @@ The catalog job, Search and Show Detail share the settings table and the breaker
 Buckets, networks and shares work as they do in Search. Each caller counts against one share at most: a verified caller whose sign-in is under 24 hours old against the new-install share, and a caller without a verified ID against the unverified share. Established callers can use whatever the other two leave.
 
 A refused miss is answered from a recent saved copy when there is one. Otherwise the answer is `429` with `Retry-After`. A refused miss isn't counted against any of these limits. Each refused miss logs `Show detail miss refused` with `kind` and `reason`. When several limits refuse the same miss, `reason` is the one that clears last. `breaker` means the shared TMDB breaker is open.
+
+### Recommendations
+
+`{"kind": "recommendations", "showID": 95480, "language": "en-US"}` returns up to 20 shows that TMDB recommends for a show, as `{schemaVersion, publishedAt, stale, cards}`. The cards have the same format as Search's. Shows in our catalog come first, with the same caption as in Search; the others have none, and asking for them doesn't queue them for the catalog.
+
+- **Saved copy.** One per show and language in `catalogDetailCache`, fresh for 7 days and deleted after 14. An empty answer is fresh for 1 day and deleted after 8. Captions aren't saved with it: they are read again for every answer that isn't in the instance's memory.
+- **Bad data.** A row from TMDB that is malformed, repeated, not marked as non-adult, or the show itself is left out. If no row is left, the request counts as failed and the saved copy stays.
+- **Limits.** An uncached list counts as a miss in the table above, in the same app-wide totals as show pages. Each instance also answers at most 4 of these requests a second, saved lists included; answers from the instance's memory don't count. This cap per instance is separate from the one for show pages and seasons (20 a second), and its refusals are logged as `Catalog caller rejected` with `reason` `recommendations`.
+- **Switching off.** The `showDetail` flag in `config/catalogKillSwitch` stops recommendations and show pages together.
+
+### Counters
 
 The counters are in `catalogDetailBudgets`, server-only:
 
@@ -496,7 +507,7 @@ Lines hold counts and fixed reasons, never an account, phone, time zone or show.
 | --- | --- |
 | `syncCatalogScheduled` | The catalog job described above: every 6 hours in development and production, once a day at 12:00 UTC elsewhere. |
 | `searchCatalog` | Public HTTPS endpoint behind the app's Search. |
-| `showDetail` | Public HTTPS endpoint behind Show Detail, so the app holds no TMDB key. |
+| `showDetail` | Public HTTPS endpoint behind Show Detail and the recommendations for a show, so the app holds no TMDB key. |
 | `catalogBudgetShutoff` | Listens on the Pub/Sub topic `catalog-budget-alerts` and switches off both catalog endpoints and season alerts when the month's cost reaches the budget threshold. |
 | `deleteAccount` | Public HTTPS endpoint that deletes the calling account and its data, described under Account deletion. |
 | `requestPasswordReset`, `verifyPasswordResetCode`, `completePasswordReset` | Public HTTPS endpoints for the app's password reset, described under Password reset. |
@@ -525,7 +536,7 @@ The Firebase CLI resolves every setting the code declares, even when you deploy 
 | `BUDGET_THRESHOLD_USD` | No (25) | Monthly cost at which `catalogBudgetShutoff` switches the catalog endpoints and season alerts off. Set it to 50 for production. |
 | `TMDB_LANGUAGE` | No (`en-US`) | Catalog language. |
 | `CATALOG_SYNC_LIMIT` | No (60) | Titles per run. It can only lower development's 60, and no other project reads it. |
-| `CATALOG_GENRE_INTAKE`, `DETAIL_CHANGE_INVALIDATION`, `CATALOG_FEED_MEASURE`, `CATALOG_SHOW_EVIDENCE`, `CATALOG_CONTINUE_VISIBLE` | No (false) | Development switches. No other project reads them; production's values are in the table under Settings per project. `CATALOG_FEED_MEASURE` turns on the change-feed measurement described under Catalog job. `CATALOG_SHOW_EVIDENCE` fences captions by each show's own last refresh, also described there; it needs both `syncCatalogScheduled` and `searchCatalog` deployed. |
+| `CATALOG_GENRE_INTAKE`, `DETAIL_CHANGE_INVALIDATION`, `CATALOG_FEED_MEASURE`, `CATALOG_SHOW_EVIDENCE`, `CATALOG_CONTINUE_VISIBLE` | No (false) | Development switches. No other project reads them; production's values are in the table under Settings per project. `CATALOG_FEED_MEASURE` turns on the change-feed measurement described under Catalog job. `CATALOG_SHOW_EVIDENCE` fences captions by each show's own last refresh, also described there; it needs `syncCatalogScheduled`, `searchCatalog` and `showDetail` deployed. |
 
 The password reset settings are listed under Password reset. They aren't needed to deploy the other functions.
 

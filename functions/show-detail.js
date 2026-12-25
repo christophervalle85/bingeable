@@ -2,6 +2,7 @@
 
 const {createHash} = require("node:crypto");
 const {setTimeout: sleepFor} = require("node:timers/promises");
+const {catalogCards, inCatalog, matchCard, tmdbMatch} = require("./catalog-cards");
 const {lifecycleOf} = require("./catalog-readiness");
 const {clientPeer, wideNetwork} = require("./client-peer");
 const {isTransientFirestoreError, INVALID_ARGUMENT} = require("./firestore-retry");
@@ -18,6 +19,7 @@ const MAX_SEASON_NUMBER = 200;
 const MAX_SEASONS_PER_REQUEST = 8;
 const DETAIL_UPSTREAM_BYTES = 512 * 1024;
 const SEASONS_UPSTREAM_BYTES = 2 * 1024 * 1024;
+const RECOMMENDATIONS_UPSTREAM_BYTES = 256 * 1024;
 const DETAIL_TIMEOUT_MS = 5000;
 const SEASONS_TIMEOUT_MS = 8000;
 // Time a phase needs beyond its fetch timeout: claim, projection and writes.
@@ -32,6 +34,8 @@ const MAX_NAME = 200;
 const MAX_CAST = 12;
 const MAX_NETWORKS = 5;
 const MAX_CREATORS = 5;
+// One page of TMDB's list.
+const MAX_RECOMMENDATIONS = 20;
 const HOUR = 3600000;
 const DAY = 24 * HOUR;
 // Ongoing shows.
@@ -53,8 +57,12 @@ const CHANGE_MARGIN = 6 * HOUR;
 const VOUCH_WINDOW = 7 * DAY;
 const FINISHED_PROVIDERS_TTL = 7 * DAY;
 const NOT_FOUND_TTL = HOUR;
+const RECOMMENDATIONS_TTL = 7 * DAY;
+// TMDB has nothing for the show yet: ask again sooner.
+const NO_RECOMMENDATIONS_TTL = DAY;
 // Ongoing detail and season entries, and not-found entries, purge 7 days after
-// fetchedAt. Providers purge 7 days after their fresh window ends.
+// fetchedAt. Providers and recommendations purge 7 days after their fresh
+// window ends.
 const PURGE_AFTER = 7 * DAY;
 // Stale entries are served for up to this long past their fresh window.
 const STALE_GRACE = 7 * DAY;
@@ -111,6 +119,8 @@ class ClaimAgain extends Error {}
 
 const DETAIL_FIELDS = ["kind", "showID", "region", "language"];
 const SEASON_FIELDS = ["kind", "showID", "seasonNumbers", "language"];
+const FIELDS = new Map([["detail", DETAIL_FIELDS], ["seasons", SEASON_FIELDS],
+  ["recommendations", ["kind", "showID", "language"]]]);
 
 // Pipeline step 0: what can be refused before the request guard runs.
 function checkEnvelope(req) {
@@ -130,7 +140,7 @@ function parseRequest(req) {
   const body = req.body;
   if (!isObject(body)) throw new ShowDetailError(400, INVALID);
   if (Buffer.byteLength(JSON.stringify(body)) > MAX_BODY_BYTES) throw new ShowDetailError(413, "Request too large");
-  const fields = body.kind === "detail" ? DETAIL_FIELDS : body.kind === "seasons" ? SEASON_FIELDS : null;
+  const fields = FIELDS.get(body.kind);
   // Own enumerable keys include a JSON `__proto__`, so it is rejected here too.
   if (!fields || Object.keys(body).some(key => !fields.includes(key))) throw new ShowDetailError(400, INVALID);
   const {kind, showID, language = "en-US"} = body;
@@ -141,6 +151,7 @@ function parseRequest(req) {
     if (typeof body.region !== "string" || !/^[A-Z]{2}$/.test(body.region)) throw new ShowDetailError(400, INVALID);
     return {kind, showID, region: body.region, language};
   }
+  if (kind === "recommendations") return {kind, showID, language};
   const numbers = body.seasonNumbers;
   if (!Array.isArray(numbers) || numbers.length < 1 || numbers.length > MAX_SEASONS_PER_REQUEST ||
       numbers.some(n => !Number.isSafeInteger(n) || n < 0 || n > MAX_SEASON_NUMBER) ||
@@ -336,6 +347,34 @@ function projectSeasons(raw, showID, seasonNumbers, listingIDs = new Map()) {
   return new Map(seasonNumbers.map(n => [n, projectSeason(raw["season/" + n], showID, n, listingIDs.get(n))]));
 }
 
+/**
+ * The shows on page 1 of `/tv/{id}/recommendations`, as Search stores its
+ * matches. A row is dropped when it is malformed, repeated, the show itself or
+ * not marked `adult: false`; the others are kept. Throws when the page isn't
+ * the one asked for, or when it had rows and none of them could be used, so an
+ * earlier copy is kept. TMDB's answer isn't checked for the show's ID.
+ */
+function projectRecommendations(raw, showID) {
+  if (!isObject(raw) || raw.page !== 1 || !Array.isArray(raw.results) || raw.results.length > MAX_RECOMMENDATIONS) {
+    throw new Error("Recommendations response mismatch");
+  }
+  // Empty only when TMDB's totals, if it sends them, say so too.
+  if (!raw.results.length && (raw.total_results > 0 || raw.total_pages > 1)) {
+    throw new Error("Incomplete recommendations response");
+  }
+  const matches = new Map();
+  for (const row of raw.results) {
+    if (row?.adult !== false || row.id === showID || matches.has(row.id)) continue;
+    try {
+      matches.set(row.id, tmdbMatch(row));
+    } catch {
+      // One bad row doesn't lose the others.
+    }
+  }
+  if (raw.results.length && !matches.size) throw new Error("No usable recommendations");
+  return [...matches.values()];
+}
+
 const today = now => new Date(now).toISOString().slice(0, 10);
 
 /**
@@ -414,6 +453,8 @@ function createTMDBDetail({apiKey, fetchImpl = globalThis.fetch}) {
     // Streaming data only, for a finished show whose detail is still fresh.
     providers: ({showID, timeoutMs}) => get(showID, "/watch/providers", {},
       DETAIL_UPSTREAM_BYTES, capTimeout(DETAIL_TIMEOUT_MS, timeoutMs)),
+    recommendations: ({showID, language, timeoutMs}) => get(showID, "/recommendations", {language, page: "1"},
+      RECOMMENDATIONS_UPSTREAM_BYTES, capTimeout(DETAIL_TIMEOUT_MS, timeoutMs)),
     seasons({showID, seasonNumbers, language, timeoutMs}) {
       if (!Array.isArray(seasonNumbers) || !seasonNumbers.length || seasonNumbers.length > MAX_SEASONS_PER_REQUEST ||
           seasonNumbers.some(n => !Number.isSafeInteger(n) || n < 0 || n > MAX_SEASON_NUMBER)) {
@@ -433,6 +474,7 @@ const detailKey = (showID, language) => hash("detail:" + showID + ":" + language
 const seasonKey = (showID, n, language) => hash("season:" + showID + ":" + n + ":" + language);
 // Streaming data is language-independent and holds every region.
 const providersKey = showID => hash("providers:" + showID);
+const recommendationsKey = (showID, language) => hash("recommendations:" + showID + ":" + language);
 
 // Firestore returns Timestamps; freshly filled entries carry milliseconds.
 const millis = value => (typeof value?.toMillis === "function" ? value.toMillis() :
@@ -461,6 +503,13 @@ function seasonFields(season, listing, detail, now) {
   return {v: ENTRY_VERSION, type: "season", payload: season, finished, detailEpisodeCount: listing.episode_count,
     detailAirDate: listing.air_date, fetchedAt: now, expiresAt: now + seasonTTL(season, detail, now),
     purgeAt: now + (finished ? FINISHED_PURGE : PURGE_AFTER)};
+}
+
+// The list sits in an object, because `usable` takes no other payload.
+function recommendationsFields(results, now) {
+  const expiresAt = now + (results.length ? RECOMMENDATIONS_TTL : NO_RECOMMENDATIONS_TTL);
+  return {v: ENTRY_VERSION, type: "recommendations", payload: {results}, fetchedAt: now, expiresAt,
+    purgeAt: expiresAt + STALE_GRACE};
 }
 
 const notFoundFields = now => ({v: ENTRY_VERSION, notFound: true, fetchedAt: now, expiresAt: now + NOT_FOUND_TTL,
@@ -849,6 +898,50 @@ async function serveSeasons(ctx, input) {
   return {schemaVersion: 1, fetchedAt: iso(fetchedAt), checkedAt: iso(checkedAt), stale, payload};
 }
 
+/**
+ * TMDB's recommendations for a show as Search's cards: the shows in our
+ * catalog first, TMDB's order inside each group. The list is cached; what our
+ * catalog says about each show is read for every answer, as in Search. Shows
+ * we don't have get no caption, and aren't queued for the catalog.
+ */
+async function serveRecommendations(ctx, {showID, language}) {
+  const key = recommendationsKey(showID, language);
+  const fresh = entry => usable(entry) && (entry.notFound === true || Array.isArray(entry.payload.results));
+  const loaded = await loadEntries(ctx, {requests: [{key, fresh}], fetchTimeoutMs: DETAIL_TIMEOUT_MS}, async () => {
+    const at = ctx.now();
+    try {
+      const raw = await ctx.tmdb.recommendations({showID, language, timeoutMs: ctx.deadline - at});
+      return new Map([[key, recommendationsFields(projectRecommendations(raw, showID), at)]]);
+    } catch (error) {
+      if (error instanceof UpstreamError && error.notFound) return new Map([[key, notFoundFields(at)]]);
+      throw error;
+    }
+  });
+  ctx.cache = loaded.cache;
+  const entry = loaded.entries.get(key);
+  if (entry.notFound === true) {
+    ctx.cache = "notFound";
+    throw new ShowDetailError(404, "Show not found");
+  }
+  // Re-project on every read, as Search does for its matches.
+  const matches = entry.payload.results.map(matchCard);
+  let rows;
+  try {
+    rows = await ctx.store.readShows(matches.map(match => match.showID));
+  } catch {
+    // Without the catalog every caption would be missing: no answer instead.
+    ctx.log.storeFailure({kind: ctx.kind, operation: "catalog"});
+    throw new ShowDetailError(503, UNAVAILABLE);
+  }
+  const publishedAt = iso(ctx.now());
+  const cards = catalogCards(matches, rows, publishedAt);
+  const ours = matches.map((match, i) => inCatalog(match, rows[i]));
+  return {schemaVersion: 1, publishedAt, stale: loaded.cache === "stale",
+    cards: [...cards.filter((_, i) => ours[i]), ...cards.filter((_, i) => !ours[i])]};
+}
+
+const SERVE = {detail: serveDetail, seasons: serveSeasons, recommendations: serveRecommendations};
+
 const noop = () => {};
 // A request joins an identical one in flight only while that one is younger
 // than this; an older one is probably stuck, so a new request runs on its own.
@@ -870,9 +963,10 @@ const JOIN_WINDOW_MS = 15_000;
  *
  * `guard` is request-guard.js's guard(req) with guard.admit() and is
  * required: steps 1-5 run before the body is parsed; step 6 (admit) runs only
- * for a request that will reach Firestore. `cache` (memory-cache.js) is
- * optional; without one every request reaches Firestore. Only 200 responses
- * with `stale: false` are cached. Identical requests (same parsed input)
+ * for a request that will reach Firestore. Recommendations use a cap of their
+ * own there, not the one for show pages. `cache`
+ * (memory-cache.js) is optional; without one every request reaches Firestore.
+ * Only 200 responses with `stale: false` are cached. Identical requests (same parsed input)
  * arriving while one is in flight on this instance wait for it and share its
  * answer, so they cost one Firestore claim between them. Two outcomes are not
  * shared, because they come from the first caller's own limits: a 429, and a
@@ -894,7 +988,7 @@ function createShowDetailHandler({store, tmdb, guard, cache = null, now = Date.n
 
   // The Firestore path for one request: step 6, then the claims.
   async function load(ctx, decision, req, input, key) {
-    const capacity = guard.admit();
+    const capacity = guard.admit(input.kind === "recommendations" ? "recommendations" : "instance");
     if (!capacity?.ok) {
       ctx.refused = true;
       throw new ShowDetailError(capacity?.status ?? 429, capacity?.body?.error ?? LIMITED, capacity?.retryAfterSeconds);
@@ -912,7 +1006,7 @@ function createShowDetailHandler({store, tmdb, guard, cache = null, now = Date.n
     // whatever its token claims.
     ctx.pool = !verified ? "unverified" : decision.newInstall === true ? "new" : "established";
     ctx.deadline = now() + REQUEST_BUDGET_MS;
-    const body = input.kind === "detail" ? await serveDetail(ctx, input) : await serveSeasons(ctx, input);
+    const body = await SERVE[input.kind](ctx, input);
     if (cache && isCacheable(input.kind, 200, body)) cache.set(key, body, jsonBytes(body), now());
     return {body, refused: ctx.servedOnRefusal === true};
   }
@@ -983,11 +1077,12 @@ function createShowDetailHandler({store, tmdb, guard, cache = null, now = Date.n
 
 module.exports = {
   createShowDetailHandler, createTMDBDetail, parseRequest, projectDetail, projectSeason, projectSeasons,
-  projectProvidersResponse, forRegion, isFinished, checkedAtFor, detailKey, seasonKey, providersKey,
+  projectProvidersResponse, projectRecommendations, forRegion, isFinished, checkedAtFor, detailKey, seasonKey,
+  providersKey, recommendationsKey,
   ShowDetailError, UpstreamError,
-  limits: {MAX_BODY_BYTES, DETAIL_UPSTREAM_BYTES, SEASONS_UPSTREAM_BYTES, MAX_DOCUMENT_BYTES, STALE_GRACE,
-    PURGE_AFTER, DETAIL_TTL, SEASON_TTL, AIRING_SEASON_TTL, PROVIDERS_TTL, FINISHED_TTL, FINISHED_PURGE,
-    FINISHED_PROVIDERS_TTL, NOT_FOUND_TTL},
+  limits: {MAX_BODY_BYTES, DETAIL_UPSTREAM_BYTES, SEASONS_UPSTREAM_BYTES, RECOMMENDATIONS_UPSTREAM_BYTES,
+    MAX_DOCUMENT_BYTES, STALE_GRACE, PURGE_AFTER, DETAIL_TTL, SEASON_TTL, AIRING_SEASON_TTL, PROVIDERS_TTL, FINISHED_TTL, FINISHED_PURGE,
+    FINISHED_PROVIDERS_TTL, NOT_FOUND_TTL, RECOMMENDATIONS_TTL, NO_RECOMMENDATIONS_TTL},
   CHANGE_MARGIN,
   VOUCH_WINDOW,
   timing: {DETAIL_TIMEOUT_MS, SEASONS_TIMEOUT_MS, PHASE_MARGIN_MS, REQUEST_BUDGET_MS, WAIT_MS},

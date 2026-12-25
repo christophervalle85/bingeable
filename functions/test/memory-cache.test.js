@@ -95,11 +95,14 @@ test("set rejects inputs that would corrupt the accounting", () => {
   assert.throws(() => createMemoryCache({maxBytes: 0}), TypeError);
 });
 
-test("only 200 responses are cacheable, and Show Detail only with stale: false", () => {
+test("only 200 responses are cacheable, and showDetail's kinds only with stale: false", () => {
   assert.equal(isCacheable("detail", 200, {stale: false}), true);
   assert.equal(isCacheable("seasons", 200, {stale: false}), true);
   assert.equal(isCacheable("detail", 200, {stale: true}), false);
   assert.equal(isCacheable("detail", 200, {}), false);
+  assert.equal(isCacheable("recommendations", 200, {stale: false, cards: []}), true);
+  assert.equal(isCacheable("recommendations", 200, {stale: true, cards: []}), false);
+  assert.equal(isCacheable("recommendations", 404, {stale: false}), false);
   assert.equal(isCacheable("detail", 404, {stale: false}), false);
   assert.equal(isCacheable("seasons", 429, {stale: false}), false);
   assert.equal(isCacheable("detail", 503, {error: "x"}), false);
@@ -132,7 +135,13 @@ test("cache keys cover every parsed field and ignore season order", () => {
   for (const change of [{query: "Lost"}, {language: "de-DE"}, {page: 2}]) {
     assert.notEqual(cacheKey({...search, ...change}), cacheKey(search), JSON.stringify(change));
   }
+  const recommendations = {kind: "recommendations", showID: 1396, language: "en-US"};
+  assert.equal(cacheKey(recommendations), cacheKey({...recommendations}));
+  for (const change of [{showID: 1397}, {language: "es-ES"}]) {
+    assert.notEqual(cacheKey({...recommendations, ...change}), cacheKey(recommendations), JSON.stringify(change));
+  }
   // Kinds never collide, even with lookalike fields.
+  assert.equal(new Set([detail, {...seasons, seasonNumbers: [1]}, recommendations].map(cacheKey)).size, 3);
   assert.notEqual(cacheKey(detail), cacheKey({kind: "search", query: "1396", language: "en-US", page: 1}));
   // A query can't forge another key's structure.
   assert.notEqual(cacheKey({...search, query: 'lost","en-US",1]'}), cacheKey(search));
@@ -142,6 +151,7 @@ test("cache keys refuse anything that isn't parsed input", () => {
   for (const input of [null, "detail", {kind: "detail", showID: "1396", language: "en-US", region: "US"},
     {kind: "detail", showID: 1, language: "en-US"}, {kind: "seasons", showID: 1, language: "en-US", seasonNumbers: []},
     {kind: "seasons", showID: 1, language: "en-US", seasonNumbers: [1.5]}, {kind: "search", query: "x", language: "en-US"},
+    {kind: "recommendations", showID: 1}, {kind: "recommendations", showID: "1", language: "en-US"},
     {kind: "tv", showID: 1}]) {
     assert.throws(() => cacheKey(input), TypeError, JSON.stringify(input));
   }

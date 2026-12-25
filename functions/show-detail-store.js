@@ -2,6 +2,7 @@
 
 const {randomUUID} = require("node:crypto");
 const {CONTROL} = require("./catalog-store");
+const {readCatalogShows} = require("./catalog-cards");
 const {DETAIL_LIMITS, validateDetailLimits} = require("./catalog-projects");
 
 const SECOND = 1000;
@@ -80,9 +81,11 @@ const untilNextWindow = (now, duration) => (Math.floor(now / duration) + 1) * du
  * `fetchedAt`, `expiresAt` and `purgeAt`. A lease (`token`, `leaseUntil`) is
  * layered on top without erasing the previous payload, so a failed refresh can
  * still serve it as stale. `limits` is checked by validateDetailLimits and
- * defaults to the closed project's.
+ * defaults to the closed project's. `showEvidence` is the project's caption
+ * setting, the same one Search gets.
  */
-function createShowDetailStore(db, {limits = DETAIL_LIMITS} = {}) {
+function createShowDetailStore(db, {limits = DETAIL_LIMITS, showEvidence = false} = {}) {
+  if (typeof showEvidence !== "boolean") throw new Error("Show Detail showEvidence must be a boolean");
   const limit = validateDetailLimits(limits);
   const poolTotals = {
     new: {hour: Math.floor(limit.perHour * limit.newInstallShare), day: Math.floor(limit.perDay * limit.newInstallShare)},
@@ -273,6 +276,9 @@ function createShowDetailStore(db, {limits = DETAIL_LIMITS} = {}) {
       coverageCache.set(db, {at: now, value});
       return value;
     },
+
+    /** Our catalog's rows for recommended shows, as Search reads them. */
+    readShows: ids => readCatalogShows(db, ids, {showEvidence}),
 
     /**
      * Releases owned leases after a failed fetch and backs the keys off

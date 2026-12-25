@@ -9,15 +9,15 @@ const ADMIT = Object.freeze({ok: true});
 
 /**
  * A guard from a decision function. `admit` defaults to always admitting; a
- * test can pass its own to exercise the per-instance cap. `guard.admits`
- * counts admit() calls.
+ * test can pass its own to exercise the per-instance caps; it gets the cap's
+ * name. `guard.admits` counts admit() calls.
  */
 function guardOf(decide, admit = () => ADMIT) {
   const guard = async req => decide(req);
   guard.admits = 0;
-  guard.admit = () => {
+  guard.admit = cap => {
     guard.admits += 1;
-    return admit();
+    return admit(cap);
   };
   return guard;
 }

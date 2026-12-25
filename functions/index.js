@@ -51,7 +51,7 @@ const detailChangeInvalidation = defineBoolean("DETAIL_CHANGE_INVALIDATION", {de
 // counts).
 const feedMeasure = defineBoolean("CATALOG_FEED_MEASURE", {default: false});
 // Captions fenced by each show's own last refresh, with the change list as a
-// hint only. Read by the catalog job and by Search.
+// hint only. Read by the catalog job, Search and Show Detail.
 const showEvidence = defineBoolean("CATALOG_SHOW_EVIDENCE", {default: false});
 const continueVisible = defineBoolean("CATALOG_CONTINUE_VISIBLE", {default: false});
 
@@ -77,7 +77,8 @@ if (settings.profile === "closed") {
 }
 const {searchLimits, detailLimits} = settings;
 logger.info("Search limits", {profile: settings.profile, shards: searchLimits.shards});
-// Search and the job must agree on this one: they share one caption fence.
+// The job, Search and Show Detail must agree on this one: they share one
+// caption fence.
 const useShowEvidence = () => settingValue(settings.showEvidence, () => showEvidence.value());
 
 // TMDB told the job to slow down. Search and Show Detail use the same key, so
@@ -166,7 +167,7 @@ exports.syncCatalogScheduled = onSchedule({
 
 // Guard refusal reasons from request-guard.js, logged as aggregated counts.
 const REJECTION_REASONS = ["killSwitch", "network", "wide", "unauthorized", "verifyFailed", "install", "appCheck",
-  "instance"];
+  "instance", "recommendations"];
 const REPORT_INTERVAL_MS = 60_000;
 
 let protection;
@@ -275,15 +276,16 @@ exports.searchCatalog = onRequest({
   };
 }));
 
-// Show detail, regional providers and season episodes for the app, so the app
-// holds no TMDB key. Logs carry outcomes only: no bodies or peers, and no show
-// IDs except on the line for a detail fetched again without its cast.
+// Show detail, regional providers, season episodes and recommendations for the
+// app, so the app holds no TMDB key. Logs carry outcomes only: no bodies or
+// peers, and no show IDs except on the line for a detail fetched again without
+// its cast.
 exports.showDetail = onRequest({
   region: "us-central1", invoker: "public", timeoutSeconds: 20,
   memory: "256MiB", maxInstances: 2, concurrency: 8, secrets: [tmdbKey],
 }, protectedCatalogFunction("showDetail", ({guard, cache}) => createShowDetailHandler({
   guard, cache,
-  store: createShowDetailStore(getFirestore(), {limits: detailLimits}),
+  store: createShowDetailStore(getFirestore(), {limits: detailLimits, showEvidence: useShowEvidence()}),
   tmdb: createTMDBDetail({apiKey: tmdbKey.value()}),
   log: {
     info: outcome => logger.info("Show detail request", outcome),

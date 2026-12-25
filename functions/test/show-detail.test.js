@@ -1696,9 +1696,11 @@ test("showDetail is a public us-central1 function with the approved scaling, tim
 
 test("the exported limits match the approved spec values", () => {
   assert.deepEqual(limits, {MAX_BODY_BYTES: 1024, DETAIL_UPSTREAM_BYTES: 512 * 1024, SEASONS_UPSTREAM_BYTES: 2 * 1024 * 1024,
+    RECOMMENDATIONS_UPSTREAM_BYTES: 256 * 1024,
     MAX_DOCUMENT_BYTES: 900 * 1024, STALE_GRACE: 7 * 24 * HOUR, PURGE_AFTER: 7 * 24 * HOUR, DETAIL_TTL: 6 * HOUR,
     SEASON_TTL: 24 * HOUR, AIRING_SEASON_TTL: 6 * HOUR, PROVIDERS_TTL: 6 * HOUR, FINISHED_TTL: 171 * 24 * HOUR,
-    FINISHED_PURGE: 178 * 24 * HOUR, FINISHED_PROVIDERS_TTL: 7 * 24 * HOUR, NOT_FOUND_TTL: HOUR});
+    FINISHED_PURGE: 178 * 24 * HOUR, FINISHED_PROVIDERS_TTL: 7 * 24 * HOUR, NOT_FOUND_TTL: HOUR,
+    RECOMMENDATIONS_TTL: 7 * 24 * HOUR, NO_RECOMMENDATIONS_TTL: 24 * HOUR});
 });
 
 test("the store's lease, breaker and purge windows match the approved spec values", () => {
