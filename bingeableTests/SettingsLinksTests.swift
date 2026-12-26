@@ -72,10 +72,39 @@ struct SettingsLinksTests {
     @Test func bundledAcknowledgementsMatchTheExpectedPackageNames() {
         let list = Acknowledgement.load()
         #expect(list.map(\.name) == [
-            "Abseil", "App Check Core", "BoringSSL", "Firebase Apple SDK", "Google Data Transport", "Google Promises",
-            "Google Utilities", "gRPC", "GTM Session Fetcher", "Interop for Google SDKs", "LevelDB", "nanopb", "Nuke"
+            "Abseil", "address_sorting", "App Check Core", "BoringSSL", "Chromium", "Firebase Apple SDK",
+            "Google Data Transport", "Google Promises", "Google Utilities", "gRPC", "GTM Session Fetcher",
+            "Interop for Google SDKs", "LevelDB", "Mozilla CA certificates", "nanopb", "nlohmann/json", "Nuke",
+            "RE2", "upb", "utf8_range", "xxHash"
         ])
         #expect(list.allSatisfy { $0.license.count > 500 })
+    }
+
+    /// What the Firebase and gRPC binaries contain, and gRPC's own notice.
+    @Test(arguments: [
+        ("address_sorting", ["Copyright (C) 1995, 1996, 1997, and 1998 WIDE Project."]),
+        ("Chromium", ["Copyright 2015 The Chromium Authors. All rights reserved."]),
+        ("gRPC", ["Copyright 2014 gRPC authors."]),
+        ("Mozilla CA certificates", [
+            "The source file is at https://github.com/grpc/grpc/blob/v1.69.0/etc/roots.pem",
+            "6. Disclaimer of Warranty Covered Software is provided under this License",
+            "1. Definitions 1.1. \"Contributor\" means"
+        ]),
+        ("nlohmann/json", [
+            "Copyright (c) 2013-2020 Niels Lohmann", "Copyright © 2008-2009 Björn Hoehrmann",
+            "Copyright © 2009 Florian Loitsch"
+        ]),
+        ("RE2", ["Copyright (c) 2009 The RE2 Authors. All rights reserved.", "Copyright (c) 2002 by Lucent Technologies."]),
+        ("upb", ["Copyright 2008 Google Inc. All rights reserved."]),
+        ("utf8_range", ["Copyright (c) 2019 Yibo Cai Copyright 2022 Google LLC"]),
+        ("xxHash", ["Copyright (c) 2012-2020 Yann Collet"])
+    ])
+    func theLicenceOfWhatIsInsideABinaryKeepsItsNotices(name: String, notices: [String]) throws {
+        let license = try #require(Acknowledgement.load().first { $0.name == name }).license
+        let shown = Acknowledgement.reflowed(license).split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        for notice in notices { #expect(shown.contains(notice)) }
+        #expect(!shown.contains("/*") && !shown.contains("*/"))
+        #expect(!shown.contains("// "))
     }
 
     @Test func reflowingALicenceJoinsWrappedLinesAndKeepsParagraphs() {
