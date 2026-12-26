@@ -91,6 +91,25 @@ struct SettingsLinksTests {
             == "Copyright (c) 1998 The Project.\n\n1. Keep this notice.\n\nSecond notice.\n\n* Neither the name")
     }
 
+    @Test func reflowingALicenceInLineCommentsDropsTheMarkersAndKeepsWebAddresses() {
+        let text = "// Copyright 2009\n// The Authors.\n//\n//    * Keep this\n// notice.\n\nhttp://example.com/a//b\n"
+        #expect(Acknowledgement.reflowed(text)
+            == "Copyright 2009 The Authors.\n\n* Keep this notice.\n\nhttp://example.com/a//b")
+    }
+
+    @Test func reflowingALicenceDropsUnderlinesAndBoxesAndKeepsARuleBetweenLicences() {
+        let text = "Title\n=====\n\n1. First\n-----\n\n*****\n*   *\n*  2. Boxed  *\n*  -------  *\n*   *\n*  Some  *\n*  text.  *\n*****\n\n* A bullet\n\n=====\n\nNext"
+        #expect(Acknowledgement.reflowed(text)
+            == "Title\n\n1. First\n\n2. Boxed\n\nSome text.\n\n* A bullet\n\n=====\n\nNext")
+    }
+
+    @Test func reflowingABundledLicenceDropsNothingButDrawnMarks() {
+        let text = { (value: String) in value.filter { !$0.isWhitespace && !"/*=-".contains($0) } }
+        for item in Acknowledgement.load() {
+            #expect(text(Acknowledgement.reflowed(item.license)) == text(item.license), "\(item.name)")
+        }
+    }
+
     @Test func theBundledBoringSSLLicenceReadsWithoutCommentMarkers() throws {
         let license = try #require(Acknowledgement.load().first { $0.name == "BoringSSL" }).license
         let shown = Acknowledgement.reflowed(license)
