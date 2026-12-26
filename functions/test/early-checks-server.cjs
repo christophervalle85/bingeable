@@ -7,8 +7,8 @@
 // early-request-checks.test.js with FUNCTION_TARGET set.
 //
 // Tells the parent its port and exports, and answers "events" with what happened
-// since it was last asked: a body parsed, the function called, Firestore reads
-// and log lines.
+// since it was last asked: a body parsed, what was in it, the function called,
+// a request that failed on the way, Firestore reads and log lines.
 
 require("./loopback-only.cjs");
 const Module = require("node:module");
@@ -19,6 +19,7 @@ const INDEX = path.join(__dirname, "..", "index.js");
 const target = process.env.FUNCTION_TARGET;
 const db = memoryFirestore();
 let events = [];
+let bodies = [];
 let logs = [];
 const log = level => (message, fields) => logs.push({level, message, fields});
 const stubs = {
@@ -40,7 +41,7 @@ const bodyParser = require("body-parser");
 const express = require("express");
 
 const app = express();
-const options = {limit: "1mb", verify: (req, res, body) => { events.push("parsed"); req.rawBody = body; }};
+const options = {limit: "1mb", verify: (req, res, body) => { events.push("parsed"); bodies.push(body.toString()); req.rawBody = body; }};
 app.use(bodyParser.json({...options, type: "application/cloudevents+json"}));
 app.use(bodyParser.json(options));
 app.use(bodyParser.text(options));
@@ -52,6 +53,10 @@ app.all("/*", (req, res) => {
   if (triggers[target] === "https") return functions[target](req, res);
   return Buffer.isBuffer(req.body) ? res.send(req.body) : res.json(req.body);
 });
+app.use((error, req, res, next) => {
+  events.push("failed");
+  req.socket.destroy();
+});
 
 const server = http.createServer(app).listen(0, "127.0.0.1", () => {
   logs = [];
@@ -59,8 +64,9 @@ const server = http.createServer(app).listen(0, "127.0.0.1", () => {
     listening: require("node:diagnostics_channel").hasSubscribers("http.server.request.start")});
 });
 process.on("message", () => {
-  process.send({events, reads: db.reads.splice(0), logs});
+  process.send({events, bodies, reads: db.reads.splice(0), logs});
   events = [];
+  bodies = [];
   logs = [];
 });
 process.on("disconnect", () => process.exit());
