@@ -2,9 +2,12 @@ import Foundation
 
 /// Tells the server which shows to send season alerts about, and when to stop.
 nonisolated protocol SeasonAlertsServing: Sendable {
-    /// Replaces everything the server has from this device, if `isCurrent` still says so when the
-    /// list is about to leave. Throws `SeasonAlertsError`.
-    func set(_ registration: SeasonAlertsRegistration, if isCurrent: @escaping @MainActor @Sendable () -> Bool) async throws
+    /// Replaces everything the server has from this device. The list is that of whoever `scopeID`
+    /// is, so it leaves under their sign-in only, and only if `isCurrent` still says so by then. That
+    /// goes for a list that is sent again after a 401 too. Throws `SeasonAlertsError`.
+    func set(
+        _ registration: SeasonAlertsRegistration, for scopeID: String, if isCurrent: @escaping @MainActor @Sendable () -> Bool
+    ) async throws
     /// Deletes what the server keeps under `deviceKey`. Works signed out. Throws `SeasonAlertsError`.
     func remove(deviceKey: String) async throws
 }
@@ -96,14 +99,19 @@ nonisolated struct SeasonAlertsClient: SeasonAlertsServing {
         self.timeLimit = timeLimit
     }
 
-    func set(_ registration: SeasonAlertsRegistration, if isCurrent: @escaping @MainActor @Sendable () -> Bool) async throws {
+    func set(
+        _ registration: SeasonAlertsRegistration, for scopeID: String, if isCurrent: @escaping @MainActor @Sendable () -> Bool
+    ) async throws {
         let request = try request(SetBody(registration))
         try await check(expecting: "on") {
-            try await CatalogFunctionEndpoint.sendAuthorized(request, credentials: credentials) { request in
-                // The tokens can take a while, and the server goes by them.
-                guard request.value(forHTTPHeaderField: "Authorization") != nil else { throw SeasonAlertsError.unauthenticated }
-                guard await isCurrent() else { throw SeasonAlertsError.outdated }
-                return try await send(request)
+            // Around the tokens too, so a renewal started for someone else isn't waited for.
+            try await CatalogRequestOwner.$scopeID.withValue(scopeID) {
+                try await CatalogFunctionEndpoint.sendAuthorized(request, credentials: credentials) { request in
+                    // The tokens can take a while, and the server goes by them.
+                    guard request.value(forHTTPHeaderField: "Authorization") != nil else { throw SeasonAlertsError.unauthenticated }
+                    guard CatalogTokenOwner.isOwner(scopeID, of: request), await isCurrent() else { throw SeasonAlertsError.outdated }
+                    return try await send(request)
+                }
             }
         }
     }

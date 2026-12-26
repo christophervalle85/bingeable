@@ -6,6 +6,14 @@ import Security
 nonisolated enum SeasonAlertsOwner: Codable, Equatable, Sendable {
     case guest
     case account(uid: String)
+
+    /// Their library's, which is also whose sign-in their list goes out under.
+    var scopeID: String {
+        switch self {
+        case .guest: LibraryStore.guestScopeID
+        case let .account(uid): uid
+        }
+    }
 }
 
 /// This device's keys for season alerts. The server knows a device only by its key, so a key that

@@ -38,23 +38,25 @@ final class SeasonAlertsTestPhone {
         let longWaits = ManualSleeper()
     }
 
+    /// With a `client` of the test's own, `server` hears nothing.
     convenience init(
         server: FakeSeasonAlertsServer? = nil, permission: NotificationPermission = .allowed, isUnlocked: Bool = true,
-        isStorageOpen: Bool = true, isAvailable: Bool = true, oldKeys: SeasonAlertsKeys? = nil
+        isStorageOpen: Bool = true, isAvailable: Bool = true, oldKeys: SeasonAlertsKeys? = nil,
+        client: (any SeasonAlertsServing)? = nil
     ) throws {
         try self.init(
             suite: "SeasonAlerts.\(UUID().uuidString)", auth: FakeAuthAdapter(),
             container: ModelContainer(for: TrackedShowEntity.self, configurations: ModelConfiguration(isStoredInMemoryOnly: true)),
             server: server ?? FakeSeasonAlertsServer(), keychain: FakeSeasonAlertsKeychain(oldKeys),
             center: FakeNotificationCenter(permission), clock: Clock(), isUnlocked: isUnlocked, isStorageOpen: isStorageOpen,
-            isAvailable: isAvailable
+            isAvailable: isAvailable, client: client
         )
     }
 
     private init(
         suite: String, auth: FakeAuthAdapter, container: ModelContainer, server: FakeSeasonAlertsServer,
         keychain: FakeSeasonAlertsKeychain, center: FakeNotificationCenter, clock: Clock, isUnlocked: Bool = true,
-        isStorageOpen: Bool = true, isAvailable: Bool = true
+        isStorageOpen: Bool = true, isAvailable: Bool = true, client: (any SeasonAlertsServing)? = nil
     ) throws {
         let settling = ManualSleeper()
         let unlocked = ProtectedDataFlag(isUnlocked), storage = ProtectedDataFlag(isStorageOpen)
@@ -76,7 +78,7 @@ final class SeasonAlertsTestPhone {
         // The real one needs an ID token, and gives a guest an anonymous account for it.
         server.fetchesTokens = { [session] in try? await session.ensureCatalogIdentity() }
         alerts = SeasonAlerts(
-            isAvailable: isAvailable, session: session, libraryStore: library, isLibraryOpen: { storage.value }, client: server,
+            isAvailable: isAvailable, session: session, libraryStore: library, isLibraryOpen: { storage.value }, client: client ?? server,
             center: center, push: push, keychain: keychain, defaults: defaults, now: { clock.now },
             sleep: { duration in
                 let sleeper = duration == SeasonAlerts.settlingTime ? settling : clock.longWaits
@@ -213,7 +215,7 @@ final class FakeSeasonAlertsServer: SeasonAlertsServing {
     var callCount: Int { calls.count }
 
     @MainActor func set(
-        _ registration: SeasonAlertsRegistration, if isCurrent: @escaping @MainActor @Sendable () -> Bool
+        _ registration: SeasonAlertsRegistration, for _: String, if isCurrent: @escaping @MainActor @Sendable () -> Bool
     ) async throws {
         await fetchesTokens?()
         guard isCurrent() else { throw SeasonAlertsError.outdated }
