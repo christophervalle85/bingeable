@@ -13,39 +13,38 @@ struct LibraryRefreshPolicyTests {
 
     // MARK: - dueAt
 
-    @Test("A show with no saved entry is due now, on every shelf", arguments: LibraryShelf.allCases)
-    func missingEntryIsDue(shelf: LibraryShelf) {
+    @Test("A show with no saved entry is due now", arguments: [true, false])
+    func missingEntryIsDue(needsSeasons: Bool) {
         let now = checked
-        #expect(LibraryRefreshPolicy.dueAt(nil, shelf: shelf, now: now) <= now)
+        #expect(LibraryRefreshPolicy.dueAt(nil, needsSeasons: needsSeasons, now: now) <= now)
     }
 
-    @Test("Unverified seasons outside Finished are due now, even right after a check", arguments: [LibraryShelf.waiting, .watching])
-    func unverifiedSeasonsAreDue(shelf: LibraryShelf) {
+    @Test("Unverified seasons are due now, even right after a check")
+    func unverifiedSeasonsAreDue() {
         let saved = entry(closedShow(fetched: checked), checked: checked, seasonsVerified: false)
         let now = checked.addingTimeInterval(60)
-        #expect(LibraryRefreshPolicy.dueAt(saved, shelf: shelf, now: now) <= now)
+        #expect(LibraryRefreshPolicy.dueAt(saved, now: now) <= now)
     }
 
-    @Test("On the Finished shelf, unverified seasons don't make a show due; it waits for its tier")
-    func finishedShelfIgnoresUnverifiedSeasons() {
+    @Test("Where seasons aren't needed, unverified ones don't make a show due; it waits for its tier")
+    func unneededSeasonsAreIgnored() {
         let saved = entry(closedShow(fetched: checked), checked: checked, seasonsVerified: false)
         let now = checked.addingTimeInterval(60)
-        let due = LibraryRefreshPolicy.dueAt(saved, shelf: .finished, now: now)
+        let due = LibraryRefreshPolicy.dueAt(saved, needsSeasons: false, now: now)
         #expect(due > now)
         #expect(due == checked.addingTimeInterval(30 * Self.day))
     }
 
-    @Test("AC 3: a closed show checked with current evidence isn't due at +29 d 23 h and is due at +30 d",
-          arguments: LibraryShelf.allCases)
-    func closedShowWaitsThirtyDays(shelf: LibraryShelf) {
+    @Test("AC 3: a closed show checked with current evidence isn't due at +29 d 23 h and is due at +30 d")
+    func closedShowWaitsThirtyDays() {
         let saved = entry(closedShow(fetched: checked), checked: checked)
         let almost = checked.addingTimeInterval(29 * Self.day + 23 * Self.hour)
         let thirty = checked.addingTimeInterval(30 * Self.day)
 
-        let dueBefore = LibraryRefreshPolicy.dueAt(saved, shelf: shelf, now: almost)
+        let dueBefore = LibraryRefreshPolicy.dueAt(saved, now: almost)
         #expect(dueBefore > almost)
         #expect(dueBefore == thirty)
-        #expect(LibraryRefreshPolicy.dueAt(saved, shelf: shelf, now: thirty) <= thirty)
+        #expect(LibraryRefreshPolicy.dueAt(saved, now: thirty) <= thirty)
     }
 
     @Test("Each tier is due one refresh interval after the last check", arguments: [
@@ -59,7 +58,7 @@ struct LibraryRefreshPolicyTests {
         default: show = closedShow(fetched: checked)
         }
         #expect(EvidenceTier.of(show, observedAt: checked).rawValue == tier)
-        let due = LibraryRefreshPolicy.dueAt(entry(show, checked: checked), shelf: .waiting, now: checked)
+        let due = LibraryRefreshPolicy.dueAt(entry(show, checked: checked), now: checked)
         #expect(due == checked.addingTimeInterval(days * Self.day))
     }
 
@@ -69,17 +68,17 @@ struct LibraryRefreshPolicyTests {
         let show = copy(closedShow(fetched: checked), evidence: .some(evidence), fetched: checked)
         #expect(EvidenceTier.of(show, observedAt: checked) == .open)
         let saved = entry(show, checked: checked)
-        #expect(LibraryRefreshPolicy.dueAt(saved, shelf: .finished, now: checked) == checked.addingTimeInterval(7 * Self.day))
+        #expect(LibraryRefreshPolicy.dueAt(saved, now: checked) == checked.addingTimeInterval(7 * Self.day))
         // Evidence observed 5 days before the check lasts the open tier's 9 days: due 4 days after the check.
         let olderEvidence = entry(copy(show, fetched: checked.addingTimeInterval(-5 * Self.day)), checked: checked)
-        #expect(LibraryRefreshPolicy.dueAt(olderEvidence, shelf: .finished, now: checked) == checked.addingTimeInterval(4 * Self.day))
+        #expect(LibraryRefreshPolicy.dueAt(olderEvidence, now: checked) == checked.addingTimeInterval(4 * Self.day))
     }
 
     @Test("A next air date before the tier interval wins")
     func nextAirDateWins() {
         let airDate = checked.addingTimeInterval(12 * Self.hour)
         let show = airingShow(fetched: checked, lastAired: longAgo, next: airDate)
-        let due = LibraryRefreshPolicy.dueAt(entry(show, checked: checked), shelf: .watching, now: checked)
+        let due = LibraryRefreshPolicy.dueAt(entry(show, checked: checked), now: checked)
         #expect(due == airDate)
     }
 
@@ -88,7 +87,7 @@ struct LibraryRefreshPolicyTests {
         // A stale copy can still list an episode that already aired as "next".
         let show = airingShow(fetched: checked, lastAired: longAgo, next: checked.addingTimeInterval(-Self.hour))
         let now = checked.addingTimeInterval(Self.hour)
-        let due = LibraryRefreshPolicy.dueAt(entry(show, checked: checked), shelf: .waiting, now: now)
+        let due = LibraryRefreshPolicy.dueAt(entry(show, checked: checked), now: now)
         #expect(due > now)
         #expect(due == checked.addingTimeInterval(Self.day))
     }
@@ -98,24 +97,23 @@ struct LibraryRefreshPolicyTests {
         // The last check returned evidence the server observed 10 days earlier: it expires at +32 d from then.
         let fetched = checked.addingTimeInterval(-10 * Self.day)
         let saved = entry(closedShow(fetched: fetched), checked: checked)
-        let due = LibraryRefreshPolicy.dueAt(saved, shelf: .waiting, now: checked)
+        let due = LibraryRefreshPolicy.dueAt(saved, now: checked)
         #expect(due == fetched.addingTimeInterval(32 * Self.day))
         #expect(due < checked.addingTimeInterval(30 * Self.day))
     }
 
-    @Test("A lastCheckedAt in the future counts as due (clock moved back)", arguments: LibraryShelf.allCases)
-    func futureCheckIsDue(shelf: LibraryShelf) {
+    @Test("A lastCheckedAt in the future counts as due (clock moved back)")
+    func futureCheckIsDue() {
         let now = checked
         let saved = entry(closedShow(fetched: now), checked: now.addingTimeInterval(Self.hour))
-        #expect(LibraryRefreshPolicy.dueAt(saved, shelf: shelf, now: now) <= now)
+        #expect(LibraryRefreshPolicy.dueAt(saved, now: now) <= now)
     }
 
     @Test("A season checked in the evening before its release day here is due once that day begins", arguments: [
         // Nothing scheduled, still listed as next, and more episodes to come.
-        (NextListed.nothing, LibraryShelf.waiting, true), (.sameDay, .watching, true), (.nextWeek, .waiting, false),
-        (.nothing, .finished, true)
+        (NextListed.nothing, true), (.sameDay, true), (.nextWeek, false)
     ])
-    func releaseDayBeginsLater(next: NextListed, shelf: LibraryShelf, checksAtMidnight: Bool) {
+    func releaseDayBeginsLater(next: NextListed, checksAtMidnight: Bool) {
         // 7 p.m. in Chicago is already the release day in UTC.
         let central = TimeZone(secondsFromGMT: -6 * 3_600)!
         let releaseDay = Date(timeIntervalSince1970: 1_797_120_000)
@@ -129,9 +127,9 @@ struct LibraryRefreshPolicyTests {
             fetched: evening
         )
         let saved = entry(show, checked: evening)
-        let due = LibraryRefreshPolicy.dueAt(saved, shelf: shelf, now: evening, timeZone: central)
+        let due = LibraryRefreshPolicy.dueAt(saved, now: evening, timeZone: central)
         #expect((due == midnight) == checksAtMidnight)
-        #expect(LibraryRefreshPolicy.dueAt(saved, shelf: shelf, now: evening, timeZone: .gmt) > midnight)
+        #expect(LibraryRefreshPolicy.dueAt(saved, now: evening, timeZone: .gmt) > midnight)
 
         // The unchanged detail doesn't stand in for looking at the season again.
         func canReuse(at time: Date) -> Bool {
@@ -156,8 +154,8 @@ struct LibraryRefreshPolicyTests {
     @Test("dueAt doesn't move as time passes before it")
     func dueIsStable() {
         let saved = entry(openShow(fetched: checked), checked: checked)
-        let first = LibraryRefreshPolicy.dueAt(saved, shelf: .waiting, now: checked)
-        let later = LibraryRefreshPolicy.dueAt(saved, shelf: .waiting, now: checked.addingTimeInterval(3 * Self.day))
+        let first = LibraryRefreshPolicy.dueAt(saved, now: checked)
+        let later = LibraryRefreshPolicy.dueAt(saved, now: checked.addingTimeInterval(3 * Self.day))
         #expect(first == later)
     }
 

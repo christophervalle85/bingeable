@@ -654,8 +654,8 @@ struct LibraryRefusalRaceTests {
         #expect(function.detailCalls(for: 8904) == 1)
     }
 
-    @Test("A show still on its saved copy is refetched when it is tracked again (remove, then Undo)")
-    func savedCopyRefetchedAfterUndo() async throws {
+    @Test("A show still on its saved copy is refetched when it is tracked again (removed, then saved)")
+    func savedCopyRefetchedAfterSavingAgain() async throws {
         let function = FollowUpFunction(showID: 8951, seasons: 2)
         let repository = repository(for: function)
         _ = try await repository.showDetail(showID: 8951)
@@ -666,7 +666,7 @@ struct LibraryRefusalRaceTests {
         #expect(function.detailCalls == 2)
         #expect(model.hydrationErrorMessage != nil)
 
-        // LibraryView removes through the store, then Undo tracks the show again.
+        // Removed, then saved again.
         model.load(tracked: [], repository: repository)
         await model.waitForHydrationForTesting()
         function.failDetailOffline(false)

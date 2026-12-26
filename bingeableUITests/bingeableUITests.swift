@@ -1,61 +1,34 @@
 import XCTest
 
 final class bingeableUITests: WatchGuideUITestCase {
-    func testDiscoverBookmarkRestoresPreviousShelfAfterUndo() {
+    func testDiscoverBookmarkSavesAndRemovesWithOneTap() {
         let app = launchGuest()
         let bookmark = app.buttons["discover-save-94605"]
         XCTAssertTrue(bookmark.waitForExistence(timeout: 8))
-        XCTAssertEqual(bookmark.label, "Save to library")
+        XCTAssertEqual(bookmark.label, "Save Arcane to library")
+        let place = bookmark.frame
         bookmark.tap()
-        assertValue(bookmark, "Waiting")
+        expectNotice("Saved Arcane to your library.", in: app)
+        assertValue(bookmark, "Saved")
+        XCTAssertEqual(bookmark.label, "Remove Arcane from library")
+        XCTAssertEqual(bookmark.frame, place, "A message moves nothing.")
+        capture("Discover, saved", app)
 
-        app.tabBars.buttons["Library"].tap()
-        let libraryMenu = app.buttons["library-overflow-94605"]
-        assertValue(libraryMenu, "Waiting")
-        app.tabBars.buttons["Discover"].tap()
         bookmark.tap()
-        let watching = app.buttons["Move to Watching"]
-        XCTAssertTrue(watching.waitForExistence(timeout: 5))
-        capture("Discover bookmark shelf menu", app)
-        watching.tap()
-        assertValue(bookmark, "Watching")
+        expectNotice("Removed Arcane from your library.", in: app)
+        assertValue(bookmark, "Not saved")
+        capture("Discover, removed", app)
+        bookmark.tap()
+        assertValue(bookmark, "Saved")
 
-        let undo = app.buttons["Undo"]
-        XCTAssertTrue(undo.waitForExistence(timeout: 5))
-        undo.tap()
-        assertValue(bookmark, "Waiting")
-        bookmark.tap()
-        watching.tap()
-        assertValue(bookmark, "Watching")
-        bookmark.tap()
-        app.buttons["Remove from Library"].tap()
-        let unsaved = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label == %@", "Save to library"), object: bookmark)
-        XCTAssertEqual(XCTWaiter.wait(for: [unsaved], timeout: 5), .completed)
-        capture("Removed bookmark with Undo", app)
-        undo.tap()
-        assertValue(bookmark, "Watching")
+        let notice = app.staticTexts["app-notice"]
+        XCTAssertTrue(notice.waitForExistence(timeout: 5))
+        XCTAssertTrue(notice.waitForNonExistence(timeout: 8), "It leaves by itself.")
 
         app.terminate()
         let relaunched = launchGuest(reset: false)
         relaunched.tabBars.buttons["Library"].tap()
-        assertValue(relaunched.buttons["library-overflow-94605"], "Watching")
-        XCTAssertTrue(relaunched.staticTexts["In progress"].exists)
-    }
-
-    func testFeaturedMenuStaysOpenAndChangesOriginalShow() {
-        let app = launchGuest()
-        let arcane = app.buttons["discover-save-94605"]
-        XCTAssertTrue(arcane.waitForExistence(timeout: 8))
-        arcane.tap()
-        assertValue(arcane, "Waiting")
-        arcane.tap()
-        let watching = app.buttons["Move to Watching"]
-        XCTAssertTrue(watching.waitForExistence(timeout: 5))
-        XCTAssertFalse(watching.waitForNonExistence(timeout: 9),
-                       "An idle featured card must keep its shelf menu open.")
-        watching.tap()
-        app.tabBars.buttons["Library"].tap()
-        assertValue(app.buttons["library-overflow-94605"], "Watching")
+        assertValue(relaunched.buttons["library-bookmark-94605"], "Saved")
     }
 
     /// Show Detail's cover line reads "Genres · status" as one text.
@@ -83,7 +56,7 @@ final class bingeableUITests: WatchGuideUITestCase {
         XCTAssertTrue(app.staticTexts["Animation"].exists)
 
         bookmark.tap()
-        assertValue(bookmark, "Waiting")
+        assertValue(bookmark, "Saved")
         XCTAssertTrue(app.staticTexts["app-wordmark"].isHittable)
         dragon.tap()
         XCTAssertTrue(app.buttons["detail-library-section"].waitForExistence(timeout: 6))
@@ -98,9 +71,9 @@ final class bingeableUITests: WatchGuideUITestCase {
         back(app)
         XCTAssertTrue(app.staticTexts["app-wordmark"].waitForExistence(timeout: 5))
         XCTAssertTrue(dragon.isHittable)
-        assertValue(bookmark, "Waiting")
+        assertValue(bookmark, "Saved")
         app.tabBars.buttons["Library"].tap()
-        assertValue(app.buttons["library-overflow-94997"], "Waiting")
+        assertValue(app.buttons["library-bookmark-94997"], "Saved")
     }
 
     func testDramaShelfScrollsHorizontallyAndRestoresItsPoster() {
@@ -168,14 +141,14 @@ final class bingeableUITests: WatchGuideUITestCase {
         XCTAssertLessThan(dragon.frame.minX, severance.frame.minX)
         let save = rail.buttons["discover-binge-worthy-save-95396"]
         save.tap()
-        assertValue(save, "Waiting")
+        assertValue(save, "Saved")
         severance.tap()
         XCTAssertTrue(app.staticTexts["Severance"].waitForExistence(timeout: 6))
         XCTAssertTrue(heroStatus("2 full seasons · Ongoing", in: app).waitForExistence(timeout: 8))
         back(app)
         XCTAssertTrue(severance.waitForExistence(timeout: 6))
         app.tabBars.buttons["Library"].tap()
-        assertValue(app.buttons["library-overflow-95396"], "Waiting")
+        assertValue(app.buttons["library-bookmark-95396"], "Saved")
     }
 
     private func scrollToPoster(_ poster: XCUIElement, in rail: XCUIElement, app: XCUIApplication) {

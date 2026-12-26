@@ -465,9 +465,9 @@ struct LibraryStoreSyncTests {
         #expect(store.trackedShow(for: row.id) == (recreated ? row : nil))
     }
 
-    @Test("A server timestamp echo keeps the same Library move available for Undo")
+    @Test("A server timestamp echo leaves a Library move as it was")
     @MainActor
-    func serverEchoPreservesUndoVersion() async throws {
+    func serverEchoKeepsTheMove() async throws {
         let harness = try makeStoreHarness()
         let store = harness.store
         let sync = MockLibrarySyncService()

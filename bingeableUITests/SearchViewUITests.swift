@@ -27,7 +27,7 @@ final class SearchViewUITests: WatchGuideUITestCase {
         XCTAssertTrue(recent.waitForNonExistence(timeout: 5))
     }
 
-    func testBookmarkRemovalUndoKeepsSearchResultsAndShelf() {
+    func testBookmarkKeepsSearchResults() {
         let app = launchGuest()
         app.tabBars.buttons["Search"].tap()
         let field = app.textFields["search-query"]
@@ -36,21 +36,19 @@ final class SearchViewUITests: WatchGuideUITestCase {
         let bookmark = app.buttons["search-bookmark-94605"]
         XCTAssertTrue(bookmark.waitForExistence(timeout: 8))
         bookmark.tap()
-        assertValue(bookmark, "Waiting")
+        assertValue(bookmark, "Saved")
+        expectNotice("Saved Arcane to your library.", in: app)
+        capture("Search, saved", app)
         bookmark.tap()
-        app.buttons["Move to Watching"].tap()
-        assertValue(bookmark, "Watching")
+        assertValue(bookmark, "Not saved")
+        expectNotice("Removed Arcane from your library.", in: app)
         bookmark.tap()
-        app.buttons["Remove from Library"].tap()
-        let undo = app.buttons["search-undo"]
-        XCTAssertTrue(undo.waitForExistence(timeout: 5))
-        undo.tap()
-        assertValue(bookmark, "Watching")
+        assertValue(bookmark, "Saved")
         XCTAssertEqual(field.value as? String, "arc")
         app.terminate()
         let relaunched = launchGuest(reset: false)
         relaunched.tabBars.buttons["Library"].tap()
-        assertValue(relaunched.buttons["library-overflow-94605"], "Watching")
+        assertValue(relaunched.buttons["library-bookmark-94605"], "Saved")
     }
 
     func testUnopenedSearchDoesNotCreateARecent() {

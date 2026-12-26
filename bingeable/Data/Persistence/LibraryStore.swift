@@ -210,6 +210,8 @@ final class LibraryStore: ObservableObject {
         failedChange = nil
         hasAskedAboutGuestShows = false
         couldNotClearGuestShows = false
+        // The Library may have gone from the screen with the last account, without being left.
+        libraryOpenedAt = nil
         refresh()
         restartSession()
     }
@@ -449,6 +451,40 @@ final class LibraryStore: ObservableObject {
             }
         }
     }
+
+    /// How soon after removing a show saving it again puts it back as it was.
+    static let correctionTime: TimeInterval = 60
+
+    /// When the Library was opened, while it is. Its removed cards stay until it is left, so until
+    /// then a show removed since can be put back, however long that takes.
+    var libraryOpenedAt: Date?
+
+    /// Saves a show, or removes a saved one. Saving a show again right after removing it, or before
+    /// leaving the Library, puts it back as it was, with its shelf and the time it was first saved.
+    func toggleSaved(_ show: Show, at time: Date = .now) {
+        if let saved = trackedShow(for: show.id) {
+            remove(showID: show.id)
+            removals[show.id] = Removal(show: saved, scopeID: activeScopeID, time: time)
+        } else if let removal = removals[show.id], removal.scopeID == activeScopeID, isCorrection(of: removal, at: time) {
+            upsert(show: removal.show.asSeedShow, shelf: removal.show.shelf, addedAt: removal.show.addedAt)
+        } else {
+            upsert(show: show, shelf: .waiting)
+        }
+    }
+
+    private func isCorrection(of removal: Removal, at time: Date) -> Bool {
+        if let libraryOpenedAt, removal.time >= libraryOpenedAt { return true }
+        return abs(time.timeIntervalSince(removal.time)) < Self.correctionTime
+    }
+
+    private struct Removal {
+        let show: TrackedShow
+        let scopeID: String
+        let time: Date
+    }
+
+    /// The last removal of each show.
+    private var removals: [Int: Removal] = [:]
 
     func move(showID: Int, to shelf: LibraryShelf) {
         let scopeID = activeScopeID

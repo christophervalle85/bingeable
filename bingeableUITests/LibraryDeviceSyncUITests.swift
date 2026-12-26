@@ -18,7 +18,7 @@ final class LibraryDeviceSyncUITests: WatchGuideUITestCase {
         app.terminate()
         app.launch()
         openLibrary(in: app)
-        assertValue(app.buttons["library-overflow-1396"], "Waiting")
+        assertValue(app.buttons["library-bookmark-1396"], "Saved")
         capture("Writer guest after relaunch", app)
 
         leaveGuest(in: app)
@@ -31,22 +31,16 @@ final class LibraryDeviceSyncUITests: WatchGuideUITestCase {
         }
         save("Arcane", id: 94605, in: app)
         openLibrary(in: app)
-        assertValue(app.buttons["library-overflow-94605"], "Waiting")
+        assertValue(app.buttons["library-bookmark-94605"], "Saved")
         XCTAssertFalse(app.buttons["library-row-1396"].exists)
         capture("Writer signed-in library", app)
         if let peer {
             try await peer.signal("writer-saved")
             try await peer.wait(for: "reader-saw-save")
-            let menu = app.buttons["library-overflow-94605"]
-            menu.tap()
-            app.buttons["Move to Watching"].tap()
-            assertValue(menu, "Watching")
-            try await peer.wait(for: "reader-saw-move")
-            XCTAssertTrue(app.buttons["library-undo"].exists, "Undo should survive the synchronized shelf move.")
-            capture("Writer Undo after synchronized move", app)
-            menu.tap()
-            app.buttons["Remove from Library"].tap()
-            XCTAssertTrue(app.buttons["library-row-94605"].waitForNonExistence(timeout: 8))
+            let bookmark = app.buttons["library-bookmark-94605"]
+            bookmark.tap()
+            assertValue(bookmark, "Not saved")
+            capture("Writer after removal", app)
         }
     }
 
@@ -70,16 +64,11 @@ final class LibraryDeviceSyncUITests: WatchGuideUITestCase {
         }
         let arcane = app.buttons["library-row-94605"]
         XCTAssertTrue(arcane.waitForExistence(timeout: 20), "The second device must fetch Arcane saved by the first.")
-        assertValue(app.buttons["library-overflow-94605"], "Waiting")
+        assertValue(app.buttons["library-bookmark-94605"], "Saved")
         XCTAssertFalse(app.buttons["library-row-1396"].exists)
         capture("Reader signed-in library", app)
         if let peer {
             try await peer.signal("reader-saw-save")
-            let menu = app.buttons["library-overflow-94605"]
-            let moved = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == %@", "Watching"), object: menu)
-            await fulfillment(of: [moved], timeout: 20)
-            capture("Reader after move to Watching", app)
-            try await peer.signal("reader-saw-move")
             XCTAssertTrue(arcane.waitForNonExistence(timeout: 20))
             XCTAssertTrue(app.staticTexts["Your library is empty"].exists)
             capture("Reader after removal", app)
@@ -194,6 +183,6 @@ final class LibraryDeviceSyncUITests: WatchGuideUITestCase {
         let bookmark = app.buttons["search-bookmark-\(id)"]
         XCTAssertTrue(bookmark.waitForExistence(timeout: 8))
         bookmark.tap()
-        assertValue(bookmark, "Waiting")
+        assertValue(bookmark, "Saved")
     }
 }

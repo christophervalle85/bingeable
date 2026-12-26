@@ -140,63 +140,37 @@ struct LibraryViewModelTests {
         #expect(viewModel.summary.totalCount == 1)
     }
 
-    @Test("Finished shows form the last guide group and appear in no other group")
+    @Test("A show's shelf doesn't matter: each is grouped by what is out, and gets a caption")
     @MainActor
-    func finishedGroupIsLastAndExclusive() async throws {
+    func shelvesDoNotGroupShows() async throws {
         let base = Date.now
-        let tracked: [TrackedShow] = [
-            makeTrackedShow(id: 1, name: "Done Recently", shelf: .finished, updatedAt: base.addingTimeInterval(50)),
-            makeTrackedShow(id: 2, name: "Queued Ready", updatedAt: base.addingTimeInterval(40)),
-            makeTrackedShow(id: 3, name: "Watching Now", shelf: .watching, updatedAt: base.addingTimeInterval(30)),
-            makeTrackedShow(id: 4, name: "Done Earlier", shelf: .finished, updatedAt: base.addingTimeInterval(20))
-        ]
-        let repository = MockShowRepository(detailsByID: [
-            1: makeDetailShow(id: 1, name: "Done Recently", status: .ended, nextEpisodeAirDate: nil, airedCount: 10),
-            2: makeDetailShow(id: 2, name: "Queued Ready", status: .ended, nextEpisodeAirDate: nil, airedCount: 10),
-            3: makeDetailShow(id: 3, name: "Watching Now", status: .ended, nextEpisodeAirDate: nil, airedCount: 10),
-            4: makeDetailShow(id: 4, name: "Done Earlier", status: .ended, nextEpisodeAirDate: nil, airedCount: 10)
-        ])
+        let shelves: [LibraryShelf] = [.finished, .waiting, .watching]
+        let tracked = shelves.enumerated().map { index, shelf in
+            makeTrackedShow(id: index + 1, name: "Show \(index + 1)", shelf: shelf, updatedAt: base.addingTimeInterval(-Double(index)))
+        }
+        let repository = MockShowRepository(detailsByID: Dictionary(uniqueKeysWithValues: tracked.map {
+            ($0.id, makeDetailShow(id: $0.id, name: $0.name, status: .ended, nextEpisodeAirDate: nil, airedCount: 10))
+        }))
 
         let viewModel = LibraryViewModel()
         viewModel.load(tracked: tracked, repository: repository)
         await viewModel.waitForHydrationForTesting()
 
-        let last = try #require(viewModel.guideSections.last)
-        #expect(last.group == .finished)
-        #expect(last.items.map(\.id) == [1, 4])
-        #expect(last.items.allSatisfy { $0.shelf == .finished && $0.release == nil && !$0.isReady })
-
-        let otherIDs = viewModel.guideSections.dropLast().flatMap(\.items).map(\.id)
-        #expect(Set(otherIDs) == [2, 3])
-        #expect(viewModel.hasQueueSections)
+        #expect(viewModel.guideSections.count == 1)
+        let items = try #require(viewModel.guideSections.first).items
+        #expect(items.map(\.id) == [1, 2, 3])
+        #expect(Set(items.map(\.release)).count == 1)
+        #expect(items.allSatisfy { !$0.release.isEmpty })
     }
 
-    @Test("A library holding only finished shows has no queue sections but keeps Finished")
+    @Test("An empty library has no sections")
     @MainActor
-    func onlyFinishedShowsLeaveTheQueueEmpty() async throws {
-        let tracked = [makeTrackedShow(id: 7, name: "All Done", shelf: .finished, updatedAt: .now)]
-        let repository = MockShowRepository(detailsByID: [
-            7: makeDetailShow(id: 7, name: "All Done", status: .ended, nextEpisodeAirDate: nil, airedCount: 10)
-        ])
-
-        let viewModel = LibraryViewModel()
-        viewModel.load(tracked: tracked, repository: repository)
-        await viewModel.waitForHydrationForTesting()
-
-        #expect(viewModel.guideSections.map(\.group) == [.finished])
-        #expect(viewModel.guideSections.first?.items.map(\.id) == [7])
-        #expect(!viewModel.hasQueueSections)
-    }
-
-    @Test("An empty library has no queue sections")
-    @MainActor
-    func emptyLibraryHasNoQueueSections() async {
+    func emptyLibraryHasNoSections() async {
         let viewModel = LibraryViewModel()
         viewModel.load(tracked: [], repository: MockShowRepository(detailsByID: [:]))
         await viewModel.waitForHydrationForTesting()
 
         #expect(viewModel.guideSections.isEmpty)
-        #expect(!viewModel.hasQueueSections)
     }
 
     @Test("Library store isolates records by active auth scope")
