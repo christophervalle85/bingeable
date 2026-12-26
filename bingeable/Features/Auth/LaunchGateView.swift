@@ -85,8 +85,10 @@ struct LaunchGateView: View {
         .task(id: storage.place != nil) {
             if storage.place != nil { await seasonAlerts.askIfNeverAnswered() }
         }
-        // Here, not on Sign in, which is replaced as soon as the new sign-in works.
-        .passwordResetSheet($router.passwordReset)
+        // Here, not on Sign in, which is gone as soon as a sign-in works, the reset's own or another.
+        .onChange(of: screen == .auth) { _, isInAuth in
+            if !isInAuth { router.endPasswordReset() }
+        }
         .guestShowsQuestion(
             isAllowed: GuestShowsQuestion.canBeAsked(
                 on: screen, for: sessionManager.authState, deletion: sessionManager.accountDeletion,
@@ -220,6 +222,14 @@ final class AuthRouter: ObservableObject {
     /// Read once by the welcome screen, then cleared.
     var pendingRoute: AuthRoute?
     @Published var passwordReset: PasswordResetModel?
+
+    /// A new password already on its way is still saved.
+    func endPasswordReset() {
+        guard let reset = passwordReset else { return }
+        passwordReset = nil
+        // A finished reset has nothing left to call off, and its page is still leaving.
+        if reset.outcome == nil { reset.close() } else { reset.closeOnceOffScreen() }
+    }
 }
 
 /// The welcome screen: what the app does, then create an account, sign in, or go on as a guest.
@@ -241,6 +251,8 @@ private struct AuthEntryView: View {
         }
         .tint(WatchGuide.green)
         .preferredColorScheme(.light)
+        // The Back button's menu can skip Sign in.
+        .onChange(of: path) { if !path.contains(.signIn) { router.endPasswordReset() } }
         .onAppear {
             // Opened from the You tab's Create account or Sign in: start on that screen,
             // with Back leading to the welcome screen.

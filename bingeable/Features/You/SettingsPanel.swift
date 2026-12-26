@@ -111,12 +111,32 @@ private struct SettingsPanel: View {
                             }
                         }
                     }
+                    .passwordResetPage($passwordReset) { outcome in
+                        switch outcome {
+                        case .signedIn:
+                            passwordChanged = true
+                        case .signedInToAnotherAccount:
+                            close()
+                        }
+                    }
             }
             .background {
                 WatchGuide.paper
                     // Only seen while the page is dragged aside.
                     .shadow(color: .black.opacity(drag.offset < 0 ? 0.18 : 0), radius: 20, x: 6, y: 0)
                     .ignoresSafeArea()
+            }
+            // Settings covers the app's own messages.
+            .overlay(alignment: .top) {
+                ZStack {
+                    if passwordChanged {
+                        DropInNotice(
+                            text: "Password changed. You\u{2019}re still signed in.", identifier: "settings-password-changed"
+                        ) { passwordChanged = false }
+                            .transition(.dropIn(reduceMotion: reduceMotion))
+                    }
+                }
+                .animation(.easeOut(duration: 0.25), value: passwordChanged)
             }
             .offset(x: reduceMotion ? 0 : (isShown ? drag.offset : -(width + 24)))
             .opacity(reduceMotion && !isShown ? 0 : 1)
@@ -126,11 +146,11 @@ private struct SettingsPanel: View {
         }
         .tint(WatchGuide.green)
         .onAppear(perform: animateIn)
-        // Makes way for what a tapped alert opens, once nothing is open over it, such as a password
-        // reset, and no account is being deleted.
+        // Makes way for what a tapped alert opens, once nothing is open over it, no password is
+        // being reset and no account is being deleted.
         .task(id: seasonAlerts.tap) {
             while seasonAlerts.tap != nil {
-                if PresentedScreens.count == 1, !deletion.isDeleting { return close() }
+                if PresentedScreens.count == 1, passwordReset == nil, !deletion.isDeleting { return close() }
                 guard (try? await Task.sleep(for: .milliseconds(300))) != nil else { return }
             }
         }
@@ -138,16 +158,9 @@ private struct SettingsPanel: View {
             SafariView(url: page.url) { webPage = nil }
                 .ignoresSafeArea()
         }
-        .passwordResetSheet($passwordReset) { outcome in
-            switch outcome {
-            case .signedIn:
-                passwordChanged = true
-                AccessibilityNotification.Announcement(SettingsAccountSection.passwordChangedNote).post()
-            case .signedInToAnotherAccount:
-                close()
-            }
-        }
     }
+
+    private var isListOnTop: Bool { path.isEmpty && passwordReset == nil }
 
     private func resetPassword(email: String) {
         passwordChanged = false
@@ -183,7 +196,7 @@ private struct SettingsPanel: View {
                     }
                     SettingsAccountSection(
                         closeThen: { animateOut(then: $0) }, closeNow: close,
-                        passwordChanged: passwordChanged, resetPassword: resetPassword,
+                        resetPassword: resetPassword,
                         deletion: deletion, deleteAccount: deleteAccount
                     )
                     if seasonAlerts.isAvailable { SeasonAlertsSection() }
@@ -382,7 +395,7 @@ private struct SettingsPanel: View {
 
     /// Closes the page, then runs `action` once it has been removed.
     private func animateOut(then action: @escaping () -> Void) {
-        guard !isClosing, !deletion.isDeleting else { return }
+        guard !isClosing, passwordReset == nil, !deletion.isDeleting else { return }
         isClosing = true
         let animation: Animation = reduceMotion
             ? .easeIn(duration: 0.2)
@@ -402,14 +415,14 @@ private struct SettingsPanel: View {
             .updating($drag) { value, drag, _ in
                 if drag.isHorizontal == nil {
                     drag.isHorizontal = abs(value.translation.width) > abs(value.translation.height)
-                        && path.isEmpty && !deletion.isDeleting
+                        && isListOnTop && !deletion.isDeleting
                 }
                 guard drag.isHorizontal == true, !isClosing, !reduceMotion else { return }
                 drag.offset = min(0, value.translation.width)
             }
             .onEnded { value in
                 guard abs(value.translation.width) > abs(value.translation.height),
-                      path.isEmpty, !isClosing, !deletion.isDeleting else { return }
+                      isListOnTop, !isClosing, !deletion.isDeleting else { return }
                 let travelled = -min(0, value.translation.width)
                 let projected = -min(0, value.predictedEndTranslation.width)
                 guard travelled > width / 3 || projected > width * 0.6 else { return }

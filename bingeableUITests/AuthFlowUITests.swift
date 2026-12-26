@@ -175,7 +175,7 @@ final class AuthFlowUITests: WatchGuideUITestCase {
         XCTAssertTrue(app.tabBars.buttons["Discover"].waitForExistence(timeout: 8))
     }
 
-    func testForgotPasswordSheetRejectsMalformedEmail() {
+    func testForgotPasswordPageRejectsMalformedEmail() {
         let app = openWelcome()
         app.buttons["auth-sign-in"].tap()
         let email = app.textFields["auth-email"]
@@ -187,7 +187,7 @@ final class AuthFlowUITests: WatchGuideUITestCase {
         app.buttons["auth-forgot-password"].tap()
         let resetEmail = app.textFields["reset-email"]
         XCTAssertTrue(resetEmail.waitForExistence(timeout: 5))
-        XCTAssertEqual(resetEmail.value as? String, "viewer", "The sheet starts with the typed address.")
+        XCTAssertEqual(resetEmail.value as? String, "viewer", "The page starts with the typed address.")
 
         app.buttons["reset-send"].tap()
         let error = app.descendants(matching: .any).matching(identifier: "reset-error").firstMatch
@@ -198,7 +198,7 @@ final class AuthFlowUITests: WatchGuideUITestCase {
         XCTAssertTrue(app.buttons["reset-send"].isEnabled, "A rejected address starts no wait.")
         capture("Reset password with a malformed email", app)
 
-        app.buttons["reset-close"].tap()
+        back(app)
         XCTAssertTrue(resetEmail.waitForNonExistence(timeout: 5))
         XCTAssertTrue(title(in: app, is: "Sign in"))
     }

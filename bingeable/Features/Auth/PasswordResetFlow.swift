@@ -1,39 +1,30 @@
 import SwiftUI
 
 extension View {
-    /// Presents a password reset. Attach it to a screen that stays put while the account signs
-    /// out and in: the reset lives as long as that screen, or until the sheet closes.
-    func passwordResetSheet(
+    /// Opens a password reset as the next page. Attach it to a page of a `NavigationStack`. The
+    /// reset lives as long as whatever holds it, or until its page is left.
+    func passwordResetPage(
         _ reset: Binding<PasswordResetModel?>,
         onFinished: @escaping (PasswordResetModel.Outcome) -> Void = { _ in }
     ) -> some View {
-        modifier(PasswordResetSheet(reset: reset, onFinished: onFinished))
+        modifier(PasswordResetPage(reset: reset, onFinished: onFinished))
     }
 }
 
-private struct PasswordResetSheet: ViewModifier {
+private struct PasswordResetPage: ViewModifier {
     @Binding var reset: PasswordResetModel?
     let onFinished: (PasswordResetModel.Outcome) -> Void
 
-    /// The reset on screen. `reset` is already nil by the time the sheet reports it closed.
-    @State private var presented: PasswordResetModel?
-
     func body(content: Content) -> some View {
         content
-            .onChange(of: reset?.id) {
-                if let reset { presented = reset }
-            }
-            .sheet(item: $reset) {
-                // Not `onDisappear`: SwiftUI also reports that while a sheet is still opening.
-                presented?.close()
-                presented = nil
-            } content: { model in
+            .navigationDestination(item: $reset) { model in
                 PasswordResetFlow(model: model, onFinished: onFinished)
             }
+            .onChange(of: reset) { left, _ in left?.closeOnceOffScreen() }
     }
 }
 
-/// The password reset sheet: email, code, then a new password. Opened from Sign in, or from
+/// The password reset page: email, code, then a new password. Opened from Sign in, or from
 /// Settings at the code step.
 struct PasswordResetFlow: View {
     let model: PasswordResetModel
@@ -44,47 +35,60 @@ struct PasswordResetFlow: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var confirmingLeave = false
+    /// Set before the step changes, because the step that leaves goes the way it was last told to.
+    @State private var isGoingBack = false
 
     var body: some View {
-        NavigationStack {
-            ScrollView {
+        ScrollView {
+            // Both steps share the place while one slides out and the other in.
+            ZStack(alignment: .top) {
                 Group {
                     switch model.step {
-                    case .email: PasswordResetEmailStep(model: model)
-                    case .code: PasswordResetCodeStep(model: model)
+                    case .email: PasswordResetEmailStep(model: model, isBack: isGoingBack)
+                    case .code: PasswordResetCodeStep(model: model, changeEmail: changeEmail)
                     case .newPassword: PasswordResetNewPasswordStep(model: model)
                     }
                 }
-                .transition(.opacity)
                 .frame(maxWidth: 460, alignment: .leading)
                 .padding(.horizontal, 24)
-                .padding(.top, 8)
+                .padding(.top, 12)
                 .padding(.bottom, 24)
                 .frame(maxWidth: .infinity)
+                // What a step drops as it leaves goes with it, and doesn't fade over the next one.
+                .geometryGroup()
+                // Makes the whole width a new view with each step, so that it slides, and not
+                // only the step inside it, which would fade.
+                .id(model.step)
+                .transition(stepChange)
             }
-            .animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: model.step)
-            .scrollDismissesKeyboard(.interactively)
-            .authScreenBackground()
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
+        }
+        // Like the pages before it.
+        .animation(reduceMotion ? nil : .smooth(duration: 0.35), value: model.step)
+        .scrollDismissesKeyboard(.interactively)
+        .authScreenBackground()
+        .navigationBarTitleDisplayMode(.inline)
+        // After the first step, the system's button and its swipe would throw away a code
+        // without asking.
+        .navigationBarBackButtonHidden(!isEasyToLeave)
+        .swipeBackDisabled(!isEasyToLeave)
+        .toolbar {
+            if !isEasyToLeave {
+                ToolbarItem(placement: .topBarLeading) {
+                    // Looks like the system's.
                     Button(action: leave) {
-                        Text(verbatim: isDone ? "Done" : "Cancel")
-                            // Set here so the presenting screen's color can't carry over.
-                            .foregroundStyle(model.isSaving ? WatchGuide.muted : WatchGuide.green)
+                        Image(systemName: "chevron.backward")
                     }
-                        // A password being saved can't be called back.
-                        .disabled(model.isSaving)
-                        .accessibilityIdentifier("reset-close")
+                    .tint(.primary)
+                    // A password being saved can't be called back.
+                    .disabled(model.isSaving)
+                    .accessibilityLabel(Text(verbatim: "Back"))
+                    .accessibilityIdentifier("reset-back")
                 }
             }
         }
-        .tint(WatchGuide.green)
-        .preferredColorScheme(.light)
-        .presentationBackground(WatchGuide.paper)
-        .interactiveDismissDisabled(model.step != .email || model.isBusy)
+        .accessibilityAction(.escape, leave)
         .alert(Text(verbatim: "Stop resetting your password?"), isPresented: $confirmingLeave) {
-            Button("Stop resetting", role: .destructive) { close() }
+            Button("Stop resetting", role: .destructive) { dismiss() }
             Button("Keep going", role: .cancel) {}
         } message: {
             Text(verbatim: "You\u{2019}ll need a new code to start again.")
@@ -95,7 +99,7 @@ struct PasswordResetFlow: View {
         .onChange(of: model.outcome) { _, outcome in
             guard let outcome else { return }
             onFinished(outcome)
-            close()
+            dismiss()
         }
         .onChange(of: scenePhase) { _, phase in
             if phase == .active { model.refreshCountdown() }
@@ -103,10 +107,14 @@ struct PasswordResetFlow: View {
         .onAppear { model.start() }
     }
 
-    private var isDone: Bool {
-        if case .refused = model.unfinished { return true }
-        return model.link == .requested || model.isPasswordChanged
+    private var stepChange: AnyTransition {
+        .asymmetric(
+            insertion: .move(edge: isGoingBack ? .leading : .trailing),
+            removal: .move(edge: isGoingBack ? .trailing : .leading)
+        )
     }
+
+    private var isEasyToLeave: Bool { model.step == .email && !model.isBusy }
 
     private var linkMessage: String? {
         switch model.link {
@@ -117,12 +125,24 @@ struct PasswordResetFlow: View {
     }
 
     private func leave() {
-        if model.asksBeforeLeaving { confirmingLeave = true } else { close() }
+        guard !model.isSaving else { return }
+        if model.asksBeforeLeaving {
+            confirmingLeave = true
+        } else if model.step == .code, !model.isSignedIn {
+            changeEmail()
+        } else {
+            dismiss()
+        }
     }
 
-    private func close() {
-        model.close()
-        dismiss()
+    private func changeEmail() {
+        isGoingBack = true
+        Task {
+            model.changeEmail()
+            // Once the steps have passed each other, the next change goes forward again.
+            try? await Task.sleep(for: .milliseconds(400))
+            isGoingBack = false
+        }
     }
 }
 
@@ -130,6 +150,9 @@ struct PasswordResetFlow: View {
 
 private struct PasswordResetEmailStep: View {
     @Bindable var model: PasswordResetModel
+    /// Whether the person came back to correct the address.
+    let isBack: Bool
+    @Environment(\.accessibilityVoiceOverEnabled) private var isVoiceOverOn
     @FocusState private var isEmailFocused: Bool
 
     var body: some View {
@@ -138,7 +161,7 @@ private struct PasswordResetEmailStep: View {
                 title: "Reset password",
                 subtitle: AttributedString("Enter your email and we\u{2019}ll send an 8-digit code.")
             )
-            .padding(.bottom, 24)
+            .padding(.bottom, 28)
 
             AuthField(label: "Email") {
                 AuthEmailInput(email: $model.email, identifier: "reset-email")
@@ -160,7 +183,7 @@ private struct PasswordResetEmailStep: View {
             PasswordResetLinkOffer(model: model)
         }
         .onAppear {
-            if model.email.isEmpty { isEmailFocused = true }
+            if model.email.isEmpty || (isBack && !isVoiceOverOn) { isEmailFocused = true }
         }
     }
 
@@ -174,17 +197,25 @@ private struct PasswordResetEmailStep: View {
 
 private struct PasswordResetCodeStep: View {
     @Bindable var model: PasswordResetModel
+    let changeEmail: () -> Void
     @Environment(\.accessibilityVoiceOverEnabled) private var isVoiceOverOn
     @Environment(\.dynamicTypeSize) private var typeSize
     @FocusState private var isCodeFocused: Bool
+    /// Going back clears the code at once. The step still slides out as it was.
+    @State private var lastLook = Look(hasChallenge: false, hasEnded: false)
+
+    private struct Look: Equatable {
+        let hasChallenge: Bool
+        let hasEnded: Bool
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            PasswordResetHeader(title: title, subtitle: model.needsNewReset ? nil : subtitle)
-                .padding(.bottom, model.isSignedIn ? 24 : 4)
+            PasswordResetHeader(title: title, subtitle: look.hasEnded ? nil : subtitle)
+                .padding(.bottom, model.isSignedIn ? 28 : 4)
 
             if !model.isSignedIn {
-                Button("Change email") { model.changeEmail() }
+                Button("Change email", action: changeEmail)
                     .buttonStyle(AuthTextButtonStyle())
                     .accessibilityIdentifier("reset-change-email")
                     .padding(.bottom, 10)
@@ -196,7 +227,7 @@ private struct PasswordResetCodeStep: View {
                     .padding(.bottom, 14)
             }
 
-            if model.hasChallenge, !model.needsNewReset {
+            if showsCode {
                 OneTimeCodeField(
                     code: $model.code, isLocked: model.isChecking,
                     hasError: model.problem != nil, focus: $isCodeFocused
@@ -221,7 +252,7 @@ private struct PasswordResetCodeStep: View {
 
             recovery
 
-            if model.hasChallenge, !model.needsNewReset {
+            if showsCode {
                 resendButton
                     .padding(.top, 8)
             }
@@ -231,14 +262,22 @@ private struct PasswordResetCodeStep: View {
         // Runs only while there's time to count.
         .task(id: model.resendDeadline) { await model.runCountdown() }
         .onAppear(perform: focusCode)
+        .onChange(of: look, initial: true) { _, look in lastLook = look }
         .onChange(of: model.codeFocusRequests) { focusCode() }
         .onChange(of: model.isChecking) { _, isChecking in
             if isChecking { AccessibilityNotification.Announcement("Checking").post() }
         }
     }
 
+    private var look: Look {
+        guard model.step == .code else { return lastLook }
+        return Look(hasChallenge: model.hasChallenge, hasEnded: model.needsNewReset)
+    }
+
+    private var showsCode: Bool { look.hasChallenge && !look.hasEnded }
+
     private var title: String {
-        if model.hasChallenge { return "Check your email" }
+        if look.hasChallenge { return "Check your email" }
         return "Reset password"
     }
 
@@ -246,7 +285,7 @@ private struct PasswordResetCodeStep: View {
         var address = AttributedString(model.email)
         address.font = .subheadline.bold()
         address.foregroundColor = WatchGuide.ink
-        guard model.hasChallenge else {
+        guard look.hasChallenge else {
             return AttributedString("We\u{2019}ll send an 8-digit code to ") + address + AttributedString(".")
         }
         if model.isSignedIn {
@@ -318,6 +357,10 @@ private struct PasswordResetNewPasswordStep: View {
     @Bindable var model: PasswordResetModel
     @Environment(\.accessibilityVoiceOverEnabled) private var isVoiceOverOn
     @FocusState private var focus: Field?
+    /// Asking for a new code starts over at once. The step still slides out as it was.
+    @State private var hadEnded = false
+
+    private var hasEnded: Bool { model.step == .newPassword ? model.needsNewReset : hadEnded }
 
     private enum Field: Hashable { case password, confirmation }
 
@@ -332,8 +375,8 @@ private struct PasswordResetNewPasswordStep: View {
                     title: "Choose a new password",
                     subtitle: AttributedString("Your other devices will be signed out.")
                 )
-                .padding(.bottom, 24)
-                if !model.needsNewReset { fields }
+                .padding(.bottom, 28)
+                if !hasEnded { fields }
             }
 
             PasswordResetMessages(model: model)
@@ -343,6 +386,7 @@ private struct PasswordResetNewPasswordStep: View {
         .onAppear {
             if !isVoiceOverOn { focus = .password }
         }
+        .onChange(of: hasEnded, initial: true) { _, ended in hadEnded = ended }
         .onChange(of: focus) { old, _ in
             if old == .confirmation { model.confirmationDidEnd() }
         }
@@ -362,6 +406,9 @@ private struct PasswordResetNewPasswordStep: View {
 
             AuthNewPasswordField(
                 password: $model.newPassword, label: "New password", identifier: "reset-new-password",
+                // Not a password: with two on the page, iOS opens its own password panel in the
+                // keyboard's place whenever this one is empty. No type at all doesn't stop it.
+                restingContentType: .oneTimeCode,
                 problem: model.passwordProblem, focus: $focus, field: .password,
                 onSuggested: { model.confirmation = $0 }
             )
@@ -385,7 +432,7 @@ private struct PasswordResetNewPasswordStep: View {
 
     @ViewBuilder
     private var button: some View {
-        if model.needsNewReset {
+        if hasEnded {
             PasswordResetButton(title: "Send a new code", identifier: "reset-start-again") { model.startAgain() }
         } else if case .refused = model.unfinished {
             EmptyView()
@@ -439,7 +486,7 @@ private struct PasswordResetHeader: View {
         }
         .task(id: title) {
             // Focus set while the step is still arriving can be dropped.
-            try? await Task.sleep(for: .milliseconds(350))
+            try? await Task.sleep(for: .milliseconds(500))
             guard !Task.isCancelled else { return }
             AccessibilityNotification.ScreenChanged().post()
             isFocused = true

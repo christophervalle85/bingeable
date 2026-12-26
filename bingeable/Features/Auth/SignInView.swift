@@ -43,6 +43,7 @@ struct SignInView: View {
                     Spacer()
                     Button("Forgot password?", action: resetPassword)
                         .buttonStyle(AuthTextButtonStyle())
+                        .disabled(isLoading)
                         .accessibilityIdentifier("auth-forgot-password")
                 }
                 .padding(.top, 2)
@@ -79,6 +80,7 @@ struct SignInView: View {
         .authScreenBackground()
         .navigationBarTitleDisplayMode(.inline)
         .announces(errorMessage)
+        .passwordResetPage($router.passwordReset)
     }
 
     private var switchLink: some View {

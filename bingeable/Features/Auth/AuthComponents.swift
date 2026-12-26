@@ -430,6 +430,8 @@ struct AuthNewPasswordField<Focus: Hashable>: View {
     var label = "Password"
     var identifier = "auth-password"
     var submitLabel = SubmitLabel.next
+    /// What the field is for while no suggestion is asked for.
+    var restingContentType = UITextContentType.password
     /// What is wrong with the password, once errors show.
     let problem: String?
     let focus: FocusState<Focus?>.Binding
@@ -447,7 +449,7 @@ struct AuthNewPasswordField<Focus: Hashable>: View {
         VStack(alignment: .leading, spacing: 6) {
             AuthPasswordField(
                 password: $password, label: label, identifier: identifier,
-                contentType: isSuggesting ? .newPassword : .password,
+                contentType: isSuggesting ? .newPassword : restingContentType,
                 prompt: "At least \(SignUpRules.minPasswordLength) characters", focus: focus, field: field
             )
             .id(fieldID)
@@ -486,9 +488,9 @@ struct AuthNewPasswordField<Focus: Hashable>: View {
         focus.wrappedValue = nil
         Task {
             // The old field has to let go of the focus, and the new one has to be there to get it.
-            try? await Task.sleep(for: .milliseconds(50))
+            try? await Task.sleep(for: .milliseconds(100))
             replaceField(suggesting: true)
-            try? await Task.sleep(for: .milliseconds(50))
+            try? await Task.sleep(for: .milliseconds(100))
             focus.wrappedValue = field
         }
     }

@@ -2,7 +2,7 @@ import Foundation
 import Observation
 
 /// Drives a password reset: email, code, new password. Codes, tickets and passwords live
-/// here only while the sheet is open.
+/// here only while its page is open.
 @Observable
 @MainActor
 final class PasswordResetModel: Identifiable {
@@ -89,7 +89,7 @@ final class PasswordResetModel: Identifiable {
     private(set) var isSaving = false
     private(set) var link = LinkState.idle
     private(set) var unfinished: Unfinished?
-    /// Set once, when the reset is over and the sheet should close.
+    /// Set once, when the reset is over and its page should close.
     private(set) var outcome: Outcome?
 
     /// When another code can be requested. Fixed, so time spent in another app counts.
@@ -141,7 +141,7 @@ final class PasswordResetModel: Identifiable {
         self.sleep = sleep
     }
 
-    /// Covers the screen that presents the sheet being removed: nothing calls `close()` then,
+    /// Covers the screen that holds the reset being removed: nothing calls `close()` then,
     /// but nothing else keeps the reset either. What was typed goes with it.
     isolated deinit {
         guard hasStarted, !isClosed else { return }
@@ -177,14 +177,14 @@ final class PasswordResetModel: Identifiable {
 
     // MARK: - Opening and closing
 
-    /// Call when the sheet appears. From Settings this asks for the first code.
+    /// Call when the page appears. From Settings this asks for the first code.
     func start() {
         guard !hasStarted, !isClosed else { return }
         hasStarted = true
         if isSignedIn { requestCode() }
     }
 
-    /// Call whenever the sheet goes away, however it does. Forgets the code and passwords,
+    /// Call whenever the page goes away, however it does. Forgets the code and passwords,
     /// ignores replies still on their way, and lets the session drop an unfinished reset.
     @discardableResult
     func close() -> Task<Void, Never>? {
@@ -194,6 +194,17 @@ final class PasswordResetModel: Identifiable {
         clearSecrets()
         let session = session
         return Task { await session.abandonPasswordReset() }
+    }
+
+    /// Closes the reset once its page has slid out. Until then the page stays as it was left:
+    /// the fields keep their text, and a late reply moves nothing.
+    func closeOnceOffScreen() {
+        guard !isClosed else { return }
+        ignoreReplies()
+        Task {
+            try? await Task.sleep(for: .milliseconds(700))
+            close()
+        }
     }
 
     // MARK: - Sending
@@ -425,11 +436,11 @@ final class PasswordResetModel: Identifiable {
         let wasUnconfirmed = unfinished == .unconfirmed
         switch result {
         case .success(.signedIn):
-            clearSecrets()
+            clearChallenge()
             unfinished = nil
             outcome = .signedIn
         case .success(.signedInToAnotherAccount):
-            clearSecrets()
+            clearChallenge()
             unfinished = nil
             outcome = .signedInToAnotherAccount
         case .success(.offline):
@@ -540,9 +551,13 @@ final class PasswordResetModel: Identifiable {
 
     /// Drops whatever is in flight. A new password being saved still runs to its end in the
     /// session; only its reply is ignored here.
-    private func cancelRequests() {
+    private func ignoreReplies() {
         generation += 1
         pending?.cancel()
+    }
+
+    private func cancelRequests() {
+        ignoreReplies()
         isSending = false
         isChecking = false
         isSaving = false
@@ -555,17 +570,26 @@ final class PasswordResetModel: Identifiable {
     }
 
     private func clearSecrets() {
-        code = ""
-        submittedCode = nil
+        clearChallenge()
         newPassword = ""
         confirmation = ""
+    }
+
+    /// Leaves the passwords to `close()`, so that the fields don't empty while the page leaves.
+    private func clearChallenge() {
+        code = ""
+        submittedCode = nil
         showsPasswordErrors = false
         showsMismatch = false
         challengeID = nil
-        codeMinutes = nil
         ticket = nil
         ticketDeadline = nil
         resendDeadline = nil
         resendSeconds = nil
     }
+}
+
+extension PasswordResetModel: Hashable {
+    nonisolated static func == (one: PasswordResetModel, other: PasswordResetModel) -> Bool { one === other }
+    nonisolated func hash(into hasher: inout Hasher) { hasher.combine(ObjectIdentifier(self)) }
 }

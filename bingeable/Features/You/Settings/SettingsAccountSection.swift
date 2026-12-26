@@ -8,9 +8,7 @@ struct SettingsAccountSection: View {
     let closeThen: (@escaping () -> Void) -> Void
     /// Removes Settings at once, for when the screen behind it is about to be replaced.
     let closeNow: () -> Void
-    /// Whether a reset just changed the password.
-    let passwordChanged: Bool
-    /// Opens the reset sheet for the account's own address.
+    /// Opens the reset page for the account's own address.
     let resetPassword: (_ email: String) -> Void
     let deletion: AccountDeletionModel
     /// Deletes the account, once the person has confirmed it.
@@ -19,8 +17,6 @@ struct SettingsAccountSection: View {
     @EnvironmentObject private var sessionManager: SessionManager
     @EnvironmentObject private var authRouter: AuthRouter
     @Environment(\.dynamicTypeSize) private var typeSize
-
-    static let passwordChangedNote = "Password changed. You\u{2019}re still signed in."
 
     @State private var confirmingSignOut = false
     @State private var isSigningOut = false
@@ -64,22 +60,16 @@ struct SettingsAccountSection: View {
         .accessibilityIdentifier("settings-account-email")
     }
 
-    /// Opens the reset sheet at the code step: the code goes to the account's own address, so
+    /// Opens the reset page at the code step: the code goes to the account's own address, so
     /// there is no email to type.
     private func resetRow(_ email: String) -> some View {
-        VStack(spacing: 0) {
-            Button {
-                resetPassword(email)
-            } label: {
-                SettingsRow(title: "Reset password", icon: "key", accessory: .none)
-            }
-            .accessibilityHint(Text(verbatim: "Emails a code to \(email)."))
-            .accessibilityIdentifier("settings-reset-password")
-            if passwordChanged {
-                SettingsRowNote(text: Self.passwordChangedNote)
-                    .accessibilityIdentifier("settings-reset-note")
-            }
+        Button {
+            resetPassword(email)
+        } label: {
+            SettingsRow(title: "Reset password", icon: "key")
         }
+        .accessibilityHint(Text(verbatim: "Emails a code to \(email)."))
+        .accessibilityIdentifier("settings-reset-password")
     }
 
     /// Asks first, with the same question as the You tab's own sign-out button.

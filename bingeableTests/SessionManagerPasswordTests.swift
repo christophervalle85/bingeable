@@ -193,7 +193,7 @@ struct SessionManagerPasswordTests {
         try await session.sendPasswordReset(email: "viewer@example.com")
         #expect(session.passwordResetCooldownRemaining == .seconds(30))
 
-        // The cooldown belongs to the session, not the sheet: a sheet opened again
+        // The cooldown belongs to the session, not the page: a page opened again
         // reads the same remaining time and can't send.
         clock.advance(29)
         #expect(session.passwordResetCooldownRemaining == .seconds(1))
