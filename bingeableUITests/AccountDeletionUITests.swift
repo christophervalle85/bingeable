@@ -72,27 +72,45 @@ final class AccountDeletionUITests: WatchGuideUITestCase {
         expectWelcome(app, notice: false)
     }
 
-    func testTheMessageStaysUntilDismissedAndNeverReturns() {
-        var app = openSettings()
+    func testTheMessageLeavesByItselfOrWhenDismissedAndNeverReturns() {
+        var app = openSettings("holdNotice")
         delete(app)
         expectWelcome(app, notice: true)
+        capture("Account deleted, welcome", app)
 
-        app = launch("signedOut,keepSession")
+        // The app was closed before anyone could read it.
+        app = launch("signedOut,keepSession,holdNotice")
         expectWelcome(app, notice: true)
+        let notice = app.staticTexts["auth-account-deleted"], wordmark = app.staticTexts["auth-wordmark"]
+        let place = wordmark.frame
+        XCTAssertTrue(notice.frame.intersects(wordmark.frame), "It is over the header.")
         // Looking at Sign in doesn't put it away.
         app.buttons["auth-sign-in"].tap()
         XCTAssertTrue(app.staticTexts["auth-title"].waitForExistence(timeout: 5))
+        XCTAssertGreaterThanOrEqual(notice.frame.minY, app.navigationBars.buttons.firstMatch.frame.maxY)
+        capture("Account deleted, Sign in", app)
         back(app)
         expectWelcome(app, notice: true)
         let dismiss = app.buttons["auth-account-deleted-dismiss"]
         XCTAssertEqual(dismiss.label, "Dismiss")
         XCTAssertGreaterThanOrEqual(dismiss.frame.height, 43.99)
         XCTAssertGreaterThanOrEqual(dismiss.frame.width, 43.99)
-        dismiss.tap()
-        XCTAssertTrue(app.staticTexts["auth-account-deleted"].waitForNonExistence(timeout: 5))
+
+        app = launch("signedOut,keepSession")
+        expectWelcome(app, notice: true)
+        XCTAssertTrue(notice.waitForNonExistence(timeout: 8), "It leaves by itself.")
+        XCTAssertEqual(wordmark.frame, place, "It moved nothing.")
 
         app = launch("signedOut,keepSession")
         expectWelcome(app, notice: false)
+    }
+
+    func testTheMessageCanBeDismissed() {
+        let app = openSettings("holdNotice")
+        delete(app)
+        expectWelcome(app, notice: true)
+        app.buttons["auth-account-deleted-dismiss"].tap()
+        XCTAssertTrue(app.staticTexts["auth-account-deleted"].waitForNonExistence(timeout: 5))
     }
 
     func testNothingInSettingsWorksWhileTheAccountIsBeingDeleted() {
