@@ -22,8 +22,9 @@ import UIKit
     private let viewModel: LibraryViewModel
     private let libraryStore: LibraryStore
     private let repository: any ShowRepository
-    /// What passes fetch through: `repository` behind the pacer when one is given. Show Detail
-    /// and cache clearing use `repository` directly.
+    /// What passes fetch through, as the person whose library it is (see `startLoad`):
+    /// `repository` behind the pacer when one is given. Show Detail and cache clearing don't
+    /// wait for the pacer.
     private let pacedRepository: any ShowRepository
     private let persistence: any LibraryReadinessPersisting
     private let isEnabled: Bool
@@ -292,8 +293,10 @@ import UIKit
     }
 
     private func startLoad() {
+        guard let scopeID else { return }
         viewModel.load(
-            tracked: libraryStore.allTrackedShows(), repository: pacedRepository, limit: Self.maxSavedRefreshesPerPass,
+            tracked: libraryStore.allTrackedShows(),
+            repository: PersonalShowRepository(base: pacedRepository, scopeID: scopeID), limit: Self.maxSavedRefreshesPerPass,
             skipFreshDue: isLowPowerMode() || isNetworkConstrained(), respectingBackoff: true, priority: .utility
         )
     }
