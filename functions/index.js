@@ -6,9 +6,11 @@ const {onRequest} = require("firebase-functions/v2/https");
 const {onMessagePublished} = require("firebase-functions/v2/pubsub");
 const {onSchedule} = require("firebase-functions/v2/scheduler");
 const logger = require("firebase-functions/logger");
+const {MAX_BODY_BYTES: ACCOUNT_BODY_BYTES} = require("./account-request");
 const {createBudgetShutoff} = require("./budget-shutoff");
 const {createCallerVerifier, defaultKeyHealth, defaultVerifiers, resolveCallerCheckMode} = require("./caller-identity");
 const {createKillSwitch, readKillSwitchDoc, tripKillSwitch} = require("./kill-switch");
+const {createEarlyChecks} = require("./early-request-checks");
 const {createMemoryCache} = require("./memory-cache");
 const {createRequestGuard} = require("./request-guard");
 const {createCatalogSource} = require("./catalog-source");
@@ -19,22 +21,26 @@ const {PRODUCTION_PROJECT, CATALOG_SYNC_LIMIT_DEFAULT, currentProject, settingVa
 const {runCatalogJob, scheduledRunAllowed} = require("./catalog-job");
 const {runHealth, thrownRunHealth} = require("./run-health");
 const {createSearchStore} = require("./search-store");
-const {createSearchHandler, createSearchReporter, createTMDBSearch} = require("./search-catalog");
+const {createSearchHandler, createSearchReporter, createTMDBSearch, MAX_BODY_BYTES: SEARCH_BODY_BYTES} =
+  require("./search-catalog");
 const {createTMDBLimiter} = require("./tmdb-limiter");
 const {createShowDetailStore, tripTMDBBreaker} = require("./show-detail-store");
-const {createShowDetailHandler, createTMDBDetail} = require("./show-detail");
+const {createShowDetailHandler, createTMDBDetail, limits: {MAX_BODY_BYTES: DETAIL_BODY_BYTES}} = require("./show-detail");
 const {createAccountDeletion} = require("./account-deletion");
 const {createPasswordReset} = require("./password-reset");
 const {createResetMailer} = require("./reset-mail");
 const {createResendTransport} = require("./resend-transport");
 const {runSeasonAlertChecks} = require("./season-alerts-check");
 const {createDeviceStore} = require("./season-alerts-devices");
-const {createSeasonAlertsEndpoint} = require("./season-alerts-endpoint");
+const {createSeasonAlertsEndpoint, MAX_BODY_BYTES: ALERTS_BODY_BYTES} = require("./season-alerts-endpoint");
 const {createAlertSender} = require("./season-alerts-push");
 const {runSeasonAlerts} = require("./season-alerts-run");
 const {createSeasonAlertsStore, switchOffSeasonAlerts} = require("./season-alerts-store");
 
 initializeApp();
+// Every public function's handler goes through this, with the largest body it
+// accepts. The other functions don't, and nothing changes for them.
+const early = createEarlyChecks({target: process.env.FUNCTION_TARGET, deployed: Boolean(process.env.K_SERVICE), log: logger});
 const tmdbKey = defineSecret("TMDB_API_KEY");
 const language = defineString("TMDB_LANGUAGE", {default: "en-US"});
 // The settings from here to CATALOG_CONTINUE_VISIBLE act only in a project whose
@@ -250,7 +256,7 @@ function protectedCatalogFunction(name, build) {
 exports.searchCatalog = onRequest({
   region: "us-central1", invoker: "public", timeoutSeconds: 20,
   memory: "256MiB", maxInstances: 2, concurrency: 8, secrets: [tmdbKey],
-}, protectedCatalogFunction("searchCatalog", ({guard, cache}) => {
+}, early("searchCatalog", SEARCH_BODY_BYTES, protectedCatalogFunction("searchCatalog", ({guard, cache}) => {
   // Counts only, logged at most once a minute per instance (spec 4.3.5).
   const reporter = createSearchReporter({log: logger});
   const handler = createSearchHandler({
@@ -274,7 +280,7 @@ exports.searchCatalog = onRequest({
       reporter.flush();
     }
   };
-}));
+})));
 
 // Show detail, regional providers, season episodes and recommendations for the
 // app, so the app holds no TMDB key. Logs carry outcomes only: no bodies or
@@ -283,7 +289,7 @@ exports.searchCatalog = onRequest({
 exports.showDetail = onRequest({
   region: "us-central1", invoker: "public", timeoutSeconds: 20,
   memory: "256MiB", maxInstances: 2, concurrency: 8, secrets: [tmdbKey],
-}, protectedCatalogFunction("showDetail", ({guard, cache}) => createShowDetailHandler({
+}, early("showDetail", DETAIL_BODY_BYTES, protectedCatalogFunction("showDetail", ({guard, cache}) => createShowDetailHandler({
   guard, cache,
   store: createShowDetailStore(getFirestore(), {limits: detailLimits, showEvidence: useShowEvidence()}),
   tmdb: createTMDBDetail({apiKey: tmdbKey.value()}),
@@ -293,7 +299,7 @@ exports.showDetail = onRequest({
     storeFailure: failure => logger.warn("Show detail store call failed", failure),
     creditsFallback: show => logger.warn("Show detail too large with credits, fetching without cast", show),
   },
-})));
+}))));
 
 // ---- Automatic shutoff from the Cloud Billing budget (spec Layer 5) ----------
 // Only the billing service account publishes to this topic. The handler only
@@ -382,11 +388,11 @@ let deletionInstance;
 exports.deleteAccount = onRequest({
   region: "us-central1", invoker: "public", timeoutSeconds: 120,
   memory: "256MiB", maxInstances: 1, concurrency: 8,
-}, (req, res) => {
+}, early("deleteAccount", ACCOUNT_BODY_BYTES, (req, res) => {
   deletionInstance ??= createAccountDeletion({db: getFirestore(), auth: adminAuth, acceptTokens: acceptTokens(),
     keyHealth: defaultKeyHealth().auth, log: logger});
   return deletionInstance(req, res);
-});
+}));
 
 // ---- Password reset by emailed code -----------------------------------------
 // Separate from the catalog guard and its kill switch: `config/passwordReset`
@@ -433,9 +439,12 @@ const RESET_ENDPOINT = {
   memory: "256MiB", maxInstances: 2, concurrency: 8, secrets: RESET_SECRETS,
 };
 
-exports.requestPasswordReset = onRequest(RESET_ENDPOINT, (req, res) => passwordReset().requestPasswordReset(req, res));
-exports.verifyPasswordResetCode = onRequest(RESET_ENDPOINT, (req, res) => passwordReset().verifyPasswordResetCode(req, res));
-exports.completePasswordReset = onRequest(RESET_ENDPOINT, (req, res) => passwordReset().completePasswordReset(req, res));
+exports.requestPasswordReset = onRequest(RESET_ENDPOINT, early("requestPasswordReset", ACCOUNT_BODY_BYTES,
+  (req, res) => passwordReset().requestPasswordReset(req, res)));
+exports.verifyPasswordResetCode = onRequest(RESET_ENDPOINT, early("verifyPasswordResetCode", ACCOUNT_BODY_BYTES,
+  (req, res) => passwordReset().verifyPasswordResetCode(req, res)));
+exports.completePasswordReset = onRequest(RESET_ENDPOINT, early("completePasswordReset", ACCOUNT_BODY_BYTES,
+  (req, res) => passwordReset().completePasswordReset(req, res)));
 
 // Looks the account up, stores the code's hash and sends the email. A job may
 // be delivered more than once; it is deleted before its email is sent.
@@ -464,11 +473,11 @@ let seasonAlertsInstance;
 exports.seasonAlerts = onRequest({
   region: "us-central1", invoker: "public", timeoutSeconds: 20,
   memory: "256MiB", maxInstances: 2, concurrency: 8,
-}, (req, res) => {
+}, early("seasonAlerts", ALERTS_BODY_BYTES, (req, res) => {
   seasonAlertsInstance ??= createSeasonAlertsEndpoint({...seasonAlertStores(), auth: adminAuth, acceptTokens: acceptTokens(),
     keyHealth: defaultKeyHealth().auth, isGenuineApp: appCheckTest(), log: logger});
   return seasonAlertsInstance(req, res);
-});
+}));
 
 // Sends the alerts that are due, then checks the followed shows with TMDB. Three
 // minutes past, because the catalog job starts on the hour.
