@@ -25,7 +25,13 @@ final class AppContainer: ObservableObject {
     let accountDeletionClient: any AccountDeleting
     let discoverCatalogRepository: (any DiscoverCatalogServing)?
     let discoverBrowseRepository: (any DiscoverBrowseServing)?
-    let searchCatalogRepository: (any SearchCatalogServing)?
+    private let sharedSearchCatalog: (any SearchCatalogServing)?
+    /// For whoever is using the app now, like `showRepository`. Nil without the `searchCatalog` function.
+    var searchCatalogRepository: (any SearchCatalogServing)? {
+        sharedSearchCatalog.map {
+            PersonalSearchCatalog(base: $0, scopeID: sessionManager.authState.libraryScopeIdentifier)
+        }
+    }
     /// For the row "Because you saved …" on Discover. Nil without the `showDetail` function.
     let suggestionsClient: (any ShowSuggestionsServing)?
     let hasTMDBAPIKey: Bool
@@ -47,11 +53,12 @@ final class AppContainer: ObservableObject {
     let catalogLaunch: CatalogLaunch
 #endif
 
-    /// Tests pass their own session and sync services.
+    /// Tests pass their own session, services and Search.
     init(
         sessionManager injectedSession: SessionManager? = nil,
         librarySyncService: (any LibrarySyncServicing)? = nil,
-        profileSyncService: (any ProfileSyncServicing)? = nil
+        profileSyncService: (any ProfileSyncServicing)? = nil,
+        searchCatalog: (any SearchCatalogServing)? = nil
     ) {
 #if DEBUG
         let environment = ProcessInfo.processInfo.environment
@@ -103,9 +110,7 @@ final class AppContainer: ObservableObject {
 #else
         self.discoverBrowseRepository = discoverBrowseRepository
 #endif
-        self.searchCatalogRepository = search
-            ? SearchCatalogRepository(credentials: catalogCredentials)
-            : nil
+        sharedSearchCatalog = searchCatalog ?? (search ? SearchCatalogRepository(credentials: catalogCredentials) : nil)
         let suggestionsClient = detail ? ShowSuggestionsClient(credentials: catalogCredentials) : nil
 #if DEBUG
         self.suggestionsClient = DiscoverRowsUITestScript.makeSuggestionsClient(environment: environment) ?? suggestionsClient

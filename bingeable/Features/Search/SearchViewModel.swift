@@ -46,8 +46,8 @@ final class SearchViewModel: ObservableObject {
     private var catalogCardsByID: [Int: DiscoverCatalogCard] = [:]
     private var searchTask: Task<Void, Never>?
     private var searchRequestSequence = 0
-    /// The catalog key of `searchTask` and whether it is still in its debounce.
-    private var inFlight: (key: String, debouncing: Bool)?
+    /// The catalog key of `searchTask`, whose search it is and whether it is still in its debounce.
+    private var inFlight: (key: String, scopeID: String?, debouncing: Bool)?
     /// After a 429, uncached catalog searches wait until this time.
     private var cooldownUntil: Date?
 
@@ -234,7 +234,8 @@ final class SearchViewModel: ObservableObject {
             return
         }
 
-        if let inFlight, inFlight.key == key {
+        // Someone else's request may end without being sent, so it doesn't stand in for this one.
+        if let inFlight, inFlight.key == key, inFlight.scopeID == catalogRepository.scopeID {
             // Return during the debounce sends at once; otherwise keep the request.
             guard trigger == .submit, inFlight.debouncing else { return }
         } else if notice == nil, resultsQuery == key {
@@ -258,7 +259,7 @@ final class SearchViewModel: ObservableObject {
         let requestSequence = searchRequestSequence
         notice = nil
         isSearching = true
-        inFlight = (key, debounce)
+        inFlight = (key, catalogRepository.scopeID, debounce)
         let debounceNanoseconds = self.debounceNanoseconds
         let sleeper = self.sleeper
 
@@ -274,7 +275,7 @@ final class SearchViewModel: ObservableObject {
                         finishSearch()
                         return
                     }
-                    inFlight = (key, false)
+                    inFlight = (key, catalogRepository.scopeID, false)
                 }
                 let cards = try await catalogRepository.search(query: key)
                 guard let self else { return }
