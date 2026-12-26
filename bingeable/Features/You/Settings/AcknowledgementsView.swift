@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// An open-source package linked into the app, with its licence as shipped in the package.
+/// Open-source work built into the app, a package or something inside one, with its licence.
 nonisolated struct Acknowledgement: Decodable, Hashable, Identifiable, Sendable {
     let name: String
     let license: String
@@ -18,8 +18,9 @@ nonisolated struct Acknowledgement: Decodable, Hashable, Identifiable, Sendable 
     }
 
     /// The licence with its fixed-width line breaks removed, so paragraphs wrap to the screen.
-    /// Blank lines still separate paragraphs and no words change. Licences kept inside a C comment
-    /// lose the comment markers, which would otherwise land in the middle of sentences.
+    /// Blank lines still separate paragraphs and no words change. Licences kept inside `/* ... */` or
+    /// `//` comments lose the comment markers, which would otherwise land in the middle of sentences.
+    /// So do lines drawn under a heading and boxes drawn with `*`.
     static func reflowed(_ text: String) -> String {
         withoutCommentMarkers(text)
             .split(whereSeparator: \.isEmpty)
@@ -27,13 +28,28 @@ nonisolated struct Acknowledgement: Decodable, Hashable, Identifiable, Sendable 
             .joined(separator: "\n\n")
     }
 
-    /// The trimmed lines of `text`, without the markers of any `/* ... */` block and the `====`
-    /// rules drawn inside one. Bullets outside a comment keep their `*`.
+    /// The trimmed lines of `text`, without the `//` that starts a line, the markers of any
+    /// `/* ... */` block and the `====` rules drawn inside one, heading underlines, and the edges of
+    /// boxes. Bullets outside a block or box keep their `*`.
     private static func withoutCommentMarkers(_ text: String) -> [String] {
         var isInComment = false
+        var isInBox = false
+        var previous = ""
         return text.split(separator: "\n", omittingEmptySubsequences: false).map { rawLine in
             var line = rawLine.trimmingCharacters(in: .whitespaces)
+            defer { previous = line }
             if !isInComment {
+                if isRule(line, of: "*") {
+                    isInBox.toggle()
+                    return ""
+                }
+                if isInBox {
+                    line = line.trimmingCharacters(in: CharacterSet(charactersIn: "* "))
+                } else if line.hasPrefix("//") {
+                    line = line.dropFirst(2).trimmingCharacters(in: .whitespaces)
+                }
+                // A rule on its own separates two licences, so it stays.
+                if !previous.isEmpty, isRule(line, of: "-") || isRule(line, of: "=") { return "" }
                 guard line.hasPrefix("/*") else { return line }
                 isInComment = true
                 line.removeFirst(2)
@@ -47,6 +63,10 @@ nonisolated struct Acknowledgement: Decodable, Hashable, Identifiable, Sendable 
             line = line.trimmingCharacters(in: .whitespaces)
             return line.allSatisfy { $0 == "=" } ? "" : line
         }
+    }
+
+    private static func isRule(_ line: String, of mark: Character) -> Bool {
+        line.count > 3 && line.allSatisfy { $0 == mark }
     }
 }
 
