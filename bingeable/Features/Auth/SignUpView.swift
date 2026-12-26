@@ -45,18 +45,12 @@ struct SignUpView: View {
                 }
                 .padding(.bottom, 16)
 
-                VStack(alignment: .leading, spacing: 6) {
-                    AuthPasswordField(
-                        password: $password,
-                        contentType: .newPassword,
-                        prompt: "At least \(SignUpRules.minPasswordLength) characters",
-                        focus: $focus,
-                        field: .password
-                    )
-                    .submitLabel(.join)
-                    .onSubmit(submit)
-                    passwordNote
-                }
+                AuthNewPasswordField(
+                    password: $password, submitLabel: .join,
+                    problem: showsFieldErrors ? passwordProblem?.message : nil,
+                    focus: $focus, field: .password
+                )
+                .onSubmit(submit)
 
                 if let errorMessage {
                     AuthMessage(text: errorMessage)
@@ -75,7 +69,7 @@ struct SignUpView: View {
                 .buttonStyle(AuthPillButtonStyle(kind: .primary, isBusy: isLoading))
                 .disabled(isLoading)
                 .accessibilityIdentifier("auth-submit")
-                .padding(.top, 24)
+                .padding(.top, 12)
 
                 switchLink
                     .padding(.top, 20)
@@ -90,17 +84,6 @@ struct SignUpView: View {
         .authScreenBackground()
         .navigationBarTitleDisplayMode(.inline)
         .announces(errorMessage)
-    }
-
-    /// The problem once errors show, otherwise the strength of what's typed so far.
-    @ViewBuilder
-    private var passwordNote: some View {
-        if showsFieldErrors, let passwordProblem {
-            AuthMessage(text: passwordProblem.message)
-                .accessibilityIdentifier("auth-password-error")
-        } else if !password.isEmpty {
-            PasswordStrengthLine(strength: SignUpRules.strength(password))
-        }
     }
 
     private var switchLink: some View {

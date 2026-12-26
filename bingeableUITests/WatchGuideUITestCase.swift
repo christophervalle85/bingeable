@@ -56,8 +56,24 @@ class WatchGuideUITestCase: XCTestCase {
         XCTAssertEqual(XCTWaiter.wait(for: [state], timeout: 6), .completed, file: file, line: line)
     }
 
-    func capture(_ name: String, _ app: XCUIApplication) {
-        let attachment = XCTAttachment(screenshot: app.screenshot())
+    /// The message about what was just done, at the top of the screen.
+    func expectNotice(_ text: String, in app: XCUIApplication, file: StaticString = #filePath, line: UInt = #line) {
+        let notice = app.staticTexts["app-notice"]
+        XCTAssertTrue(notice.wait(for: \.label, toEqual: text, timeout: 5), file: file, line: line)
+        XCTAssertLessThan(notice.frame.maxY, app.frame.height / 4, file: file, line: line)
+    }
+
+    /// iOS may ask to save a password, or to update one it has for the address from another test.
+    func dismissSavePasswordPrompt(_ app: XCUIApplication) {
+        for owner in [app, XCUIApplication(bundleIdentifier: "com.apple.springboard")] {
+            let notNow = owner.buttons["Not Now"]
+            if notNow.waitForExistence(timeout: 2) { notNow.tap() }
+        }
+    }
+
+    /// `wholeScreen` also shows what isn't the app's own, such as the keyboard.
+    func capture(_ name: String, _ app: XCUIApplication, wholeScreen: Bool = false) {
+        let attachment = XCTAttachment(screenshot: wholeScreen ? XCUIScreen.main.screenshot() : app.screenshot())
         attachment.name = name
         attachment.lifetime = .keepAlways
         add(attachment)

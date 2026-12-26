@@ -38,7 +38,7 @@ struct MainTabView: View {
                 .tabItem { Label("Search", systemImage: "magnifyingglass") }
                 .tag(Tab.search)
             root(path: $libraryPath) {
-                LibraryView(topVisits: libraryTopVisits)
+                LibraryView(topVisits: libraryTopVisits, isOpen: selection == .library)
                     // By show, or the page of one alert would stay when the next is tapped.
                     .navigationDestination(for: Show.self) { show in
                         ShowDetailView(seedShow: show, alertSeason: alertSeason?.showID == show.id ? alertSeason : nil)

@@ -35,7 +35,7 @@ final class DiscoverSuggestionsUITests: WatchGuideUITestCase {
             XCTAssertEqual(heading(in: app).frame, headingPlace, what)
         }
         saveButton.tap()
-        assertValue(saveButton, "Waiting")
+        assertValue(saveButton, "Saved")
         assertNothingMoved("Saving moves nothing.")
         Thread.sleep(forTimeInterval: untilAnswered)
         assertNothingMoved("Nor does the answer.")
@@ -70,25 +70,21 @@ final class DiscoverSuggestionsUITests: WatchGuideUITestCase {
         XCTAssertEqual(heading(in: app).label, "Because you saved Arcane")
     }
 
-    func testUndoKeepsTheRowForTheNextVisit() {
+    func testAShowSavedAgainKeepsTheRowForTheNextVisit() {
         let app = launch()
         save(arcane, in: app)
         Thread.sleep(forTimeInterval: untilAnswered)
         app.tabBars.buttons["Library"].tap()
-        let more = app.buttons["library-overflow-\(arcane)"]
-        XCTAssertTrue(more.waitForExistence(timeout: 5))
+        let bookmark = app.buttons["library-bookmark-\(arcane)"]
+        XCTAssertTrue(bookmark.waitForExistence(timeout: 5))
         app.tabBars.buttons["Discover"].tap()
         XCTAssertTrue(suggestions(in: app).waitForExistence(timeout: 5))
 
         app.tabBars.buttons["Library"].tap()
-        more.tap()
-        let remove = app.buttons["Remove from Library"]
-        XCTAssertTrue(remove.waitForExistence(timeout: 5))
-        remove.tap()
-        let undo = app.buttons["library-undo"]
-        XCTAssertTrue(undo.waitForExistence(timeout: 5))
-        undo.tap()
-        XCTAssertTrue(more.waitForExistence(timeout: 5))
+        bookmark.tap()
+        assertValue(bookmark, "Not saved")
+        bookmark.tap()
+        assertValue(bookmark, "Saved")
         app.tabBars.buttons["Discover"].tap()
         XCTAssertTrue(suggestions(in: app).waitForExistence(timeout: 5))
         XCTAssertEqual(heading(in: app).label, "Because you saved Arcane")
@@ -146,7 +142,7 @@ final class DiscoverSuggestionsUITests: WatchGuideUITestCase {
         XCTAssertTrue(card(firstSuggestion, in: app).label.contains("Small Hours"), card(firstSuggestion, in: app).label)
         XCTAssertTrue(card(longTitle, in: app).label.contains(longName), card(longTitle, in: app).label)
         saveButton.tap()
-        assertValue(saveButton, "Waiting")
+        assertValue(saveButton, "Saved")
         Thread.sleep(forTimeInterval: untilAnswered)
         visitAgain(app)
         show(heading(in: app), in: app)
@@ -178,13 +174,13 @@ final class DiscoverSuggestionsUITests: WatchGuideUITestCase {
         XCTAssertTrue(saveButton.waitForExistence(timeout: 8))
         show(saveButton, in: app)
         saveButton.tap()
-        assertValue(saveButton, "Waiting")
+        assertValue(saveButton, "Saved")
         Thread.sleep(forTimeInterval: untilAnswered)
         app.swipeUp()
         app.swipeUp()
         XCTAssertFalse(title(in: app).isHittable)
         app.tabBars.buttons["Library"].tap()
-        XCTAssertTrue(app.buttons["library-overflow-\(arcane)"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["library-bookmark-\(arcane)"].waitForExistence(timeout: 5))
         app.tabBars.buttons["Discover"].tap()
         XCTAssertFalse(title(in: app).wait(for: \.isHittable, toEqual: true, timeout: 3))
     }
@@ -227,7 +223,7 @@ final class DiscoverSuggestionsUITests: WatchGuideUITestCase {
     /// Goes to the Library and comes back.
     private func visitAgain(_ app: XCUIApplication) {
         app.tabBars.buttons["Library"].tap()
-        XCTAssertTrue(app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'library-overflow-'")).firstMatch
+        XCTAssertTrue(app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'library-bookmark-'")).firstMatch
             .waitForExistence(timeout: 5))
         app.tabBars.buttons["Discover"].tap()
         XCTAssertTrue(app.descendants(matching: .any)["discover-section-ready"].waitForExistence(timeout: 5))
@@ -238,7 +234,7 @@ final class DiscoverSuggestionsUITests: WatchGuideUITestCase {
         let button = app.buttons["discover-ready-save-\(id)"]
         show(button, in: app)
         button.tap()
-        assertValue(button, "Waiting")
+        assertValue(button, "Saved")
     }
 
     /// The first rows from top to bottom. Ends at the top of the page.

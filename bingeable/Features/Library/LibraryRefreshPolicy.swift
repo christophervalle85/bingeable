@@ -6,16 +6,16 @@ nonisolated enum LibraryRefreshPolicy {
     /// Saved season checks older than this are redone (the server's `SEASON_COPY_MAX_AGE`).
     static let seasonReuseMaxAge: TimeInterval = 14 * 86_400
 
-    /// `now` for a show with no saved entry, unverified seasons outside Finished, or a
+    /// `now` for a show with no saved entry, unverified seasons (unless they aren't needed), or a
     /// `lastCheckedAt` in the future; otherwise the earliest of its tier's next refresh, its next
     /// air date after the last check, and its evidence expiry if that is after the last check. A
     /// season that hadn't started here yet makes the show due when it does.
     static func dueAt(
-        _ entry: LibraryReadinessEntry?, shelf: LibraryShelf, now: Date, timeZone: TimeZone = .current
+        _ entry: LibraryReadinessEntry?, needsSeasons: Bool = true, now: Date, timeZone: TimeZone = .current
     ) -> Date {
         guard let entry else { return now }
         let seasonsVerified = entry.completedSeasons != nil && entry.seasonsVerifiedAt != nil
-        if !seasonsVerified, shelf != .finished { return now }
+        if !seasonsVerified, needsSeasons { return now }
         let checked = entry.lastCheckedAt
         guard checked <= now else { return now }
 

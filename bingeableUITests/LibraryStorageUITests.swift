@@ -241,7 +241,7 @@ final class LibraryStorageUITests: WatchGuideUITestCase {
 
         save([94605], in: app)
         expect("Couldn\u{2019}t save this show.")
-        XCTAssertEqual(app.buttons["discover-save-94605"].firstMatch.label, "Save to library")
+        XCTAssertEqual(app.buttons["discover-save-94605"].firstMatch.label, "Save Arcane to library")
         capture("Not saved, Discover", app)
         app.buttons["change-not-saved-dismiss"].tap()
         XCTAssertTrue(notice.waitForNonExistence(timeout: 5))
@@ -251,21 +251,20 @@ final class LibraryStorageUITests: WatchGuideUITestCase {
         openLibrary(app)
         let row = app.buttons["library-row-9900000"]
         XCTAssertTrue(row.waitForExistence(timeout: 5))
-        manageHarborNine("Move to Finished", in: app)
-        expect("Couldn\u{2019}t move this show.")
-        XCTAssertFalse(app.buttons["library-undo"].exists)
-        capture("Not moved, Library", app)
-        manageHarborNine("Remove from Library", in: app)
-        expect("Couldn\u{2019}t remove this show.")
-        XCTAssertTrue(row.exists)
-        XCTAssertFalse(app.buttons["library-undo"].exists)
+        let bookmark = app.buttons["library-bookmark-9900000"]
+        for _ in 1...2 {
+            bookmark.tap()
+            expect("Couldn\u{2019}t remove this show.")
+            assertValue(bookmark, "Saved")
+            XCTAssertFalse(app.staticTexts["app-notice"].exists)
+        }
         capture("Not removed, Library", app)
 
         // Saving works again.
-        manageHarborNine("Remove from Library", in: app)
-        XCTAssertTrue(app.buttons["library-undo"].waitForExistence(timeout: 5))
-        XCTAssertTrue(notice.waitForNonExistence(timeout: 5))
-        XCTAssertFalse(row.exists)
+        bookmark.tap()
+        expectNotice("Removed Harbor Nine from your library.", in: app)
+        XCTAssertFalse(notice.exists)
+        assertValue(bookmark, "Not saved")
         app = launch(storage: "keep")
         openLibrary(app)
         XCTAssertTrue(app.buttons["library-row-9900001"].waitForExistence(timeout: 5))
@@ -282,24 +281,23 @@ final class LibraryStorageUITests: WatchGuideUITestCase {
         capture("Account's shows not saved, Library", app)
     }
 
-    func testAnUndoThatCannotBeSavedCanBeTriedAgain() {
+    func testSavingAgainCanBeTriedAgain() {
         launchAsGuest(storage: "earlier=2")
         let app = launch(storage: "keep,savesFirst=1,cantSave=1")
         openLibrary(app)
         let row = app.buttons["library-row-9900000"]
         XCTAssertTrue(row.waitForExistence(timeout: 5))
-        manageHarborNine("Remove from Library", in: app)
-        let undo = app.buttons["library-undo"]
-        XCTAssertTrue(undo.waitForExistence(timeout: 5))
-        XCTAssertFalse(row.exists)
-        undo.tap()
+        let bookmark = app.buttons["library-bookmark-9900000"]
+        bookmark.tap()
+        assertValue(bookmark, "Not saved")
+        bookmark.tap()
         XCTAssertTrue(app.staticTexts["change-not-saved"].waitForExistence(timeout: 5))
-        XCTAssertFalse(row.exists)
-        XCTAssertTrue(undo.exists)
-        capture("Undo not saved, Library", app)
-        undo.tap()
-        XCTAssertTrue(row.waitForExistence(timeout: 5))
-        XCTAssertTrue(undo.waitForNonExistence(timeout: 5))
+        XCTAssertFalse(app.staticTexts["app-notice"].exists, "What was removed before is old news.")
+        assertValue(bookmark, "Not saved")
+        capture("Not saved again, Library", app)
+        bookmark.tap()
+        assertValue(bookmark, "Saved")
+        expectNotice("Saved Harbor Nine to your library.", in: app)
         XCTAssertFalse(app.staticTexts["change-not-saved"].exists)
     }
 
@@ -316,10 +314,9 @@ final class LibraryStorageUITests: WatchGuideUITestCase {
         shelf.tap()
         let notice = app.staticTexts["change-not-saved"]
         XCTAssertTrue(notice.waitForExistence(timeout: 5))
-        XCTAssertEqual(notice.label, "Couldn\u{2019}t move this show. Try again.")
+        XCTAssertEqual(notice.label, "Couldn\u{2019}t remove this show. Try again.")
         XCTAssertEqual(shelf.label, label)
-        XCTAssertFalse(app.staticTexts["Marked as finished."].exists)
-        capture("Not moved, Show Detail", app)
+        capture("Not removed, Show Detail", app)
         let back = app.navigationBars.buttons.firstMatch
         XCTAssertTrue(back.isHittable)
         XCTAssertGreaterThanOrEqual(notice.frame.minY, back.frame.maxY)
@@ -422,14 +419,6 @@ final class LibraryStorageUITests: WatchGuideUITestCase {
         let tab = app.tabBars.buttons["Library"]
         XCTAssertTrue(tab.wait(for: \.isHittable, toEqual: true, timeout: 10), line: line)
         tab.tap()
-    }
-
-    private func manageHarborNine(_ action: String, in app: XCUIApplication, line: UInt = #line) {
-        let manage = app.buttons["Manage Harbor Nine"].firstMatch
-        XCTAssertTrue(manage.wait(for: \.isHittable, toEqual: true, timeout: 5), line: line)
-        manage.tap()
-        XCTAssertTrue(app.buttons[action].wait(for: \.isHittable, toEqual: true, timeout: 5), line: line)
-        app.buttons[action].tap()
     }
 
     private func openDeleteSheet(_ app: XCUIApplication, line: UInt = #line) {

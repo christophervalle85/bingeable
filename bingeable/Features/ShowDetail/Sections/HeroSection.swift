@@ -8,7 +8,6 @@ struct ShowDetailHeroSection: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @ObservedObject var viewModel: ShowDetailViewModel
-    @Binding var undo: ShowDetailShelfChange?
     /// The whole cover's height, including the part under the bars.
     let coverHeight: CGFloat
     /// The status and navigation bars' height, which the image runs under.
@@ -31,7 +30,7 @@ struct ShowDetailHeroSection: View {
                 .contentTransition(reduceMotion ? .opacity : .numericText())
                 .animation(reduceMotion ? .easeInOut(duration: 0.2) : .smooth(duration: 0.45), value: releaseDescription)
 
-            ShowDetailShelfControl(show: viewModel.show, undo: $undo)
+            ShowDetailSaveButton(show: viewModel.show)
                 .padding(.top, 4)
         }
         .foregroundStyle(.white)
