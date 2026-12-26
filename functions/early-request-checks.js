@@ -1,7 +1,8 @@
 "use strict";
 
 // Answers a request by its headers when its body is compressed or declared
-// larger than the function accepts, before anything reads that body.
+// larger than the function accepts, before anything reads that body. A body
+// whose length isn't declared is counted as it is read, up to the same limit.
 //
 // By the time a handler runs, the body has been read. This module is loaded
 // before the server is created, so it waits for the server's first request and
@@ -16,10 +17,32 @@ const {createOutcomeReporter} = require("./account-request");
 const REQUEST_START = "http.server.request.start";
 const OUTCOMES = Object.freeze({413: "too_large", 415: "encoded"});
 
-/** The status to refuse a request with, or null. A length that isn't declared is left to the handler. */
+/** The status to refuse a request with by its headers, or null. */
 function refusalStatus(headers, maxBodyBytes) {
   if ((headers["content-encoding"] || "identity").toLowerCase() !== "identity") return 415;
   return Number(headers["content-length"]) > maxBodyBytes ? 413 : null;
+}
+
+/**
+ * Counts a body as its reader gets it, and calls `refuse` when it passes the
+ * limit. After that piece the reader hears nothing more, neither an end nor an
+ * error, so it never hands the request on.
+ */
+function limitBody(req, maxBodyBytes, refuse) {
+  let bytes = 0;
+  // Listening for data starts the body, so this waits until the reader does. A
+  // listener added here goes in front of the reader's own.
+  req.on("newListener", function readerAdded(event) {
+    if (event !== "data") return;
+    req.removeListener("newListener", readerAdded);
+    req.on("data", chunk => {
+      bytes += chunk.length;
+      if (bytes <= maxBodyBytes) return;
+      // The body keeps flowing with no one listening, which discards the rest.
+      for (const name of ["data", "end", "aborted", "error", "close"]) req.removeAllListeners(name);
+      refuse();
+    });
+  });
 }
 
 /**
@@ -33,7 +56,7 @@ function createEarlyChecks({target, deployed, log}) {
   let reported = false;
 
   function check(maxBodyBytes) {
-    const reporter = createOutcomeReporter({message: "Request refused before its body was read", log});
+    const reporter = createOutcomeReporter({message: "Request refused because of its body", log});
     const servers = new WeakSet();
     subscribe(REQUEST_START, message => {
       try {
@@ -42,18 +65,20 @@ function createEarlyChecks({target, deployed, log}) {
         const listeners = server.listeners("request");
         server.removeAllListeners("request");
         server.on("request", (req, res) => {
+          // The connection stays open unless the caller asked otherwise: Node
+          // discards the rest of the body, for as long as it lets a request
+          // take, and the answer isn't lost to a reset.
+          const refuse = status => {
+            res.statusCode = status;
+            res.end();
+            reporter.count(OUTCOMES[status]);
+            reporter.flush();
+          };
           const status = refusalStatus(req.headers, maxBodyBytes);
-          if (status === null) {
-            checked.add(req);
-            for (const listener of listeners) listener.call(server, req, res);
-            return;
-          }
-          // The connection stays open: Node discards the unread body, and the
-          // answer isn't lost to a reset.
-          res.statusCode = status;
-          res.end();
-          reporter.count(OUTCOMES[status]);
-          reporter.flush();
+          if (status !== null) return refuse(status);
+          if (req.headers["content-length"] === undefined) limitBody(req, maxBodyBytes, () => refuse(413));
+          checked.add(req);
+          for (const listener of listeners) listener.call(server, req, res);
         });
         servers.add(server);
       } catch {
