@@ -360,26 +360,17 @@ private struct PasswordResetNewPasswordStep: View {
                     .accessibilityIdentifier("reset-account-email")
             }
 
-            VStack(alignment: .leading, spacing: 6) {
-                AuthPasswordField(
-                    password: $model.newPassword, label: "New password", identifier: "reset-new-password",
-                    contentType: .newPassword, prompt: "At least \(SignUpRules.minPasswordLength) characters",
-                    focus: $focus, field: .password
-                )
-                .submitLabel(.next)
-                .onSubmit { focus = .confirmation }
-                if let problem = model.passwordProblem {
-                    AuthMessage(text: problem)
-                        .accessibilityIdentifier("reset-password-error")
-                } else if !model.newPassword.isEmpty {
-                    PasswordStrengthLine(strength: SignUpRules.strength(model.newPassword))
-                }
-            }
+            AuthNewPasswordField(
+                password: $model.newPassword, label: "New password", identifier: "reset-new-password",
+                problem: model.passwordProblem, focus: $focus, field: .password,
+                onSuggested: { model.confirmation = $0 }
+            )
+            .onSubmit { focus = .confirmation }
 
             VStack(alignment: .leading, spacing: 6) {
                 AuthPasswordField(
                     password: $model.confirmation, label: "Confirm new password", identifier: "reset-confirm-password",
-                    contentType: .newPassword, focus: $focus, field: .confirmation
+                    contentType: .password, focus: $focus, field: .confirmation
                 )
                 .submitLabel(.go)
                 .onSubmit(save)

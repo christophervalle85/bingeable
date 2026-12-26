@@ -107,6 +107,26 @@ final class PasswordResetUITests: WatchGuideUITestCase {
         XCTAssertTrue(app.secureTextFields["reset-new-password"].waitForExistence(timeout: 5))
     }
 
+    func testASuggestedPasswordFillsBothFields() {
+        let app = openReset()
+        sendCode(app)
+        app.typeText("12345678")
+        XCTAssertTrue(app.secureTextFields["reset-new-password"].waitForExistence(timeout: 5))
+        let fill = app.buttons["Fill Strong Password"]
+        XCTAssertFalse(fill.waitForExistence(timeout: 3), "It would take the keyboard's place.")
+        capture("Reset step 3, empty", app, wholeScreen: true)
+        app.buttons["reset-new-password-suggest"].tap()
+        XCTAssertTrue(fill.waitForExistence(timeout: 5))
+        capture("Reset step 3, strong password suggested", app, wholeScreen: true)
+        fill.tap()
+        XCTAssertTrue(element("auth-password-strength", in: app).waitForExistence(timeout: 5))
+        capture("Reset step 3, strong password filled", app, wholeScreen: true)
+        dismissSavePasswordPrompt(app)
+        // Nobody can repeat a password they never saw.
+        save(app, title: "Save and sign in")
+        XCTAssertTrue(app.tabBars.buttons["You"].waitForExistence(timeout: 8), "Both fields hold it.")
+    }
+
     func testMismatchedPasswordsAreCaughtAndLeavingAsksFirst() {
         let app = openReset()
         sendCode(app)
@@ -222,7 +242,6 @@ final class PasswordResetUITests: WatchGuideUITestCase {
         capture("Large text wrong code", app)
         typeCode("12345678", in: app)
         XCTAssertTrue(app.secureTextFields["reset-new-password"].waitForExistence(timeout: 5))
-        dismissStrongPassword(app)
         capture("Large text step 3", app)
         app.swipeUp()
         capture("Large text step 3 scrolled", app)
@@ -295,12 +314,9 @@ final class PasswordResetUITests: WatchGuideUITestCase {
     }
 
     private func enter(_ password: String, confirm: String, in app: XCUIApplication) {
-        dismissStrongPassword(app)
         for (identifier, text) in [("reset-new-password", password), ("reset-confirm-password", confirm)] {
             let field = app.secureTextFields[identifier]
             field.tap()
-            dismissStrongPassword(app)
-            if (field.value(forKey: "hasKeyboardFocus") as? Bool) != true { field.tap() }
             field.typeText(text)
         }
     }
@@ -310,21 +326,6 @@ final class PasswordResetUITests: WatchGuideUITestCase {
         XCTAssertEqual(save.label, title)
         show(save, in: app)
         save.tap()
-    }
-
-    /// Closes the system's "Use Strong Password" sheet if it appears, since it takes the typing.
-    private func dismissStrongPassword(_ app: XCUIApplication) {
-        let fill = app.buttons["Fill Strong Password"]
-        guard fill.waitForExistence(timeout: 2) else { return }
-        let close = app.buttons.matching(NSPredicate(format: "label IN %@", ["Close", "Dismiss", "close"])).firstMatch
-        if close.exists {
-            close.tap()
-        } else {
-            let frame = fill.frame
-            app.coordinate(withNormalizedOffset: .zero)
-                .withOffset(CGVector(dx: frame.maxX, dy: frame.minY - 300)).tap()
-        }
-        XCTAssertTrue(fill.waitForNonExistence(timeout: 5))
     }
 
     private func swipeDown(_ app: XCUIApplication) {

@@ -422,6 +422,77 @@ struct AuthPasswordField<Focus: Hashable>: View {
     }
 }
 
+/// A field for a password the person makes up. The keyboard opens as usual: iOS's own "Use Strong
+/// Password?" panel, which takes the keyboard's place, only opens with the button under the field.
+struct AuthNewPasswordField<Focus: Hashable>: View {
+    @Binding var password: String
+    var label = "Password"
+    var identifier = "auth-password"
+    var submitLabel = SubmitLabel.next
+    /// What is wrong with the password, once errors show.
+    let problem: String?
+    let focus: FocusState<Focus?>.Binding
+    let field: Focus
+    /// Called with a password that iOS filled in, which nobody has typed and could repeat.
+    var onSuggested: (String) -> Void = { _ in }
+
+    /// The panel belongs to a field for new passwords, so this is one only while it is asked for.
+    @State private var isSuggesting = false
+    /// iOS only looks at what a field is for when the field is new, so the field is replaced then.
+    /// Never with text in it: iOS would take that for a finished form, and offer to save it.
+    @State private var fieldID = 0
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            AuthPasswordField(
+                password: $password, label: label, identifier: identifier,
+                contentType: isSuggesting ? .newPassword : .password,
+                prompt: "At least \(SignUpRules.minPasswordLength) characters", focus: focus, field: field
+            )
+            .id(fieldID)
+            .submitLabel(submitLabel)
+            if let problem {
+                AuthMessage(text: problem)
+                    .accessibilityIdentifier("\(identifier)-error")
+            }
+            // One slot, so that the screen doesn't move with the first letter.
+            Group {
+                if password.isEmpty {
+                    Button("Suggest a strong password", action: suggest)
+                        .buttonStyle(AuthTextButtonStyle())
+                        .accessibilityIdentifier("\(identifier)-suggest")
+                } else if problem == nil {
+                    PasswordStrengthLine(strength: SignUpRules.strength(password))
+                }
+            }
+            .frame(minHeight: 44)
+        }
+        .onChange(of: focus.wrappedValue) { old, _ in
+            if old == field, isSuggesting, password.isEmpty { replaceField(suggesting: false) }
+        }
+        .onChange(of: password) { old, new in
+            if isSuggesting, old.isEmpty, new.count > 1 { onSuggested(new) }
+        }
+    }
+
+    private func replaceField(suggesting: Bool) {
+        isSuggesting = suggesting
+        fieldID += 1
+    }
+
+    /// Only offered while the field is empty.
+    private func suggest() {
+        focus.wrappedValue = nil
+        Task {
+            // The old field has to let go of the focus, and the new one has to be there to get it.
+            try? await Task.sleep(for: .milliseconds(50))
+            replaceField(suggesting: true)
+            try? await Task.sleep(for: .milliseconds(50))
+            focus.wrappedValue = field
+        }
+    }
+}
+
 extension View {
     /// Reads a new inline message aloud with VoiceOver; the text stays on screen.
     func announces(_ message: String?) -> some View {
