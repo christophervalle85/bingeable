@@ -70,6 +70,8 @@ actor CatalogRequestCredentials {
     private var latestRefresh: Task<CatalogCredentials, Error>?
     /// The forced refresh that hasn't finished yet, if any.
     private var inFlightRefresh: Task<CatalogCredentials, Error>?
+    /// Whose request started the latest refresh, if it said so.
+    private var refreshOwner: String?
     /// When the cooldown started: a retry with refreshed tokens also got a 401, or a forced
     /// refresh changed nothing.
     private var cooldownStartedAt: ContinuousClock.Instant?
@@ -85,13 +87,14 @@ actor CatalogRequestCredentials {
     }
 
     /// Tokens for a new request. While a forced refresh is in flight, waits for it, so a
-    /// request issued during a refresh carries the new tokens and shares that refresh. Unless they
-    /// are someone else's, because the account changed meanwhile.
+    /// request issued during a refresh carries the new tokens and shares that refresh. Unless it was
+    /// started for someone else, or its tokens are theirs, because the account changed meanwhile.
     func current() async throws -> Issued {
-        if let inFlightRefresh {
+        let owner = CatalogRequestOwner.scopeID
+        if let inFlightRefresh, owner == nil || refreshOwner == nil || owner == refreshOwner {
             let refreshGeneration = generation
             let credentials = try await inFlightRefresh.value
-            if CatalogRequestOwner.scopeID.map({ CatalogTokenOwner.isOwner($0, of: credentials.idToken) }) ?? true {
+            if owner.map({ CatalogTokenOwner.isOwner($0, of: credentials.idToken) }) ?? true {
                 return Issued(credentials: credentials, generation: refreshGeneration)
             }
         }
@@ -116,6 +119,7 @@ actor CatalogRequestCredentials {
             let refresh = Task { [provider] in try await provider.credentials(forceRefresh: true) }
             latestRefresh = refresh
             inFlightRefresh = refresh
+            refreshOwner = CatalogRequestOwner.scopeID
             let result = await refresh.result
             if inFlightRefresh == refresh { inFlightRefresh = nil }
             credentials = try result.get()
