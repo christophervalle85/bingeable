@@ -103,7 +103,7 @@ struct bingeableApp: App {
         let libraryRefreshCoordinator = LibraryRefreshCoordinator(
             viewModel: libraryViewModel,
             libraryStore: libraryStore,
-            repository: appContainer.showRepository,
+            repository: appContainer.sharedShowRepository,
             persistence: readinessStore,
             isEnabled: !AppConfiguration.isRunningUnderXCTest && !AppConfiguration.isRunningInPreviewHost,
             now: { .now },

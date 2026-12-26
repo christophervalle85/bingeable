@@ -238,7 +238,13 @@ nonisolated struct CatalogShowDetailClient: ShowDetailSource {
         let data: Data
         let response: URLResponse
         do {
-            (data, response) = try await CatalogFunctionEndpoint.sendAuthorized(request, credentials: credentials, send: send)
+            (data, response) = try await CatalogFunctionEndpoint.sendAuthorized(request, credentials: credentials) { request in
+                // Fetching the tokens can take a while, and someone else may be signed in by now.
+                if let owner = CatalogRequestOwner.scopeID, !CatalogTokenOwner.isOwner(owner, of: request) {
+                    throw CancellationError()
+                }
+                return try await send(request)
+            }
         } catch is CancellationError {
             throw CancellationError()
         } catch let error as URLError {
@@ -279,12 +285,14 @@ nonisolated struct CatalogShowDetailClient: ShowDetailSource {
     }
 }
 
-/// Coalesces detail requests per show and region, and keeps each finished response briefly
+/// Coalesces one person's detail requests per show and region, and keeps each finished response briefly
 /// so the providers lookup that follows a detail load doesn't make a second request.
 private actor DetailExchange {
     private struct Key: Hashable {
         let id: Int
         let region: String
+        /// Someone else's request can end without being sent.
+        let owner = CatalogRequestOwner.scopeID
     }
 
     private struct Retained {

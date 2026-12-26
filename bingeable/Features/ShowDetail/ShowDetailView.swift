@@ -123,9 +123,9 @@ private struct ShowDetailScreen: View {
     }
 
     /// Loads with the app-wide Retry-After hold, shared with the Library's refreshes.
-    private func load(force: Bool = false) async {
+    private func load(using repository: any ShowRepository, force: Bool = false) async {
         viewModel.retryHold = appContainer.retryAfterHold
-        await viewModel.load(using: appContainer.showRepository, force: force)
+        await viewModel.load(using: repository, force: force)
     }
 
     var body: some View {
@@ -289,7 +289,7 @@ private struct ShowDetailScreen: View {
             if let undo { ShowDetailUndoBar(change: undo, undo: $undo) }
         }
         .refreshReadiness(for: [viewModel.show]) {
-            await load()
+            await load(using: appContainer.showRepository)
         }
         .task(id: sessionManager.profileScopeIdentifier) {
             _ = profileSettings.load(scope: profileScope)
@@ -313,8 +313,10 @@ private struct ShowDetailScreen: View {
         .refreshable {
             isRefreshing = true
             defer { isRefreshing = false }
-            await load(force: true)
-            await viewModel.loadWatchAvailability(using: appContainer.showRepository, force: true)
+            // One for both: someone else may be using the app once the first is done.
+            let repository = appContainer.showRepository
+            await load(using: repository, force: true)
+            await viewModel.loadWatchAvailability(using: repository, force: true)
         }
     }
 

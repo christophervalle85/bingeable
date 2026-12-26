@@ -85,11 +85,15 @@ actor CatalogRequestCredentials {
     }
 
     /// Tokens for a new request. While a forced refresh is in flight, waits for it, so a
-    /// request issued during a refresh carries the new tokens and shares that refresh.
+    /// request issued during a refresh carries the new tokens and shares that refresh. Unless they
+    /// are someone else's, because the account changed meanwhile.
     func current() async throws -> Issued {
         if let inFlightRefresh {
             let refreshGeneration = generation
-            return Issued(credentials: try await inFlightRefresh.value, generation: refreshGeneration)
+            let credentials = try await inFlightRefresh.value
+            if CatalogRequestOwner.scopeID.map({ CatalogTokenOwner.isOwner($0, of: credentials.idToken) }) ?? true {
+                return Issued(credentials: credentials, generation: refreshGeneration)
+            }
         }
         let issuedGeneration = generation
         return Issued(credentials: try await provider.credentials(forceRefresh: false), generation: issuedGeneration)

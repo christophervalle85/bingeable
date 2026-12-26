@@ -5,7 +5,13 @@ import SwiftUI
 @MainActor
 final class AppContainer: ObservableObject {
     let sessionManager: SessionManager
-    let showRepository: any ShowRepository
+    /// For everyone who uses the app. Anything that asks for shows goes through a
+    /// `PersonalShowRepository`, such as `showRepository`.
+    let sharedShowRepository: any ShowRepository
+    /// For whoever is using the app now. Get it once for each thing they do, and don't keep it.
+    var showRepository: any ShowRepository {
+        PersonalShowRepository(base: sharedShowRepository, scopeID: sessionManager.authState.libraryScopeIdentifier)
+    }
     let librarySyncService: any LibrarySyncServicing
     /// Syncs a signed-in account's profile with `users/{uid}`. A no-op in local-only runs.
     let profileSyncService: any ProfileSyncServicing
@@ -147,20 +153,20 @@ final class AppContainer: ObservableObject {
 
 #if DEBUG
         if let scripted = LibraryStorageUITestScript.current?.makeRepository() {
-            showRepository = scripted
+            sharedShowRepository = scripted
             hasTMDBAPIKey = false
             return
         }
         if useFixtureRepositoryForUITests
             || (AppConfiguration.isRunningInPreviewHost && AppConfiguration.discoverPreviewUseFixtureRepository) {
-            showRepository = PreviewShowRepository(
+            sharedShowRepository = PreviewShowRepository(
                 includeRegionalOffers: useFixtureRepositoryForUITests && environment["UI_TEST_REGIONAL_OFFERS"] == "1"
             )
             hasTMDBAPIKey = false
             return
         }
         if let local = launch.localRepository() {
-            showRepository = local
+            sharedShowRepository = local
             hasTMDBAPIKey = false
             return
         }
@@ -168,7 +174,7 @@ final class AppContainer: ObservableObject {
         let apiKey = localCredentials ? nil : AppConfiguration.tmdbAPIKey
         let detailCache = ShowDetailCache(inMemory: localCredentials)
         let client = TMDBClient(apiKey: apiKey)
-        self.showRepository = TMDBShowRepository(
+        self.sharedShowRepository = TMDBShowRepository(
             client: client,
             detailSource: Self.makeDetailSource(
                 usesCatalog: detail,
