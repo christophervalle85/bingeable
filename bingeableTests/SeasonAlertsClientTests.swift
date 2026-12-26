@@ -7,6 +7,10 @@ import Testing
 /// The season alerts request, its answers, the device keys and what an alert may say.
 struct SeasonAlertsClientTests {
     private let saved = Date(timeIntervalSince1970: 1_790_000_000.5)
+    /// The rest of a guest's ID token: the claims, and a signature nobody here checks.
+    private static let guestClaims = "."
+        + Data(#"{"sub":"anonymous-1","firebase":{"sign_in_provider":"anonymous"}}"#.utf8).base64EncodedString()
+        .replacingOccurrences(of: "=", with: "") + ".signature"
 
     // MARK: - Requests
 
@@ -16,12 +20,12 @@ struct SeasonAlertsClientTests {
         try await client(transport).set(SeasonAlertsRegistration(
             deviceKey: "new-key", replaces: "old-key", registration: "fcm", timeZone: "America/New_York",
             shows: [.init(id: 7, savedAt: saved), .init(id: 9, savedAt: saved.addingTimeInterval(1))]
-        )) { true }
+        ), for: "guest") { true }
         let request = try #require(await transport.requests.first)
         #expect(request.url?.absoluteString == "https://alerts.example/seasonAlerts")
         #expect(request.httpMethod == "POST")
         #expect(request.value(forHTTPHeaderField: "Content-Type") == "application/json")
-        #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer id-0")
+        #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer id-0\(Self.guestClaims)")
         #expect(request.value(forHTTPHeaderField: "X-Firebase-AppCheck") == "check-0")
         let body = try JSONSerialization.jsonObject(with: #require(request.httpBody)) as? NSDictionary
         #expect(body == [
@@ -33,7 +37,7 @@ struct SeasonAlertsClientTests {
     @Test("Without an earlier key, the field is left out")
     func setWithoutReplaces() async throws {
         let transport = Transport(body: #"{"status":"on"}"#)
-        try await client(transport).set(registration([]), if: { true })
+        try await client(transport).set(registration([]), for: "guest", if: { true })
         let body = try #require(await transport.requests.first?.httpBody)
         let fields = try #require(JSONSerialization.jsonObject(with: body) as? [String: Any])
         #expect(fields.keys.sorted() == ["action", "deviceKey", "registration", "registrationKind", "shows", "timeZone"])
@@ -51,7 +55,7 @@ struct SeasonAlertsClientTests {
         #expect(registration.shows.count == 1_000)
         #expect(registration.shows.first?.id == 100_001_199)
         #expect(registration.shows.last?.id == 100_000_200)
-        try await client(transport).set(registration, if: { true })
+        try await client(transport).set(registration, for: "guest", if: { true })
         #expect(try #require(await transport.requests.first?.httpBody).count <= 32 * 1_024)
     }
 
@@ -86,7 +90,7 @@ struct SeasonAlertsClientTests {
     ])
     func answers(status: Int, body: String, expected: SeasonAlertsError) async {
         let transport = Transport(status: status, body: body, headers: ["Retry-After": "40"])
-        await #expect(throws: expected) { try await client(transport).set(registration([]), if: { true }) }
+        await #expect(throws: expected) { try await client(transport).set(registration([]), for: "guest", if: { true }) }
         #expect(await transport.requests.count == 1)
     }
 
@@ -94,7 +98,8 @@ struct SeasonAlertsClientTests {
     func nothingSent(hasToken: Bool) async {
         let transport = Transport(body: #"{"status":"on"}"#)
         await #expect(throws: hasToken ? SeasonAlertsError.outdated : .unauthenticated) {
-            try await client(transport, tokens: ScriptedCredentialProvider(idTokens: hasToken)).set(registration([])) { !hasToken }
+            let tokens = ScriptedCredentialProvider(idTokens: hasToken, claims: Self.guestClaims)
+            try await client(transport, tokens: tokens).set(registration([]), for: "guest") { !hasToken }
         }
         #expect(await transport.requests.isEmpty)
     }
@@ -104,7 +109,7 @@ struct SeasonAlertsClientTests {
         let transport = Transport(status: 401)
         let checks = await Checks(answers: [true, false])
         await #expect(throws: SeasonAlertsError.outdated) {
-            try await client(transport).set(registration([])) { checks.next() }
+            try await client(transport).set(registration([]), for: "guest") { checks.next() }
         }
         #expect(await transport.requests.count == 1)
     }
@@ -113,14 +118,14 @@ struct SeasonAlertsClientTests {
     func tooLong() async {
         let slow = SeasonAlertsClient(
             endpoint: { URL(string: "https://alerts.example/seasonAlerts") },
-            credentials: CatalogRequestCredentials(provider: ScriptedCredentialProvider()),
+            credentials: CatalogRequestCredentials(provider: ScriptedCredentialProvider(claims: Self.guestClaims)),
             send: {
                 try await Task.sleep(for: .seconds(2))
                 return try await Transport(body: #"{"status":"on"}"#).respond(to: $0)
             },
             timeLimit: .milliseconds(50)
         )
-        await #expect(throws: SeasonAlertsError.noAnswer) { try await slow.set(registration([])) { true } }
+        await #expect(throws: SeasonAlertsError.noAnswer) { try await slow.set(registration([]), for: "guest") { true } }
         await #expect(throws: SeasonAlertsError.noAnswer) { try await slow.remove(deviceKey: "k") }
         #expect(SeasonAlertsClient.timeLimit == .seconds(20))
     }
@@ -146,18 +151,19 @@ struct SeasonAlertsClientTests {
     @Test("An expired sign-in is renewed once")
     func unauthenticated() async {
         let transport = Transport(status: 401, body: #"{"error":"unauthenticated"}"#)
-        await #expect(throws: SeasonAlertsError.unauthenticated) { try await client(transport).set(registration([]), if: { true }) }
-        #expect(await transport.requests.map { $0.value(forHTTPHeaderField: "Authorization") } == ["Bearer id-0", "Bearer id-1"])
+        await #expect(throws: SeasonAlertsError.unauthenticated) { try await client(transport).set(registration([]), for: "guest", if: { true }) }
+        #expect(await transport.requests.map { $0.value(forHTTPHeaderField: "Authorization") }
+            == ["Bearer id-0\(Self.guestClaims)", "Bearer id-1\(Self.guestClaims)"])
     }
 
     @Test("No connection means no answer, for the call and for the tokens it needs")
     func offline() async {
         await #expect(throws: SeasonAlertsError.noAnswer) {
-            try await client(Transport(failure: .timedOut)).set(registration([]), if: { true })
+            try await client(Transport(failure: .timedOut)).set(registration([]), for: "guest", if: { true })
         }
         let transport = Transport()
         await #expect(throws: SeasonAlertsError.noAnswer) {
-            try await client(transport, tokens: ScriptedCredentialProvider(offline: true)).set(registration([]), if: { true })
+            try await client(transport, tokens: ScriptedCredentialProvider(offline: true)).set(registration([]), for: "guest", if: { true })
         }
         #expect(await transport.requests.isEmpty)
         await #expect(throws: SeasonAlertsError.noAnswer) {
@@ -252,7 +258,7 @@ struct SeasonAlertsClientTests {
     }
 
     private func client(
-        _ transport: Transport, tokens: ScriptedCredentialProvider = ScriptedCredentialProvider()
+        _ transport: Transport, tokens: ScriptedCredentialProvider = ScriptedCredentialProvider(claims: guestClaims)
     ) -> SeasonAlertsClient {
         SeasonAlertsClient(
             endpoint: { URL(string: "https://alerts.example/seasonAlerts") },

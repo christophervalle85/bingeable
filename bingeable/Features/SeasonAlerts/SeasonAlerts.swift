@@ -549,11 +549,7 @@ final class SeasonAlerts: ObservableObject {
         guard isOn, isInApp, isLibraryOpen(), case let .known(owner?) = person,
               keys.current.map({ $0.owner == owner }) ?? true, keys.registrationToDelete == nil,
               keys.toRemove.allSatisfy({ canTakeOver($0, owner) }) else { return nil }
-        let scope = switch owner {
-        case .guest: LibraryStore.guestScopeID
-        case let .account(uid): uid
-        }
-        guard libraryStore.activeScopeID == scope, pausedUID != scope else { return nil }
+        guard libraryStore.activeScopeID == owner.scopeID, pausedUID != owner.scopeID else { return nil }
         let shows = libraryStore.items.map { SeasonAlertsRegistration.SavedShow(id: $0.showID, savedAt: $0.addedAt) }
         return (owner, shows)
     }
@@ -595,7 +591,7 @@ final class SeasonAlerts: ObservableObject {
 
             let events = events
             do {
-                try await client.set(request) { [weak self] in
+                try await client.set(request, for: owner.scopeID) { [weak self] in
                     guard let self, events == self.events else { return false }
                     return isSignedIn(as: owner)
                 }

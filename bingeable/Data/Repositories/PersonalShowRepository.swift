@@ -1,9 +1,10 @@
 import Foundation
 
-/// Whose request is being made, for everything a `PersonalShowRepository` starts. Tasks started
-/// along the way inherit it, so it stays the same however long a request takes.
+/// Whose request is being made, for everything a `PersonalShowRepository` or a
+/// `PersonalSearchCatalog` starts, and for season alerts. Tasks started along the way inherit it,
+/// so it stays the same however long a request takes.
 nonisolated enum CatalogRequestOwner {
-    /// A uid, or `LibraryStore.guestScopeID`. Nil outside a `PersonalShowRepository`.
+    /// A uid, or `LibraryStore.guestScopeID`. Nil for a request that isn't tied to a person this way.
     @TaskLocal static var scopeID: String?
 }
 
@@ -51,4 +52,16 @@ nonisolated struct PersonalShowRepository: ShowRepository {
     }
 
     func clearCache() async { await base.clearCache() }
+}
+
+/// The catalog's Search for one person: `SearchCatalogRepository` sends their searches under their
+/// sign-in only. If someone else is signed in by then, a search ends without being sent, like a
+/// cancelled one. Get a new one for each search.
+struct PersonalSearchCatalog: SearchCatalogServing {
+    let base: any SearchCatalogServing
+    let scopeID: String?
+
+    func search(query: String) async throws -> [DiscoverCatalogCard] {
+        try await CatalogRequestOwner.$scopeID.withValue(scopeID) { try await base.search(query: query) }
+    }
 }

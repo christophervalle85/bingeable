@@ -95,7 +95,7 @@ private final class UITestAlertDevice: NotificationCenterServing, PushRegisterin
 private struct UITestSeasonAlertsServer: SeasonAlertsServing {
     let isOffline: Bool
 
-    func set(_: SeasonAlertsRegistration, if _: @escaping @MainActor @Sendable () -> Bool) async throws { try answer() }
+    func set(_: SeasonAlertsRegistration, for _: String, if _: @escaping @MainActor @Sendable () -> Bool) async throws { try answer() }
     func remove(deviceKey _: String) async throws { try answer() }
 
     private func answer() throws {

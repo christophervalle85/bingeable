@@ -7,18 +7,21 @@ import Testing
 
 // MARK: - Shared fakes
 
-/// Hands out `id-N` / `check-N`, where N is the number of forced refreshes so far.
+/// Hands out `id-N` / `check-N`, where N is the number of forced refreshes so far. `claims` follows
+/// the first part, for clients that read whose token it is.
 actor ScriptedCredentialProvider: CatalogCredentialProviding {
     /// `forceRefresh` for each call, in order.
     private(set) var requests: [Bool] = []
     private let offline: Bool
     private let idTokens: Bool
     private let refreshChangesTokens: Bool
+    private let claims: String
 
-    init(offline: Bool = false, idTokens: Bool = true, refreshChangesTokens: Bool = true) {
+    init(offline: Bool = false, idTokens: Bool = true, refreshChangesTokens: Bool = true, claims: String = "") {
         self.offline = offline
         self.idTokens = idTokens
         self.refreshChangesTokens = refreshChangesTokens
+        self.claims = claims
     }
 
     var forcedCount: Int { requests.filter { $0 }.count }
@@ -27,7 +30,7 @@ actor ScriptedCredentialProvider: CatalogCredentialProviding {
         requests.append(forceRefresh)
         if offline { throw URLError(.notConnectedToInternet) }
         let generation = refreshChangesTokens ? forcedCount : 0
-        return CatalogCredentials(idToken: idTokens ? "id-\(generation)" : nil, appCheckToken: "check-\(generation)")
+        return CatalogCredentials(idToken: idTokens ? "id-\(generation)\(claims)" : nil, appCheckToken: "check-\(generation)")
     }
 }
 

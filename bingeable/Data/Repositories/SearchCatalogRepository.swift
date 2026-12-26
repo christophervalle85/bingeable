@@ -2,7 +2,14 @@ import Foundation
 
 @MainActor
 protocol SearchCatalogServing {
+    /// Whose searches these are, if they are one person's. Declare it as `String?`: a plain `String`
+    /// compiles too, but then the nil below is used instead.
+    var scopeID: String? { get }
     func search(query: String) async throws -> [DiscoverCatalogCard]
+}
+
+extension SearchCatalogServing {
+    var scopeID: String? { nil }
 }
 
 enum SearchCatalogError: LocalizedError, Equatable {
@@ -75,7 +82,13 @@ final class SearchCatalogRepository: SearchCatalogServing {
         let data: Data
         let response: URLResponse
         do {
-            (data, response) = try await CatalogFunctionEndpoint.sendAuthorized(request, credentials: credentials, send: send)
+            (data, response) = try await CatalogFunctionEndpoint.sendAuthorized(request, credentials: credentials) { request in
+                // Fetching the tokens can take a while, and someone else may be signed in by now.
+                if let owner = CatalogRequestOwner.scopeID, !CatalogTokenOwner.isOwner(owner, of: request) {
+                    throw CancellationError()
+                }
+                return try await send(request)
+            }
         } catch is CancellationError {
             throw CancellationError()
         } catch let error as URLError {

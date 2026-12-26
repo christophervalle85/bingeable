@@ -4,8 +4,9 @@ import SwiftUI
 import Testing
 @testable import bingeable
 
-// What happens to show requests on their way when another person starts using the app. The Library
-// and its repository are the app's own; only the tokens and the server are made up.
+// What happens to requests on their way when another person starts using the app: for shows, searches
+// and season alerts. The Library, the Search screen's model and the clients are the app's own; only
+// the tokens and the servers are made up.
 
 private let alice = "uid-alice", bob = "uid-bob", guest = "guest"
 private let endpoint = URL(string: "https://shows.test/showDetail")!
@@ -16,8 +17,10 @@ private let endpoint = URL(string: "https://shows.test/showDetail")!
 private final class Tokens: CatalogCredentialProviding {
     var owner: String
     private(set) var refreshes = 0
+    private(set) var answers = 0
     private(set) var waiting: [CheckedContinuation<Void, Never>] = []
     var isHolding = false
+    var isHoldingRenewals = false
     var answersForAsker = false
 
     init(owner: String) { self.owner = owner }
@@ -26,14 +29,22 @@ private final class Tokens: CatalogCredentialProviding {
     func credentials(forceRefresh: Bool) async throws -> CatalogCredentials {
         let asker = owner
         if forceRefresh { refreshes += 1 }
-        if isHolding { await withCheckedContinuation { waiting.append($0) } }
+        if isHolding || (isHoldingRenewals && forceRefresh) { await withCheckedContinuation { waiting.append($0) } }
+        answers += 1
         return CatalogCredentials(idToken: "header\(refreshes).\(Self.payload(answersForAsker ? asker : owner)).signature", appCheckToken: "check")
     }
 
     func letGo() {
         isHolding = false
+        isHoldingRenewals = false
         waiting.forEach { $0.resume() }
         waiting = []
+    }
+
+    /// Whose sign-in `request` carries.
+    static func sender(of request: URLRequest) -> String? {
+        let header = request.value(forHTTPHeaderField: "Authorization")
+        return [alice, bob, guest].first { header?.contains(payload($0)) == true }
     }
 
     /// The middle part of an ID token. A guest's sign-in is an anonymous one.
@@ -61,10 +72,7 @@ private final class Server {
     func send(_ request: URLRequest) async throws -> (Data, URLResponse) {
         let body = try #require(JSONSerialization.jsonObject(with: request.httpBody ?? Data()) as? [String: Any])
         let showID = try #require(body["showID"] as? Int)
-        let header = request.value(forHTTPHeaderField: "Authorization")
-        requests.append(Request(
-            showID: showID, sender: [alice, bob, guest].first { header?.contains(Tokens.payload($0)) == true }
-        ))
+        requests.append(Request(showID: showID, sender: Tokens.sender(of: request)))
         let status = status(requests.count)
         let time = Date.now.formatted(Date.ISO8601FormatStyle(includingFractionalSeconds: true))
         let answer = try JSONSerialization.data(withJSONObject: [
@@ -77,6 +85,39 @@ private final class Server {
         ] as [String: Any])
         return (answer, HTTPURLResponse(url: endpoint, statusCode: status, httpVersion: nil, headerFields: nil)!)
     }
+}
+
+/// Answers every search with one show and takes every list, and notes which came under whose sign-in.
+@MainActor
+private final class Desk {
+    struct Request: Equatable {
+        /// The text searched for, or the shows on the list. Empty when a device's list is to go.
+        let content: String
+        let sender: String?
+    }
+
+    private(set) var requests: [Request] = []
+    /// The status of the request with this number, counted from 1.
+    var status: (Int) -> Int = { _ in 200 }
+
+    func send(_ request: URLRequest) async throws -> (Data, URLResponse) {
+        let body = try #require(JSONSerialization.jsonObject(with: request.httpBody ?? Data()) as? [String: Any])
+        let shows = (body["shows"] as? [[Int]] ?? []).compactMap(\.first).sorted().map(String.init).joined(separator: ",")
+        requests.append(Request(content: body["query"] as? String ?? shows, sender: Tokens.sender(of: request)))
+        let answer: [String: Any] = switch body["action"] as? String {
+        case "set": ["status": "on"]
+        case "remove": ["status": "off"]
+        default: ["schemaVersion": 1, "publishedAt": Date.now.ISO8601Format(), "cards": [["showID": 7, "name": "Dark"]]]
+        }
+        return (try JSONSerialization.data(withJSONObject: answer),
+                HTTPURLResponse(url: endpoint, statusCode: status(requests.count), httpVersion: nil, headerFields: nil)!)
+    }
+}
+
+private final class NoRecents: RecentSearchPersisting {
+    func recentShows() -> [Show] { [] }
+    func record(show _: Show) {}
+    func clearAll() {}
 }
 
 /// Notes each call and whose it is. Its refresh is a saved copy, unlike the protocol's own.
@@ -322,7 +363,247 @@ final class CatalogRequestOwnerTests {
         #expect(CatalogRequestOwner.scopeID == nil)
     }
 
+    // MARK: - Search
+
+    @Test("A search isn't sent as the next person, neither once its tokens arrive nor again after a 401. Searching again works",
+          arguments: [(alice, bob), (alice, guest), (guest, alice)], [false, true])
+    func searchForTheOldPerson(people: (String, String), isRetry: Bool) async throws {
+        let (old, new) = people
+        let tokens = Tokens(owner: old), desk = Desk(), screen = SearchViewModel()
+        let shared = searchCatalog(tokens, desk)
+        if isRetry {
+            desk.status = { number in
+                guard number == 1 else { return 200 }
+                tokens.owner = new
+                return 401
+            }
+        }
+        tokens.isHolding = !isRetry
+        search("dark", on: screen, in: PersonalSearchCatalog(base: shared, scopeID: old))
+        if !isRetry {
+            try await waitUntil("the search to ask for tokens") { !tokens.waiting.isEmpty }
+            tokens.owner = new
+            tokens.letGo()
+        }
+        await screen.pendingSearch?.value
+        let sent: [Desk.Request] = isRetry ? [.init(content: "dark", sender: old)] : []
+        #expect(desk.requests == sent)
+
+        search("dark", on: screen, in: PersonalSearchCatalog(base: shared, scopeID: new))
+        await screen.pendingSearch?.value
+        #expect(desk.requests == sent + [.init(content: "dark", sender: new)])
+        #expect(screen.displayedResults.map(\.id) == [7])
+    }
+
+    @Test("The next person can search for the same text while the old search is still waiting")
+    func sameSearchForTheNextPerson() async throws {
+        let tokens = Tokens(owner: guest), desk = Desk(), screen = SearchViewModel()
+        let shared = searchCatalog(tokens, desk)
+        tokens.isHolding = true
+        search("dark", on: screen, in: PersonalSearchCatalog(base: shared, scopeID: guest))
+        try await waitUntil("the guest's search") { tokens.waiting.count == 1 }
+        // Pressing Search again changes nothing for the same person.
+        search("dark", on: screen, in: PersonalSearchCatalog(base: shared, scopeID: guest))
+        await settle()
+        #expect(tokens.waiting.count == 1)
+
+        tokens.owner = alice
+        search("dark", on: screen, in: PersonalSearchCatalog(base: shared, scopeID: alice))
+        try await waitUntil("Alice's search") { tokens.waiting.count == 2 }
+        tokens.letGo()
+        await screen.pendingSearch?.value
+        #expect(desk.requests == [.init(content: "dark", sender: alice)])
+        #expect(screen.displayedResults.map(\.id) == [7])
+    }
+
+    @Test("After a search that wasn't sent, Search neither waits nor says that nothing was found", arguments: [true, false])
+    func screenAfterADroppedSearch(hasEarlierResults: Bool) async throws {
+        let tokens = Tokens(owner: alice), desk = Desk(), screen = SearchViewModel()
+        let catalog = PersonalSearchCatalog(base: searchCatalog(tokens, desk), scopeID: alice)
+        if hasEarlierResults {
+            search("da", on: screen, in: catalog)
+            await screen.pendingSearch?.value
+        }
+        tokens.owner = bob
+        search("dark", on: screen, in: catalog)
+        #expect(screen.isSearching)
+        await screen.pendingSearch?.value
+
+        #expect(!desk.requests.contains { $0.content == "dark" })
+        #expect(!screen.isSearching)
+        #expect(screen.pendingSearch == nil)
+        #expect(!screen.shouldShowNoResultsState)
+        #expect(screen.notice == nil)
+        #expect(screen.displayedResults.map(\.id) == (hasEarlierResults ? [7] : []))
+        #expect(screen.resultsQuery == (hasEarlierResults ? "da" : nil))
+    }
+
+    @Test("Without a change of account, a search refused with a 401 is sent again", arguments: [alice, guest])
+    func searchRetryOfTheSamePerson(person: String) async throws {
+        let desk = Desk(), screen = SearchViewModel()
+        desk.status = { $0 == 1 ? 401 : 200 }
+        search("dark", on: screen, in: PersonalSearchCatalog(base: searchCatalog(Tokens(owner: person), desk), scopeID: person))
+        await screen.pendingSearch?.value
+        #expect(desk.requests == [.init(content: "dark", sender: person), .init(content: "dark", sender: person)])
+        #expect(screen.displayedResults.map(\.id) == [7])
+    }
+
+    @Test("The app's Search belongs to whoever is using the app when they type, not when the pause after it ends")
+    func searchOfTheApp() async throws {
+        let defaults = try #require(UserDefaults(suiteName: directory.lastPathComponent))
+        defer { defaults.removePersistentDomain(forName: directory.lastPathComponent) }
+        let auth = FakeAuthAdapter(), tokens = Tokens(owner: guest), desk = Desk(), sleeper = ManualSleeper()
+        let session = SessionManager(defaults: defaults, authAdapter: auth)
+        let app = AppContainer(sessionManager: session, searchCatalog: searchCatalog(tokens, desk))
+        let screen = SearchViewModel(sleeper: sleeper.sleep)
+        session.enterGuestLocal()
+        search("dark", on: screen, in: app.searchCatalogRepository, trigger: .typing)
+        await sleeper.waitForRequests(1)
+
+        auth.signInUID = alice
+        try await session.signIn(email: "alice@example.com", password: "a long password")
+        try await waitUntil("the account") { session.authState.libraryScopeIdentifier == alice }
+        tokens.owner = alice
+        await sleeper.releaseAll()
+        await screen.pendingSearch?.value
+        #expect(desk.requests.isEmpty)
+
+        search("dark", on: screen, in: app.searchCatalogRepository)
+        await screen.pendingSearch?.value
+        #expect(desk.requests == [.init(content: "dark", sender: alice)])
+    }
+
+    @Test("A request made while a sign-in is being renewed for the same person, or that doesn't say whose it is, shares it",
+          arguments: [alice, nil])
+    func sharedRenewal(scopeID: String?) async throws {
+        let tokens = Tokens(owner: alice)
+        let credentials = CatalogRequestCredentials(provider: tokens)
+        tokens.isHoldingRenewals = true
+        let renewal = Task {
+            try await CatalogRequestOwner.$scopeID.withValue(alice) {
+                try await credentials.refreshed(after: credentials.current())
+            }
+        }
+        try await waitUntil("the renewal") { !tokens.waiting.isEmpty }
+        let next = Task {
+            try await CatalogRequestOwner.$scopeID.withValue(scopeID) { try await credentials.current().credentials }
+        }
+        await settle()
+        tokens.letGo()
+        let renewed = try #require(try await renewal.value)
+        #expect(try await next.value == renewed)
+        #expect(tokens.refreshes == 1)
+        // Nobody asked for more than the first sign-in and its renewal.
+        #expect(tokens.answers == 2)
+    }
+
+    // MARK: - Season alerts
+
+    @Test("A list isn't sent as the next person, neither once its tokens arrive nor again after a 401",
+          arguments: [(alice, bob), (alice, guest), (guest, alice)], [false, true])
+    func listForTheOldPerson(people: (String, String), isRetry: Bool) async throws {
+        let (old, new) = people
+        let tokens = Tokens(owner: old), desk = Desk()
+        if isRetry {
+            desk.status = { _ in
+                tokens.owner = new
+                return 401
+            }
+        }
+        tokens.isHolding = !isRetry
+        // The app hasn't heard of the change yet.
+        let list = Task { try await alertsClient(tokens, desk).set(registration(1), for: old) { true } }
+        if !isRetry {
+            try await waitUntil("the list to ask for tokens") { !tokens.waiting.isEmpty }
+            tokens.owner = new
+            tokens.letGo()
+        }
+        await #expect(throws: SeasonAlertsError.outdated) { try await list.value }
+        #expect(desk.requests == (isRetry ? [.init(content: "1", sender: old)] : []))
+    }
+
+    @Test("Without a change of account, a list refused with a 401 is sent again", arguments: [alice, guest])
+    func listRetryOfTheSamePerson(person: String) async throws {
+        let desk = Desk()
+        desk.status = { $0 == 1 ? 401 : 200 }
+        try await alertsClient(Tokens(owner: person), desk).set(registration(1), for: person) { true }
+        #expect(desk.requests == [.init(content: "1", sender: person), .init(content: "1", sender: person)])
+    }
+
+    @Test("The next person's list doesn't wait for a sign-in that is being renewed for the old one")
+    func listDuringARenewal() async throws {
+        let tokens = Tokens(owner: alice), desk = Desk()
+        let credentials = CatalogRequestCredentials(provider: tokens)
+        let search = PersonalSearchCatalog(
+            base: SearchCatalogRepository(endpoint: endpoint, credentials: credentials) { try await desk.send($0) }, scopeID: alice
+        )
+        tokens.isHoldingRenewals = true
+        desk.status = { $0 == 1 ? 401 : 200 }
+        let old = Task { try await search.search(query: "dark") }
+        try await waitUntil("the renewal") { !tokens.waiting.isEmpty }
+
+        tokens.owner = bob
+        let client = SeasonAlertsClient(endpoint: { endpoint }, credentials: credentials, send: { try await desk.send($0) })
+        try await client.set(registration(2), for: bob) { true }
+        #expect(tokens.waiting.count == 1)
+        tokens.letGo()
+        await #expect(throws: CancellationError.self) { try await old.value }
+        #expect(desk.requests == [.init(content: "dark", sender: alice), .init(content: "2", sender: bob)])
+    }
+
+    @Test("After a list that wasn't sent, the next person's own list goes out")
+    func listOfTheNextPerson() async throws {
+        let tokens = Tokens(owner: alice), desk = Desk()
+        let phone = try SeasonAlertsTestPhone(client: alertsClient(tokens, desk))
+        phone.auth.signInUID = alice
+        try await phone.signIn("alice")
+        phone.save(1)
+        await phone.open()
+        #expect(desk.requests == [.init(content: "1", sender: alice)])
+
+        tokens.isHolding = true
+        phone.save(2)
+        await phone.finishUntilHeld()
+        try await waitUntil("the list to ask for tokens") { tokens.waiting.count == 1 }
+        tokens.owner = bob
+        tokens.letGo()
+        await phone.finish()
+        #expect(desk.requests.count == 1)
+
+        phone.auth.signInUID = bob
+        try await phone.signIn("bob")
+        phone.save(7)
+        await phone.finish()
+        let lists = desk.requests.filter { !$0.content.isEmpty }
+        #expect(lists == [.init(content: "1", sender: alice), .init(content: "7", sender: bob)])
+    }
+
     // MARK: - Helpers
+
+    private func searchCatalog(_ tokens: Tokens, _ desk: Desk) -> SearchCatalogRepository {
+        SearchCatalogRepository(endpoint: endpoint, credentials: CatalogRequestCredentials(provider: tokens)) {
+            try await desk.send($0)
+        }
+    }
+
+    private func search(
+        _ text: String, on screen: SearchViewModel, in catalog: (any SearchCatalogServing)?, trigger: SearchTrigger = .submit
+    ) {
+        screen.query = text
+        screen.handleQueryChange(using: Listener(), catalogRepository: catalog, recentSearchStore: NoRecents(), trigger: trigger)
+    }
+
+    private func alertsClient(_ tokens: Tokens, _ desk: Desk) -> SeasonAlertsClient {
+        SeasonAlertsClient(
+            endpoint: { endpoint }, credentials: CatalogRequestCredentials(provider: tokens), send: { try await desk.send($0) }
+        )
+    }
+
+    private func registration(_ showID: Int) -> SeasonAlertsRegistration {
+        SeasonAlertsRegistration(
+            deviceKey: "key", replaces: nil, registration: "fcm", timeZone: "Asia/Tokyo", shows: [.init(id: showID, savedAt: .now)]
+        )
+    }
 
     private func repository(_ tokens: Tokens) -> TMDBShowRepository {
         TMDBShowRepository(
