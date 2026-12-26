@@ -96,4 +96,4 @@ function createOutcomeReporter({message, log, now = Date.now, intervalMs = REPOR
   };
 }
 
-module.exports = {RequestError, invalid, errorCode, withDeadline, parseBody, bearerToken, tokenError, createOutcomeReporter};
+module.exports = {MAX_BODY_BYTES, RequestError, invalid, errorCode, withDeadline, parseBody, bearerToken, tokenError, createOutcomeReporter};

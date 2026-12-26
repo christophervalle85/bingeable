@@ -385,4 +385,4 @@ function createSearchReporter({log, now = Date.now, intervalMs = 60_000} = {}) {
   };
 }
 
-module.exports = {createSearchHandler, createSearchReporter, createTMDBSearch, parseRequest, retryAfterFor, LANGUAGES};
+module.exports = {createSearchHandler, createSearchReporter, createTMDBSearch, parseRequest, retryAfterFor, LANGUAGES, MAX_BODY_BYTES};
