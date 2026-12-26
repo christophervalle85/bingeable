@@ -87,9 +87,10 @@ final class AccountDeletionUITests: WatchGuideUITestCase {
         // Looking at Sign in doesn't put it away.
         app.buttons["auth-sign-in"].tap()
         XCTAssertTrue(app.staticTexts["auth-title"].waitForExistence(timeout: 5))
-        XCTAssertGreaterThanOrEqual(notice.frame.minY, app.navigationBars.buttons.firstMatch.frame.maxY)
+        XCTAssertTrue(notice.frame.intersects(app.navigationBars.buttons.firstMatch.frame), "It is over the header here too.")
         capture("Account deleted, Sign in", app)
-        back(app)
+        // Swiping back works with the message over the button.
+        swipeToPreviousPage(app)
         expectWelcome(app, notice: true)
         let dismiss = app.buttons["auth-account-deleted-dismiss"]
         XCTAssertEqual(dismiss.label, "Dismiss")

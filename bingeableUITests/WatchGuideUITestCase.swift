@@ -25,9 +25,12 @@ class WatchGuideUITestCase: XCTestCase {
 
     func show(_ element: XCUIElement, in app: XCUIApplication, file: StaticString = #filePath, line: UInt = #line) {
         let top = app.coordinate(withNormalizedOffset: CGVector(dx: 0.45, dy: 0.34))
-        let bottom = app.coordinate(withNormalizedOffset: CGVector(dx: 0.45, dy: 0.7))
         for _ in 0..<7 {
             if element.exists && element.isHittable { return }
+            // On the page, not on the keyboard or the bar above it, where a drag scrolls nothing.
+            let keyboard = app.keyboards.firstMatch
+            let lowest = keyboard.exists ? (keyboard.frame.minY - 70) / app.frame.height : 1
+            let bottom = app.coordinate(withNormalizedOffset: CGVector(dx: 0.45, dy: min(0.7, max(lowest, 0.45))))
             let above = element.exists && element.frame.midY < app.frame.midY
             if above { top.press(forDuration: 0.05, thenDragTo: bottom) }
             else { bottom.press(forDuration: 0.05, thenDragTo: top) }
@@ -35,12 +38,20 @@ class WatchGuideUITestCase: XCTestCase {
         XCTAssertTrue(element.exists && element.isHittable, "Expected to reach \(element).", file: file, line: line)
     }
 
+    /// Drags from the leading edge to the previous page, or tries to.
+    func swipeToPreviousPage(_ app: XCUIApplication) {
+        let start = app.coordinate(withNormalizedOffset: CGVector(dx: 0, dy: 0.4))
+        start.press(forDuration: 0.05, thenDragTo: start.withOffset(CGVector(dx: 320, dy: 0)))
+        RunLoop.current.run(until: Date().addingTimeInterval(1))
+    }
+
     /// Taps the first navigation-bar button that can actually be tapped. Show Detail hides the
     /// system back button (it draws its own), but the hidden one can still be listed first.
+    /// Waits for a message over the button to leave.
     func back(_ app: XCUIApplication) {
         let buttons = app.navigationBars.buttons
         XCTAssertTrue(buttons.firstMatch.waitForExistence(timeout: 5))
-        let deadline = Date().addingTimeInterval(5)
+        let deadline = Date().addingTimeInterval(8)
         while Date() < deadline {
             if let button = buttons.allElementsBoundByIndex.first(where: { $0.exists && $0.isHittable }) {
                 button.tap()

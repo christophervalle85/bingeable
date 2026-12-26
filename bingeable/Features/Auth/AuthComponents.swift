@@ -278,8 +278,9 @@ struct DismissibleNotice: View {
             .accessibilityLabel(Text(verbatim: "Dismiss"))
             .accessibilityIdentifier("\(identifier)-dismiss")
         }
-        .padding(.leading, 14)
-        .padding(.trailing, 4)
+        .frame(minHeight: 60)
+        .padding(.leading, 16)
+        .padding(.trailing, 8)
         .background(Color.white.opacity(0.5), in: shape)
         .overlay { shape.strokeBorder(AuthStyle.hairline) }
     }

@@ -11,8 +11,6 @@ struct LaunchGateView: View {
     @State private var notices = AppNotices()
     @State private var guestShowsAdded = 0
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
-    @Environment(\.verticalSizeClass) private var verticalSizeClass
 
     var body: some View {
         let screen = Self.screen(
@@ -74,7 +72,6 @@ struct LaunchGateView: View {
                     .transition(.dropIn(reduceMotion: reduceMotion))
                 }
             }
-            .padding(.top, notices.topPadding(isNarrow: horizontalSizeClass == .compact && verticalSizeClass == .regular))
             .animation(.easeOut(duration: 0.25), value: deleteAgain != nil || recovery != nil || showsAccountDeleted)
             // A second failure drops in again, or the tap would seem to have done nothing.
             .animation(.easeOut(duration: 0.25), value: failedChange?.id)
@@ -237,10 +234,8 @@ private struct AuthEntryView: View {
                     switch route {
                     case .signIn:
                         SignInView { path = [.signUp] }
-                            .keepsBackButtonClear()
                     case .signUp:
                         SignUpView { path = [.signIn] }
-                            .keepsBackButtonClear()
                     }
                 }
         }

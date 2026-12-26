@@ -3,9 +3,6 @@ import SwiftUI
 /// The app's way of telling someone that something happened: a message that drops in over the top
 /// of the screen, moves nothing, and leaves by itself, or sooner with its close button or a swipe
 /// up. Only time with the app open counts, so closing the app early shows it again.
-///
-/// It would cover the Back button of a screen that has nothing else to leave it by, so such a
-/// screen uses `keepsBackButtonClear()`.
 struct DropInNotice: View {
     let text: String
     let identifier: String
@@ -93,7 +90,7 @@ private struct TakesTaps: ViewModifier {
     }
 }
 
-/// The message about what the person has just done, and where messages go on the screen on top now.
+/// The message about what the person has just done.
 @Observable
 final class AppNotices {
     struct Notice: Identifiable, Equatable {
@@ -103,10 +100,6 @@ final class AppNotices {
 
     /// One at a time: a new message takes the place of the last.
     private(set) var current: Notice?
-    /// How many screens on top now have a Back button that a message should stay below.
-    fileprivate var screens = 0
-
-    static let barHeight: CGFloat = 48
 
     func show(_ text: String) {
         current = Notice(text: text)
@@ -114,26 +107,5 @@ final class AppNotices {
 
     func dismiss() {
         current = nil
-    }
-
-    /// Only an upright iPhone is so narrow that the message reaches the button.
-    func topPadding(isNarrow: Bool) -> CGFloat {
-        screens > 0 && isNarrow ? Self.barHeight : 0
-    }
-}
-
-extension View {
-    func keepsBackButtonClear() -> some View {
-        modifier(BackButtonClearance())
-    }
-}
-
-private struct BackButtonClearance: ViewModifier {
-    @Environment(AppNotices.self) private var notices: AppNotices?
-
-    func body(content: Content) -> some View {
-        content
-            .onAppear { notices?.screens += 1 }
-            .onDisappear { notices?.screens -= 1 }
     }
 }

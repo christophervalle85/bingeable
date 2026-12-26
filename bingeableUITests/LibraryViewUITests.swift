@@ -74,7 +74,7 @@ final class LibraryViewUITests: WatchGuideUITestCase {
         expectNotice("Saved Arcane to your library.", in: app)
         XCTAssertTrue(save.wait(for: \.label, toEqual: "Saved", timeout: 5))
         let backButton = app.navigationBars.buttons.firstMatch
-        XCTAssertGreaterThanOrEqual(app.staticTexts["app-notice"].frame.minY, backButton.frame.maxY)
+        XCTAssertTrue(app.staticTexts["app-notice"].frame.intersects(backButton.frame), "It is over the header.")
         capture("Show page, saved", app)
         save.tap()
         expectNotice("Removed Arcane from your library.", in: app)

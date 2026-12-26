@@ -264,7 +264,6 @@ private struct ShowDetailScreen: View {
         // The system's glass back button stood out as a pale disc on the dark bar; this one is a
         // white chevron that blends in (swipe-back stays on, see SwipeBackGesture.swift).
         .navigationBarBackButtonHidden(true)
-        .keepsBackButtonClear()
         .modifier(OpenedShowRecorder(showID: viewModel.show.id, shown: viewModel.newsTopics))
         // The screen keeps its name for VoiceOver and the back menu; only the visible title waits
         // until the cover has scrolled away.
