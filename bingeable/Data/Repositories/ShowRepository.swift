@@ -80,9 +80,18 @@ actor TMDBShowRepository: ShowRepository {
         let timestamp: Date
     }
 
+    // Requests are only shared by the person they are for. After a change of account the old ones
+    // can end without being sent, and the next person's must not end with them.
+
+    private struct DetailKey: Hashable {
+        let showID: Int
+        let owner = CatalogRequestOwner.scopeID
+    }
+
     private struct SeasonKey: Hashable {
         let showID: Int
         let seasonNumber: Int
+        let owner = CatalogRequestOwner.scopeID
     }
 
     /// Provider lookups are shared per show and country, so a region change never joins the
@@ -90,6 +99,7 @@ actor TMDBShowRepository: ShowRepository {
     private struct ProviderKey: Hashable {
         let showID: Int
         let country: String
+        let owner = CatalogRequestOwner.scopeID
     }
 
     private struct SeasonCacheEntry {
@@ -116,7 +126,7 @@ actor TMDBShowRepository: ShowRepository {
     private let listCacheTTL: TimeInterval
 
     private var listCache: [ListKind: ListCacheEntry] = [:]
-    private var detailTasks: [Int: Request<ShowDetailRefresh>] = [:]
+    private var detailTasks: [DetailKey: Request<ShowDetailRefresh>] = [:]
     private var providerTasks: [ProviderKey: Task<WatchAvailability, Error>] = [:]
     private var seasonEpisodeTasks: [SeasonKey: Request<[ShowEpisode]>] = [:]
     private var genreLookup: [Int: Genre] = [:]
@@ -184,7 +194,8 @@ actor TMDBShowRepository: ShowRepository {
 
     func refreshShowDetail(showID: Int) async throws -> ShowDetailRefresh {
         let generation = detailGeneration
-        if let request = detailTasks[showID] {
+        let key = DetailKey(showID: showID)
+        if let request = detailTasks[key] {
             let refresh = try await request.task.value
             guard generation == detailGeneration else { throw CancellationError() }
             return refresh
@@ -231,9 +242,9 @@ actor TMDBShowRepository: ShowRepository {
             }
         }
 
-        detailTasks[showID] = Request(generation: generation, task: task)
+        detailTasks[key] = Request(generation: generation, task: task)
         defer {
-            if detailTasks[showID]?.generation == generation { detailTasks[showID] = nil }
+            if detailTasks[key]?.generation == generation { detailTasks[key] = nil }
         }
         let refresh = try await task.value
         guard generation == detailGeneration else { throw CancellationError() }

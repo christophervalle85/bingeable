@@ -77,8 +77,13 @@ nonisolated enum CatalogTokenOwner {
     /// Whether `request` carries the sign-in of `scopeID`, which for a guest is an anonymous one. A
     /// request without a sign-in is nobody's, so anyone can send it. A token that can't be read isn't theirs.
     static func isOwner(_ scopeID: String, of request: URLRequest) -> Bool {
-        guard let header = request.value(forHTTPHeaderField: "Authorization") else { return true }
-        let parts = header.split(separator: ".", omittingEmptySubsequences: false)
+        isOwner(scopeID, of: request.value(forHTTPHeaderField: "Authorization"))
+    }
+
+    /// The same for an ID token on its own.
+    static func isOwner(_ scopeID: String, of idToken: String?) -> Bool {
+        guard let idToken else { return true }
+        let parts = idToken.split(separator: ".", omittingEmptySubsequences: false)
         guard parts.count == 3 else { return false }
         var payload = parts[1].replacing("-", with: "+").replacing("_", with: "/")
         payload += String(repeating: "=", count: (4 - payload.count % 4) % 4)
