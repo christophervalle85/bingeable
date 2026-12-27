@@ -39,28 +39,33 @@ struct PasswordResetFlow: View {
     @State private var isGoingBack = false
 
     var body: some View {
-        ScrollView {
-            // Both steps share the place while one slides out and the other in.
-            ZStack(alignment: .top) {
-                Group {
-                    switch model.step {
-                    case .email: PasswordResetEmailStep(model: model, isBack: isGoingBack)
-                    case .code: PasswordResetCodeStep(model: model, changeEmail: changeEmail)
-                    case .newPassword: PasswordResetNewPasswordStep(model: model)
+        ScrollViewReader { scroll in
+            ScrollView {
+                // Both steps share the place while one slides out and the other in.
+                ZStack(alignment: .top) {
+                    Group {
+                        switch model.step {
+                        case .email: PasswordResetEmailStep(model: model, isBack: isGoingBack)
+                        case .code: PasswordResetCodeStep(model: model, scroll: scroll, changeEmail: changeEmail)
+                        case .newPassword: PasswordResetNewPasswordStep(model: model, scroll: scroll)
+                        }
                     }
+                    .frame(maxWidth: 460, alignment: .leading)
+                    .padding(.horizontal, 24)
+                    .padding(.top, 12)
+                    .padding(.bottom, 24)
+                    .frame(maxWidth: .infinity)
+                    // What a step drops as it leaves goes with it, and doesn't fade over the next one.
+                    .geometryGroup()
+                    // Makes the whole width a new view with each step, so that it slides, and not
+                    // only the step inside it, which would fade.
+                    .id(model.step)
+                    .transition(stepChange)
                 }
-                .frame(maxWidth: 460, alignment: .leading)
-                .padding(.horizontal, 24)
-                .padding(.top, 12)
-                .padding(.bottom, 24)
-                .frame(maxWidth: .infinity)
-                // What a step drops as it leaves goes with it, and doesn't fade over the next one.
-                .geometryGroup()
-                // Makes the whole width a new view with each step, so that it slides, and not
-                // only the step inside it, which would fade.
-                .id(model.step)
-                .transition(stepChange)
+                .id(PasswordResetPlace.top)
             }
+            // The steps share the scrolling too, and each starts at its title.
+            .onChange(of: model.step) { scroll.scrollTo(PasswordResetPlace.top, anchor: .top) }
         }
         // Like the pages before it.
         .animation(reduceMotion ? nil : .smooth(duration: 0.35), value: model.step)
@@ -197,6 +202,7 @@ private struct PasswordResetEmailStep: View {
 
 private struct PasswordResetCodeStep: View {
     @Bindable var model: PasswordResetModel
+    let scroll: ScrollViewProxy
     let changeEmail: () -> Void
     @Environment(\.accessibilityVoiceOverEnabled) private var isVoiceOverOn
     @Environment(\.dynamicTypeSize) private var typeSize
@@ -233,6 +239,8 @@ private struct PasswordResetCodeStep: View {
                     hasError: model.problem != nil, focus: $isCodeFocused
                 )
                 .onChange(of: model.code) { model.codeDidChange() }
+                .padding(.bottom, typeSize.isAccessibilitySize ? 12 : 0)
+                .keptInView(as: .code)
             }
 
             if model.isChecking || (model.isSending && !model.hasChallenge) {
@@ -264,6 +272,11 @@ private struct PasswordResetCodeStep: View {
         .onAppear(perform: focusCode)
         .onChange(of: look, initial: true) { _, look in lastLook = look }
         .onChange(of: model.codeFocusRequests) { focusCode() }
+        .onChange(of: model.problem?.message) { _, message in
+            // The message goes above the code then, and pushes it behind the keyboard.
+            if message != nil { showCode() }
+        }
+        .onKeyboardShown { if model.problem != nil { showCode() } }
         .onChange(of: model.isChecking) { _, isChecking in
             if isChecking { AccessibilityNotification.Announcement("Checking").post() }
         }
@@ -340,6 +353,10 @@ private struct PasswordResetCodeStep: View {
         return "Send again in \(seconds) \(seconds == 1 ? "second" : "seconds")"
     }
 
+    private func showCode() {
+        if typeSize.isAccessibilitySize { scroll.show(.code) }
+    }
+
     /// With VoiceOver the heading is read first instead (see `PasswordResetHeader`), except
     /// after a refused code, when the field is next.
     private func focusCode() {
@@ -355,7 +372,10 @@ private struct PasswordResetCodeStep: View {
 
 private struct PasswordResetNewPasswordStep: View {
     @Bindable var model: PasswordResetModel
+    let scroll: ScrollViewProxy
     @Environment(\.accessibilityVoiceOverEnabled) private var isVoiceOverOn
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
+    @Environment(\.dynamicTypeSize) private var typeSize
     @FocusState private var focus: Field?
     /// Asking for a new code starts over at once. The step still slides out as it was.
     @State private var hadEnded = false
@@ -381,6 +401,8 @@ private struct PasswordResetNewPasswordStep: View {
 
             PasswordResetMessages(model: model)
             button
+                .padding(.bottom, 12)
+                .keptInView(as: .button)
                 .padding(.top, 24)
         }
         .onAppear {
@@ -389,7 +411,14 @@ private struct PasswordResetNewPasswordStep: View {
         .onChange(of: hasEnded, initial: true) { _, ended in hadEnded = ended }
         .onChange(of: focus) { old, _ in
             if old == .confirmation { model.confirmationDidEnd() }
+            showFocus()
         }
+        .onChange(of: model.mismatchProblem) { _, problem in
+            // The message pushes the button down.
+            if problem != nil { showFocus() }
+        }
+        .onKeyboardShown(perform: showFocus)
+        .onChange(of: verticalSizeClass) { showFocus() }
         .announces(model.mismatchProblem)
     }
 
@@ -413,6 +442,7 @@ private struct PasswordResetNewPasswordStep: View {
                 onSuggested: { model.confirmation = $0 },
                 onSubmit: { focus = .confirmation }
             )
+            .keptInView(as: .password)
 
             VStack(alignment: .leading, spacing: 6) {
                 AuthPasswordField(
@@ -424,6 +454,7 @@ private struct PasswordResetNewPasswordStep: View {
                         .accessibilityIdentifier("reset-mismatch")
                 }
             }
+            .keptInView(as: .confirmation)
         }
         .disabled(model.isSaving || model.unfinished != nil)
     }
@@ -449,6 +480,20 @@ private struct PasswordResetNewPasswordStep: View {
         }
     }
 
+    private func showFocus() {
+        switch focus {
+        case .password where typeSize.isAccessibilitySize || verticalSizeClass == .compact:
+            // What is above it takes most of the page then.
+            scroll.show(.password, at: .top)
+        case .confirmation:
+            // The last thing to type, so the button is next. On its side, a phone has no room
+            // for both, and the keyboard has its own.
+            scroll.show(verticalSizeClass == .compact ? .confirmation : .button)
+        default:
+            break
+        }
+    }
+
     private func save() {
         guard !model.save() else {
             focus = nil
@@ -462,6 +507,33 @@ private struct PasswordResetNewPasswordStep: View {
 }
 
 // MARK: - Shared pieces
+
+/// What a step scrolls to when the keyboard would cover it.
+private enum PasswordResetPlace: Hashable { case top, code, password, confirmation, button }
+
+private extension View {
+    /// Marks the view for `ScrollViewProxy.show`.
+    func keptInView(as place: PasswordResetPlace) -> some View {
+        background { Color.clear.id(place) }
+    }
+
+    /// The keyboard can come after what it is for, and cover what was in view until then.
+    func onKeyboardShown(perform action: @escaping () -> Void) -> some View {
+        onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardDidShowNotification)) { _ in action() }
+    }
+}
+
+private extension ScrollViewProxy {
+    func show(_ place: PasswordResetPlace, at anchor: UnitPoint = .bottom) {
+        Task {
+            // Once the page has made room for the keyboard and for what just appeared.
+            try? await Task.sleep(for: .milliseconds(100))
+            withAnimation(UIAccessibility.isReduceMotionEnabled ? nil : .default) {
+                scrollTo(place, anchor: anchor)
+            }
+        }
+    }
+}
 
 /// A step's title and the line under it. VoiceOver starts here on each new step.
 private struct PasswordResetHeader: View {
