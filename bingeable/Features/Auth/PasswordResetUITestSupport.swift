@@ -73,7 +73,8 @@ private actor UITestPasswordResetService: PasswordResetServing {
     func complete(challengeID _: String, ticket _: String, newPassword _: String) async throws {}
 }
 
-/// Firebase sign-in for a UI test. Any email and password are accepted.
+/// Firebase sign-in for a UI test. Any email and password are accepted, except that
+/// `taken@example.com` already has an account.
 final class UITestAuthAdapter: FirebaseAuthAdapting {
     private var user: AuthSessionUser?
     private var failsNextSignIn: Bool
@@ -104,6 +105,9 @@ final class UITestAuthAdapter: FirebaseAuthAdapting {
     }
 
     func signUp(email: String, password _: String) async throws {
+        if email == "taken@example.com" {
+            throw NSError(domain: "FIRAuthErrorDomain", code: FirebaseAuthCode.emailAlreadyInUse)
+        }
         setUser(AuthSessionUser(uid: "ui-test", email: email))
     }
 

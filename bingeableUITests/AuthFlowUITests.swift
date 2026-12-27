@@ -96,6 +96,29 @@ final class AuthFlowUITests: WatchGuideUITestCase {
         XCTAssertTrue(app.tabBars.buttons["You"].waitForExistence(timeout: 8), "The account was created.")
     }
 
+    /// `taken@example.com` stands for an address that already has an account.
+    func testAnEmailWithAnAccountIsNamedUnderTheField() {
+        let app = launchSignedOut()
+        app.buttons["auth-create-account"].tap()
+        let email = app.textFields["auth-email"], password = app.secureTextFields["auth-password"]
+        XCTAssertTrue(email.waitForExistence(timeout: 5))
+        email.tap()
+        email.typeText("taken@example.com")
+        password.tap()
+        password.typeText("Late night TV 1")
+        app.buttons["auth-submit"].tap()
+        let error = app.descendants(matching: .any).matching(identifier: "auth-email-error").firstMatch
+        XCTAssertTrue(error.waitForExistence(timeout: 8))
+        XCTAssertEqual(error.label, "An account already exists for that email.")
+        XCTAssertFalse(app.staticTexts["auth-error"].exists, "Said once.")
+        XCTAssertLessThan(error.frame.maxY, password.frame.minY, "Between the two fields")
+        XCTAssertTrue(title(in: app, is: "Create account"))
+        capture("Create account, email already in use", app)
+        email.tap()
+        email.typeText("m")
+        XCTAssertTrue(error.waitForNonExistence(timeout: 5), "Editing clears it.")
+    }
+
     func testATypoInTheEmailCanBeFixedWithOneTap() {
         let app = openWelcome()
         app.buttons["auth-create-account"].tap()
@@ -330,6 +353,23 @@ final class AuthFlowUITests: WatchGuideUITestCase {
         app.buttons["auth-forgot-password"].tap()
         XCTAssertTrue(app.textFields["reset-email"].waitForExistence(timeout: 5))
         expectNoSavePasswordPrompt(app)
+    }
+
+    func testSignInSaysWhatIsMissing() {
+        let app = openWelcome()
+        app.buttons["auth-sign-in"].tap()
+        let email = app.textFields["auth-email"], error = app.staticTexts["auth-error"]
+        XCTAssertTrue(email.waitForExistence(timeout: 5))
+        app.buttons["auth-submit"].tap()
+        XCTAssertTrue(error.waitForExistence(timeout: 5))
+        XCTAssertEqual(error.label, "Enter a valid email address.")
+        capture("Sign in without an email", app)
+        email.tap()
+        email.typeText("viewer@example.com")
+        app.buttons["auth-submit"].tap()
+        let missing = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label == 'Enter your password.'"), object: error)
+        XCTAssertEqual(XCTWaiter.wait(for: [missing], timeout: 5), .completed)
+        capture("Sign in without a password", app)
     }
 
     func testPasswordCanBeShownAndHidden() {

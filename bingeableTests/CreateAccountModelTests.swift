@@ -258,13 +258,18 @@ struct CreateAccountModelTests {
     @Test("The shape of the email and the password come before any account")
     func fieldErrors() async {
         model.email = "sam"
+        #expect(!model.hasEmailError, "Not before the first tap")
         #expect(await create().problem == .init(field: .email, announcement: "Enter an email like name@example.com."))
         #expect(model.showsFieldErrors)
+        #expect(model.hasEmailError)
         #expect(domains.asked.isEmpty)
         model.email = "sam@shows.example"
+        #expect(!model.hasEmailError)
         model.password = "short"
         #expect(await create().problem == .init(field: .password, announcement: "Use at least 8 characters."))
+        #expect(!model.hasEmailError, "This one is about the password.")
         await answer(.notFound)
+        #expect(model.hasEmailError)
         #expect(await create().problem == .init(field: .email, announcement: model.emailAdvice?.text), "The first of the two")
     }
 
@@ -275,8 +280,28 @@ struct CreateAccountModelTests {
         let error = URLError(.notConnectedToInternet)
         #expect(await model.create { _, _ in throw error } == nil)
         #expect(model.errorMessage == error.localizedDescription)
+        #expect(!model.hasEmailError)
         #expect(await create().accounts == ["sam@shows.example"])
         #expect(model.errorMessage == nil)
+    }
+
+    @Test("What the server says about the address stands under the email until it is edited", arguments: [
+        SessionManager.AuthError.emailAlreadyInUse, .invalidEmail,
+    ])
+    func refusedByTheServer(error: SessionManager.AuthError) async {
+        await enter("sam@shows.example", .accepted)
+        #expect(model.checkFields() == nil)
+        #expect(await model.create { _, _ in throw error } == nil)
+        #expect(model.emailRefusal == error.localizedDescription)
+        #expect(model.errorMessage == nil, "Not a second time above the button")
+        #expect(model.hasEmailError)
+        model.email = "sam.rivera@shows.example"
+        #expect(model.emailRefusal == nil)
+        #expect(!model.hasEmailError)
+        model.email = "sam@shows.example"
+        #expect(model.checkFields() == nil)
+        #expect(model.emailRefusal == nil, "Another try starts without it.")
+        #expect(!model.hasEmailError)
     }
 }
 

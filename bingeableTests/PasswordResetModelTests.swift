@@ -29,6 +29,7 @@ struct PasswordResetModelTests {
         let fixture = Fixture(email: email)
         fixture.model.requestCode()
         #expect(fixture.model.problem?.message == SignUpRules.emailProblem(email)?.message)
+        #expect(fixture.model.problem?.email == email, "It is about what was typed.")
         #expect(!fixture.model.isSending)
         #expect(fixture.client.calls.isEmpty)
     }

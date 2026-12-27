@@ -401,6 +401,7 @@ struct AuthPasswordField<Focus: Hashable>: View {
     /// What the field is for once its text was shown, if that is something else.
     var contentTypeOnceShown: UITextContentType?
     var prompt: String = ""
+    var hasError = false
     let returnKey: UIReturnKeyType
     let focus: FocusState<Focus?>.Binding
     let field: Focus
@@ -415,7 +416,7 @@ struct AuthPasswordField<Focus: Hashable>: View {
     @State private var isCovered = false
 
     var body: some View {
-        AuthField(label: label) {
+        AuthField(label: label, hasError: hasError) {
             ZStack {
                 ForEach(0..<(isCovered ? 2 : 1), id: \.self) { layer in
                     let isTop = layer == (isCovered ? 1 : 0)
@@ -492,7 +493,8 @@ struct AuthNewPasswordField<Focus: Hashable>: View {
                 password: $password, label: label, identifier: identifier,
                 contentType: isSuggesting && !isTyped ? .newPassword : restingContentType,
                 contentTypeOnceShown: restingContentType,
-                prompt: "At least \(SignUpRules.minPasswordLength) characters", returnKey: returnKey, focus: focus, field: field,
+                prompt: "At least \(SignUpRules.minPasswordLength) characters", hasError: problem != nil,
+                returnKey: returnKey, focus: focus, field: field,
                 onPaste: { isTyped = true }, onSubmit: onSubmit
             )
             .id(fieldID)

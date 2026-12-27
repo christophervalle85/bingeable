@@ -40,6 +40,8 @@ final class CreateAccountModel {
     private(set) var showsFieldErrors = false
     private(set) var errorMessage: String?
     private(set) var isLoading = false
+    /// The address the server refused, and why.
+    private var serverRefusal: (email: String, message: String)?
 
     /// Whether the email has been left since it was last edited. Nothing is said about it before.
     private var hasLeftEmail = false
@@ -56,6 +58,16 @@ final class CreateAccountModel {
 
     var emailProblem: SignUpRules.EmailProblem? { SignUpRules.emailProblem(email) }
     var passwordProblem: SignUpRules.PasswordProblem? { SignUpRules.passwordProblem(password, email: email) }
+
+    /// Why the server refused this email. Editing the email ends it.
+    var emailRefusal: String? {
+        serverRefusal.flatMap { $0.email == email ? $0.message : nil }
+    }
+
+    /// Whether an error on the page is about the email.
+    var hasEmailError: Bool {
+        (showsFieldErrors && emailProblem != nil) || emailRefusal != nil || emailAdvice?.refusal != nil
+    }
 
     var emailAdvice: EmailAdvice? {
         guard hasLeftEmail, let domain = SignUpRules.emailDomain(email) else { return nil }
@@ -120,6 +132,7 @@ final class CreateAccountModel {
     func checkFields() -> Problem? {
         showsFieldErrors = true
         errorMessage = nil
+        serverRefusal = nil
         if let emailProblem { return Problem(field: .email, announcement: emailProblem.message) }
         let earlierAdvice = emailAdvice
         emailFieldWasLeft()
@@ -149,7 +162,10 @@ final class CreateAccountModel {
         do {
             try await signUp(SignUpRules.normalizedEmail(typedEmail), typedPassword)
         } catch {
-            errorMessage = error.localizedDescription
+            switch error as? SessionManager.AuthError {
+            case .invalidEmail, .emailAlreadyInUse: serverRefusal = (typedEmail, error.localizedDescription)
+            default: errorMessage = error.localizedDescription
+            }
         }
         return nil
     }
