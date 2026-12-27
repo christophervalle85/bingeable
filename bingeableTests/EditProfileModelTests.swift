@@ -393,8 +393,7 @@ struct EditProfileModelTests {
     func legacyBioIsNotShown() {
         let store = ProfileTestSupport.makeStore()
         store.applySynced(ProfileSettings(displayName: "Sam", avatarStyle: .classic, bio: "Old local bio",
-                                          subscribedProviderIDs: [], username: "sam_99", accountUID: "uid-sam",
-                                          hasEditedProfile: true), scope: scope)
+                                          subscribedProviderIDs: [], username: "sam_99", accountUID: "uid-sam"), scope: scope)
         let model = EditProfileModel(store: store, scope: scope)
         #expect(model.bio == "")
     }

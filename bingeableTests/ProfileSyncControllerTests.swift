@@ -691,35 +691,20 @@ struct ProfileSyncControllerTests {
         #expect(account.service.writes.last?.upload.providerIDs == [8, 337])
     }
 
-    @Test("A name equal to the email's first part, left by older versions, counts as no name")
-    func oldEmailDefaultIsCleared() {
+    @Test("A name equal to the email's first part stays on a new phone, also when something else is saved there")
+    func nameMatchingTheEmailIsKept() async {
         let store = ProfileTestSupport.makeStore()
         let service = FakeProfileSyncService()
         let controller = ProfileSyncController(service: service, store: store)
         controller.authStateDidChange(.signedIn(uid: uid, email: email))
         service.send(serverSnapshot(RemoteProfile(displayName: "sam", providerIDs: [8])))
-        #expect(store.load(scope: scope).displayName == "")
-        #expect(store.load(scope: scope).subscribedProviderIDs == [8])
-        #expect(service.writes.isEmpty)
-
-        // Once someone saves it as their name, it stays, also when the account's copy comes back.
-        var named = store.load(scope: scope)
-        named.displayName = "sam"
-        store.save(settings: named, scope: scope)
-        #expect(store.load(scope: scope).displayName == "sam")
-        controller.authStateDidChange(.signedOut)
-        controller.authStateDidChange(.signedIn(uid: uid, email: email))
-        service.send(serverSnapshot(RemoteProfile(displayName: "sam", providerIDs: [8, 15],
-                                                  updatedAt: Date(timeIntervalSince1970: 1))))
         #expect(store.load(scope: scope).displayName == "sam")
 
-        // Guests and other names are untouched.
-        store.save(settings: ProfileSettings(displayName: "sam", avatarStyle: .classic, bio: "", subscribedProviderIDs: []),
-                   scope: .guest)
-        #expect(store.load(scope: .guest).displayName == "sam")
-        controller.authStateDidChange(.signedIn(uid: "uid-max", email: "max@example.com"))
-        service.send(serverSnapshot(RemoteProfile(displayName: "sam")))
-        #expect(store.load(scope: .signedIn("uid-max")).displayName == "sam")
+        store.toggleProvider(337, for: scope)
+        #expect(await ProfileTestSupport.waitUntil { !service.writes.isEmpty })
+        #expect(service.writes.last?.upload.displayName == nil, "The account's name is left as it is.")
+        #expect(service.writes.last?.upload.providerIDs == [8, 337])
+        #expect(store.load(scope: scope).displayName == "sam")
     }
 
     // MARK: Account changes and unsynced edits
@@ -986,7 +971,7 @@ struct ProfileSyncControllerTests {
     @Test("A bio typed by older versions is never uploaded, even after a profile edit")
     func legacyBioIsNeverUploaded() {
         let settings = ProfileSettings(displayName: "Sam", avatarStyle: .classic, bio: "Old local bio",
-                                       subscribedProviderIDs: [8], hasEditedProfile: true)
+                                       subscribedProviderIDs: [8])
         let unknown = ProfileSyncController.upload(from: settings, photo: .unchanged)
         #expect(unknown.bio == nil)
         let known = ProfileSyncController.upload(
@@ -1118,7 +1103,7 @@ struct ProfileSyncControllerTests {
         // Saved by a version without bio sync: an offline edit, no bio fields at all.
         store.applySynced(ProfileSettings(displayName: "Offline", avatarStyle: .classic, bio: "Old local bio",
                                           subscribedProviderIDs: [8], accountUID: uid, hasUnsyncedChanges: true,
-                                          serverUpdatedAt: baseline, syncBaseline: baseline, hasEditedProfile: true),
+                                          serverUpdatedAt: baseline, syncBaseline: baseline),
                           scope: scope)
         let service = FakeProfileSyncService()
         let controller = ProfileSyncController(service: service, store: store)
