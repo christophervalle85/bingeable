@@ -877,6 +877,25 @@ struct SeasonAlertsTests {
         #expect(phone.lists == [[1, 2, 3]])
     }
 
+    @Test("Another email for the same account changes nothing: the server is still left alone")
+    func emailChange() async throws {
+        let phone = try SeasonAlertsTestPhone()
+        await phone.open()
+        try await phone.signIn("ana")
+        phone.save(1)
+        await phone.finish()
+        phone.server.setErrors = [.unavailable]
+        phone.save(2)
+        await phone.finish()
+        let calls = phone.server.calls
+
+        phone.auth.signInUID = "uid_ana@example.com"
+        try await phone.signIn("ana.new")
+        #expect(phone.session.authState == .signedIn(uid: "uid_ana@example.com", email: "ana.new@example.com"))
+        #expect(phone.server.calls == calls)
+        #expect(phone.lists == [[1]])
+    }
+
     @Test("Without a connection it is sent when that returns")
     func offline() async throws {
         let phone = try await guestPhone([1])

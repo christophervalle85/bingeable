@@ -141,7 +141,7 @@ final class SeasonAlerts: ObservableObject {
         push.willReachGoogle = { [weak self] in self?.defaults.set(true, forKey: Keys.isRegistered) }
         subscriptions = [
             // Both say so just before they change, so they are read on the next turn.
-            session.$authState.removeDuplicates().dropFirst().receive(on: DispatchQueue.main)
+            session.$authState.map(\.profileScopeIdentifier).removeDuplicates().dropFirst().receive(on: DispatchQueue.main)
                 .sink { [weak self] _ in
                     MainActor.assumeIsolated {
                         self?.events += 1
