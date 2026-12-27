@@ -463,6 +463,19 @@ struct PasswordResetModelTests {
         #expect(fixture.model.outcome == .signedIn)
     }
 
+    @Test("A save that has to wait says so without blaming the number of tries", arguments: [
+        (40.0, "We can\u{2019}t change your password right now. Try again in 40 seconds."),
+        (nil, "We can\u{2019}t change your password right now. Wait a few minutes, then try again.")
+    ] as [(TimeInterval?, String)])
+    func saveHasToWait(retryAfter: TimeInterval?, message: String) async {
+        let fixture = await Fixture.atNewPassword()
+        fixture.client.failures = [.rateLimited(retryAfter: retryAfter)]
+        fixture.enter("late night tv 1", "late night tv 1")
+        await fixture.settle()
+        #expect(fixture.model.problem?.message == message)
+        #expect(fixture.model.newPassword == "late night tv 1")
+    }
+
     @Test("A changed password with a failed sign-in is retried without retyping")
     func signInFailed() async {
         let fixture = await Fixture.atNewPassword()

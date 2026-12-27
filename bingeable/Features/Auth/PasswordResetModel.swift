@@ -471,7 +471,11 @@ final class PasswordResetModel: Identifiable {
             switch error {
             case .expired, .startAgain, .tooManyTries, .unauthorized:
                 resetExpired()
-            case .weakPassword, .offline, .rateLimited, .invalidEmail, .wrongCode:
+            case let .rateLimited(retryAfter):
+                // Too many tries, or something else is changing the account right now.
+                let wait = retryAfter == nil ? "Wait a few minutes, then try again." : error.localizedDescription
+                problem = Problem(message: "We can\u{2019}t change your password right now. \(wait)")
+            case .weakPassword, .offline, .invalidEmail, .wrongCode:
                 problem = Problem(message: error.localizedDescription)
             case .unavailable, .network, .invalidResponse, .invalidRequest:
                 problem = Problem(message: "We couldn\u{2019}t change your password. Try again.")
