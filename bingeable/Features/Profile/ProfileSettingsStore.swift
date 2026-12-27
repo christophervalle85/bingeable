@@ -119,9 +119,6 @@ struct ProfileSettings: Codable, Equatable {
     /// `serverUpdatedAt` when the unsynced edits began. The edits are sent only
     /// while the account is still at or before this time.
     var syncBaseline: Date?
-    /// Set once someone saves a profile edit on this device. Until then a name equal to the
-    /// email's first part is the old automatic default, not a name they chose.
-    var hasEditedProfile: Bool
     /// The bio shown on the You tab and synced with the account. "" means none.
     var profileBio: String
     /// Curated TMDB genre ids, in the order they were picked.
@@ -146,7 +143,6 @@ struct ProfileSettings: Codable, Equatable {
         editedAt: Date? = nil,
         serverUpdatedAt: Date? = nil,
         syncBaseline: Date? = nil,
-        hasEditedProfile: Bool = false,
         profileBio: String = "",
         favoriteGenreIDs: [Int] = [],
         hasUnsyncedBio: Bool = false,
@@ -165,7 +161,6 @@ struct ProfileSettings: Codable, Equatable {
         self.editedAt = editedAt
         self.serverUpdatedAt = serverUpdatedAt
         self.syncBaseline = syncBaseline
-        self.hasEditedProfile = hasEditedProfile
         self.profileBio = profileBio
         self.favoriteGenreIDs = favoriteGenreIDs
         self.hasUnsyncedBio = hasUnsyncedBio
@@ -186,7 +181,6 @@ struct ProfileSettings: Codable, Equatable {
         case editedAt
         case serverUpdatedAt
         case syncBaseline
-        case hasEditedProfile
         case profileBio
         case favoriteGenreIDs
         case hasUnsyncedBio
@@ -210,7 +204,6 @@ struct ProfileSettings: Codable, Equatable {
         editedAt = try? container.decodeIfPresent(Date.self, forKey: .editedAt)
         serverUpdatedAt = try? container.decodeIfPresent(Date.self, forKey: .serverUpdatedAt)
         syncBaseline = try? container.decodeIfPresent(Date.self, forKey: .syncBaseline)
-        hasEditedProfile = (try? container.decodeIfPresent(Bool.self, forKey: .hasEditedProfile)) ?? false
         profileBio = (try? container.decodeIfPresent(String.self, forKey: .profileBio)) ?? ""
         favoriteGenreIDs = (try? container.decodeIfPresent([Int].self, forKey: .favoriteGenreIDs)) ?? []
         hasUnsyncedBio = (try? container.decodeIfPresent(Bool.self, forKey: .hasUnsyncedBio)) ?? false
@@ -323,7 +316,6 @@ final class ProfileSettingsStore: ObservableObject {
         if ProfileGenreOption.sanitized(settings.favoriteGenreIDs) != previous.favoriteGenreIDs {
             edited.hasUnsyncedGenres = true
         }
-        edited.hasEditedProfile = true
         edited.hasUnsyncedChanges = true
         edited.editedAt = now()
         edited.serverUpdatedAt = previous.serverUpdatedAt
@@ -458,7 +450,6 @@ final class ProfileSettingsStore: ObservableObject {
             editedAt: isAccount ? settings.editedAt : nil,
             serverUpdatedAt: isAccount ? settings.serverUpdatedAt : nil,
             syncBaseline: isAccount ? settings.syncBaseline : nil,
-            hasEditedProfile: isAccount && settings.hasEditedProfile,
             // Bios and favorite genres belong to accounts, like photos.
             profileBio: isAccount ? profileBio : "",
             favoriteGenreIDs: isAccount ? ProfileGenreOption.sanitized(settings.favoriteGenreIDs) : [],
