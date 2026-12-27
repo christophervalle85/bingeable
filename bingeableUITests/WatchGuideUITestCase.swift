@@ -84,9 +84,12 @@ class WatchGuideUITestCase: XCTestCase {
 
     /// Taps the eye beside a password. iOS must not take that for a finished form: it would close
     /// the keyboard, and ask to save what is still being typed.
-    func tapPasswordEye(_ app: XCUIApplication, file: StaticString = #filePath, line: UInt = #line) {
+    func tapPasswordEye(
+        _ app: XCUIApplication, field: String = "auth-password",
+        file: StaticString = #filePath, line: UInt = #line
+    ) {
         let hadKeyboard = app.keyboards.firstMatch.exists
-        app.buttons["auth-password-visibility"].tap()
+        app.buttons["\(field)-visibility"].tap()
         expectNoSavePasswordPrompt(app, file: file, line: line)
         XCTAssertEqual(app.keyboards.firstMatch.exists, hadKeyboard, file: file, line: line)
     }

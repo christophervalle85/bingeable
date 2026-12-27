@@ -396,17 +396,27 @@ struct AuthPasswordField<Focus: Hashable>: View {
 
     @State private var isRevealed = false
     @State private var wasShown = false
-    @State private var fieldID = 0
+    /// iOS 26 puts a cover over a password it filled in, which only a new field is without. The new
+    /// one goes on top, and the first stays under it: iOS takes a field that goes for a finished
+    /// form, and would ask about updating the password before the form is sent.
+    @State private var isCovered = false
 
     var body: some View {
         AuthField(label: label) {
-            PasswordTextField(
-                text: $password, label: label, prompt: prompt, identifier: identifier,
-                contentType: wasShown ? contentTypeOnceShown ?? contentType : contentType,
-                isRevealed: isRevealed, returnKey: returnKey, onPaste: onPaste, onSubmit: onSubmit
-            )
-            .id(fieldID)
-            .focused(focus, equals: field)
+            ZStack {
+                ForEach(0..<(isCovered ? 2 : 1), id: \.self) { layer in
+                    let isTop = layer == (isCovered ? 1 : 0)
+                    PasswordTextField(
+                        text: $password, label: label, prompt: prompt, identifier: identifier,
+                        contentType: wasShown && isTop ? contentTypeOnceShown ?? contentType : contentType,
+                        isRevealed: isRevealed && isTop, returnKey: returnKey, onPaste: onPaste, onSubmit: onSubmit
+                    )
+                    .focused(focus, equals: field)
+                    .disabled(!isTop)
+                    .opacity(isTop ? 1 : 0)
+                    .accessibilityHidden(!isTop)
+                }
+            }
         } accessory: {
             Button(action: toggle) {
                 Image(systemName: isRevealed ? "eye.slash" : "eye")
@@ -427,12 +437,10 @@ struct AuthPasswordField<Focus: Hashable>: View {
         isRevealed.toggle()
         guard !password.isEmpty, !wasShown else { return }
         wasShown = true
-        // iOS 26 puts a cover over a password it filled in, which only a new field is without.
-        // iOS 27 doesn't. When the field is replaced, iOS offers to update the password if it has
-        // one saved for that email.
+        // iOS 27 has no cover.
         if #unavailable(iOS 27), contentType == .newPassword {
             let wasFocused = focus.wrappedValue == field
-            fieldID += 1
+            isCovered = true
             if wasFocused { focus.wrappedValue = field }
         }
     }
