@@ -108,11 +108,11 @@ function memoryAuth(users) {
     revokeRefreshTokens: uid => { find(user => user.uid === uid).revoked = true; },
     deleteUser: uid => { accounts.delete(find(user => user.uid === uid).uid); },
     verifyIdToken: (token, checkRevoked) => {
-      const [uid, provider] = Buffer.from(token.split(".")[1], "base64url").toString().split(" ");
+      const [uid, provider, signedInAt] = Buffer.from(token.split(".")[1], "base64url").toString().split(" ");
       const user = find(account => account.uid === uid);
       if (checkRevoked && user.disabled) throw failure("auth/user-disabled");
       if (checkRevoked && user.revoked) throw failure("auth/id-token-revoked");
-      return {uid, email: "stale@example.test", firebase: {sign_in_provider: provider}};
+      return {uid, email: "stale@example.test", firebase: {sign_in_provider: provider}, ...(signedInAt && {auth_time: Number(signedInAt)})};
     },
   };
   for (const [name, run] of Object.entries(methods)) {
@@ -125,7 +125,9 @@ function memoryAuth(users) {
   return auth;
 }
 
-const token = (uid, provider = "password") => "Bearer e30." + Buffer.from(uid + " " + provider).toString("base64url") + ".c2ln";
+// `signedInAt` is in seconds, as in a real token.
+const token = (uid, provider = "password", signedInAt = null) => "Bearer e30." +
+  Buffer.from([uid, provider, ...(signedInAt === null ? [] : [signedInAt])].join(" ")).toString("base64url") + ".c2ln";
 
 // Nothing here gives up on contention because of the time it took, so results
 // don't depend on how busy the machine is.
@@ -172,4 +174,4 @@ async function resetHarness({db, auth, ...options}) {
 
 const wrong = code => String((Number(code) + 1) % 1e8).padStart(8, "0");
 
-module.exports = {memoryFirestore, memoryAuth, resetHarness, token, failure, wrong, HASH_KEY, START, PATIENT_DEADLINES};
+module.exports = {memoryFirestore, memoryAuth, resetHarness, token, failure, wrong, HASH_KEY, START, PATIENT, PATIENT_DEADLINES};

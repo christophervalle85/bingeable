@@ -10,6 +10,9 @@ const {limited} = require("./rolling-limits");
 
 // One document per account, named by its ID. Server-only: no rule matches it.
 const LOCKS = "accountChanges";
+// The codes sent to confirm or change an address, one document each, with the
+// account's `uid`. email-confirmation-store.js writes them.
+const CONFIRMATIONS = "emailConfirmations";
 // Longer than either change can take, and than a write we gave up on can still
 // need to arrive.
 const LOCK_MS = 2 * 60_000;
@@ -74,4 +77,4 @@ async function lookUp(find) {
   }
 }
 
-module.exports = {readLock, releaseLock, lockRef, untilNextSecond, endAddressChanges, lookUp, LOCKS, LOCK_MS};
+module.exports = {readLock, releaseLock, lockRef, untilNextSecond, endAddressChanges, lookUp, LOCKS, LOCK_MS, CONFIRMATIONS};

@@ -19,6 +19,9 @@ const KEY_ERRORS = new Set(["restricted_api_key", "suspended_api_key", "invalid_
 const QUOTA_ERRORS = new Map([["daily_quota_exceeded", "mail/daily-quota"], ["monthly_quota_exceeded", "mail/monthly-quota"]]);
 // The failures that may pass within a second.
 const RETRIED = new Set(["mail/timeout", "mail/connection", "mail/provider-error", "mail/rate-limited"]);
+// The ones after which the email certainly wasn't sent, whoever it was for.
+// "mail/refused" can be about the address, or an unusual reply.
+const REFUSALS = new Set(["mail/key-refused", "mail/sender-refused", "mail/daily-quota", "mail/monthly-quota", "mail/rate-limited"]);
 
 /** The start of an error reply as an object, or {} when it can't be read. */
 async function readError(response) {
@@ -58,9 +61,11 @@ async function failureCode(response) {
  * `url` and the times are for tests.
  *
  * It rejects with a fixed `code` and never with the provider's own error, which
- * can repeat the address. A failure that may pass is tried once more with the
- * same idempotency key, so Resend doesn't send the email twice if it had
- * accepted the first attempt. Nothing is tried after `signal` aborts.
+ * can repeat the address. `refused` says that the email certainly wasn't sent,
+ * for a reason that has nothing to do with the address. A failure that may pass
+ * is tried once more with the same idempotency key, so Resend doesn't send the
+ * email twice if it had accepted the first attempt. Nothing is tried after
+ * `signal` aborts.
  */
 function createResendTransport({apiKey, onInvalidKey, url = RESEND_URL, attemptTimeoutMs = ATTEMPT_TIMEOUT_MS,
   retryWaitMs = RETRY_WAIT_MS} = {}) {
@@ -101,11 +106,15 @@ function createResendTransport({apiKey, onInvalidKey, url = RESEND_URL, attemptT
       body: JSON.stringify({from, to: [to], subject, text, html}),
     };
     let code = await attempt(request, signal);
+    let refused = REFUSALS.has(code);
     if (RETRIED.has(code) && !signal?.aborted) {
       await pause(retryWaitMs, undefined, {signal}).catch(() => {});
-      if (!signal?.aborted) code = await attempt(request, signal);
+      if (!signal?.aborted) {
+        code = await attempt(request, signal);
+        refused &&= REFUSALS.has(code);
+      }
     }
-    if (code) throw Object.assign(new Error("The email was not accepted"), {code});
+    if (code) throw Object.assign(new Error("The email was not accepted"), {code, refused});
   };
 }
 

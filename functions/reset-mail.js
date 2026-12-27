@@ -38,20 +38,29 @@ function passwordChangedMessage({signedOut}) {
 }
 
 /**
- * The adapter over a transport, or null without a transport or a usable From
- * address ("not configured"). `onInvalidFrom` is called, without the value,
- * when the From address is the problem.
+ * `send(to, message, signal)` over a transport, or null without a transport or
+ * a usable From address. `onInvalidFrom` is called, without the value, when the
+ * From address is the problem.
  */
-function createResetMailer({from, transport, onInvalidFrom} = {}) {
+function createSender({from, transport, onInvalidFrom}) {
   if (!isAddress(from)) {
     onInvalidFrom?.();
     return null;
   }
   if (typeof transport !== "function") return null;
-  const send = (to, message, signal) => {
+  return (to, message, signal) => {
     if (!isAddress(to)) throw new TypeError("An email needs one plain recipient");
     return transport({from, to, ...message}, {signal});
   };
+}
+
+/**
+ * The adapter over a transport, or null without a transport or a usable From
+ * address ("not configured").
+ */
+function createResetMailer({from, transport, onInvalidFrom} = {}) {
+  const send = createSender({from, transport, onInvalidFrom});
+  if (!send) return null;
   return {
     sendResetCode: async ({to, code, expiresMinutes, signal}) => {
       await send(to, resetCodeMessage({code, expiresMinutes}), signal);
@@ -67,4 +76,4 @@ function createMemoryMailer({from = "codes@example.test"} = {}) {
   return {...mailer, outbox};
 }
 
-module.exports = {createResetMailer, createMemoryMailer, isAddress};
+module.exports = {createResetMailer, createMemoryMailer, createSender, isAddress, page};

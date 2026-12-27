@@ -1,9 +1,10 @@
 "use strict";
 
-const {createHmac, randomBytes, randomInt, timingSafeEqual} = require("node:crypto");
+const {createHmac} = require("node:crypto");
 const {readLock} = require("./account-changes");
 const {isLiveMarker, markerRef} = require("./deletion-marker");
 const {withTransientRetry} = require("./firestore-retry");
+const {newCode, newSecret, same} = require("./one-time-code");
 const {createRollingLimits, limited, networkLimits, seconds, waitFor} = require("./rolling-limits");
 
 // Every document here is server-only: no rule matches these paths.
@@ -48,14 +49,6 @@ const RETRY = Object.freeze({baseMs: 500, maxMs: 1000});
 
 // Compared against while a challenge has no code; no hash looks like it.
 const NO_CODE = "-".repeat(43);
-
-const newSecret = () => randomBytes(32).toString("base64url");
-const newCode = () => String(randomInt(100_000_000)).padStart(8, "0");
-
-function same(a, b) {
-  const [left, right] = [Buffer.from(a), Buffer.from(b)];
-  return left.length === right.length && timingSafeEqual(left, right);
-}
 
 /**
  * Challenges, jobs and limits in Firestore. Each call is one transaction that
@@ -258,9 +251,10 @@ function createPasswordResetStore(db, {hashKey, dailySends, now = Date.now, retr
   /**
    * Queues a job that finishes a reset whose last steps failed. With
    * `lateWrite`, a write to the account may still arrive, so the job is done
-   * only once that has passed, and the lock isn't given back. The challenge names the job and is kept as
-   * long, so deleting the account deletes both. Turning the feature off doesn't
-   * stop it: the password may have changed already, and no email is sent.
+   * only once that has passed, and the lock isn't given back. The challenge
+   * names the job and is kept as long, so deleting the account deletes both.
+   * Turning the feature off doesn't stop it: the password may have changed
+   * already, and no email is sent.
    */
   function queueFollowUp({challengeId, call, uid, sentTo, lateWrite}) {
     const ref = challengeRef(challengeId);
@@ -346,12 +340,17 @@ function createPasswordResetStore(db, {hashKey, dailySends, now = Date.now, retr
 /**
  * Ends a follow-up but keeps its job until `purgeAt`, so that someone can find
  * the account. `reason` is "other_address" or "unfinished". Needs no settings.
+ * Resolves to "kept", to "gone" when the account was deleted or its address
+ * changed in the app, or to "busy" while something is changing the account.
  */
-function keepForReview(db, id, reason, retry = {}) {
+function keepForReview(db, {id, uid, reason, at}, retry = {}) {
   const ref = db.collection(JOBS).doc(id);
   return withTransientRetry(() => db.runTransaction(async tx => {
-    // It is gone when the account has been deleted.
-    if ((await tx.get(ref)).exists) tx.set(ref, {review: reason}, {merge: true});
+    const lock = await readLock(tx, db, uid, at);
+    if (!(await tx.get(ref)).exists) return "gone";
+    if (lock.busy && reason === "other_address") return "busy";
+    tx.set(ref, {review: reason}, {merge: true});
+    return "kept";
   }, TRANSACTION), {...RETRY, ...retry});
 }
 

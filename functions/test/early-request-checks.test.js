@@ -22,7 +22,7 @@ const {limits: {MAX_BODY_BYTES: DETAIL}} = require("../show-detail");
 
 const ANSWER_WITHIN_MS = 10_000;
 // What each function answers here to a request it accepts the size of. No one is
-// signed in and password reset is off.
+// signed in, and password reset and email confirmation are off.
 const PUBLIC = {
   searchCatalog: {limit: SEARCH, body: {query: "dark"}, answer: 401},
   showDetail: {limit: DETAIL, body: {kind: "detail", showID: 1, region: "US"}, answer: 401},
@@ -30,6 +30,9 @@ const PUBLIC = {
   requestPasswordReset: {limit: ACCOUNT, body: {email: "a@example.test"}, answer: 503},
   verifyPasswordResetCode: {limit: ACCOUNT, body: {challengeId: "a", code: "12345678"}, answer: 503},
   completePasswordReset: {limit: ACCOUNT, body: {challengeId: "a", ticket: "b", newPassword: "c"}, answer: 503},
+  sendEmailConfirmation: {limit: ACCOUNT, body: {purpose: "confirm"}, answer: 503},
+  confirmEmail: {limit: ACCOUNT, body: {challengeId: "a".repeat(43), code: "12345678"}, answer: 503},
+  endEmailChanges: {limit: ACCOUNT, body: {}, answer: 401},
   seasonAlerts: {limit: ALERTS, body: {action: "remove", deviceKey: "A".repeat(43)}, answer: 200},
 };
 const REFUSED = "Request refused because of its body";

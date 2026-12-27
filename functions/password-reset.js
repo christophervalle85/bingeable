@@ -7,7 +7,8 @@ const {RequestError, invalid, errorCode, withDeadline, parseBody, bearerToken, t
 const {clientPeer} = require("./client-peer");
 const {isAddress} = require("./reset-mail");
 const {createResetGate} = require("./password-reset-gate");
-const {createPasswordResetStore, keepForReview, newCode, JOBS, RESEND_MS} = require("./password-reset-store");
+const {newCode, CODE, SECRET} = require("./one-time-code");
+const {createPasswordResetStore, keepForReview, JOBS, RESEND_MS} = require("./password-reset-store");
 
 const MIN_PASSWORD_LENGTH = 8;
 const MAX_PASSWORD_BYTES = 1024;
@@ -32,8 +33,6 @@ const DAILY_SENDS = 30;
 const DEV_DAILY_SENDS = 5;
 const OTHER_ADDRESS = "Password reset account has a different address than the one confirmed";
 
-const SECRET = /^[\w-]{43}$/;
-const CODE = /^\d{8}$/;
 const REFUSED_PASSWORDS = new Set(["auth/invalid-password", "auth/weak-password",
   "auth/password-does-not-meet-requirements"]);
 
@@ -50,13 +49,13 @@ function requireShape(value, pattern) {
 
 /**
  * Who may be sent email, from a comma-separated setting: "*" is everyone, an
- * empty setting is nobody. Production sends 30 emails a day unless
+ * empty setting is nobody. Production sends `defaultSends` emails a day unless
  * `dailySends` says otherwise. Development always needs a list and sends at
  * most 5.
  */
-function recipientPolicy({recipients = "", dailySends, development}) {
+function recipientPolicy({recipients = "", dailySends, development, defaultSends = DAILY_SENDS}) {
   const list = new Set(recipients.split(",").map(entry => entry.trim().toLowerCase()).filter(Boolean));
-  const wanted = Number(dailySends || DAILY_SENDS);
+  const wanted = Number(dailySends || defaultSends);
   return {
     allows: email => (list.has("*") && !development) || list.has(email.toLowerCase()),
     dailySends: development ? Math.min(wanted, DEV_DAILY_SENDS) : wanted,
@@ -281,7 +280,15 @@ function createPasswordReset({db, auth, updateAccount, hashKey, mailer, recipien
         return false;
       }
       if (store.addressKey(user.email ?? "") !== sentTo) {
-        await keepForReview(db, jobId, "other_address", retry);
+        const kept = await keepForReview(db, {id: jobId, uid, reason: "other_address", at: now()}, retry);
+        if (kept === "busy") {
+          reporter.count("follow_up.waiting");
+          return false;
+        }
+        if (kept === "gone") {
+          reporter.count("follow_up.done");
+          return true;
+        }
         log.error(OTHER_ADDRESS);
         reporter.count("follow_up.other_address");
         return true;
@@ -305,7 +312,7 @@ function createPasswordReset({db, auth, updateAccount, hashKey, mailer, recipien
       if (!job) return reporter.count("send.duplicate");
       if (job.expired) {
         if (job.followUp) {
-          await keepForReview(db, jobId, "unfinished", retry);
+          await keepForReview(db, {id: jobId, uid: job.followUp.uid, reason: "unfinished", at: now()}, retry);
           log.error("Password reset follow-up ended without finishing");
           return reporter.count("follow_up.unfinished");
         }

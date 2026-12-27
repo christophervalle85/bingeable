@@ -87,15 +87,17 @@ test("a completion always has time to answer, and its follow-up can be tried aga
   assert.equal(exported.sendPasswordResetCode.__endpoint.eventTrigger.retry, true);
 });
 
-test("the four reset functions have both secrets and no other function has either", t => {
+test("each function has only the secrets it needs", t => {
   const {exported} = loadIndex(t);
   const reset = [...ENDPOINTS, "sendPasswordResetCode"];
+  const confirmation = ["sendEmailConfirmation", "confirmEmail"];
   for (const [name, {__endpoint}] of Object.entries(exported)) {
     const keys = (__endpoint.secretEnvironmentVariables ?? []).map(({key}) => key);
-    const expected = reset.includes(name) ? ["PASSWORD_RESET_HASH_KEY", "RESEND_API_KEY"] : [];
+    const expected = reset.includes(name) ? ["PASSWORD_RESET_HASH_KEY", "RESEND_API_KEY"]
+      : confirmation.includes(name) ? ["EMAIL_CONFIRMATION_HASH_KEY", "RESEND_API_KEY"] : [];
     assert.deepEqual(keys.filter(key => key !== "TMDB_API_KEY"), expected, name);
   }
-  assert.ok(reset.every(name => exported[name]));
+  assert.ok([...reset, ...confirmation, "endEmailChanges"].every(name => exported[name]));
 });
 
 test("the reset settings add no declared parameter, so other functions still deploy without them", t => {
