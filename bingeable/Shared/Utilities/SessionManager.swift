@@ -22,6 +22,18 @@ final class SessionManager: ObservableObject {
                 return "guest"
             }
         }
+
+        /// Who is using the app. The same after an account's email changes.
+        var profileScopeIdentifier: String {
+            switch self {
+            case let .signedIn(uid, _):
+                return uid
+            case .guestLocal:
+                return "guest"
+            case .signedOut:
+                return "signed_out"
+            }
+        }
     }
 
     enum AuthError: LocalizedError, Equatable {
@@ -108,16 +120,7 @@ final class SessionManager: ObservableObject {
     /// screen (`dismissIncompleteDeletionNotice()`), or another account signs in.
     @Published private(set) var showsIncompleteDeletionNotice = false
 
-    var profileScopeIdentifier: String {
-        switch authState {
-        case let .signedIn(uid, email):
-            return email ?? uid
-        case .guestLocal:
-            return "guest"
-        case .signedOut:
-            return "signed_out"
-        }
-    }
+    var profileScopeIdentifier: String { authState.profileScopeIdentifier }
 
     private let defaults: UserDefaults
     private let authAdapter: any FirebaseAuthAdapting
@@ -1384,21 +1387,17 @@ extension SessionManager: AccountDeletionWatching {
 
 private extension EndedAccount {
     init(_ user: AuthSessionUser, reason: Reason) {
-        self.init(uid: user.uid, email: user.email, reason: reason)
+        self.init(uid: user.uid, reason: reason)
     }
 
     /// Only deleted accounts are stored.
     init?(stored: [String: Any]?) {
         guard let uid = stored?["uid"] as? String else { return nil }
-        self.init(
-            uid: uid, email: stored?["email"] as? String, reason: .deleted,
-            wasRequestedHere: stored?["requestedHere"] as? Bool == true
-        )
+        self.init(uid: uid, reason: .deleted, wasRequestedHere: stored?["requestedHere"] as? Bool == true)
     }
 
     var stored: [String: Any] {
         var fields: [String: Any] = ["uid": uid]
-        fields["email"] = email
         if wasRequestedHere { fields["requestedHere"] = true }
         return fields
     }

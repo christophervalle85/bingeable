@@ -5,7 +5,7 @@ import Testing
 @MainActor
 struct SignUpModelTests {
     private let uid = "uid-sam"
-    private let scope = ProfileScopeKey.signedIn("sam@example.com")
+    private let scope = ProfileScopeKey.signedIn("uid-sam")
     private let service = FakeUsernameService()
     private let store = ProfileTestSupport.makeStore()
     private let gate = AccountUsernameGate()

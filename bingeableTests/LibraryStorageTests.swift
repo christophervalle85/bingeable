@@ -1160,7 +1160,7 @@ private final class Device {
             libraryStorage: storage, libraryStore: store, profileSettingsStore: ProfileTestSupport.makeStore(),
             readinessStore: LibraryReadinessStore(directory: directory.appendingPathComponent("readiness")),
             showDetailSnapshots: ShowDetailSnapshotStore(), defaults: defaults
-        ).accountDidEnd(EndedAccount(uid: uid, email: nil, reason: reason, wasRequestedHere: isRequestedHere))
+        ).accountDidEnd(EndedAccount(uid: uid, reason: reason, wasRequestedHere: isRequestedHere))
     }
 
     func rows(in storage: LibraryStorage) throws -> [TrackedShowEntity] {

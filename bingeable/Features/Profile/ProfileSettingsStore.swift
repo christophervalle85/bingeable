@@ -23,14 +23,10 @@ struct ProfileProviderOption: Identifiable, Hashable {
 }
 
 nonisolated enum ProfileScopeKey: Hashable, Sendable {
+    /// An account, by its ID. Its email can change.
     case signedIn(String)
     case guest
     case signedOut
-
-    /// The scope of a signed-in account. Matches `SessionManager.profileScopeIdentifier`.
-    init(accountUID uid: String, email: String?) {
-        self = .signedIn(email ?? uid)
-    }
 
     init(identifier: String) {
         switch identifier {
@@ -45,8 +41,8 @@ nonisolated enum ProfileScopeKey: Hashable, Sendable {
 
     var storageKey: String {
         switch self {
-        case let .signedIn(email):
-            return "signed_in:\(email)"
+        case let .signedIn(uid):
+            return "account:\(uid)"
         case .guest:
             return "guest"
         case .signedOut:
@@ -262,6 +258,8 @@ final class ProfileSettingsStore: ObservableObject {
 
     private enum Keys {
         static let settingsByScope = "profile.settings.byScope.v1"
+        /// How older versions began the storage key of an account's copy. The email followed.
+        static let emailScopePrefix = "signed_in:"
     }
 
     private let now: () -> Date
@@ -390,13 +388,17 @@ final class ProfileSettingsStore: ObservableObject {
         }
     }
 
-    /// The same, for a deleted account. A copy that belongs to another account using the same
-    /// address stays, with its photos.
-    func removeDeviceCopy(for scope: ProfileScopeKey, ownedBy uid: String) {
-        guard case .signedIn = scope else { return }
-        let owner = storedSettings(for: scope)?.accountUID
-        guard owner == nil || owner == uid else { return }
-        removeDeviceCopy(for: scope)
+    /// Deletes the copies that older versions filed under an account's email, with their photos.
+    /// Nothing reads them any more; the profile comes from the account again. Call it at launch.
+    /// A copy whose photos can't be deleted stays, so that the next launch finds them.
+    func removeCopiesFiledByEmail() {
+        var byScope = loadSettingsByScope()
+        let removed = byScope.keys.filter {
+            $0.hasPrefix(Keys.emailScopePrefix) && photoStore.deleteAll(forStorageKey: $0)
+        }
+        guard !removed.isEmpty else { return }
+        for key in removed { byScope.removeValue(forKey: key) }
+        persist(byScope)
     }
 
     func clearAll() {
@@ -430,12 +432,6 @@ final class ProfileSettingsStore: ObservableObject {
         var displayName = settings.displayName.isEmpty ? scope.defaultDisplayName : settings.displayName
         // The account allows 64 UTF-16 units.
         while displayName.utf16.count > ProfileDisplayName.storedMaxLength { displayName.removeLast() }
-        if case let .signedIn(key) = scope, !settings.hasEditedProfile,
-           let emailName = key.split(separator: "@", maxSplits: 1).first, key.contains("@"),
-           displayName == String(emailName) {
-            // Older versions filled in the email's first part when there was no name.
-            displayName = ""
-        }
         let bio = settings.bio.trimmingCharacters(in: .whitespacesAndNewlines)
         // Stored as given, like the name; only the account's size limit is applied.
         var profileBio = settings.profileBio

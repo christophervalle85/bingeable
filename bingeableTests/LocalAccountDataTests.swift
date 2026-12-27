@@ -9,9 +9,9 @@ import Testing
 /// What a deleted account leaves on the device: nothing of its own, everything of others.
 @MainActor
 struct LocalAccountDataTests {
-    private let a = EndedAccount(uid: "uid-a", email: "a@example.com", reason: .deleted)
-    private let scopeA = ProfileScopeKey.signedIn("a@example.com")
-    private let scopeB = ProfileScopeKey.signedIn("b@example.com")
+    private let a = EndedAccount(uid: "uid-a", reason: .deleted)
+    private let scopeA = ProfileScopeKey.signedIn("uid-a")
+    private let scopeB = ProfileScopeKey.signedIn("uid-b")
 
     @Test("Removes everything of the deleted account and nothing of a guest's or another account's")
     func scopedWipe() async throws {
@@ -68,11 +68,14 @@ struct LocalAccountDataTests {
     func sameAddressNewAccount() async throws {
         let device = try DeviceData()
         try device.insert(["uid-a", "uid-new"])
-        let photo = try await device.saveProfile(for: scopeA, uid: "uid-new")
+        let scopeNew = ProfileScopeKey.signedIn("uid-new")
+        _ = try await device.saveProfile(for: scopeA, uid: "uid-a")
+        let photo = try await device.saveProfile(for: scopeNew, uid: "uid-new")
 
         device.data.accountDidEnd(a)
 
-        #expect(device.profiles.storedSettings(for: scopeA)?.accountUID == "uid-new")
+        #expect(device.profiles.storedSettings(for: scopeA) == nil)
+        #expect(device.profiles.storedSettings(for: scopeNew)?.accountUID == "uid-new")
         #expect(device.profiles.photoStore.fileNames() == [photo])
         #expect(try Set(device.scopes()) == ["uid-new"])
     }
@@ -84,14 +87,6 @@ struct LocalAccountDataTests {
         device.data.accountDidEnd(a)
         #expect(device.profiles.storedSettings(for: scopeA) == nil)
         #expect(device.profiles.photoStore.fileNames().isEmpty)
-    }
-
-    @Test("Without an address, the account id finds the profile")
-    func accountWithoutEmail() async throws {
-        let device = try DeviceData()
-        _ = try await device.saveProfile(for: .signedIn("uid-a"), uid: "uid-a")
-        device.data.accountDidEnd(EndedAccount(uid: "uid-a", email: nil, reason: .deleted))
-        #expect(device.profiles.storedSettings(for: .signedIn("uid-a")) == nil)
     }
 
     @Test("Guest and empty ids never remove rows", arguments: ["guest", "", "  ", "signed_out"])
@@ -108,7 +103,7 @@ struct LocalAccountDataTests {
         let device = try DeviceData()
         try device.insert(["uid-a", "uid-b"])
         _ = try await device.saveProfile(for: scopeA, uid: "uid-a")
-        device.data.accountDidEnd(EndedAccount(uid: "uid-a", email: "a@example.com", reason: .sessionEnded))
+        device.data.accountDidEnd(EndedAccount(uid: "uid-a", reason: .sessionEnded))
 
         let rows = try device.rows().filter { $0.scopeID == "uid-a" }
         #expect(Set(rows.map(\.cloudSyncState)) == [nil, "pendingCreate", "pendingRemoval"])

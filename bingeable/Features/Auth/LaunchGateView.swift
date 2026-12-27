@@ -159,7 +159,7 @@ private struct SignUpGateScreen: View {
         let gate = appContainer.usernameGate
         let username = ChooseUsernameModel(
             uid: uid,
-            scope: ProfileScopeKey(accountUID: uid, email: email),
+            scope: .signedIn(uid),
             service: appContainer.usernameService,
             store: profileSettingsStore,
             gate: gate

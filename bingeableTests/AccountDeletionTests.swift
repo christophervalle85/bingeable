@@ -87,14 +87,14 @@ struct AccountDeletionTests {
         await settle()
         // Nothing confirms the removal, as when it fails.
         try await session.deleteAccount(using: FakeAccountDeletionService())
-        #expect(defaults.dictionary(forKey: removalKey) as NSDictionary? == ["uid": uid, "email": email, "requestedHere": true])
+        #expect(defaults.dictionary(forKey: removalKey) as NSDictionary? == ["uid": uid, "requestedHere": true])
 
         for isRemoved in [false, true] {
             let next = SessionManager(defaults: defaults, authAdapter: auth, isProtectedDataAvailable: { true })
             var ended: [EndedAccount] = []
             let watch = next.accountEnded.sink { ended.append($0) }
             next.resumeRemovingDeletedAccountData()
-            #expect(ended == [EndedAccount(uid: uid, email: email, reason: .deleted, wasRequestedHere: true)])
+            #expect(ended == [EndedAccount(uid: uid, reason: .deleted, wasRequestedHere: true)])
             if isRemoved { next.deletedAccountDataWasRemoved(uid: uid) }
             watch.cancel()
         }
@@ -115,10 +115,10 @@ struct AccountDeletionTests {
         session.resumeRemovingDeletedAccountData()
         #expect(ended.isEmpty)
 
-        // The saved record becomes readable with the unlock.
+        // The saved record becomes readable with the unlock. Older versions saved the email too.
         defaults.set(["uid": uid, "email": email], forKey: removalKey)
         isUnlocked = true
-        let account = EndedAccount(uid: uid, email: email, reason: .deleted)
+        let account = EndedAccount(uid: uid, reason: .deleted)
         if isNotified {
             NotificationCenter.default.post(name: UIApplication.protectedDataDidBecomeAvailableNotification, object: nil)
             #expect(await ProfileTestSupport.waitUntil { !ended.isEmpty })
@@ -1133,6 +1133,65 @@ struct AccountDeletedElsewhereTests {
     }
 }
 
+/// The signed-in account gets another email. It is still the same account.
+@MainActor
+struct AccountEmailChangeTests {
+    private static let newEmail = "viewer.new@example.com"
+
+    private func changeEmail(_ device: Device) async throws {
+        device.auth.signInUID = uid
+        try await device.session.signIn(email: Self.newEmail, password: "password")
+        await settle()
+        #expect(device.session.authState == .signedIn(uid: uid, email: Self.newEmail))
+    }
+
+    @Test("The app stays on its tabs and keeps syncing, with everything that wasn't sent")
+    func staysInTheApp() async throws {
+        let device = try await Device.signedIn()
+        var screens: [LaunchGateView.Screen] = []
+        let watch = device.appContainer.usernameGate.$status.combineLatest(device.session.$authState)
+            .sink { screens.append(LaunchGateView.screen(for: $1, gate: $0)) }
+        defer { watch.cancel() }
+        let fetches = device.library.snapshot().fetchCalls
+
+        try await changeEmail(device)
+
+        #expect(screens.count > 1 && screens.allSatisfy { $0 == .app })
+        #expect(device.profile.observedUserIDs == [uid])
+        #expect(device.profile.cancellations == 0)
+        #expect(device.library.snapshot().fetchCalls == fetches)
+        #expect(device.profileStore.currentScope == device.scope)
+        #expect(device.profileStore.currentSettings.displayName == "Edited")
+        try device.expectUnsentEdits()
+        try device.expectOthersKept()
+
+        // Opened again, it is still there, and goes to the same account.
+        let next = try device.relaunch()
+        try next.expectUnsentEdits()
+        next.profile.writeError = nil
+        next.profile.send(.server(next.remote))
+        #expect(await ProfileTestSupport.waitUntil { !next.profile.writes.isEmpty })
+        #expect(next.profile.writes.map(\.userID) == [uid])
+        #expect(next.profile.writes.first?.upload.displayName == "Edited")
+    }
+
+    @Test("An unfinished deletion stays unfinished, and removes the account's profile once it is done")
+    func unfinishedDeletion() async throws {
+        let device = try await Device.signedIn()
+        device.service.errors = [.incomplete]
+        try? await device.delete()
+        #expect(device.screen == .unfinishedDeletion(email: email))
+
+        try await changeEmail(device)
+        #expect(device.session.accountDeletion == .unfinished)
+        #expect(device.screen == .unfinishedDeletion(email: Self.newEmail))
+        #expect(device.profile.writes.isEmpty)
+
+        try await device.delete()
+        try device.expectWiped()
+    }
+}
+
 /// Lets main-actor work already queued by auth listeners run.
 @MainActor
 private func settle() async {
@@ -1178,8 +1237,8 @@ private final class Device {
     let session: SessionManager
     let appContainer: AppContainer
     let app: bingeableApp
-    let scope = ProfileScopeKey(accountUID: uid, email: email)
-    let otherScope = ProfileScopeKey.signedIn("other@example.com")
+    let scope = ProfileScopeKey.signedIn(uid)
+    let otherScope = ProfileScopeKey.signedIn("uid_other@example.com")
     let remote = RemoteProfile(displayName: "Viewer", username: "viewer", providerIDs: [8])
 
     init(

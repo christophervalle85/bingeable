@@ -5,7 +5,7 @@ import Testing
 
 @MainActor
 struct EditProfileModelTests {
-    let scope = ProfileScopeKey.signedIn("sam@example.com")
+    let scope = ProfileScopeKey.signedIn("uid-sam")
 
     /// Settings as they arrive from the account, which is the only way a username is set.
     private func seedAccountCopy(_ store: ProfileSettingsStore, name: String = "Sam", username: String = "sam_99",
@@ -290,7 +290,7 @@ struct EditProfileModelTests {
         let model = EditProfileModel(store: store, scope: scope)
         model.displayName = "Changed"
         model.choosePhoto(ProfileTestSupport.image(width: 64, height: 64))
-        let other = ProfileScopeKey.signedIn("other@example.com")
+        let other = ProfileScopeKey.signedIn("uid-other")
 
         #expect(model.shouldClose(currentScope: other))
         #expect(await model.save(currentScope: { other }) == .scopeChanged)

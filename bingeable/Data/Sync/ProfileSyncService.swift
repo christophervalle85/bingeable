@@ -330,7 +330,7 @@ final class ProfileSyncController {
 
     private struct Account: Equatable {
         let uid: String
-        let scope: ProfileScopeKey
+        var scope: ProfileScopeKey { .signedIn(uid) }
     }
 
     private let service: any ProfileSyncServicing
@@ -343,6 +343,8 @@ final class ProfileSyncController {
     private let logger = Logger(subsystem: "bingeable", category: "ProfileSync")
 
     private var account: Account?
+    /// The account's email. Not part of `account`: it can change while the account stays the same.
+    private var accountEmail: String?
     private var generation = 0
     private var observation: ProfileObservation?
     private var localChangesSubscription: AnyCancellable?
@@ -404,7 +406,8 @@ final class ProfileSyncController {
     func authStateDidChange(_ state: SessionManager.AuthState) {
         switch state {
         case let .signedIn(uid, email):
-            let next = Account(uid: uid, scope: ProfileScopeKey(accountUID: uid, email: email))
+            accountEmail = email
+            let next = Account(uid: uid)
             guard next != account else { return }
             signOut()
             start(next)
@@ -675,6 +678,11 @@ final class ProfileSyncController {
         let local = store.storedSettings(for: account.scope) ?? .defaults(for: account.scope)
         var merged = local
         merged.displayName = remote.displayName ?? account.scope.defaultDisplayName
+        // Older versions filled in the email's first part when there was no name.
+        if !local.hasEditedProfile, let email = accountEmail, email.contains("@"),
+           let emailName = email.split(separator: "@", maxSplits: 1).first, merged.displayName == String(emailName) {
+            merged.displayName = account.scope.defaultDisplayName
+        }
         // Set here too, for a scope with no device copy yet. A cached copy without one
         // doesn't clear it (see `reconcileUsername`).
         let username = accountUsername(remote.username, account: account)
@@ -759,8 +767,8 @@ final class ProfileSyncController {
         guard !didConsiderInitialUpload, let account else { return }
         didConsiderInitialUpload = true
         guard let local = store.storedSettings(for: account.scope) else { return }
-        // Only settings that belong to this account. Settings saved before sync
-        // existed carry no uid and are claimed by the account using their scope.
+        // Only settings that belong to this account. Settings that never synced carry no uid
+        // and are claimed by the account using their scope.
         guard local.accountUID == nil || local.accountUID == account.uid else { return }
         guard local.hasContent(for: account.scope) else { return }
 

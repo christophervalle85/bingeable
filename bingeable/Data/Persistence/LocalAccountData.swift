@@ -10,7 +10,6 @@ struct EndedAccount: Equatable {
     }
 
     let uid: String
-    let email: String?
     let reason: Reason
     /// Deleted from this device, so the person was told what goes with it.
     var wasRequestedHere = false
@@ -38,9 +37,7 @@ struct LocalAccountData {
                 ofAccount: account.uid, wasDeletedHere: account.wasRequestedHere
             )
             if areRowsGone { libraryStorage.accountRowsWereRemoved(uid: account.uid) }
-            profileSettingsStore.removeDeviceCopy(
-                for: ProfileScopeKey(accountUID: account.uid, email: account.email), ownedBy: account.uid
-            )
+            profileSettingsStore.removeDeviceCopy(for: .signedIn(account.uid))
             readinessStore.remove(scopeID: account.uid)
             showDetailSnapshots.removeAll()
             FirestoreCacheReset.request(in: defaults)

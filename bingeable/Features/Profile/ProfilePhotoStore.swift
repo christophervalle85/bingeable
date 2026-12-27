@@ -116,7 +116,7 @@ nonisolated enum ProfilePhotoCodec {
 /// Profile photo files on this device, in Application Support/ProfilePhotos.
 ///
 /// File names are `<sha256 of the scope's storage key>-<uuid>.jpg`, so an
-/// account's email never appears in a path.
+/// account's ID never appears in a path.
 nonisolated struct ProfilePhotoStore: Sendable {
     let directory: URL
 
@@ -125,7 +125,11 @@ nonisolated struct ProfilePhotoStore: Sendable {
     }
 
     static func fileNamePrefix(for scope: ProfileScopeKey) -> String {
-        SHA256.hash(data: Data(scope.storageKey.utf8)).map { String(format: "%02x", $0) }.joined()
+        fileNamePrefix(forStorageKey: scope.storageKey)
+    }
+
+    private static func fileNamePrefix(forStorageKey key: String) -> String {
+        SHA256.hash(data: Data(key.utf8)).map { String(format: "%02x", $0) }.joined()
     }
 
     func isValidFileName(_ name: String, for scope: ProfileScopeKey) -> Bool {
@@ -172,9 +176,21 @@ nonisolated struct ProfilePhotoStore: Sendable {
     }
 
     func deleteAll(for scope: ProfileScopeKey) {
-        let prefix = Self.fileNamePrefix(for: scope) + "-"
+        deleteAll(forStorageKey: scope.storageKey)
+    }
+
+    /// Returns whether no photo is left under the key. False if the folder can't be read.
+    @discardableResult
+    func deleteAll(forStorageKey key: String) -> Bool {
+        let prefix = Self.fileNamePrefix(forStorageKey: key) + "-"
         for name in fileNames() where name.hasPrefix(prefix) {
             delete(fileName: name)
+        }
+        do {
+            return try !FileManager.default.contentsOfDirectory(atPath: directory.path).contains { $0.hasPrefix(prefix) }
+        } catch {
+            // The folder is made with the first photo.
+            return (error as? CocoaError)?.code == .fileReadNoSuchFile
         }
     }
 
