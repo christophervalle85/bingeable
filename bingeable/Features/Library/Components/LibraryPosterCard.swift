@@ -3,10 +3,11 @@ import SwiftUI
 struct LibraryPosterCard: View {
     let show: Show
     let destinationID: String
-    var release: String?
+    let release: String
     var isReady = false
-    var shelf: LibraryShelf?
-    var onChangeShelf: (LibraryShelf?) -> Void = { _ in }
+    /// False for a show removed since the Library was opened, whose card is faded.
+    var isSaved = true
+    var onToggleSaved: () -> Void = {}
 
     var body: some View {
         NavigationLink(value: show) {
@@ -29,52 +30,21 @@ struct LibraryPosterCard: View {
                     .foregroundStyle(WatchGuide.ink)
                     .fixedSize(horizontal: false, vertical: true)
 
-                if let release {
-                    Text(release)
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(isReady ? WatchGuide.green : WatchGuide.muted)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
+                Text(release)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(isReady ? WatchGuide.green : WatchGuide.muted)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .accessibilityIdentifier(destinationID)
+        .opacity(isSaved ? 1 : 0.4)
         .overlay(alignment: .topTrailing) {
-            if let shelf {
-                Menu {
-                    ForEach(LibraryShelf.allCases.filter { $0 != shelf }) { destination in
-                        Button {
-                            onChangeShelf(destination)
-                        } label: {
-                            Label("Move to \(destination.title)", systemImage: destination.systemImage)
-                        }
-                    }
-
-                    Divider()
-
-                    Button(role: .destructive) {
-                        onChangeShelf(nil)
-                    } label: {
-                        Label("Remove from Library", systemImage: "trash")
-                    }
-                } label: {
-                    Image(systemName: "ellipsis")
-                        .font(.system(size: 15, weight: .semibold))
-                        .foregroundStyle(.white)
-                        .frame(width: 32, height: 32)
-                        .background(.black.opacity(0.76), in: Circle())
-                        .overlay { Circle().strokeBorder(.white.opacity(0.55)) }
-                        .frame(width: 44, height: 44)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Manage \(show.name)")
-                .accessibilityValue(shelf.title)
-                .accessibilityIdentifier("library-overflow-\(show.id)")
+            BookmarkButton(name: show.name, isSaved: isSaved, action: onToggleSaved)
+                .accessibilityIdentifier("library-bookmark-\(show.id)")
                 .padding(2)
-            }
         }
     }
 }

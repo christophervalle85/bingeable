@@ -33,7 +33,7 @@ final class DiscoverGenreOrderUITests: WatchGuideUITestCase {
                        "A moment away from the app doesn't move the page.")
 
         app.tabBars.buttons["Library"].tap()
-        XCTAssertTrue(app.buttons["library-overflow-\(dragon)"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["library-bookmark-\(dragon)"].waitForExistence(timeout: 5))
         app.tabBars.buttons["Discover"].tap()
         XCTAssertTrue(title(in: app).wait(for: \.isHittable, toEqual: true, timeout: 5), "A changed page starts at the top.")
         capture("The next visit starts at the top", app)
@@ -63,7 +63,7 @@ final class DiscoverGenreOrderUITests: WatchGuideUITestCase {
         XCTAssertTrue(app.buttons["detail-library-section"].waitForExistence(timeout: 6))
 
         app.tabBars.buttons["Library"].tap()
-        XCTAssertTrue(app.buttons["library-overflow-\(dragon)"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["library-bookmark-\(dragon)"].waitForExistence(timeout: 5))
         app.tabBars.buttons["Discover"].tap()
         XCTAssertTrue(app.buttons["detail-library-section"].waitForExistence(timeout: 5))
         back(app)
@@ -106,7 +106,7 @@ final class DiscoverGenreOrderUITests: WatchGuideUITestCase {
                        "During the first visit, only the other rows follow what is published.")
 
         app.tabBars.buttons["Library"].tap()
-        XCTAssertTrue(app.buttons["library-overflow-\(dragon)"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["library-bookmark-\(dragon)"].waitForExistence(timeout: 5))
         app.tabBars.buttons["Discover"].tap()
         XCTAssertTrue(title(in: app).wait(for: \.isHittable, toEqual: true, timeout: 5))
         XCTAssertEqual(genreOrder(in: app), [10759, 10765, 35, 18, 9648, 80, 16], "The next visit takes the new order.")
@@ -178,7 +178,7 @@ final class DiscoverGenreOrderUITests: WatchGuideUITestCase {
         let button = app.buttons["discover-ready-save-\(id)"]
         show(button, in: app)
         button.tap()
-        assertValue(button, "Waiting")
+        assertValue(button, "Saved")
     }
 
     private func toTop(_ app: XCUIApplication) {

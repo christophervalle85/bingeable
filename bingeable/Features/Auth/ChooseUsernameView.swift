@@ -131,6 +131,7 @@ struct ChooseUsernameView: View {
                 HStack(spacing: 0) {
                     Text(verbatim: "@")
                         .foregroundStyle(model.username.isEmpty ? WatchGuide.muted : WatchGuide.ink)
+                        .allowsHitTesting(false)
                         .accessibilityHidden(true)
                     TextField(
                         "Username",
@@ -156,6 +157,7 @@ struct ChooseUsernameView: View {
                     // Larger, it would run over the edge of the field.
                     .dynamicTypeSize(...DynamicTypeSize.accessibility1)
                     .frame(width: 44, height: 44)
+                    .allowsHitTesting(false)
             }
             statusLine
         }

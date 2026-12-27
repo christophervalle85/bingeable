@@ -137,26 +137,22 @@ final class LibraryViewModel: ObservableObject {
     }
 
     enum GuideGroup: String, CaseIterable {
-        /// Display order. Finished stays last: the view shows it as a collapsed section at the end.
-        case newUpdates, readyNow, watching, unknown, notYet, finished
+        /// Display order.
+        case newUpdates, readyNow, unknown, notYet
 
         var title: String {
             switch self {
             case .newUpdates: "New updates"
             case .readyNow: "Ready to watch"
-            case .watching: "In progress"
             case .unknown: "Awaiting updates"
             case .notYet: "Coming up"
-            case .finished: "Finished"
             }
         }
     }
 
     struct GuideItem: Identifiable, Equatable {
         let show: Show
-        let shelf: LibraryShelf
-        /// Nil for finished shows, which carry no release caption outside New updates.
-        let release: String?
+        let release: String
         let isReady: Bool
         let nextDate: Date?
 
@@ -165,7 +161,7 @@ final class LibraryViewModel: ObservableObject {
         /// Compares what a card shows, so a refresh that only renews the evidence time publishes nothing.
         static func == (lhs: GuideItem, rhs: GuideItem) -> Bool {
             lhs.show.id == rhs.show.id && lhs.show.name == rhs.show.name && lhs.show.posterPath == rhs.show.posterPath
-                && lhs.show.sampleSnapshotDate == rhs.show.sampleSnapshotDate && lhs.shelf == rhs.shelf
+                && lhs.show.sampleSnapshotDate == rhs.show.sampleSnapshotDate
                 && lhs.release == rhs.release && lhs.isReady == rhs.isReady && lhs.nextDate == rhs.nextDate
         }
     }
@@ -198,10 +194,6 @@ final class LibraryViewModel: ObservableObject {
     }
     @Published private(set) var sections: [LibrarySection] = []
     @Published private(set) var guideSections: [GuideSection] = []
-    /// True when any group other than Finished has shows; the Library shows its empty state otherwise.
-    var hasQueueSections: Bool {
-        guideSections.contains { $0.group != .finished }
-    }
     @Published private(set) var summary = LibrarySummary()
     @Published private(set) var isHydrating = false
     @Published private(set) var hydrationErrorMessage: String?
@@ -417,7 +409,7 @@ final class LibraryViewModel: ObservableObject {
         return trackedShows.map { tracked in
             if failedHydrationIDs.contains(tracked.id) { return backoffEnd(tracked.id) ?? current }
             guard !needsMetadata(tracked), let entry = entry(for: tracked.id) else { return current }
-            return LibraryRefreshPolicy.dueAt(entry, shelf: tracked.shelf, now: current)
+            return LibraryRefreshPolicy.dueAt(entry, now: current)
         }.min()
     }
 
@@ -463,12 +455,13 @@ final class LibraryViewModel: ObservableObject {
     /// count here: those reuse the saved detail (see `needsMetadata`).
     private func isDetailDue(_ showID: Int, at time: Date) -> Bool {
         guard !savedCopyIDs.contains(showID), let entry = entry(for: showID) else { return false }
-        return LibraryRefreshPolicy.dueAt(entry, shelf: .finished, now: time) <= time
+        return LibraryRefreshPolicy.dueAt(entry, needsSeasons: false, now: time) <= time
     }
 
     /// Whether a show in `tracked` lacks data it needs now (nothing saved, only a saved copy, or
-    /// seasons for an active shelf) and isn't waiting out a failure's back-off or a Retry-After
-    /// hold. Such a library change is refreshed without waiting for the pass gap.
+    /// seasons) and isn't waiting out a failure's back-off or a Retry-After hold. Such a library
+    /// change is refreshed without waiting for the pass gap. Shows marked finished in an earlier
+    /// version can all lack seasons at once, so those wait for the passes.
     func needsPromptRefresh(_ tracked: [TrackedShow]) -> Bool {
         let time = now()
         return tracked.contains { show in
@@ -482,7 +475,7 @@ final class LibraryViewModel: ObservableObject {
 
     private func needsMetadata(_ tracked: TrackedShow) -> Bool {
         savedCopyIDs.contains(tracked.id) || dueIDs.contains(tracked.id) || hydratedShowsByID[tracked.id] == nil
-            || (tracked.shelf != .finished && completedSeasonsByID[tracked.id] == nil)
+            || completedSeasonsByID[tracked.id] == nil
     }
 
     func move(showID: Int, to shelf: LibraryShelf, using store: LibraryStore, repository: any ShowRepository) {
@@ -524,7 +517,7 @@ final class LibraryViewModel: ObservableObject {
             // the ones the refused run failed or skipped wait for the hold to end.
             needingMetadata = trackedShows.filter { hydratedShowsByID[$0.id] == nil && !failedHydrationIDs.contains($0.id) }
         } else {
-            // A show still on its saved copy is refetched, including after a remove and Undo.
+            // A show still on its saved copy is refetched, including after it was removed and saved again.
             // The error banner stays until this run ends and replaces it.
             needingMetadata = trackedShows.filter {
                 retryIDs.contains($0.id) || (!failedHydrationIDs.contains($0.id) && needsMetadata($0))
@@ -561,23 +554,21 @@ final class LibraryViewModel: ObservableObject {
     private func isOnlyDueByAge(_ tracked: TrackedShow, retryIDs: Set<Int>) -> Bool {
         dueIDs.contains(tracked.id) && !retryIDs.contains(tracked.id) && !savedCopyIDs.contains(tracked.id)
             && hydratedShowsByID[tracked.id] != nil
-            && (tracked.shelf == .finished || completedSeasonsByID[tracked.id] != nil)
+            && completedSeasonsByID[tracked.id] != nil
     }
 
-    /// Unsaved shows first, then expired ones, then by due time; the Finished shelf last.
+    /// Unsaved shows first, then expired ones, then by due time.
     /// `limit` applies to saved shows only.
     private func prioritized(_ shows: [TrackedShow], limit: Int?) -> [TrackedShow] {
         let time = now()
         let keyed = shows.map { tracked -> (show: TrackedShow, saved: Bool, expired: Bool, due: Date) in
             let entry = entry(for: tracked.id)
             let expired = entry.map { !WatchGuideRelease.hasFreshEvidence($0.show, asOf: time) } ?? true
-            let due = entry.map { LibraryRefreshPolicy.dueAt($0, shelf: tracked.shelf, now: time) } ?? time
+            let due = entry.map { LibraryRefreshPolicy.dueAt($0, now: time) } ?? time
             return (tracked, entry != nil, expired, due)
         }
         let ordered = keyed.enumerated().sorted { lhs, rhs in
             let left = lhs.element, right = rhs.element
-            let leftFinished = left.show.shelf == .finished, rightFinished = right.show.shelf == .finished
-            if leftFinished != rightFinished { return !leftFinished }
             if left.saved != right.saved { return !left.saved }
             if left.expired != right.expired { return left.expired }
             if left.due != right.due { return left.due < right.due }
@@ -613,7 +604,6 @@ final class LibraryViewModel: ObservableObject {
             await withTaskGroup(of: HydrationResult.self) { group in
                 for entry in chunk {
                     let showID = entry.id
-                    let isFinished = entry.shelf == .finished
                     // A saved copy shown after a failed fetch, or a due show, is refetched, not reused.
                     let cached = savedCopyIDs.contains(showID) || dueIDs.contains(showID) ? nil : hydratedShowsByID[showID]
                     let saved = self.entry(for: showID)
@@ -629,13 +619,11 @@ final class LibraryViewModel: ObservableObject {
                             }
                             // After the fetch: evidence from later than this would count as not valid.
                             let time = await self.now()
-                            // A finished show only needs it for news.
                             let justFinished = await WatchGuideRelease.seasonThatMayHaveJustFinished(detail, asOf: time)
-                            let shouldCheckSeasons = !isFinished || justFinished != nil
                             if let fallbackError = refresh?.fallbackError {
                                 // Not a refresh: retry next time, and honor a 429's Retry-After.
                                 let refused = ShowDetailRefusal.stopsSeasonLoop(fallbackError)
-                                var seasons = shouldCheckSeasons && !refused
+                                var seasons = !refused
                                     ? await WatchGuideRelease.verifySeasons(for: detail, using: repository, asOf: time)
                                     : WatchGuideRelease.SeasonVerification(completed: [], needsRetry: true, refused: false, retryAfter: nil)
                                 seasons.needsRetry = true
@@ -644,9 +632,6 @@ final class LibraryViewModel: ObservableObject {
                                     seasons.retryAfter = max(seasons.retryAfter ?? delay, delay)
                                 }
                                 return HydrationResult(showID: showID, show: detail, seasons: seasons, refresh: refresh)
-                            }
-                            guard shouldCheckSeasons else {
-                                return HydrationResult(showID: showID, show: detail, seasons: nil, refresh: refresh)
                             }
                             // An unchanged detail keeps recently verified seasons without season calls. So
                             // does one with evidence that has expired, which says nothing about them.
@@ -862,33 +847,21 @@ final class LibraryViewModel: ObservableObject {
             if let news = news(for: tracked.id, show: show) {
                 newsKinds[tracked.id] = news.kind
                 groups[.newUpdates, default: []].append(GuideItem(
-                    show: show, shelf: tracked.shelf, release: news.caption, isReady: news.kind == .isOut, nextDate: nil
-                ))
-                continue
-            }
-            // Finished shows skip the readiness lookup: their group doesn't depend on it.
-            if tracked.shelf == .finished {
-                groups[.finished, default: []].append(GuideItem(
-                    show: show, shelf: .finished, release: nil, isReady: false, nextDate: nil
+                    show: show, release: news.caption, isReady: news.kind == .isOut, nextDate: nil
                 ))
                 continue
             }
             let upcoming = WatchGuideRelease.upcomingEpisode(of: show, asOf: now)
             let display = guideDisplay(for: tracked.id, show: show, now: now)
 
-            let group: GuideGroup
-            if tracked.shelf == .watching {
-                group = .watching
-            } else {
-                switch display.state {
-                case .ready: group = .readyNow
-                case .notYet: group = .notYet
-                case .tbd: group = .unknown
-                }
+            let group: GuideGroup = switch display.state {
+            case .ready: .readyNow
+            case .notYet: .notYet
+            case .tbd: .unknown
             }
 
             groups[group, default: []].append(GuideItem(
-                show: show, shelf: tracked.shelf, release: display.release, isReady: display.state == .ready, nextDate: upcoming
+                show: show, release: display.release, isReady: display.state == .ready, nextDate: upcoming
             ))
         }
 
@@ -902,7 +875,7 @@ final class LibraryViewModel: ObservableObject {
                 }
             case .notYet:
                 items.sorted { ($0.nextDate ?? .distantFuture) < ($1.nextDate ?? .distantFuture) }
-            case .readyNow, .watching, .unknown, .finished:
+            case .readyNow, .unknown:
                 items
             }
             return GuideSection(group: group, items: ordered)

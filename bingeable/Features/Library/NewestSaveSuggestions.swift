@@ -36,7 +36,7 @@ struct DiscoverSuggestions: Equatable {
     static let waitAfterRefusal: TimeInterval = LibraryRefreshCoordinator.minimumPassGap
     static let mostCards = 20
 
-    /// The last answer. It stays here when its show leaves the library, for Undo, but not in the file.
+    /// The last answer. It stays here when its show leaves the library, in case it is saved again, but not in the file.
     private var saved: SavedSuggestions?
     private var cards: [DiscoverCatalogCard] = []
 
@@ -236,7 +236,7 @@ struct DiscoverSuggestions: Equatable {
         return nil
     }
 
-    /// On any shelf. Moving a show keeps the time it was saved, and so does Undo.
+    /// On any shelf. A show removed by mistake and saved again keeps the time it was first saved.
     private func newestSave() -> Save? {
         libraryStore.items.max { ($0.addedAt, $0.showID) < ($1.addedAt, $1.showID) }
             .map { Save(showID: $0.showID, addedAt: $0.addedAt) }

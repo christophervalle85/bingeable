@@ -6,20 +6,14 @@ struct DiscoverView: View {
 
     @EnvironmentObject private var appContainer: AppContainer
     @EnvironmentObject private var libraryStore: LibraryStore
+    @Environment(AppNotices.self) private var notices: AppNotices?
     @Environment(\.libraryRefreshCoordinator) private var libraryRefreshCoordinator
     @Environment(\.dynamicTypeSize) private var typeSize
     @Environment(\.scenePhase) private var scenePhase
     @StateObject private var viewModel = DiscoverViewModel()
     @StateObject private var browseModel = DiscoverBrowseViewModel()
-    @State private var pendingUndo: BookmarkChange?
     @State private var position = ScrollPosition()
     @State private var rowOrder = DiscoverRowOrder()
-
-    private struct BookmarkChange {
-        let original: TrackedShow
-        let destination: LibraryShelf?
-        let scopeID: String
-    }
 
     private let edge: CGFloat = 16
 
@@ -114,18 +108,6 @@ struct DiscoverView: View {
         }
         .onChange(of: browseModel.entry?.manifest.rows, initial: true) { _, rows in
             rowOrder.keep(for: visit, rows: rows ?? [])
-        }
-        .safeAreaInset(edge: .bottom, spacing: 0) {
-            if let change = pendingUndo, change.scopeID == libraryStore.activeScopeID,
-               shelves[change.original.id] == change.destination {
-                undoBanner(for: change)
-            }
-        }
-        .onChange(of: libraryStore.activeScopeID) { pendingUndo = nil }
-        .onChange(of: shelves) {
-            if let change = pendingUndo, shelves[change.original.id] != change.destination {
-                pendingUndo = nil
-            }
         }
         .navigationTitle("Discover")
         .onDisappear { browseModel.suspend() }
@@ -468,8 +450,8 @@ struct DiscoverView: View {
             .accessibilityHint("Opens show details")
             .accessibilityIdentifier("\(idPrefix)-card-\(show.id)")
 
-            DiscoverQuickSaveButton(shelf: shelf) { destination in
-                changeShelf(for: show, from: shelf, to: destination)
+            BookmarkButton(name: show.name, isSaved: shelf != nil) {
+                libraryStore.toggleSaved(show, telling: notices)
             }
             .padding(6)
             .accessibilityIdentifier("\(idPrefix)-save-\(show.id)")
@@ -568,70 +550,6 @@ struct DiscoverView: View {
         }
         .background(WatchGuide.green)
         .clipShape(.rect(cornerRadius: 8))
-    }
-
-    private func changeShelf(for show: Show, from expected: LibraryShelf?, to destination: LibraryShelf?) {
-        let original = libraryStore.trackedShow(for: show.id)
-        guard original?.shelf == expected, expected != destination else { return }
-
-        guard let original else {
-            if let destination {
-                libraryStore.upsert(show: show, shelf: destination)
-            }
-            return
-        }
-
-        if let destination {
-            libraryStore.move(showID: show.id, to: destination)
-        } else {
-            libraryStore.remove(showID: show.id)
-        }
-        if libraryStore.shelf(for: show.id) == destination {
-            pendingUndo = BookmarkChange(original: original, destination: destination, scopeID: libraryStore.activeScopeID)
-        }
-    }
-
-    private func undo(_ change: BookmarkChange) {
-        pendingUndo = nil
-        let original = change.original
-        guard libraryStore.activeScopeID == change.scopeID,
-              libraryStore.shelf(for: original.id) == change.destination else { return }
-
-        if change.destination == nil {
-            libraryStore.upsert(show: original.asSeedShow, shelf: original.shelf, addedAt: original.addedAt)
-        } else {
-            libraryStore.move(showID: original.id, to: original.shelf)
-        }
-        // Still there if it couldn't be saved, to try again.
-        if libraryStore.failedChange != nil { pendingUndo = change }
-    }
-
-    private func undoBanner(for change: BookmarkChange) -> some View {
-        HStack(spacing: 12) {
-            Group {
-                if let destination = change.destination {
-                    Text("Moved \(change.original.name) to \(destination.title).")
-                } else {
-                    Text("Removed \(change.original.name) from \(change.original.shelf.title).")
-                }
-            }
-            .font(.subheadline)
-            .frame(maxWidth: .infinity, alignment: .leading)
-
-            Button("Undo") { undo(change) }
-                .buttonStyle(.bordered)
-            Button {
-                pendingUndo = nil
-            } label: {
-                Image(systemName: "xmark")
-                    .frame(minWidth: 44, minHeight: 44)
-            }
-            .accessibilityLabel("Dismiss")
-        }
-        .padding(.leading, 16)
-        .padding(.trailing, 4)
-        .padding(.vertical, 4)
-        .background(.regularMaterial)
     }
 
     private func errorBanner(message: String, showingSavedCatalog: Bool) -> some View {

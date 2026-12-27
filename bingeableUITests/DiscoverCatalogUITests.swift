@@ -33,14 +33,13 @@ final class DiscoverCatalogUITests: WatchGuideUITestCase {
 
         let save = app.buttons["discover-save-1396"].firstMatch
         save.tap()
-        assertValue(save, "Waiting")
+        assertValue(save, "Saved")
         save.tap()
-        app.buttons["Move to Watching"].tap()
-        assertValue(save, "Watching")
-        app.buttons["Undo"].tap()
-        assertValue(save, "Waiting")
+        assertValue(save, "Not saved")
+        save.tap()
+        assertValue(save, "Saved")
         app.tabBars.buttons["Library"].tap()
-        assertValue(app.buttons["library-overflow-1396"], "Waiting")
+        assertValue(app.buttons["library-bookmark-1396"], "Saved")
         app.tabBars.buttons["Discover"].tap()
 
         let correctionTime = Date.now

@@ -5,6 +5,7 @@ import XCTest
 /// sign-in answer everything, so nothing here reaches the network. The right code is 12345678.
 final class PasswordResetUITests: WatchGuideUITestCase {
     private let password = "Late night TV 1"
+    private var signInBackButton = CGRect.zero
 
     // MARK: Signed out
 
@@ -12,10 +13,14 @@ final class PasswordResetUITests: WatchGuideUITestCase {
         let app = openReset()
         XCTAssertEqual(app.textFields["reset-email"].value as? String, "viewer@example.com")
         XCTAssertEqual(title(app).label, "Reset password")
+        XCTAssertEqual(backButton(app).frame, signInBackButton, "It is a page like Sign in.")
         capture("Reset step 1", app)
 
         sendCode(app)
+        XCTAssertTrue(app.textFields["reset-email"].waitForNonExistence(timeout: 5), "The first step has slid out.")
         XCTAssertEqual(title(app).label, "Check your email")
+        XCTAssertEqual(backButton(app).frame.midX, signInBackButton.midX, accuracy: 1, "The page's own Back button is in the same place.")
+        XCTAssertEqual(backButton(app).frame.midY, signInBackButton.midY, accuracy: 1)
         XCTAssertEqual(app.staticTexts["reset-subtitle"].label,
                        "If an account uses viewer@example.com, an 8\u{2011}digit code is on its way. It works for 10 minutes.")
         XCTAssertEqual(app.textFields["reset-code"].label, "8-digit code")
@@ -27,6 +32,7 @@ final class PasswordResetUITests: WatchGuideUITestCase {
         app.typeText("5678")
 
         XCTAssertTrue(app.secureTextFields["reset-new-password"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.textFields["reset-code"].waitForNonExistence(timeout: 5))
         XCTAssertEqual(title(app).label, "Choose a new password")
         XCTAssertEqual(app.textFields["reset-account-email"].value as? String, "viewer@example.com")
         enter(password, confirm: password, in: app)
@@ -37,6 +43,51 @@ final class PasswordResetUITests: WatchGuideUITestCase {
         XCTAssertTrue(title(app).waitForNonExistence(timeout: 5))
         XCTAssertFalse(app.buttons["auth-submit"].exists)
         capture("After the reset", app)
+    }
+
+    func testNothingIsLeftOfAFinishedReset() {
+        let app = openReset()
+        sendCode(app)
+        app.typeText("12345678")
+        XCTAssertTrue(app.secureTextFields["reset-new-password"].waitForExistence(timeout: 5))
+        enter(password, confirm: password, in: app)
+        app.typeText("\n") // The keyboard's Go.
+        XCTAssertTrue(app.tabBars.buttons["You"].waitForExistence(timeout: 8))
+        dismissSavePasswordPrompt(app)
+        app.tabBars.buttons["You"].tap()
+        let settings = app.buttons["you-settings"]
+        XCTAssertTrue(settings.wait(for: \.isHittable, toEqual: true, timeout: 6))
+        settings.tap()
+        let signOut = app.buttons["settings-sign-out"]
+        XCTAssertTrue(signOut.wait(for: \.isHittable, toEqual: true, timeout: 6))
+        signOut.tap()
+        let confirm = app.buttons["settings-confirm-sign-out"].firstMatch
+        XCTAssertTrue(confirm.waitForExistence(timeout: 5))
+        confirm.tap()
+        let signIn = app.buttons["auth-sign-in"]
+        XCTAssertTrue(signIn.wait(for: \.isHittable, toEqual: true, timeout: 8))
+        signIn.tap()
+        XCTAssertTrue(app.textFields["auth-email"].waitForExistence(timeout: 5))
+        XCTAssertFalse(title(app).waitForExistence(timeout: 2), "The last reset doesn't open again.")
+    }
+
+    func testLeavingTheCodeStepBringsTheSwipeBack() {
+        let app = openReset()
+        sendCode(app)
+        let middle = app.coordinate(withNormalizedOffset: CGVector(dx: 0.3, dy: 0.5))
+        middle.press(forDuration: 0.05, thenDragTo: middle.withOffset(CGVector(dx: 260, dy: 0)))
+        RunLoop.current.run(until: Date().addingTimeInterval(1))
+        XCTAssertTrue(app.textFields["reset-code"].isHittable, "Nor does a swipe from the middle of the page.")
+        app.buttons["reset-back"].tap()
+        let email = app.textFields["reset-email"]
+        XCTAssertTrue(email.wait(for: \.isHittable, toEqual: true, timeout: 5), "Back goes one step back.")
+        XCTAssertEqual(email.value as? String, "viewer@example.com")
+        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5))
+        capture("Reset step 1, back again", app)
+        swipeToPreviousPage(app)
+        XCTAssertTrue(app.buttons["auth-forgot-password"].wait(for: \.isHittable, toEqual: true, timeout: 5))
+        swipeToPreviousPage(app)
+        XCTAssertTrue(app.staticTexts["auth-headline"].wait(for: \.isHittable, toEqual: true, timeout: 5))
     }
 
     func testWrongCodesCountDownThenEndTheReset() {
@@ -97,14 +148,92 @@ final class PasswordResetUITests: WatchGuideUITestCase {
     func testPastingACodeWithASpaceSubmitsIt() {
         let app = openReset()
         sendCode(app)
-        UIPasteboard.general.string = "1234 5678"
-        let field = app.textFields["reset-code"]
-        let paste = app.menuItems["Paste"]
-        field.press(forDuration: 1.2)
-        if !paste.waitForExistence(timeout: 3) { field.tap() }
-        XCTAssertTrue(paste.waitForExistence(timeout: 5))
-        paste.tap()
+        paste("1234 5678", into: app.textFields["reset-code"], app: app)
         XCTAssertTrue(app.secureTextFields["reset-new-password"].waitForExistence(timeout: 5))
+    }
+
+    func testASuggestedPasswordFillsBothFields() {
+        let app = openReset()
+        sendCode(app)
+        app.typeText("12345678")
+        XCTAssertTrue(app.secureTextFields["reset-new-password"].waitForExistence(timeout: 5))
+        let fill = app.buttons["Fill Strong Password"]
+        XCTAssertFalse(fill.waitForExistence(timeout: 3), "It would take the keyboard's place.")
+        capture("Reset step 3, empty", app, wholeScreen: true)
+        app.buttons["reset-new-password-suggest"].tap()
+        XCTAssertTrue(fill.waitForExistence(timeout: 5))
+        capture("Reset step 3, strong password suggested", app, wholeScreen: true)
+        fill.tap()
+        XCTAssertTrue(element("auth-password-strength", in: app).waitForExistence(timeout: 5))
+        capture("Reset step 3, strong password filled", app, wholeScreen: true)
+        dismissSavePasswordPrompt(app)
+        // Nobody can repeat a password they never saw.
+        save(app, title: "Save and sign in")
+        XCTAssertTrue(app.tabBars.buttons["You"].waitForExistence(timeout: 8), "Both fields hold it.")
+    }
+
+    func testThePasswordPanelStaysClosedOnComingBackToAnEmptyField() {
+        let app = openReset()
+        sendCode(app)
+        app.typeText("12345678")
+        let password = app.secureTextFields["reset-new-password"]
+        XCTAssertTrue(password.waitForExistence(timeout: 5))
+        let fill = app.buttons["Fill Strong Password"]
+        app.secureTextFields["reset-confirm-password"].tap()
+        XCTAssertFalse(fill.waitForExistence(timeout: 3), "In the other field.")
+        expectAboveTheKeyboard(app.buttons["reset-save"], in: app)
+        capture("Reset confirming the password", app, wholeScreen: true)
+        password.tap()
+        XCTAssertFalse(fill.waitForExistence(timeout: 3), "From the other field.")
+        XCTAssertTrue(app.keyboards.firstMatch.exists)
+        app.buttons["reset-back"].tap()
+        let question = app.alerts["Stop resetting your password?"]
+        XCTAssertTrue(question.waitForExistence(timeout: 5))
+        question.buttons["Keep going"].tap()
+        XCTAssertFalse(fill.waitForExistence(timeout: 3), "From the question.")
+
+        // A password typed here stays hidden too, once shown and hidden again.
+        password.tap()
+        password.typeText("abc 123")
+        let eye = app.buttons["reset-new-password-visibility"]
+        eye.tap()
+        XCTAssertTrue(app.textFields["reset-new-password"].waitForExistence(timeout: 5))
+        app.secureTextFields["reset-confirm-password"].tap()
+        // The page moves up for the button first.
+        expectAboveTheKeyboard(app.buttons["reset-save"], in: app)
+        eye.tap()
+        expectStaysHidden(password, in: app)
+    }
+
+    func testTheConfirmationStaysInViewSideways() {
+        let app = openReset()
+        addTeardownBlock { XCUIDevice.shared.orientation = .portrait }
+        sendCode(app)
+        app.typeText("12345678")
+        XCTAssertTrue(app.secureTextFields["reset-new-password"].waitForExistence(timeout: 5))
+        enter(password, confirm: "Late night TV 2", in: app)
+        app.typeText("\n")
+        let mismatch = element("reset-mismatch", in: app)
+        XCTAssertTrue(mismatch.waitForExistence(timeout: 5))
+        XCUIDevice.shared.orientation = .landscapeLeft
+        let isTurned = XCTNSPredicateExpectation(
+            predicate: NSPredicate { _, _ in app.frame.width > app.frame.height }, object: nil
+        )
+        XCTAssertEqual(XCTWaiter.wait(for: [isTurned], timeout: 5), .completed)
+        expectAboveTheKeyboard(mismatch, in: app)
+        XCTAssertGreaterThanOrEqual(app.secureTextFields["reset-confirm-password"].frame.minY,
+                                    app.buttons["reset-back"].frame.maxY)
+        capture("Reset mismatch sideways", app, wholeScreen: true)
+
+        XCUIDevice.shared.orientation = .portrait
+        let new = app.secureTextFields["reset-new-password"]
+        new.tap()
+        XCUIDevice.shared.orientation = .landscapeLeft
+        XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(
+            predicate: NSPredicate { _, _ in app.frame.width > app.frame.height }, object: nil
+        )], timeout: 5), .completed)
+        expectAboveTheKeyboard(new, in: app)
+        capture("Reset new password sideways", app, wholeScreen: true)
     }
 
     func testMismatchedPasswordsAreCaughtAndLeavingAsksFirst() {
@@ -113,21 +242,28 @@ final class PasswordResetUITests: WatchGuideUITestCase {
         app.typeText("12345678")
         XCTAssertTrue(app.secureTextFields["reset-new-password"].waitForExistence(timeout: 5))
         enter(password, confirm: "Late night TV 2", in: app)
-        save(app, title: "Save and sign in")
+        app.typeText("\n")
         let mismatch = element("reset-mismatch", in: app)
         XCTAssertTrue(mismatch.waitForExistence(timeout: 5))
+        expectAboveTheKeyboard(app.buttons["reset-save"], in: app)
+        capture("Reset mismatch over the keyboard", app, wholeScreen: true)
+        save(app, title: "Save and sign in")
+        XCTAssertTrue(mismatch.exists)
         XCTAssertEqual(mismatch.label, "Those passwords don\u{2019}t match.")
         capture("Reset mismatched passwords", app)
 
-        let close = app.buttons["reset-close"]
-        close.tap()
+        swipeToPreviousPage(app)
+        XCTAssertTrue(mismatch.isHittable, "A swipe can't skip the question.")
+        let back = app.buttons["reset-back"]
+        XCTAssertEqual(back.label, "Back")
+        back.tap()
         let question = app.alerts["Stop resetting your password?"]
         XCTAssertTrue(question.waitForExistence(timeout: 5))
         capture("Reset leaving question", app)
         question.buttons["Keep going"].tap()
         XCTAssertTrue(question.waitForNonExistence(timeout: 5))
         XCTAssertTrue(mismatch.exists)
-        close.tap()
+        back.tap()
         XCTAssertTrue(question.waitForExistence(timeout: 5))
         question.buttons["Stop resetting"].tap()
         XCTAssertTrue(title(app).waitForNonExistence(timeout: 5))
@@ -143,7 +279,6 @@ final class PasswordResetUITests: WatchGuideUITestCase {
         save(app, title: "Save and sign in")
         expectError("Your password was changed. We couldn\u{2019}t sign you in.", in: app)
         XCTAssertFalse(app.secureTextFields["reset-new-password"].exists)
-        XCTAssertEqual(app.buttons["reset-close"].label, "Done")
         capture("Reset sign-in failed", app)
         app.buttons["reset-try-again"].tap()
         XCTAssertTrue(app.tabBars.buttons["You"].waitForExistence(timeout: 8))
@@ -161,21 +296,22 @@ final class PasswordResetUITests: WatchGuideUITestCase {
         XCTAssertTrue(message.waitForExistence(timeout: 5))
         XCTAssertEqual(message.label, "If an account exists for that email, a reset link is on its way.")
         capture("Reset link requested", app)
-        app.buttons["reset-close"].tap()
-        XCTAssertTrue(title(app).waitForNonExistence(timeout: 5))
+        back(app)
+        XCTAssertTrue(app.buttons["auth-forgot-password"].wait(for: \.isHittable, toEqual: true, timeout: 5))
     }
 
-    func testChangeEmailGoesBackAndASwipeOnlyClosesTheEmailStep() {
+    func testChangeEmailGoesBackAndASwipeOnlyLeavesTheEmailStep() {
         let app = openReset()
         sendCode(app)
-        swipeDown(app)
-        XCTAssertTrue(app.textFields["reset-code"].exists, "A swipe doesn't throw away a requested code.")
+        swipeToPreviousPage(app)
+        XCTAssertTrue(app.textFields["reset-code"].isHittable, "A swipe doesn't throw away a requested code.")
         app.buttons["reset-change-email"].tap()
         let email = app.textFields["reset-email"]
         XCTAssertTrue(email.waitForExistence(timeout: 5))
         XCTAssertEqual(email.value as? String, "viewer@example.com")
-        swipeDown(app)
+        swipeToPreviousPage(app)
         XCTAssertTrue(title(app).waitForNonExistence(timeout: 5))
+        XCTAssertEqual(app.textFields["auth-email"].value as? String, "viewer@example.com")
     }
 
     // MARK: Settings
@@ -194,11 +330,25 @@ final class PasswordResetUITests: WatchGuideUITestCase {
         enter(password, confirm: password, in: app)
         save(app, title: "Save password")
 
-        let note = element("settings-reset-note", in: app)
-        XCTAssertTrue(note.waitForExistence(timeout: 8))
-        XCTAssertEqual(note.label, "Password changed. You\u{2019}re still signed in.")
+        let notice = app.staticTexts["settings-password-changed"]
+        XCTAssertTrue(notice.waitForExistence(timeout: 8))
+        XCTAssertEqual(notice.label, "Password changed. You\u{2019}re still signed in.")
+        XCTAssertLessThan(notice.frame.maxY, app.frame.height / 5, "Over the header, like every message.")
         XCTAssertTrue(app.buttons["settings-sign-out"].exists)
         capture("Settings after reset", app)
+        let row = app.buttons["settings-reset-password"], place = row.frame
+        XCTAssertTrue(notice.waitForNonExistence(timeout: 8), "It leaves by itself.")
+        XCTAssertEqual(row.frame, place)
+    }
+
+    func testBackLeadsToSettings() {
+        let app = openSettingsReset()
+        XCTAssertTrue(app.textFields["reset-code"].waitForExistence(timeout: 5))
+        app.buttons["reset-back"].tap()
+        XCTAssertTrue(app.buttons["settings-reset-password"].wait(for: \.isHittable, toEqual: true, timeout: 5))
+        XCTAssertFalse(app.staticTexts["settings-password-changed"].exists)
+        app.buttons["settings-done"].tap()
+        XCTAssertTrue(app.buttons["settings-done"].waitForNonExistence(timeout: 5), "Settings can close again.")
     }
 
     // MARK: Large text
@@ -214,15 +364,18 @@ final class PasswordResetUITests: WatchGuideUITestCase {
         typeCode("11111111", in: app)
         let error = element("reset-error", in: app)
         XCTAssertTrue(error.waitForExistence(timeout: 5))
+        expectAboveTheKeyboard(code, in: app)
         let keyboardTop = app.keyboards.firstMatch.frame.minY
         XCTAssertTrue(error.wait(for: \.isHittable, toEqual: true, timeout: 5))
         XCTAssertLessThanOrEqual(error.frame.maxY, keyboardTop, "The keyboard doesn't cover the error.")
-        XCTAssertGreaterThanOrEqual(error.frame.minY, app.buttons["reset-close"].frame.maxY)
-        XCTAssertLessThanOrEqual(app.textFields["reset-code"].frame.maxY, keyboardTop)
-        capture("Large text wrong code", app)
+        XCTAssertGreaterThanOrEqual(error.frame.minY, app.buttons["reset-back"].frame.maxY)
+        capture("Large text wrong code", app, wholeScreen: true)
         typeCode("12345678", in: app)
         XCTAssertTrue(app.secureTextFields["reset-new-password"].waitForExistence(timeout: 5))
-        dismissStrongPassword(app)
+        expectAboveTheKeyboard(app.secureTextFields["reset-new-password"], in: app)
+        XCTAssertEqual(app.secureTextFields["reset-new-password"].frame.height,
+                       app.secureTextFields["reset-confirm-password"].frame.height, accuracy: 1,
+                       "The prompt doesn't make the field shorter.")
         capture("Large text step 3", app)
         app.swipeUp()
         capture("Large text step 3 scrolled", app)
@@ -250,6 +403,7 @@ final class PasswordResetUITests: WatchGuideUITestCase {
         XCTAssertTrue(email.waitForExistence(timeout: 5))
         email.tap()
         email.typeText("viewer@example.com")
+        signInBackButton = backButton(app).frame
         let forgot = app.buttons["auth-forgot-password"]
         show(forgot, in: app)
         forgot.tap()
@@ -288,6 +442,16 @@ final class PasswordResetUITests: WatchGuideUITestCase {
         XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5))
     }
 
+    /// The page scrolls to it a moment after what made it necessary.
+    private func expectAboveTheKeyboard(_ element: XCUIElement, in app: XCUIApplication, line: UInt = #line) {
+        let keyboard = app.keyboards.firstMatch
+        let isAbove = XCTNSPredicateExpectation(
+            predicate: NSPredicate { _, _ in keyboard.exists && element.frame.maxY <= keyboard.frame.minY }, object: nil
+        )
+        XCTAssertEqual(XCTWaiter.wait(for: [isAbove], timeout: 5), .completed,
+                       "\(element.frame) is behind the keyboard, \(keyboard.frame).", line: line)
+    }
+
     /// Types into the field that already has focus.
     private func typeCode(_ code: String, in app: XCUIApplication) {
         XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5))
@@ -295,12 +459,9 @@ final class PasswordResetUITests: WatchGuideUITestCase {
     }
 
     private func enter(_ password: String, confirm: String, in app: XCUIApplication) {
-        dismissStrongPassword(app)
         for (identifier, text) in [("reset-new-password", password), ("reset-confirm-password", confirm)] {
             let field = app.secureTextFields[identifier]
             field.tap()
-            dismissStrongPassword(app)
-            if (field.value(forKey: "hasKeyboardFocus") as? Bool) != true { field.tap() }
             field.typeText(text)
         }
     }
@@ -312,32 +473,14 @@ final class PasswordResetUITests: WatchGuideUITestCase {
         save.tap()
     }
 
-    /// Closes the system's "Use Strong Password" sheet if it appears, since it takes the typing.
-    private func dismissStrongPassword(_ app: XCUIApplication) {
-        let fill = app.buttons["Fill Strong Password"]
-        guard fill.waitForExistence(timeout: 2) else { return }
-        let close = app.buttons.matching(NSPredicate(format: "label IN %@", ["Close", "Dismiss", "close"])).firstMatch
-        if close.exists {
-            close.tap()
-        } else {
-            let frame = fill.frame
-            app.coordinate(withNormalizedOffset: .zero)
-                .withOffset(CGVector(dx: frame.maxX, dy: frame.minY - 300)).tap()
-        }
-        XCTAssertTrue(fill.waitForNonExistence(timeout: 5))
-    }
-
-    private func swipeDown(_ app: XCUIApplication) {
-        let start = title(app).coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
-        start.press(forDuration: 0.05, thenDragTo: start.withOffset(CGVector(dx: 0, dy: 600)))
-    }
-
     private func expectError(_ message: String, in app: XCUIApplication, line: UInt = #line) {
         let error = app.descendants(matching: .any).matching(
             NSPredicate(format: "identifier == 'reset-error' AND label == %@", message)
         ).firstMatch
         XCTAssertTrue(error.waitForExistence(timeout: 5), message, line: line)
     }
+
+    private func backButton(_ app: XCUIApplication) -> XCUIElement { app.navigationBars.buttons.firstMatch }
 
     private func title(_ app: XCUIApplication) -> XCUIElement { app.staticTexts["reset-title"] }
 

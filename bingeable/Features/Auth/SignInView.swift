@@ -33,16 +33,17 @@ struct SignInView: View {
                 AuthPasswordField(
                     password: $password,
                     contentType: .password,
+                    returnKey: .go,
                     focus: $focus,
-                    field: .password
+                    field: .password,
+                    onSubmit: submit
                 )
-                .submitLabel(.go)
-                .onSubmit(submit)
 
                 HStack {
                     Spacer()
                     Button("Forgot password?", action: resetPassword)
                         .buttonStyle(AuthTextButtonStyle())
+                        .disabled(isLoading)
                         .accessibilityIdentifier("auth-forgot-password")
                 }
                 .padding(.top, 2)
@@ -79,6 +80,7 @@ struct SignInView: View {
         .authScreenBackground()
         .navigationBarTitleDisplayMode(.inline)
         .announces(errorMessage)
+        .passwordResetPage($router.passwordReset)
     }
 
     private var switchLink: some View {
@@ -101,6 +103,9 @@ struct SignInView: View {
 
     private func resetPassword() {
         focus = nil
+        // Left in the field, iOS would offer to save it, and it's probably the wrong one.
+        password = ""
+        errorMessage = nil
         router.passwordReset = PasswordResetModel(
             entry: .signedOut(email: email), client: appContainer.passwordResetClient, session: sessionManager
         )

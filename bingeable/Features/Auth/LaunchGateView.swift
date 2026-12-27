@@ -8,11 +8,9 @@ struct LaunchGateView: View {
     @EnvironmentObject private var libraryStore: LibraryStore
     @EnvironmentObject private var seasonAlerts: SeasonAlerts
     @StateObject private var router = AuthRouter()
-    @State private var noticePlacement = NoticePlacement()
+    @State private var notices = AppNotices()
     @State private var guestShowsAdded = 0
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
-    @Environment(\.verticalSizeClass) private var verticalSizeClass
 
     var body: some View {
         let screen = Self.screen(
@@ -36,13 +34,15 @@ struct LaunchGateView: View {
             }
         }
         .environmentObject(router)
-        .environment(noticePlacement)
+        .environment(notices)
         .overlay(alignment: .top) {
             let deleteAgain = sessionManager.showsIncompleteDeletionNotice ? screen.deleteAgain : nil
             let recovery = sessionManager.authState == .guestLocal ? storage.recovery : nil
             let failedChange = screen == .app ? libraryStore.failedChange : nil
+            let showsAccountDeleted = screen == .auth && sessionManager.showsAccountDeletedNotice
+            let notice = screen == .app ? notices.current : nil
             ZStack {
-                // First, because it answers what the person has just done.
+                // These two first, because they answer what the person has just done.
                 if let failedChange {
                     DropInNotice(
                         text: failedChange.message(deviceName: UIDevice.current.model), identifier: "change-not-saved",
@@ -50,29 +50,45 @@ struct LaunchGateView: View {
                     )
                     // Each failure is its own message, also right after the same one.
                     .id(failedChange.id)
-                    .transition(reduceMotion ? .opacity : .move(edge: .top).combined(with: .opacity))
+                    .transition(.dropIn(reduceMotion: reduceMotion))
+                } else if let notice {
+                    // The bookmark on the screen says the same, so it can also leave by itself with VoiceOver.
+                    DropInNotice(text: notice.text, identifier: "app-notice", isImportant: false, dismiss: notices.dismiss)
+                        .id(notice.id)
+                        .transition(.dropIn(reduceMotion: reduceMotion))
                 } else if let deleteAgain {
                     IncompleteDeletionBanner(deleteAgain: deleteAgain) {
                         sessionManager.dismissIncompleteDeletionNotice()
                     }
-                    .transition(reduceMotion ? .opacity : .move(edge: .top).combined(with: .opacity))
+                    .transition(.dropIn(reduceMotion: reduceMotion))
                 } else if let recovery {
                     DropInNotice(text: recovery.message, identifier: "earlier-shows-back", dismiss: storage.dismissRecovery)
-                        .transition(reduceMotion ? .opacity : .move(edge: .top).combined(with: .opacity))
+                        .transition(.dropIn(reduceMotion: reduceMotion))
+                } else if showsAccountDeleted {
+                    DropInNotice(
+                        text: "This account was deleted.", identifier: "auth-account-deleted",
+                        dismiss: sessionManager.dismissAccountDeletedNotice
+                    )
+                    .transition(.dropIn(reduceMotion: reduceMotion))
                 }
             }
-            .padding(.top, noticePlacement.topPadding(isNarrow: horizontalSizeClass == .compact && verticalSizeClass == .regular))
-            .animation(.easeOut(duration: 0.25), value: deleteAgain != nil || recovery != nil)
+            .animation(.easeOut(duration: 0.25), value: deleteAgain != nil || recovery != nil || showsAccountDeleted)
             // A second failure drops in again, or the tap would seem to have done nothing.
             .animation(.easeOut(duration: 0.25), value: failedChange?.id)
+            .animation(.easeOut(duration: 0.25), value: notice?.id)
         }
+        // What it says is out of date after a later change that failed, and in another library.
+        .onChange(of: libraryStore.failedChange?.id) { _, id in if id != nil { notices.dismiss() } }
+        .onChange(of: libraryStore.activeScopeID) { notices.dismiss() }
         .onChange(of: screen == .app, initial: true) { _, isInApp in seasonAlerts.isInAppDidChange(isInApp) }
         // This view is only shown with storage open, unless a deletion is unfinished.
         .task(id: storage.place != nil) {
             if storage.place != nil { await seasonAlerts.askIfNeverAnswered() }
         }
-        // Here, not on Sign in, which is replaced as soon as the new sign-in works.
-        .passwordResetSheet($router.passwordReset)
+        // Here, not on Sign in, which is gone as soon as a sign-in works, the reset's own or another.
+        .onChange(of: screen == .auth) { _, isInAuth in
+            if !isInAuth { router.endPasswordReset() }
+        }
         .guestShowsQuestion(
             isAllowed: GuestShowsQuestion.canBeAsked(
                 on: screen, for: sessionManager.authState, deletion: sessionManager.accountDeletion,
@@ -206,6 +222,14 @@ final class AuthRouter: ObservableObject {
     /// Read once by the welcome screen, then cleared.
     var pendingRoute: AuthRoute?
     @Published var passwordReset: PasswordResetModel?
+
+    /// A new password already on its way is still saved.
+    func endPasswordReset() {
+        guard let reset = passwordReset else { return }
+        passwordReset = nil
+        // A finished reset has nothing left to call off, and its page is still leaving.
+        if reset.outcome == nil { reset.close() } else { reset.closeOnceOffScreen() }
+    }
 }
 
 /// The welcome screen: what the app does, then create an account, sign in, or go on as a guest.
@@ -227,6 +251,8 @@ private struct AuthEntryView: View {
         }
         .tint(WatchGuide.green)
         .preferredColorScheme(.light)
+        // The Back button's menu can skip Sign in.
+        .onChange(of: path) { if !path.contains(.signIn) { router.endPasswordReset() } }
         .onAppear {
             // Opened from the You tab's Create account or Sign in: start on that screen,
             // with Back leading to the welcome screen.
@@ -243,7 +269,6 @@ private struct WelcomeView: View {
     @EnvironmentObject private var sessionManager: SessionManager
     @Binding var path: [AuthRoute]
 
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ScaledMetric(relativeTo: .title2) private var stampSize = 34.0
 
     var body: some View {
@@ -251,15 +276,6 @@ private struct WelcomeView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 0) {
                     wordmark
-                    if sessionManager.showsAccountDeletedNotice {
-                        // Stays until it is dismissed, or someone signs in or goes on as a guest.
-                        DismissibleNotice(text: Self.accountDeletedText, identifier: "auth-account-deleted") {
-                            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) {
-                                sessionManager.dismissAccountDeletedNotice()
-                            }
-                        }
-                        .padding(.top, 20)
-                    }
                     WelcomeArtwork(width: min(proxy.size.width - 48, 460))
                         .padding(.top, 28)
                     headline
@@ -277,13 +293,7 @@ private struct WelcomeView: View {
         }
         .authScreenBackground()
         .toolbar(.hidden, for: .navigationBar)
-        .onChange(of: sessionManager.showsAccountDeletedNotice, initial: true) { _, isShown in
-            guard isShown else { return }
-            AccessibilityNotification.Announcement.post(important: Self.accountDeletedText)
-        }
     }
-
-    private static let accountDeletedText = "This account was deleted."
 
     /// The same stamp and wordmark as the app's header.
     private var wordmark: some View {

@@ -3,32 +3,23 @@ import SwiftUI
 struct LibraryView: View {
     /// Goes to the top each time this changes.
     let topVisits: Int
+    /// Whether its tab is the one on the screen, also with a show's page over it.
+    let isOpen: Bool
 
     @EnvironmentObject private var libraryStore: LibraryStore
     @EnvironmentObject private var storage: LibraryStorage
     /// App-level: `LibraryRefreshCoordinator` keeps it current even while the Library is closed.
     @EnvironmentObject private var viewModel: LibraryViewModel
+    @Environment(AppNotices.self) private var notices: AppNotices?
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ScaledMetric(relativeTo: .largeTitle) private var headingSize: CGFloat = 49
     @State private var position = ScrollPosition()
-    @State private var pendingUndo: ShelfChange?
-    /// Not persisted: Finished starts collapsed on each launch.
-    @State private var isFinishedExpanded = false
+    @State private var held = HeldLibraryCards()
     @State private var isVisible = false
     @State private var visibilityID = UUID()
     @State private var isSeeingChoices = false
-
-    private struct ShelfChange {
-        let original: TrackedShow
-        let updated: TrackedShow?
-        let scope: String
-    }
-
-    private var trackedShows: [TrackedShow] {
-        libraryStore.allTrackedShows()
-    }
 
     var body: some View {
         ScrollView {
@@ -48,19 +39,14 @@ struct LibraryView: View {
 
                 if libraryStore.isMissingAccountShows {
                     accountLoadState
-                } else if !viewModel.hasQueueSections, !(isMissingEarlierShows && trackedShows.isEmpty) {
+                } else if sections.isEmpty, !isMissingEarlierShows {
                     // With only the earlier shows missing, the card above says so, and "empty"
                     // would contradict it.
                     emptyState
                 }
 
-                ForEach(queueSections) { section in
+                ForEach(sections) { section in
                     shelf(section)
-                        .transition(cardTransition)
-                }
-
-                if let finished = finishedSection {
-                    finishedShelf(finished)
                         .transition(cardTransition)
                 }
             }
@@ -76,11 +62,6 @@ struct LibraryView: View {
         .foregroundStyle(WatchGuide.ink)
         .background(WatchGuide.paper.ignoresSafeArea())
         .accessibilityIdentifier("library-list")
-        .safeAreaInset(edge: .bottom, spacing: 0) {
-            if let change = pendingUndo {
-                undoBar(change)
-            }
-        }
         .onAppear {
             isVisible = true
             libraryStore.refresh()
@@ -93,14 +74,11 @@ struct LibraryView: View {
         .onChange(of: scenePhase) {
             libraryStore.setLiveLibraryVisible(isVisible && scenePhase == .active, for: visibilityID)
         }
-        .onChange(of: trackedShows) {
-            if let change = pendingUndo, libraryStore.trackedShow(for: change.original.id) != change.updated {
-                pendingUndo = nil
-            }
+        // The initial change also comes after each return from a show's page, which isn't leaving.
+        .onChange(of: isOpen, initial: true) {
+            if !isOpen { startOver() } else if libraryStore.libraryOpenedAt == nil { libraryStore.libraryOpenedAt = .now }
         }
-        .onChange(of: libraryStore.activeScopeID) {
-            pendingUndo = nil
-        }
+        .onChange(of: libraryStore.activeScopeID) { startOver() }
         .fullScreenCover(isPresented: $isSeeingChoices) {
             StorageProblemView { isSeeingChoices = false }
         }
@@ -114,12 +92,9 @@ struct LibraryView: View {
         storage.problem != nil && libraryStore.activeScopeID == LibraryStore.guestScopeID
     }
 
-    private var queueSections: [LibraryViewModel.GuideSection] {
-        viewModel.guideSections.filter { $0.group != .finished }
-    }
-
-    private var finishedSection: LibraryViewModel.GuideSection? {
-        viewModel.guideSections.first { $0.group == .finished }
+    /// With the cards whose bookmark was tapped still in their places.
+    private var sections: [LibraryViewModel.GuideSection] {
+        held.placed(in: viewModel.guideSections)
     }
 
     private var header: some View {
@@ -161,21 +136,14 @@ struct LibraryView: View {
 
     private var emptyState: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text(trackedShows.isEmpty ? "Your library is empty" : "No shows in your queue")
+            Text("Your library is empty")
                 .font(.system(.title3, design: .serif))
-            Text(emptyStateMessage)
+            Text("Save shows from Discover or Search to start building your queue.")
                 .font(.subheadline)
                 .foregroundStyle(WatchGuide.muted)
         }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("library-empty-all")
-    }
-
-    private var emptyStateMessage: String {
-        if trackedShows.isEmpty || finishedSection == nil {
-            return "Save shows from Discover or Search to start building your queue."
-        }
-        return "Everything you’ve saved is finished. Save something new from Discover or Search."
     }
 
     private func shelf(_ section: LibraryViewModel.GuideSection) -> some View {
@@ -187,48 +155,6 @@ struct LibraryView: View {
 
             posterGrid(section.items)
         }
-    }
-
-    /// Finished sits last and starts collapsed; expanded, it works like any other shelf.
-    private func finishedShelf(_ section: LibraryViewModel.GuideSection) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Button {
-                withAnimation(reduceMotion ? .easeInOut(duration: 0.2) : .smooth) {
-                    isFinishedExpanded.toggle()
-                }
-            } label: {
-                HStack(alignment: .firstTextBaseline, spacing: 8) {
-                    Text(section.group.title)
-                        .font(.system(.title2, design: .serif))
-                    Text(section.items.count, format: .number)
-                        .font(.subheadline)
-                        .foregroundStyle(WatchGuide.muted)
-                    Spacer(minLength: 0)
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 15, weight: .semibold))
-                        .foregroundStyle(WatchGuide.muted)
-                        .rotationEffect(.degrees(isFinishedExpanded ? 90 : 0))
-                        // The chevron turns only when motion is allowed; with Reduce Motion it snaps.
-                        .animation(reduceMotion ? nil : .smooth, value: isFinishedExpanded)
-                }
-                .frame(minHeight: 44)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel(section.group.title)
-            .accessibilityValue("\(section.items.count) \(section.items.count == 1 ? "show" : "shows"), \(isFinishedExpanded ? "expanded" : "collapsed")")
-            .accessibilityHint(isFinishedExpanded ? "Hides finished shows" : "Shows finished shows")
-            .accessibilityAddTraits(.isHeader)
-            .accessibilityIdentifier("library-finished-toggle")
-
-            if isFinishedExpanded {
-                posterGrid(section.items)
-                    .transition(.opacity)
-            }
-        }
-        .accessibilityElement(children: .contain)
-        .accessibilityIdentifier("library-section-\(section.id)")
     }
 
     private func posterGrid(_ items: [LibraryViewModel.GuideItem]) -> some View {
@@ -247,10 +173,8 @@ struct LibraryView: View {
                         destinationID: "library-row-\(item.id)",
                         release: item.release,
                         isReady: item.isReady,
-                        shelf: item.shelf
-                    ) { destination in
-                        changeShelf(for: item.id, to: destination)
-                    }
+                        isSaved: libraryStore.shelf(for: item.id) != nil
+                    ) { toggleSaved(item.show) }
 
 #if DEBUG
                     if let capture = item.show.sampleSnapshotDate {
@@ -270,58 +194,14 @@ struct LibraryView: View {
         reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.94))
     }
 
-    private func changeShelf(for showID: Int, to destination: LibraryShelf?) {
-        let scope = libraryStore.activeScopeID
-        guard let original = libraryStore.trackedShow(for: showID), original.shelf != destination else { return }
-
-        if let destination {
-            libraryStore.move(showID: showID, to: destination)
-        } else {
-            libraryStore.remove(showID: showID)
-        }
-
-        let updated = libraryStore.trackedShow(for: showID)
-        if updated?.shelf == destination {
-            pendingUndo = ShelfChange(original: original, updated: updated, scope: scope)
-        }
+    /// Lets go of the removed cards, and of what they could be put back as.
+    private func startOver() {
+        libraryStore.libraryOpenedAt = isOpen ? .now : nil
+        held.letGo()
     }
 
-    private func undo(_ change: ShelfChange) {
-        pendingUndo = nil
-        let original = change.original
-        guard libraryStore.activeScopeID == change.scope,
-              libraryStore.trackedShow(for: original.id) == change.updated else { return }
-
-        if change.updated == nil {
-            libraryStore.upsert(show: original.asSeedShow, shelf: original.shelf, addedAt: original.addedAt)
-        } else {
-            libraryStore.move(showID: original.id, to: original.shelf)
-        }
-        // Still there if it couldn't be saved, to try again.
-        if libraryStore.failedChange != nil { pendingUndo = change }
-    }
-
-    private func undoBar(_ change: ShelfChange) -> some View {
-        HStack(spacing: 10) {
-            Text(change.updated == nil ? "Removed \(change.original.name)." : "Moved \(change.original.name).")
-                .font(.subheadline)
-                .frame(maxWidth: .infinity, alignment: .leading)
-
-            Button("Undo") { undo(change) }
-                .font(.subheadline.weight(.semibold))
-                .frame(minHeight: 44)
-                .accessibilityIdentifier("library-undo")
-
-            Button {
-                pendingUndo = nil
-            } label: {
-                Image(systemName: "xmark")
-                    .frame(width: 44, height: 44)
-            }
-            .accessibilityLabel("Dismiss")
-        }
-        .padding(.horizontal, 14)
-        .background(WatchGuide.paper)
-        .overlay(alignment: .top) { Divider() }
+    private func toggleSaved(_ show: Show) {
+        held.hold(show.id, in: sections)
+        libraryStore.toggleSaved(show, telling: notices)
     }
 }

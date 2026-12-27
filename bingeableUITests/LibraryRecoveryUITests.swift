@@ -11,18 +11,19 @@ import XCTest
 // It replaces the library and the sign-in on that simulator. Never use one with anything to keep.
 final class LibraryRecoveryUITests: WatchGuideUITestCase {
     private static let shows = [94605: "Arcane", 1396: "Breaking Bad", 95396: "Severance"]
-    private static let shelves = [94605: "Waiting", 1396: "Watching", 95396: "Finished"]
+    /// The app shows no shelves, but keeps each show's in the account.
+    private static let shelves = [94605: "waiting", 1396: "watching", 95396: "finished"]
 
     func testShowsComeBackFromTheAccount() async throws {
         let device = try await prepare()
         let before = try await device.account.library()
-        XCTAssertEqual(before.mapValues(\.shelf), Self.shelves.mapValues { $0.lowercased() })
+        XCTAssertEqual(before.mapValues(\.shelf), Self.shelves)
         try device.damageLibrary()
 
         let app = launch(device)
         XCTAssertTrue(app.staticTexts["storage-title"].waitForExistence(timeout: 10))
         app.buttons["storage-continue"].tap()
-        expectShows(Self.shelves, in: app)
+        expectShows(Array(Self.shows.keys), in: app)
         capture("Loaded from the account", app)
 
         // Not even rewritten.
@@ -33,7 +34,7 @@ final class LibraryRecoveryUITests: WatchGuideUITestCase {
         app.terminate()
         let again = launch(device)
         XCTAssertFalse(again.staticTexts["storage-title"].waitForExistence(timeout: 2))
-        expectShows(Self.shelves, in: again)
+        expectShows(Array(Self.shows.keys), in: again)
     }
 
     func testShowsComeBackOnceTheAccountCanBeReached() async throws {
@@ -55,7 +56,7 @@ final class LibraryRecoveryUITests: WatchGuideUITestCase {
         XCTAssertEqual(whileOffline, before)
 
         try device.link.open()
-        expectShows(Self.shelves, in: app, timeout: 90)
+        expectShows(Array(Self.shows.keys), in: app, timeout: 90)
         XCTAssertFalse(unavailable.exists)
         capture("The account was reached", app)
         try await Task.sleep(for: .seconds(3))
@@ -69,33 +70,32 @@ final class LibraryRecoveryUITests: WatchGuideUITestCase {
         device.link.close()
         var app = launch(device)
         openLibrary(app)
-        move(94605, to: "Finished", in: app)
         remove(1396, in: app)
         save(94997, in: app)
         openLibrary(app)
         app.terminate()
         let before = try await device.account.library()
-        XCTAssertEqual(before.mapValues(\.shelf), Self.shelves.mapValues { $0.lowercased() })
+        XCTAssertEqual(before.mapValues(\.shelf), Self.shelves)
         let restoreLibrary = try device.damageLibrary()
         try device.link.open()
 
         app = launch(device)
         XCTAssertTrue(app.staticTexts["storage-title"].waitForExistence(timeout: 10))
         app.buttons["storage-continue"].tap()
-        expectShows(Self.shelves, in: app)
+        expectShows(Array(Self.shows.keys), in: app)
         XCTAssertFalse(app.buttons["library-row-94997"].exists, "The new show was only on this device.")
         capture("Loaded without the unsent changes", app)
         let after = try await device.account.library()
         XCTAssertEqual(after, before)
         app.terminate()
 
-        // The file can be opened after all: the new show and the move are back, and are sent now.
+        // The file can be opened after all: the new show is back, and is sent now.
         // The removal isn't: the account has shown that show again since.
         try restoreLibrary()
         app = launch(device)
-        expectShows([94605: "Finished", 95396: "Finished", 94997: "Waiting", 1396: "Watching"], in: app)
+        expectShows(Array(Self.shows.keys) + [94997], in: app)
         capture("Unsent changes are back", app)
-        let expected = [94605: "finished", 95396: "finished", 94997: "waiting", 1396: "watching"]
+        let expected = Self.shelves.merging([94997: "waiting"]) { $1 }
         var sent = try await device.account.library().mapValues(\.shelf)
         for _ in 0..<20 where sent != expected {
             try await Task.sleep(for: .seconds(1))
@@ -145,12 +145,14 @@ final class LibraryRecoveryUITests: WatchGuideUITestCase {
 
         for id in Self.shows.keys.sorted() { save(id, in: app) }
         openLibrary(app)
-        for (id, shelf) in Self.shelves.sorted(by: { $0.key < $1.key }) where shelf != "Waiting" { move(id, to: shelf, in: app) }
-        let expected = Self.shelves.mapValues { $0.lowercased() }
         for _ in 0..<20 {
-            if try await device.account.library().mapValues(\.shelf) == expected { break }
+            if try await device.account.library().count == Self.shows.count { break }
             try await Task.sleep(for: .seconds(1))
         }
+        // As if they had been moved on another device.
+        for (id, shelf) in Self.shelves { try await device.account.move(id, to: shelf) }
+        // The app is open, so it gets them.
+        try await Task.sleep(for: .seconds(3))
         app.terminate()
         return device
 #else
@@ -215,43 +217,24 @@ final class LibraryRecoveryUITests: WatchGuideUITestCase {
         let bookmark = app.buttons["search-bookmark-\(id)"]
         XCTAssertTrue(bookmark.waitForExistence(timeout: 8), line: line)
         bookmark.tap()
-        assertValue(bookmark, "Waiting", line: line)
-    }
-
-    private func move(_ id: Int, to shelf: String, in app: XCUIApplication, line: UInt = #line) {
-        let menu = app.buttons["library-overflow-\(id)"]
-        XCTAssertTrue(menu.waitForExistence(timeout: 10), line: line)
-        show(menu, in: app, line: line)
-        menu.tap()
-        app.buttons["Move to \(shelf)"].tap()
-        if shelf == "Finished" {
-            XCTAssertTrue(menu.waitForNonExistence(timeout: 6), line: line)
-        } else {
-            assertValue(menu, shelf, line: line)
-        }
+        assertValue(bookmark, "Saved", line: line)
     }
 
     private func remove(_ id: Int, in app: XCUIApplication, line: UInt = #line) {
-        let menu = app.buttons["library-overflow-\(id)"]
-        show(menu, in: app, line: line)
-        menu.tap()
-        app.buttons["Remove from Library"].tap()
-        XCTAssertTrue(menu.waitForNonExistence(timeout: 6), line: line)
+        let bookmark = app.buttons["library-bookmark-\(id)"]
+        show(bookmark, in: app, line: line)
+        bookmark.tap()
+        assertValue(bookmark, "Not saved", line: line)
     }
 
     private func expectShows(
-        _ shelves: [Int: String], in app: XCUIApplication, timeout: TimeInterval = 20, line: UInt = #line
+        _ ids: [Int], in app: XCUIApplication, timeout: TimeInterval = 20, line: UInt = #line
     ) {
         openLibrary(app, line: line)
-        // Finished sits at the end, collapsed.
-        let finished = app.descendants(matching: .any).matching(identifier: "library-finished-toggle").firstMatch
-        XCTAssertTrue(finished.waitForExistence(timeout: timeout), line: line)
-        show(finished, in: app, line: line)
-        finished.tap()
-        for (id, shelf) in shelves {
-            let menu = app.buttons["library-overflow-\(id)"]
-            XCTAssertTrue(menu.waitForExistence(timeout: 10), "\(id)", line: line)
-            assertValue(menu, shelf, line: line)
+        for id in ids {
+            let bookmark = app.buttons["library-bookmark-\(id)"]
+            XCTAssertTrue(bookmark.waitForExistence(timeout: timeout), "\(id)", line: line)
+            assertValue(bookmark, "Saved", line: line)
         }
     }
 }
@@ -359,6 +342,13 @@ private final class EmulatorAccount {
                 writtenAt: try XCTUnwrap(document["updateTime"] as? String)
             )
         }
+    }
+
+    func move(_ id: Int, to shelf: String) async throws {
+        let mask = "updateMask.fieldPaths=shelf&updateMask.fieldPaths=updatedAt&currentDocument.exists=true"
+        _ = try await send("PATCH", "\(document)/library/\(id)?\(mask)", body: ["fields": [
+            "shelf": ["stringValue": shelf], "updatedAt": ["timestampValue": Date.now.ISO8601Format()]
+        ]])
     }
 
     private var document: String {

@@ -14,12 +14,11 @@ final class SearchCatalogUITests: WatchGuideUITestCase {
 
         let bookmark = app.buttons["search-bookmark-95396"]
         bookmark.tap()
-        assertValue(bookmark, "Waiting")
+        assertValue(bookmark, "Saved")
         bookmark.tap()
-        app.buttons["Move to Watching"].tap()
-        assertValue(bookmark, "Watching")
-        app.buttons["search-undo"].tap()
-        assertValue(bookmark, "Waiting")
+        assertValue(bookmark, "Not saved")
+        bookmark.tap()
+        assertValue(bookmark, "Saved")
 
         result.tap()
         XCTAssertTrue(app.buttons["detail-library-section"].waitForExistence(timeout: 8))

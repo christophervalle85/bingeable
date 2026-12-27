@@ -256,8 +256,8 @@ import UIKit
         knownIDs.formUnion(newIDs)
         let newEntries = entries.filter { newIDs.contains($0.key) }
         viewModel.seed(newEntries, tracked: tracked)
-        // A show missing data it needs now (newly added with nothing saved, or moved back to an
-        // active shelf without seasons) skips the pass gap, unless it is backing off after a failure.
+        // A show missing data it needs now (newly added with nothing saved, or without
+        // seasons) skips the pass gap, unless it is backing off after a failure.
         guard phase == .active, newIDs.count > newEntries.count || viewModel.needsPromptRefresh(tracked) else {
             if phase == .active, passTask == nil { scheduleTimer() }
             return

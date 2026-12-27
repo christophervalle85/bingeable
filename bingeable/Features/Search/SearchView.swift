@@ -5,18 +5,9 @@ struct SearchView: View {
     @EnvironmentObject private var libraryStore: LibraryStore
     @EnvironmentObject private var recentSearchStore: RecentSearchStore
     @StateObject private var viewModel = SearchViewModel()
-    @State private var pendingUndo: BookmarkChange?
     @FocusState private var isEditing: Bool
+    @Environment(AppNotices.self) private var notices: AppNotices?
     @Environment(\.dynamicTypeSize) private var typeSize
-
-    private struct BookmarkChange {
-        let showID: Int
-        let name: String
-        let original: TrackedShow?
-        let destination: LibraryShelf?
-        let scopeID: String
-        let addedAt: Date?
-    }
 
     var body: some View {
         ScrollView {
@@ -144,15 +135,6 @@ struct SearchView: View {
         .accessibilityIdentifier("search-scroll")
         .foregroundStyle(WatchGuide.ink)
         .background(WatchGuide.paper)
-        .safeAreaInset(edge: .bottom, spacing: 0) {
-            if let pendingUndo, canUndo(pendingUndo) {
-                undoBanner(for: pendingUndo)
-            }
-        }
-        .onChange(of: libraryStore.activeScopeID) { pendingUndo = nil }
-        .onChange(of: pendingUndo.map(canUndo)) { _, isCurrent in
-            if isCurrent == false { pendingUndo = nil }
-        }
         .onAppear { viewModel.loadRecentShows(from: recentSearchStore) }
         .onChange(of: viewModel.query) { _, _ in search() }
         .onChange(of: viewModel.notice) { _, notice in announce(notice) }
@@ -222,97 +204,9 @@ struct SearchView: View {
     }
 
     private func bookmark(for show: Show) -> some View {
-        let expected = libraryStore.shelf(for: show.id)
-        let scopeID = libraryStore.activeScopeID
-        return DiscoverQuickSaveButton(shelf: expected) { destination in
-            guard libraryStore.activeScopeID == scopeID else { return }
-            changeShelf(for: show, from: expected, to: destination)
+        BookmarkButton(name: show.name, isSaved: libraryStore.shelf(for: show.id) != nil) {
+            libraryStore.toggleSaved(show, telling: notices)
         }
-        .id(scopeID)
         .accessibilityIdentifier("search-bookmark-\(show.id)")
-    }
-
-    private func changeShelf(for show: Show, from expected: LibraryShelf?, to destination: LibraryShelf?) {
-        let original = libraryStore.trackedShow(for: show.id)
-        guard original?.shelf == expected, expected != destination else { return }
-
-        if let destination {
-            if original != nil {
-                libraryStore.move(showID: show.id, to: destination)
-            } else {
-                libraryStore.upsert(show: show, shelf: destination)
-            }
-        } else {
-            libraryStore.remove(showID: show.id)
-        }
-
-        let result = libraryStore.trackedShow(for: show.id)
-        guard result?.shelf == destination else { return }
-        pendingUndo = BookmarkChange(
-            showID: show.id,
-            name: original?.name ?? show.name,
-            original: original,
-            destination: destination,
-            scopeID: libraryStore.activeScopeID,
-            addedAt: result?.addedAt
-        )
-    }
-
-    private func canUndo(_ change: BookmarkChange) -> Bool {
-        guard libraryStore.activeScopeID == change.scopeID else { return false }
-        let current = libraryStore.trackedShow(for: change.showID)
-        return current?.shelf == change.destination && current?.addedAt == change.addedAt
-    }
-
-    private func undo(_ change: BookmarkChange) {
-        pendingUndo = nil
-        guard canUndo(change) else { return }
-
-        if let original = change.original {
-            if change.destination == nil {
-                libraryStore.upsert(show: original.asSeedShow, shelf: original.shelf, addedAt: original.addedAt)
-            } else {
-                libraryStore.move(showID: original.id, to: original.shelf)
-            }
-        } else {
-            libraryStore.remove(showID: change.showID)
-        }
-        // Still there if it couldn't be saved, to try again.
-        if libraryStore.failedChange != nil { pendingUndo = change }
-    }
-
-    private func undoBanner(for change: BookmarkChange) -> some View {
-        HStack(spacing: 12) {
-            Group {
-                if let destination = change.destination {
-                    if change.original == nil {
-                        Text("Saved \(change.name) to \(destination.title).")
-                    } else {
-                        Text("Moved \(change.name) to \(destination.title).")
-                    }
-                } else {
-                    Text("Removed \(change.name) from Library.")
-                }
-            }
-            .font(.subheadline)
-            .frame(maxWidth: .infinity, alignment: .leading)
-
-            Button("Undo") { undo(change) }
-                .buttonStyle(.bordered)
-                .frame(minHeight: 44)
-                .accessibilityIdentifier("search-undo")
-
-            Button {
-                pendingUndo = nil
-            } label: {
-                Image(systemName: "xmark")
-                    .frame(width: 44, height: 44)
-            }
-            .accessibilityLabel("Dismiss")
-        }
-        .padding(.leading, 16)
-        .padding(.trailing, 4)
-        .padding(.vertical, 4)
-        .background(.regularMaterial)
     }
 }

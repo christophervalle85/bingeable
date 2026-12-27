@@ -4,7 +4,7 @@ import SwiftUI
 import Testing
 @testable import bingeable
 
-/// The steps, messages and timing behind the password reset sheet.
+/// The steps, messages and timing behind the password reset page.
 @MainActor
 struct PasswordResetModelTests {
 
@@ -415,6 +415,10 @@ struct PasswordResetModelTests {
         #expect(fixture.model.outcome == .signedIn)
         #expect(fixture.client.calls.filter { $0.hasPrefix("complete") } == ["complete ch-1 t-1 late night tv 1"])
         #expect(fixture.session.authState == .signedIn(uid: "uid_viewer@example.com", email: "viewer@example.com"))
+        #expect(!fixture.model.hasChallenge)
+        #expect(fixture.model.newPassword == "late night tv 1", "The fields don't empty while the page leaves.")
+        fixture.model.closeOnceOffScreen()
+        #expect(await ProfileTestSupport.waitUntil { fixture.model.isClosed })
         fixture.expectNoSecrets()
         #expect(!fixture.model.asksBeforeLeaving)
     }
@@ -583,6 +587,39 @@ struct PasswordResetModelTests {
         #expect(!checking.model.isBusy)
     }
 
+    @Test("A reply that comes after the person left changes nothing on the page sliding away")
+    func leavingIgnoresLateReplies() async {
+        let sending = Fixture()
+        sending.client.holds = true
+        sending.model.start()
+        sending.model.email = "viewer@example.com"
+        sending.model.requestCode()
+        #expect(sending.model.isSending)
+        sending.model.closeOnceOffScreen()
+        await sending.release()
+        #expect(sending.model.step == .email)
+        #expect(sending.model.problem == nil)
+        #expect(await ProfileTestSupport.waitUntil { sending.model.isClosed })
+        #expect(!sending.model.hasChallenge)
+    }
+
+    @Test("Leaving Sign in ends its reset: at once, or after the page has gone when it is finished", arguments: [true, false])
+    func routerEndsTheReset(finished: Bool) async {
+        let fixture = await Fixture.atNewPassword()
+        if finished {
+            fixture.enter("late night tv 1", "late night tv 1")
+            await fixture.settle()
+            #expect(fixture.model.outcome == .signedIn)
+        }
+        let router = AuthRouter()
+        router.passwordReset = fixture.model
+        router.endPasswordReset()
+        #expect(router.passwordReset == nil)
+        #expect(fixture.model.isClosed == !finished)
+        #expect(await ProfileTestSupport.waitUntil { fixture.model.isClosed })
+        fixture.expectNoSecrets()
+    }
+
     @Test("Closing clears what was typed and ends the session's unfinished reset")
     func closingEndsTheReset() async {
         let fixture = await Fixture.atNewPassword(fromSettings: true)
@@ -621,7 +658,7 @@ struct PasswordResetModelTests {
         #expect(await ProfileTestSupport.waitUntil { fixture.session.authState == .signedOut })
     }
 
-    @Test("A sheet that goes away without closing still ends the session's reset")
+    @Test("A page that goes away without closing still ends the session's reset")
     func droppedModel() async {
         var fixture: Fixture? = await Fixture.atNewPassword(fromSettings: true)
         let session = fixture!.session
@@ -634,19 +671,19 @@ struct PasswordResetModelTests {
     }
 }
 
-/// The real sheet, presented the way Settings does it: from inside a full-screen cover.
+/// The real page, opened the way Settings does it: from inside a full-screen cover.
 @MainActor
 @Suite(.serialized)
-struct PasswordResetSheetTests {
+struct PasswordResetPageTests {
     enum Exit: CaseIterable, Sendable {
-        case sheetDismissed, coverClosed, screenReplaced
+        case pageLeft, coverClosed, screenReplaced
     }
 
-    @Test("However the sheet goes away, the reset and its hold on the account end", arguments: Exit.allCases)
+    @Test("However the page goes away, the reset and its hold on the account end", arguments: Exit.allCases)
     func everyExitEndsTheReset(exit: Exit) async throws {
         try await withUnfinishedReset { fixture, screen in
             switch exit {
-            case .sheetDismissed: screen.dismissesSheet = true
+            case .pageLeft: screen.leavesPage = true
             case .coverClosed: screen.showsCover = false
             case .screenReplaced: screen.isReplaced = true
             }
@@ -658,12 +695,12 @@ struct PasswordResetSheetTests {
         }
     }
 
-    @Test("Dismissing the sheet closes the reset even while something still refers to it")
+    @Test("Leaving the page closes the reset even while something still refers to it")
     func dismissalClosesTheReset() async throws {
         try await withUnfinishedReset { fixture, screen in
             // Kept past the checks, so the reset can't end by being released.
             let model = try #require(screen.model)
-            screen.dismissesSheet = true
+            screen.leavesPage = true
             #expect(await ProfileTestSupport.waitUntil { isEmptied(model) })
             #expect(await ProfileTestSupport.waitUntil { !fixture.session.canRetryPasswordReset })
             withExtendedLifetime(model) {}
@@ -674,8 +711,8 @@ struct PasswordResetSheetTests {
         model.isClosed && model.newPassword.isEmpty && model.confirmation.isEmpty && !model.hasChallenge
     }
 
-    /// Opens the sheet and takes it to a saved password whose sign-in failed, then runs `body`.
-    private func withUnfinishedReset(_ body: (Fixture, SheetScreen) async throws -> Void) async throws {
+    /// Opens the page and takes it to a saved password whose sign-in failed, then runs `body`.
+    private func withUnfinishedReset(_ body: (Fixture, ResetScreen) async throws -> Void) async throws {
         let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
         let window = UIWindow(windowScene: scene)
         defer {
@@ -683,13 +720,13 @@ struct PasswordResetSheetTests {
             window.rootViewController = nil
         }
         let fixture = Fixture(fromSettings: true)
-        let screen = SheetScreen()
+        let screen = ResetScreen()
         screen.makeReset = {
             PasswordResetModel(
                 entry: .account(email: "viewer@example.com"), client: fixture.client, session: fixture.session
             )
         }
-        window.rootViewController = UIHostingController(rootView: SheetHost(screen: screen))
+        window.rootViewController = UIHostingController(rootView: ResetHost(screen: screen))
         window.isHidden = false
         screen.showsCover = true
 
@@ -713,40 +750,41 @@ struct PasswordResetSheetTests {
 
 @Observable
 @MainActor
-private final class SheetScreen {
+private final class ResetScreen {
     var showsCover = false
     var isReplaced = false
-    var dismissesSheet = false
+    var leavesPage = false
     @ObservationIgnored var makeReset: () -> PasswordResetModel? = { nil }
     @ObservationIgnored weak var model: PasswordResetModel?
 }
 
-private struct SheetHost: View {
-    @Bindable var screen: SheetScreen
+private struct ResetHost: View {
+    @Bindable var screen: ResetScreen
 
     var body: some View {
         if screen.isReplaced {
             Color.red
         } else {
-            Color.white.fullScreenCover(isPresented: $screen.showsCover) { SheetCover(screen: screen) }
+            Color.white.fullScreenCover(isPresented: $screen.showsCover) { ResetCover(screen: screen) }
         }
     }
 }
 
-private struct SheetCover: View {
-    let screen: SheetScreen
+private struct ResetCover: View {
+    let screen: ResetScreen
     @State private var reset: PasswordResetModel?
 
     var body: some View {
-        Color.white
-            .passwordResetSheet($reset)
-            .task {
-                try? await Task.sleep(for: .milliseconds(600))
-                let model = screen.makeReset()
-                screen.model = model
-                reset = model
-            }
-            .onChange(of: screen.dismissesSheet) { reset = nil }
+        NavigationStack {
+            Color.white.passwordResetPage($reset)
+        }
+        .task {
+            try? await Task.sleep(for: .milliseconds(600))
+            let model = screen.makeReset()
+            screen.model = model
+            reset = model
+        }
+        .onChange(of: screen.leavesPage) { reset = nil }
     }
 }
 

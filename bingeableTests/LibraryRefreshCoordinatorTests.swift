@@ -265,14 +265,14 @@ final class LibraryRefreshCoordinatorTests {
         coordinator.scopeDidChange(to: "uid-alice")
 
         // Synchronously, before any network: every saved show is in its final group.
-        #expect(groups(viewModel) == [.readyNow: [1], .watching: [3], .notYet: [2]])
+        #expect(groups(viewModel) == [.readyNow: [3, 1], .notYet: [2]])
         #expect(groups(viewModel)[.unknown] == nil)
 
         coordinator.scenePhaseDidChange(.active)
         await idle(coordinator)
         #expect(await repository.detailCalls.isEmpty)
         #expect(await repository.seasonCalls.isEmpty)
-        #expect(groups(viewModel) == [.readyNow: [1], .watching: [3], .notYet: [2]])
+        #expect(groups(viewModel) == [.readyNow: [3, 1], .notYet: [2]])
     }
 
     @Test("AC 1: while a due show's refresh is held, the saved groups stay on screen and the shows that aren't due make no calls")
@@ -1407,9 +1407,9 @@ final class LibraryRefreshCoordinatorTests {
         #expect(await source.detailCalls == [98, 99])
     }
 
-    @Test("A show moved from Finished back to an active shelf during the pass gap gets its seasons checked at once")
-    func movingOffFinishedStartsAPass() async throws {
-        // On Finished, so its seasons were never verified; closed tier with fresh evidence: not due.
+    @Test("A show whose seasons were never verified gets them checked, also on the Finished shelf")
+    func unverifiedSeasonsAreCheckedOnEveryShelf() async throws {
+        // Saved by a version that didn't look up the seasons of finished shows.
         let finished = endedShow(1, fetched: start - hour)
         let persistence = persisted("uid-alice", [entry(finished, checked: start - hour, completed: nil)])
         track("uid-alice", [finished], shelf: .finished)
@@ -1418,13 +1418,6 @@ final class LibraryRefreshCoordinatorTests {
 
         coordinator.scopeDidChange(to: "uid-alice")
         coordinator.scenePhaseDidChange(.active)
-        await idle(coordinator)
-        #expect(await repository.detailCalls.isEmpty)
-        #expect(await repository.seasonCalls.isEmpty)
-
-        // 10 minutes later, well inside the 30-minute gap.
-        clock.advance(10 * 60)
-        libraryStore.move(showID: 1, to: .waiting)
         await idle(coordinator)
         #expect(await repository.seasonCalls == [1])
         #expect(groups(viewModel) == [.readyNow: [1]])
@@ -1559,14 +1552,14 @@ final class LibraryRefreshCoordinatorTests {
         coordinator.scenePhaseDidChange(.active)
         await idle(coordinator)
 
-        #expect(groups(viewModel) == [.newUpdates: [2, 3, 1, 4], .readyNow: [5], .finished: [6]])
+        #expect(groups(viewModel) == [.newUpdates: [2, 3, 1, 4], .readyNow: [5, 6]])
         #expect(viewModel.guideSections.first?.group == .newUpdates)
         #expect(item(3, in: viewModel)?.release == "Season 1 is out")
         #expect(item(3, in: viewModel)?.isReady == true)
         #expect(item(1, in: viewModel)?.release == "Season 1 starts tomorrow")
         #expect(item(1, in: viewModel)?.isReady == false)
-        // Nothing to look up for a season that starts tomorrow, or a show finished long ago.
-        #expect(await repository.seasonCalls.sorted() == [2, 3, 4, 5])
+        // Nothing to look up for a season that starts tomorrow.
+        #expect(await repository.seasonCalls.sorted() == [2, 3, 4, 5, 6])
     }
 
     @Test("A finished show's season is looked up once, not at each refresh")
@@ -1618,7 +1611,7 @@ final class LibraryRefreshCoordinatorTests {
         #expect(!fileExists("uid-alice"))
     }
 
-    @Test("A finished show opened from New updates goes back under Finished")
+    @Test("A finished show opened from New updates goes to Ready to watch")
     func finishedShowOpened() async throws {
         let show = justOut(1, fetched: start - 60)
         var saved = entry(show, checked: start - 60, completed: [1])
@@ -1628,8 +1621,7 @@ final class LibraryRefreshCoordinatorTests {
         coordinator.scopeDidChange(to: "uid-alice")
         #expect(groups(viewModel) == [.newUpdates: [1]])
         viewModel.showWasOpened(1)
-        #expect(groups(viewModel) == [.finished: [1]])
-        #expect(item(1, in: viewModel)?.release == nil)
+        #expect(groups(viewModel) == [.readyNow: [1]])
     }
 
     @Test("News leaves by itself after seven days")
@@ -1842,14 +1834,14 @@ final class LibraryRefreshCoordinatorTests {
         #expect(groups(viewModel) == [.newUpdates: [1]])
     }
 
-    @Test("In a month, a hundred finished shows are each checked once, and only the season that just came out is looked up")
+    @Test("In a month, a hundred finished shows are each checked once, and the season that just came out is looked up until its finale is known")
     func requestsForFinishedShows() async throws {
         let ids = Array(1...100)
         func show(_ id: Int, fetched: Date) -> Show { id == 1 ? justOut(id, fetched: fetched) : endedShow(id, fetched: fetched) }
         // Last checked over the past month.
         let saved = ids.map { id in
             let checked = start - Double(id % 30) * day
-            return entry(show(id, fetched: checked), checked: checked, completed: nil)
+            return entry(show(id, fetched: checked), checked: checked, completed: id == 1 ? nil : [1])
         }
         track("uid-alice", saved.map(\.show), shelf: .finished)
         let repository = FakeRepository(saved.map(\.show))
@@ -1866,8 +1858,28 @@ final class LibraryRefreshCoordinatorTests {
         }
         let details = await repository.detailCalls, seasons = await repository.seasonCalls
         #expect(details.filter { $0 != 1 }.count <= 99)
-        #expect(Set(seasons) == [1])
-        #expect(seasons.count <= LibraryNews.days)
+        // With their details, and only if they were last looked up more than two weeks before.
+        #expect(Dictionary(grouping: seasons.filter { $0 != 1 }, by: { $0 }).values.allSatisfy { $0.count == 1 })
+        #expect(seasons.filter { $0 == 1 }.count <= LibraryNews.days)
+    }
+
+    @Test("Shows marked finished before their seasons were checked wait for the next pass, also when the library changes")
+    func uncheckedFinishedShowsKeepTheGap() async throws {
+        let saved = (1...60).map { entry(endedShow($0, fetched: start - day), checked: start - day, completed: nil) }
+        track("uid-alice", saved.map(\.show), shelf: .finished)
+        let repository = FakeRepository(saved.map(\.show))
+        let (_, coordinator) = make(repository: repository, persistence: persisted("uid-alice", saved))
+        coordinator.scopeDidChange(to: "uid-alice")
+        coordinator.scenePhaseDidChange(.active)
+        await idle(coordinator)
+        let checked = await repository.seasonCalls.count
+        #expect(checked > 0 && checked < 60)
+
+        for id in 1...3 {
+            libraryStore.remove(showID: id)
+            await idle(coordinator)
+        }
+        #expect(await repository.seasonCalls.count == checked)
     }
 
     @Test("What was opened is kept a little longer than any news lasts")
@@ -1936,7 +1948,7 @@ final class LibraryRefreshCoordinatorTests {
         #expect(!fileExists("guest"))
         await idle(coordinator)
         #expect(await repository.detailCalls == [3], "Nothing is fetched that was known already.")
-        #expect(groups(viewModel)[.readyNow]?.sorted() == (adds ? [1, 2] : nil))
+        #expect(groups(viewModel)[.readyNow]?.sorted() == (adds ? [1, 2, 3] : [3]))
         persistence.store.flushForTesting()
         let account = persistence.store.load(scopeID: "uid-alice")
         #expect(account.entries.keys.sorted() == (adds ? [1, 2, 3] : [3]))

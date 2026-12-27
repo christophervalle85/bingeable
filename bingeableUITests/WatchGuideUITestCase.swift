@@ -25,9 +25,12 @@ class WatchGuideUITestCase: XCTestCase {
 
     func show(_ element: XCUIElement, in app: XCUIApplication, file: StaticString = #filePath, line: UInt = #line) {
         let top = app.coordinate(withNormalizedOffset: CGVector(dx: 0.45, dy: 0.34))
-        let bottom = app.coordinate(withNormalizedOffset: CGVector(dx: 0.45, dy: 0.7))
         for _ in 0..<7 {
             if element.exists && element.isHittable { return }
+            // On the page, not on the keyboard or the bar above it, where a drag scrolls nothing.
+            let keyboard = app.keyboards.firstMatch
+            let lowest = keyboard.exists ? (keyboard.frame.minY - 70) / app.frame.height : 1
+            let bottom = app.coordinate(withNormalizedOffset: CGVector(dx: 0.45, dy: min(0.7, max(lowest, 0.45))))
             let above = element.exists && element.frame.midY < app.frame.midY
             if above { top.press(forDuration: 0.05, thenDragTo: bottom) }
             else { bottom.press(forDuration: 0.05, thenDragTo: top) }
@@ -35,12 +38,20 @@ class WatchGuideUITestCase: XCTestCase {
         XCTAssertTrue(element.exists && element.isHittable, "Expected to reach \(element).", file: file, line: line)
     }
 
+    /// Drags from the leading edge to the previous page, or tries to.
+    func swipeToPreviousPage(_ app: XCUIApplication) {
+        let start = app.coordinate(withNormalizedOffset: CGVector(dx: 0, dy: 0.4))
+        start.press(forDuration: 0.05, thenDragTo: start.withOffset(CGVector(dx: 320, dy: 0)))
+        RunLoop.current.run(until: Date().addingTimeInterval(1))
+    }
+
     /// Taps the first navigation-bar button that can actually be tapped. Show Detail hides the
     /// system back button (it draws its own), but the hidden one can still be listed first.
+    /// Waits for a message over the button to leave.
     func back(_ app: XCUIApplication) {
         let buttons = app.navigationBars.buttons
         XCTAssertTrue(buttons.firstMatch.waitForExistence(timeout: 5))
-        let deadline = Date().addingTimeInterval(5)
+        let deadline = Date().addingTimeInterval(8)
         while Date() < deadline {
             if let button = buttons.allElementsBoundByIndex.first(where: { $0.exists && $0.isHittable }) {
                 button.tap()
@@ -56,8 +67,57 @@ class WatchGuideUITestCase: XCTestCase {
         XCTAssertEqual(XCTWaiter.wait(for: [state], timeout: 6), .completed, file: file, line: line)
     }
 
-    func capture(_ name: String, _ app: XCUIApplication) {
-        let attachment = XCTAttachment(screenshot: app.screenshot())
+    /// The message about what was just done, at the top of the screen.
+    func expectNotice(_ text: String, in app: XCUIApplication, file: StaticString = #filePath, line: UInt = #line) {
+        let notice = app.staticTexts["app-notice"]
+        XCTAssertTrue(notice.wait(for: \.label, toEqual: text, timeout: 5), file: file, line: line)
+        XCTAssertLessThan(notice.frame.maxY, app.frame.height / 4, file: file, line: line)
+    }
+
+    /// iOS may ask to save a password, or to update one it has for the address from another test.
+    func dismissSavePasswordPrompt(_ app: XCUIApplication) {
+        for owner in [app, XCUIApplication(bundleIdentifier: "com.apple.springboard")] {
+            let notNow = owner.buttons["Not Now"]
+            if notNow.waitForExistence(timeout: 2) { notNow.tap() }
+        }
+    }
+
+    /// Taps the eye beside a password. iOS must not take that for a finished form: it would close
+    /// the keyboard, and ask to save what is still being typed.
+    func tapPasswordEye(_ app: XCUIApplication, file: StaticString = #filePath, line: UInt = #line) {
+        let hadKeyboard = app.keyboards.firstMatch.exists
+        app.buttons["auth-password-visibility"].tap()
+        expectNoSavePasswordPrompt(app, file: file, line: line)
+        XCTAssertEqual(app.keyboards.firstMatch.exists, hadKeyboard, file: file, line: line)
+    }
+
+    func expectNoSavePasswordPrompt(_ app: XCUIApplication, file: StaticString = #filePath, line: UInt = #line) {
+        for owner in [app, XCUIApplication(bundleIdentifier: "com.apple.springboard")] {
+            XCTAssertFalse(owner.buttons["Not Now"].waitForExistence(timeout: 2), file: file, line: line)
+        }
+    }
+
+    /// Pastes into a field that is empty.
+    func paste(_ text: String, into field: XCUIElement, app: XCUIApplication, line: UInt = #line) {
+        UIPasteboard.general.string = text
+        let paste = app.menuItems["Paste"]
+        field.press(forDuration: 1.2)
+        if !paste.waitForExistence(timeout: 3) { field.tap() }
+        XCTAssertTrue(paste.waitForExistence(timeout: 5), line: line)
+        paste.tap()
+    }
+
+    /// Taps a password that was hidden again. iOS can show it then, whatever the eye says.
+    func expectStaysHidden(_ password: XCUIElement, in app: XCUIApplication, file: StaticString = #filePath, line: UInt = #line) {
+        XCTAssertTrue(password.waitForExistence(timeout: 5), file: file, line: line)
+        password.tap()
+        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5), file: file, line: line)
+        XCTAssertFalse(password.waitForNonExistence(timeout: 2), "It shows.", file: file, line: line)
+    }
+
+    /// `wholeScreen` also shows what isn't the app's own, such as the keyboard.
+    func capture(_ name: String, _ app: XCUIApplication, wholeScreen: Bool = false) {
+        let attachment = XCTAttachment(screenshot: wholeScreen ? XCUIScreen.main.screenshot() : app.screenshot())
         attachment.name = name
         attachment.lifetime = .keepAlways
         add(attachment)

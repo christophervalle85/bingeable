@@ -296,8 +296,8 @@ final class NewestSaveSuggestionsTests {
         #expect(server.showIDs == [1, 102], "It doesn't go back to an older save")
     }
 
-    @Test("Undo brings the row back without another request")
-    func undo() async throws {
+    @Test("Saving the show again as it was brings the row back without another request")
+    func savedAgain() async throws {
         try await openWithAnswer(about: 1)
         let saved = try #require(libraryStore.trackedShow(for: 1))
         libraryStore.remove(showID: 1)

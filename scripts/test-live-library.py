@@ -54,7 +54,7 @@ def main():
     args.results.mkdir(parents=True, exist_ok=False)
 
     with ThreadingHTTPServer(("127.0.0.1", 0), CheckpointHandler) as server:
-        names = ("registered", "reader-ready", "writer-saved", "reader-saw-save", "reader-saw-move")
+        names = ("registered", "reader-ready", "writer-saved", "reader-saw-save")
         server.checkpoints = {f"/{name}": Event() for name in names}
         Thread(target=server.serve_forever, daemon=True).start()
         environment = os.environ.copy()

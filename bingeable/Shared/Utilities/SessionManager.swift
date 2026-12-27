@@ -144,8 +144,8 @@ final class SessionManager: ObservableObject {
     /// real-account marker blocks anonymous sign-in.
     private var hasSeenProtectedData = false
     private var protectedDataObserver: AnyCancellable?
-    /// No reset email is requested before this instant. Kept here, not in the sheet, so
-    /// closing and reopening the sheet doesn't reset it.
+    /// No reset email is requested before this instant. Kept here, not in the reset page, so
+    /// closing and reopening it doesn't reset it.
     private var passwordResetBlockedUntil: ContinuousClock.Instant?
     /// True while a reset request is waiting on Firebase, however long it takes.
     private var isPasswordResetInFlight = false
