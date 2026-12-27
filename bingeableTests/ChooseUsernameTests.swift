@@ -5,7 +5,7 @@ import Testing
 @MainActor
 struct ChooseUsernameModelTests {
     let uid = "uid-sam"
-    let scope = ProfileScopeKey.signedIn("sam@example.com")
+    let scope = ProfileScopeKey.signedIn("uid-sam")
 
     private func makeModel(
         _ service: FakeUsernameService,
@@ -169,7 +169,7 @@ struct ChooseUsernameModelTests {
 @MainActor
 struct ChooseUsernameRaceTests {
     let uid = "uid-sam"
-    let scope = ProfileScopeKey.signedIn("sam@example.com")
+    let scope = ProfileScopeKey.signedIn("uid-sam")
 
     private func makeModel(_ service: any UsernameServicing) -> ChooseUsernameModel {
         let gate = AccountUsernameGate(sleep: { _ in try await Task.sleep(for: .seconds(60)) })
@@ -324,6 +324,24 @@ struct AccountUsernameGateTests {
 
         controller.authStateDidChange(.signedOut)
         #expect(gate.status == .notRequired)
+    }
+
+    @Test("The app stays when only the account's email changes; another account is checked")
+    func emailChangeStaysInTheApp() {
+        let gate = AccountUsernameGate()
+        let service = FakeProfileService()
+        let controller = ProfileSyncController(service: service, store: ProfileTestSupport.makeStore(), usernameGate: gate)
+        func show(_ state: SessionManager.AuthState) -> LaunchGateView.Screen {
+            controller.authStateDidChange(state)
+            return LaunchGateView.screen(for: state, gate: gate.status)
+        }
+        _ = show(.signedIn(uid: "uid-sam", email: "sam@example.com"))
+        service.send(ProfileDocumentSnapshot(profile: RemoteProfile(username: "sam_99"), isFromCache: false,
+                                             hasPendingWrites: false))
+        #expect(show(.signedIn(uid: "uid-sam", email: "sam.new@example.com")) == .app)
+        #expect(show(.signedIn(uid: "uid-sam", email: nil)) == .app)
+        #expect(gate.hasServerCopy)
+        #expect(show(.signedIn(uid: "uid-kim", email: "sam@example.com")) == .accountCheck(email: "sam@example.com"))
     }
 
     @Test("Set up your profile follows a picked name and stays through its claim until it is done")

@@ -1,5 +1,7 @@
 import Combine
+import CryptoKit
 import Foundation
+import SwiftData
 import Testing
 @testable import bingeable
 
@@ -11,7 +13,7 @@ struct ProfileSettingsStoreTests {
         let defaults = isolatedDefaults()
         let store = ProfileSettingsStore(defaults: defaults)
 
-        let signedScope = ProfileScopeKey(identifier: "person@example.com")
+        let signedScope = ProfileScopeKey(identifier: "uid-person")
         let guestScope = ProfileScopeKey(identifier: "guest")
 
         store.save(
@@ -142,13 +144,13 @@ struct ProfileSettingsStoreTests {
     @Test("Settings saved by the current app version still load with every field")
     @MainActor
     func decodesSettingsSavedBeforeAccountFields() throws {
-        // The exact payload the shipped app writes: no username, photo or sync keys.
-        let saved = #"{"guest":{"displayName":"Guest","avatarStyle":"sparkle","bio":"Just browsing","subscribedProviderIDs":[384]},"signed_in:person@example.com":{"displayName":"Person","avatarStyle":"cinema","bio":"Drama fan","subscribedProviderIDs":[337,8]}}"#
+        // Without the keys that came later: username, photo and sync.
+        let saved = #"{"guest":{"displayName":"Guest","avatarStyle":"sparkle","bio":"Just browsing","subscribedProviderIDs":[384]},"account:uid-person":{"displayName":"Person","avatarStyle":"cinema","bio":"Drama fan","subscribedProviderIDs":[337,8]}}"#
         let defaults = isolatedDefaults()
         defaults.set(Data(saved.utf8), forKey: "profile.settings.byScope.v1")
         let store = ProfileSettingsStore(defaults: defaults, photoStore: ProfileTestSupport.temporaryPhotoStore())
 
-        let person = store.load(scope: ProfileScopeKey(identifier: "person@example.com"))
+        let person = store.load(scope: ProfileScopeKey(identifier: "uid-person"))
         #expect(person == ProfileSettings(displayName: "Person", avatarStyle: .cinema, bio: "Drama fan",
                                           subscribedProviderIDs: [8, 337]))
         #expect(person.username.isEmpty)
@@ -161,7 +163,7 @@ struct ProfileSettingsStoreTests {
     @Test("A record missing keys or with an unknown avatar keeps the other scopes")
     @MainActor
     func partialRecordDoesNotWipeOtherScopes() {
-        let saved = #"{"guest":{"subscribedProviderIDs":[8],"avatarStyle":"retro"},"signed_in:a@example.com":{"displayName":"A","avatarStyle":"classic","bio":"","subscribedProviderIDs":[15]}}"#
+        let saved = #"{"guest":{"subscribedProviderIDs":[8],"avatarStyle":"retro"},"account:uid-a":{"displayName":"A","avatarStyle":"classic","bio":"","subscribedProviderIDs":[15]}}"#
         let defaults = isolatedDefaults()
         defaults.set(Data(saved.utf8), forKey: "profile.settings.byScope.v1")
         let store = ProfileSettingsStore(defaults: defaults, photoStore: ProfileTestSupport.temporaryPhotoStore())
@@ -170,7 +172,7 @@ struct ProfileSettingsStoreTests {
         #expect(guest.displayName == "Guest")
         #expect(guest.avatarStyle == .classic)
         #expect(guest.subscribedProviderIDs == [8])
-        #expect(store.load(scope: .signedIn("a@example.com")).subscribedProviderIDs == [15])
+        #expect(store.load(scope: .signedIn("uid-a")).subscribedProviderIDs == [15])
     }
 
     @Test("Saving and reloading keeps the username, photo and sync fields")
@@ -178,7 +180,7 @@ struct ProfileSettingsStoreTests {
     func normalizationKeepsAccountFields() throws {
         let photos = ProfileTestSupport.temporaryPhotoStore()
         let defaults = isolatedDefaults()
-        let scope = ProfileScopeKey.signedIn("sam@example.com")
+        let scope = ProfileScopeKey.signedIn("uid-sam")
         let photoName = "\(ProfilePhotoStore.fileNamePrefix(for: scope))-\(UUID().uuidString).jpg"
         let stamp = Date(timeIntervalSince1970: 1_800_000_000)
         let settings = ProfileSettings(displayName: "  Sam  ", avatarStyle: .classic, bio: "", subscribedProviderIDs: [8],
@@ -201,7 +203,7 @@ struct ProfileSettingsStoreTests {
         let edited = Date(timeIntervalSince1970: 1_900_000_000)
         let store = ProfileSettingsStore(defaults: isolatedDefaults(), photoStore: ProfileTestSupport.temporaryPhotoStore(),
                                          now: { edited })
-        let scope = ProfileScopeKey.signedIn("sam@example.com")
+        let scope = ProfileScopeKey.signedIn("uid-sam")
         store.applySynced(ProfileSettings(displayName: "Sam", avatarStyle: .classic, bio: "", subscribedProviderIDs: [],
                                           photoUpdatedAt: .distantPast), scope: scope)
         #expect(store.storedSettings(for: scope)?.hasUnsyncedChanges == false)
@@ -228,10 +230,10 @@ struct ProfileSettingsStoreTests {
     @MainActor
     func normalizationRejectsInvalidAccountFields() {
         let store = ProfileTestSupport.makeStore()
-        let scope = ProfileScopeKey.signedIn("sam@example.com")
-        let otherScope = ProfileScopeKey.signedIn("other@example.com")
+        let scope = ProfileScopeKey.signedIn("uid-sam")
+        let otherScope = ProfileScopeKey.signedIn("uid-other")
         for photoName in ["../../secret.jpg", "\(ProfilePhotoStore.fileNamePrefix(for: otherScope))-\(UUID().uuidString).jpg",
-                          "sam@example.com.jpg"] {
+                          "uid-sam.jpg"] {
             store.applySynced(ProfileSettings(displayName: String(repeating: "n", count: 70), avatarStyle: .classic,
                                               bio: "", subscribedProviderIDs: [], username: "no spaces",
                                               photoFileName: photoName), scope: scope)
@@ -247,7 +249,7 @@ struct ProfileSettingsStoreTests {
     @MainActor
     func syncedNamesAreNotTidied() {
         let store = ProfileTestSupport.makeStore()
-        let scope = ProfileScopeKey.signedIn("sam@example.com")
+        let scope = ProfileScopeKey.signedIn("uid-sam")
         store.applySynced(ProfileSettings(displayName: "Sam  @home", avatarStyle: .classic, bio: "",
                                           subscribedProviderIDs: []), scope: scope)
         #expect(store.load(scope: scope).displayName == "Sam  @home")
@@ -257,31 +259,110 @@ struct ProfileSettingsStoreTests {
         #expect(store.load(scope: scope).displayName == "Sam Home")
     }
 
-    @Test("A name equal to the email's first part, left by older versions, counts as no name")
+    @Test("Two accounts never share a copy, whatever their emails were")
     @MainActor
-    func oldEmailDefaultIsCleared() {
+    func accountsStayApart() {
         let store = ProfileTestSupport.makeStore()
-        let scope = ProfileScopeKey.signedIn("sam@example.com")
-        store.applySynced(ProfileSettings(displayName: "sam", avatarStyle: .classic, bio: "", subscribedProviderIDs: [8]),
-                          scope: scope)
-        let loaded = store.load(scope: scope)
-        #expect(loaded.displayName == "")
-        #expect(loaded.subscribedProviderIDs == [8])
+        store.toggleProvider(8, for: .signedIn("uid-sam"))
+        store.toggleProvider(15, for: .signedIn("uid-other"))
+        #expect(store.storedSettings(for: .signedIn("uid-sam"))?.subscribedProviderIDs == [8])
+        #expect(store.storedSettings(for: .signedIn("uid-other"))?.subscribedProviderIDs == [15])
+        #expect(ProfilePhotoStore.fileNamePrefix(for: .signedIn("uid-sam"))
+                != ProfilePhotoStore.fileNamePrefix(for: .signedIn("uid-other")))
+    }
 
-        // Once someone saves it as their name, it stays.
-        var named = loaded
-        named.displayName = "sam"
-        store.save(settings: named, scope: scope)
-        #expect(store.load(scope: scope).displayName == "sam")
+    @Test("Copies that older versions filed by email are removed with their photos; everything else stays")
+    @MainActor
+    func copiesFiledByEmailAreRemoved() async throws {
+        let defaults = isolatedDefaults()
+        let photos = ProfileTestSupport.temporaryPhotoStore()
+        let old = try OldCopies(defaults: defaults, photos: photos)
+        let store = ProfileSettingsStore(defaults: defaults, photoStore: photos)
+        let account = ProfileScopeKey.signedIn("uid-sam")
+        let photo = try await photos.storePickedPhoto(ProfileTestSupport.image(width: 40, height: 40), for: account)
+        store.applySynced(ProfileSettings(displayName: "Sam", avatarStyle: .classic, bio: "", subscribedProviderIDs: [15],
+                                          photoFileName: photo, accountUID: "uid-sam"), scope: account)
+        let guest = store.storedSettings(for: .guest)
+        #expect(photos.fileNames().count == 3)
 
-        // Guests and other names are untouched.
-        store.save(settings: ProfileSettings(displayName: "sam", avatarStyle: .classic, bio: "", subscribedProviderIDs: []),
-                   scope: .guest)
-        #expect(store.load(scope: .guest).displayName == "sam")
-        let other = ProfileScopeKey.signedIn("max@example.com")
-        store.applySynced(ProfileSettings(displayName: "sam", avatarStyle: .classic, bio: "", subscribedProviderIDs: []),
-                          scope: other)
-        #expect(store.load(scope: other).displayName == "sam")
+        store.removeCopiesFiledByEmail()
+        #expect(old.savedKeys == ["account:uid-sam", "guest", "signed_out"])
+        #expect(photos.fileNames() == [photo])
+        #expect(guest?.displayName == "Me" && guest?.subscribedProviderIDs == [384])
+        #expect(store.storedSettings(for: .guest) == guest)
+        #expect(store.storedSettings(for: account)?.photoFileName == photo)
+
+        // Nothing is left to do the next time.
+        store.removeCopiesFiledByEmail()
+        #expect(old.savedKeys == ["account:uid-sam", "guest", "signed_out"])
+        #expect(photos.fileNames() == [photo])
+    }
+
+    @Test("An old copy whose photo can't be deleted yet is found again at the next launch", arguments: [0o555, 0o000])
+    @MainActor
+    func oldCopyWaitsForItsPhoto(lockedFolder: Int) throws {
+        let defaults = isolatedDefaults()
+        let photos = ProfileTestSupport.temporaryPhotoStore()
+        let old = try OldCopies(defaults: defaults, photos: photos)
+        let store = ProfileSettingsStore(defaults: defaults, photoStore: photos)
+        func setWritable(_ isWritable: Bool) throws {
+            try FileManager.default.setAttributes(
+                [.posixPermissions: isWritable ? 0o755 : lockedFolder], ofItemAtPath: photos.directory.path
+            )
+        }
+        try setWritable(false)
+        store.removeCopiesFiledByEmail()
+        try setWritable(true)
+        #expect(old.savedKeys.contains("signed_in:sam@example.com"))
+        if lockedFolder == 0o555 {
+            // The copy without a photo could go. In a folder that can't be read, nobody can tell which that is.
+            #expect(old.savedKeys == ["guest", "signed_in:sam@example.com", "signed_out"])
+        }
+
+        store.removeCopiesFiledByEmail()
+        #expect(old.savedKeys == ["guest", "signed_out"])
+        #expect(photos.fileNames().isEmpty)
+    }
+
+    @Test("Launch removes an old copy and takes the profile from the account again")
+    @MainActor
+    func launchReplacesAnOldCopy() async throws {
+        let defaults = isolatedDefaults()
+        let photos = ProfileTestSupport.temporaryPhotoStore()
+        let old = try OldCopies(defaults: defaults, photos: photos)
+        let auth = FakeAuthAdapter()
+        auth.signInUID = "uid-sam"
+        let session = SessionManager(
+            defaults: isolatedDefaults(), authAdapter: auth, isProtectedDataAvailable: { true }
+        )
+        try await session.signIn(email: "sam@example.com", password: "password")
+        #expect(await ProfileTestSupport.waitUntil { session.profileScopeIdentifier == "uid-sam" })
+        let profile = FakeProfileSyncService()
+        let store = ProfileSettingsStore(defaults: defaults, photoStore: photos)
+        let container = try ModelContainer(
+            for: TrackedShowEntity.self, RecentSearchEntity.self,
+            configurations: ModelConfiguration(isStoredInMemoryOnly: true)
+        )
+        let app = bingeableApp(
+            libraryStorage: LibraryStorage(open: container, defaults: defaults),
+            appContainer: AppContainer(
+                sessionManager: session, librarySyncService: MockLibrarySyncService(), profileSyncService: profile
+            ),
+            profileSettingsStore: store, defaults: defaults
+        )
+        #expect(old.savedKeys == ["account:uid-sam", "guest", "signed_out"])
+        #expect(photos.fileNames().isEmpty)
+        #expect(profile.observedUserIDs == ["uid-sam"])
+
+        profile.send(ProfileDocumentSnapshot(
+            profile: RemoteProfile(displayName: "Sam Rivera", username: "sam_99", providerIDs: [8]),
+            isFromCache: false, hasPendingWrites: false
+        ))
+        #expect(store.currentScope == .signedIn("uid-sam"))
+        #expect(store.currentSettings.displayName == "Sam Rivera")
+        #expect(store.currentSettings.username == "sam_99")
+        #expect(profile.writes.isEmpty && profile.uploads.isEmpty)
+        withExtendedLifetime(app) {}
     }
 
     @Test("Guests keep a name and services but no username or photo")
@@ -299,7 +380,7 @@ struct ProfileSettingsStoreTests {
     @MainActor
     func onlyLocalEditsArePublished() {
         let store = ProfileTestSupport.makeStore()
-        let scope = ProfileScopeKey.signedIn("sam@example.com")
+        let scope = ProfileScopeKey.signedIn("uid-sam")
         var changes: [ProfileSettingsChange] = []
         let subscription = store.localChanges.sink { changes.append($0) }
         defer { subscription.cancel() }
@@ -320,8 +401,8 @@ struct ProfileSettingsStoreTests {
     func photoFilesAreDeleted() async throws {
         let photos = ProfileTestSupport.temporaryPhotoStore()
         let store = ProfileSettingsStore(defaults: isolatedDefaults(), photoStore: photos)
-        let scope = ProfileScopeKey.signedIn("sam@example.com")
-        let other = ProfileScopeKey.signedIn("other@example.com")
+        let scope = ProfileScopeKey.signedIn("uid-sam")
+        let other = ProfileScopeKey.signedIn("uid-other")
         let image = ProfileTestSupport.image(width: 40, height: 40)
 
         func savePhoto(_ scope: ProfileScopeKey) async throws -> String {
@@ -361,12 +442,12 @@ struct ProfileSettingsStoreTests {
     @Test("The older bio setting round-trips but never becomes the synced bio")
     @MainActor
     func legacyBioStaysSeparate() throws {
-        let saved = #"{"signed_in:person@example.com":{"displayName":"Person","avatarStyle":"cinema","bio":"Drama fan","subscribedProviderIDs":[8],"hasEditedProfile":true}}"#
+        let saved = #"{"account:uid-person":{"displayName":"Person","avatarStyle":"cinema","bio":"Drama fan","subscribedProviderIDs":[8],"hasEditedProfile":true}}"#
         let defaults = isolatedDefaults()
         defaults.set(Data(saved.utf8), forKey: "profile.settings.byScope.v1")
         let store = ProfileSettingsStore(defaults: defaults, photoStore: ProfileTestSupport.temporaryPhotoStore())
 
-        let person = store.load(scope: .signedIn("person@example.com"))
+        let person = store.load(scope: .signedIn("uid-person"))
         #expect(person.bio == "Drama fan")
         #expect(person.profileBio == "")
         #expect(person.favoriteGenreIDs == [])
@@ -381,7 +462,7 @@ struct ProfileSettingsStoreTests {
     @MainActor
     func bioAndGenresAreNormalized() throws {
         let store = ProfileTestSupport.makeStore()
-        let account = ProfileScopeKey.signedIn("person@example.com")
+        let account = ProfileScopeKey.signedIn("uid-person")
         store.save(settings: ProfileSettings(displayName: "", avatarStyle: .classic, bio: "", subscribedProviderIDs: [],
                                              profileBio: " Hello  \n\n\n\nthere ",
                                              favoriteGenreIDs: [35, 35, 12345, 18, 80, 99, 37, 16]),
@@ -426,7 +507,7 @@ struct ProfileSettingsStoreTests {
         let defaults = isolatedDefaults()
         let photos = ProfileTestSupport.temporaryPhotoStore()
         let store = ProfileSettingsStore(defaults: defaults, photoStore: photos)
-        let account = ProfileScopeKey.signedIn("person@example.com")
+        let account = ProfileScopeKey.signedIn("uid-person")
         let marked = ProfileSettings(displayName: "", avatarStyle: .classic, bio: "", subscribedProviderIDs: [],
                                      profileBio: "Hi", favoriteGenreIDs: [35], hasUnsyncedBio: true, hasUnsyncedGenres: true)
         store.applySynced(marked, scope: account)
@@ -442,5 +523,37 @@ struct ProfileSettingsStoreTests {
 
     private func isolatedDefaults() -> UserDefaults {
         ProfileTestSupport.isolatedDefaults()
+    }
+}
+
+/// What an older version left: an account's copy with a photo and another without one, both filed
+/// by email, and a guest's and a signed-out copy.
+private struct OldCopies {
+    private static let key = "profile.settings.byScope.v1"
+    private let defaults: UserDefaults
+
+    init(defaults: UserDefaults, photos: ProfilePhotoStore) throws {
+        self.defaults = defaults
+        let owner = "signed_in:sam@example.com"
+        let prefix = SHA256.hash(data: Data(owner.utf8)).map { String(format: "%02x", $0) }.joined()
+        let photo = "\(prefix)-\(UUID().uuidString).jpg"
+        try FileManager.default.createDirectory(at: photos.directory, withIntermediateDirectories: true)
+        let image = ProfileTestSupport.image(width: 40, height: 40)
+        try image.write(to: photos.url(forFileName: photo))
+        // One that was picked but never saved.
+        try image.write(to: photos.url(forFileName: "\(prefix)-\(UUID().uuidString).jpg"))
+        defaults.set(Data(#"""
+        {"guest":{"displayName":"Me","avatarStyle":"sparkle","bio":"","subscribedProviderIDs":[384]},
+         "signed_out":{"displayName":"Guest","avatarStyle":"classic","bio":"","subscribedProviderIDs":[]},
+         "signed_in:max@example.com":{"displayName":"Max","avatarStyle":"classic","bio":"","subscribedProviderIDs":[9]},
+         "\#(owner)":{"displayName":"Old","avatarStyle":"classic","bio":"","subscribedProviderIDs":[337],
+                      "photoFileName":"\#(photo)","accountUID":"uid-sam","hasUnsyncedChanges":true}}
+        """#.utf8), forKey: Self.key)
+    }
+
+    /// The storage keys on the device now, in order.
+    var savedKeys: [String] {
+        let saved = defaults.data(forKey: Self.key).flatMap { try? JSONSerialization.jsonObject(with: $0) }
+        return (saved as? [String: Any]).map { $0.keys.sorted() } ?? []
     }
 }

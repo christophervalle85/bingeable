@@ -8,7 +8,7 @@ struct ProfilePhotoStoreTests {
     @Test("A picked photo is stored as a square JPEG of at most 512 px without location data")
     func pickedPhotoIsDownsampled() async throws {
         let photos = ProfileTestSupport.temporaryPhotoStore()
-        let scope = ProfileScopeKey.signedIn("sam@example.com")
+        let scope = ProfileScopeKey.signedIn("uid-sam")
         let picked = ProfileTestSupport.image(width: 1600, height: 1200, withLocation: true)
         #expect(ProfileTestSupport.hasLocation(picked))
 
@@ -25,30 +25,30 @@ struct ProfilePhotoStoreTests {
     func smallPhotoIsNotUpscaled() async throws {
         let photos = ProfileTestSupport.temporaryPhotoStore()
         let name = try await photos.storePickedPhoto(ProfileTestSupport.image(width: 120, height: 300),
-                                                     for: .signedIn("sam@example.com"))
+                                                     for: .signedIn("uid-sam"))
         let size = try #require(ProfilePhotoCodec.pixelSize(of: Data(contentsOf: photos.url(forFileName: name))))
         #expect(size.width == 120)
         #expect(size.height == 120)
     }
 
-    @Test("File names use a hash of the scope, never the email", arguments: [
-        "sam@example.com",
-        "../../Library/Preferences/evil@example.com",
+    @Test("File names use a hash of the scope, never the account's ID", arguments: [
+        "uid-sam",
+        "../../Library/Preferences/evil",
         "a/b\\c:d*e?f\"g<h>i|j@example.com",
         "名前@例え.jp"
     ])
-    func fileNamesHideTheEmail(_ email: String) async throws {
+    func fileNamesHideTheAccount(_ uid: String) async throws {
         let photos = ProfileTestSupport.temporaryPhotoStore()
-        let scope = ProfileScopeKey.signedIn(email)
+        let scope = ProfileScopeKey.signedIn(uid)
         let name = try await photos.storePickedPhoto(ProfileTestSupport.image(width: 20, height: 20), for: scope)
 
         #expect(!name.contains("/"))
         #expect(!name.contains("@"))
-        #expect(!name.contains(email))
+        #expect(!name.contains(uid))
         #expect(name.hasPrefix(ProfilePhotoStore.fileNamePrefix(for: scope) + "-"))
         #expect(ProfilePhotoStore.fileNamePrefix(for: scope).count == 64)
         #expect(photos.isValidFileName(name, for: scope))
-        #expect(!photos.isValidFileName(name, for: .signedIn("other@example.com")))
+        #expect(!photos.isValidFileName(name, for: .signedIn("uid-other")))
         #expect(photos.url(forFileName: name).deletingLastPathComponent().standardizedFileURL
                 == photos.directory.standardizedFileURL)
     }
@@ -57,7 +57,7 @@ struct ProfilePhotoStoreTests {
     func rejectsNonImages() async {
         let photos = ProfileTestSupport.temporaryPhotoStore()
         await #expect(throws: ProfilePhotoCodec.Failure.self) {
-            try await photos.storePickedPhoto(Data("not an image".utf8), for: .signedIn("sam@example.com"))
+            try await photos.storePickedPhoto(Data("not an image".utf8), for: .signedIn("uid-sam"))
         }
         #expect(photos.fileNames().isEmpty)
     }
@@ -65,7 +65,7 @@ struct ProfilePhotoStoreTests {
     @Test("The upload copy is 256 px and within the 200 KB limit")
     func uploadCopyIsSmall() async throws {
         let photos = ProfileTestSupport.temporaryPhotoStore()
-        let scope = ProfileScopeKey.signedIn("sam@example.com")
+        let scope = ProfileScopeKey.signedIn("uid-sam")
         let name = try await photos.storePickedPhoto(ProfileTestSupport.image(width: 900, height: 900), for: scope)
         let upload = try await photos.uploadData(forFileName: name, scope: scope)
         let size = try #require(ProfilePhotoCodec.pixelSize(of: upload))
@@ -76,7 +76,7 @@ struct ProfilePhotoStoreTests {
     @Test("A downloaded JPEG is re-encoded at no more than 256 px")
     func acceptsValidDownload() async throws {
         let photos = ProfileTestSupport.temporaryPhotoStore()
-        let scope = ProfileScopeKey.signedIn("sam@example.com")
+        let scope = ProfileScopeKey.signedIn("uid-sam")
         let download = ProfileTestSupport.image(width: 256, height: 256, withLocation: true)
         let name = try await photos.storeDownloadedPhoto(download, for: scope)
         let stored = try Data(contentsOf: photos.url(forFileName: name))

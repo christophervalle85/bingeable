@@ -637,7 +637,7 @@ struct LibraryStoreSyncTests {
         let profile = FakeProfileSyncService()
         profile.writeError = URLError(.notConnectedToInternet)
         let profileStore = ProfileTestSupport.makeStore()
-        let scope = ProfileScopeKey(accountUID: uid, email: "viewer@example.com")
+        let scope = ProfileScopeKey.signedIn(uid)
 
         // One show and one profile edit that never reach the account.
         let editor = LibraryStore(context: container.mainContext)

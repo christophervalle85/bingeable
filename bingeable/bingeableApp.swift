@@ -144,6 +144,9 @@ struct bingeableApp: App {
         }
 #endif
 
+        // Before anything reads a profile.
+        profileSettingsStore.removeCopiesFiledByEmail()
+
         // After the UI-test reset, so a reset run starts from empty settings. The first value
         // arrives during init: the current account's profile loads before the first frame, so
         // Show Detail lists the person's services first without the You tab being opened.
@@ -278,7 +281,7 @@ struct bingeableApp: App {
     /// Nil when signed out: nothing reads a profile then.
     private static func profileScope(for state: SessionManager.AuthState) -> ProfileScopeKey? {
         switch state {
-        case let .signedIn(uid, email): ProfileScopeKey(accountUID: uid, email: email)
+        case let .signedIn(uid, _): .signedIn(uid)
         case .guestLocal: .guest
         case .signedOut: nil
         }

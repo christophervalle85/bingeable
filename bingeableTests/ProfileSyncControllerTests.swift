@@ -8,7 +8,7 @@ import Testing
 struct ProfileSyncControllerTests {
     let uid = "uid-sam"
     let email = "sam@example.com"
-    var scope: ProfileScopeKey { .signedIn(email) }
+    var scope: ProfileScopeKey { .signedIn(uid) }
 
     private func serverSnapshot(_ profile: RemoteProfile?) -> ProfileDocumentSnapshot {
         ProfileDocumentSnapshot(profile: profile, isFromCache: false, hasPendingWrites: false)
@@ -525,6 +525,203 @@ struct ProfileSyncControllerTests {
         #expect(service.observedUserIDs == [uid, "uid-kim"])
     }
 
+    // MARK: The account's email changes
+
+    /// Signed in with a server copy, and what its username gate says from then on.
+    @MainActor
+    private final class SyncedAccount {
+        let store = ProfileTestSupport.makeStore()
+        let service = FakeProfileSyncService()
+        let controller: ProfileSyncController
+        var remote = RemoteProfile(displayName: "Sam", username: "sam_99", providerIDs: [8],
+                                   updatedAt: Date(timeIntervalSince1970: 1_700_000_000))
+        private let uid: String
+        private let gate = AccountUsernameGate()
+        private var statuses: [AccountUsernameGate.Status] = []
+        private var watch: AnyCancellable?
+
+        init(uid: String, email: String) {
+            self.uid = uid
+            controller = ProfileSyncController(service: service, store: store, usernameGate: gate, sleep: { _ in })
+            controller.authStateDidChange(.signedIn(uid: uid, email: email))
+            sendRemote()
+            watch = gate.$status.sink { [weak self] in self?.statuses.append($0) }
+        }
+
+        var settings: ProfileSettings? { store.storedSettings(for: .signedIn(uid)) }
+
+        func sendRemote() {
+            service.send(ProfileDocumentSnapshot(profile: remote, isFromCache: false, hasPendingWrites: false))
+        }
+
+        func changeEmail() {
+            controller.authStateDidChange(.signedIn(uid: uid, email: "sam.new@example.com"))
+        }
+
+        func expectSyncKeptRunning(sourceLocation: SourceLocation = #_sourceLocation) {
+            #expect(controller.activeUserID == uid, sourceLocation: sourceLocation)
+            #expect(service.observedUserIDs == [uid], sourceLocation: sourceLocation)
+            #expect(service.cancellations == 0, sourceLocation: sourceLocation)
+            #expect(statuses.allSatisfy { $0 == .satisfied }, sourceLocation: sourceLocation)
+            #expect(gate.hasServerCopy, sourceLocation: sourceLocation)
+        }
+    }
+
+    @Test("A new email keeps the device copy, its photo and the sync that was running")
+    func emailChangeKeepsACleanCopy() async throws {
+        let account = SyncedAccount(uid: uid, email: email)
+        account.service.photo = ProfileTestSupport.image(width: 256, height: 256)
+        account.remote.photoUpdatedAt = account.remote.updatedAt
+        account.sendRemote()
+        #expect(await ProfileTestSupport.waitUntil { account.settings?.photoFileName != nil })
+        let before = try #require(account.settings)
+        let photo = try #require(before.photoFileName)
+
+        account.changeEmail()
+        #expect(account.settings == before)
+        #expect(account.store.photoStore.fileNames() == [photo])
+        account.expectSyncKeptRunning()
+        #expect(account.service.writes.isEmpty && account.service.uploads.isEmpty)
+
+        // The same listener goes on, and signing out still removes the copy.
+        account.remote.displayName = "Sam on another device"
+        account.sendRemote()
+        #expect(account.settings?.displayName == "Sam on another device")
+        #expect(account.service.photoFetches == 1)
+        account.controller.authStateDidChange(.signedOut)
+        #expect(account.settings == nil)
+        #expect(account.store.photoStore.fileNames().isEmpty)
+    }
+
+    @Test("A new email keeps unsent edits, and they go to the same account")
+    func emailChangeKeepsUnsentEdits() async throws {
+        let account = SyncedAccount(uid: uid, email: email)
+        account.service.writeError = OfflineError()
+        account.store.toggleProvider(337, for: scope)
+        #expect(await ProfileTestSupport.waitUntil { account.service.writes.count == 1 })
+        try await Task.sleep(for: .milliseconds(50))
+        let before = try #require(account.settings)
+        #expect(before.hasUnsyncedChanges)
+
+        account.changeEmail()
+        #expect(account.settings == before)
+        account.expectSyncKeptRunning()
+
+        account.service.writeError = nil
+        account.sendRemote()
+        #expect(await ProfileTestSupport.waitUntil { account.settings?.hasUnsyncedChanges == false })
+        #expect(account.service.writes.map(\.userID) == [uid, uid])
+        #expect(account.service.writes.last?.upload.providerIDs == [8, 337])
+    }
+
+    @Test("A new email keeps an unsent photo, and it goes to the same account")
+    func emailChangeKeepsAnUnsentPhoto() async throws {
+        let account = SyncedAccount(uid: uid, email: email)
+        account.service.writeError = OfflineError()
+        let model = EditProfileModel(store: account.store, scope: scope)
+        model.choosePhoto(ProfileTestSupport.image(width: 300, height: 300))
+        #expect(await model.save(currentScope: { self.scope }) == .saved)
+        #expect(await ProfileTestSupport.waitUntil { account.service.writes.count == 1 })
+        try await Task.sleep(for: .milliseconds(50))
+        let photo = try #require(account.settings?.photoFileName)
+
+        account.changeEmail()
+        #expect(account.settings?.hasUnsyncedPhoto == true)
+        #expect(account.settings?.photoFileName == photo)
+        #expect(account.store.photoStore.fileNames() == [photo])
+        account.expectSyncKeptRunning()
+
+        account.service.writeError = nil
+        account.sendRemote()
+        #expect(await ProfileTestSupport.waitUntil { account.settings?.hasUnsyncedPhoto == false })
+        #expect(account.service.writes.map(\.userID) == [uid, uid])
+        guard case .replace = account.service.writes.last?.upload.photo else {
+            Issue.record("Expected the photo to be sent")
+            return
+        }
+        #expect(account.store.photoStore.fileNames() == [photo])
+    }
+
+    @Test("A write that is running when the email changes finishes and settles the edit")
+    func emailChangeDuringAWrite() async throws {
+        let account = SyncedAccount(uid: uid, email: email)
+        account.service.holdsWrites = true
+        account.store.toggleProvider(337, for: scope)
+        #expect(await ProfileTestSupport.waitUntil { account.service.hasHeldWrite })
+
+        account.changeEmail()
+        // A copy from before the write waits for it.
+        account.sendRemote()
+        #expect(account.settings?.subscribedProviderIDs == [8, 337])
+        #expect(account.settings?.hasUnsyncedChanges == true)
+
+        account.service.holdsWrites = false
+        account.service.releaseWrites()
+        #expect(await ProfileTestSupport.waitUntil { account.settings?.hasUnsyncedChanges == false })
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(account.settings?.subscribedProviderIDs == [8, 337])
+        #expect(account.service.writes.count == 1)
+        account.expectSyncKeptRunning()
+    }
+
+    @Test("Another account that uses the first one's email gets its own copy, and neither is lost or mixed up")
+    func sameEmailOtherAccount() async throws {
+        let account = SyncedAccount(uid: uid, email: email)
+        account.service.writeError = OfflineError()
+        account.store.toggleProvider(337, for: scope)
+        #expect(await ProfileTestSupport.waitUntil { account.service.writes.count == 1 })
+        try await Task.sleep(for: .milliseconds(50))
+        let unsent = try #require(account.settings)
+
+        let kim = ProfileScopeKey.signedIn("uid-kim")
+        account.controller.authStateDidChange(.signedIn(uid: "uid-kim", email: email))
+        #expect(account.service.observedUserIDs == [uid, "uid-kim"])
+        #expect(account.store.storedSettings(for: kim) == nil)
+        account.service.writeError = nil
+        account.service.send(serverSnapshot(RemoteProfile(displayName: "Kim", username: "kim", providerIDs: [15])))
+        #expect(account.store.storedSettings(for: kim)?.displayName == "Kim")
+        #expect(account.settings == unsent)
+        #expect(account.service.writes.count == 1)
+
+        account.controller.authStateDidChange(.signedIn(uid: uid, email: email))
+        #expect(account.store.storedSettings(for: kim) == nil, "Kim's account has everything in it.")
+        account.sendRemote()
+        #expect(await ProfileTestSupport.waitUntil { account.settings?.hasUnsyncedChanges == false })
+        #expect(account.service.writes.map(\.userID) == [uid, uid])
+        #expect(account.service.writes.last?.upload.providerIDs == [8, 337])
+    }
+
+    @Test("A name equal to the email's first part, left by older versions, counts as no name")
+    func oldEmailDefaultIsCleared() {
+        let store = ProfileTestSupport.makeStore()
+        let service = FakeProfileSyncService()
+        let controller = ProfileSyncController(service: service, store: store)
+        controller.authStateDidChange(.signedIn(uid: uid, email: email))
+        service.send(serverSnapshot(RemoteProfile(displayName: "sam", providerIDs: [8])))
+        #expect(store.load(scope: scope).displayName == "")
+        #expect(store.load(scope: scope).subscribedProviderIDs == [8])
+        #expect(service.writes.isEmpty)
+
+        // Once someone saves it as their name, it stays, also when the account's copy comes back.
+        var named = store.load(scope: scope)
+        named.displayName = "sam"
+        store.save(settings: named, scope: scope)
+        #expect(store.load(scope: scope).displayName == "sam")
+        controller.authStateDidChange(.signedOut)
+        controller.authStateDidChange(.signedIn(uid: uid, email: email))
+        service.send(serverSnapshot(RemoteProfile(displayName: "sam", providerIDs: [8, 15],
+                                                  updatedAt: Date(timeIntervalSince1970: 1))))
+        #expect(store.load(scope: scope).displayName == "sam")
+
+        // Guests and other names are untouched.
+        store.save(settings: ProfileSettings(displayName: "sam", avatarStyle: .classic, bio: "", subscribedProviderIDs: []),
+                   scope: .guest)
+        #expect(store.load(scope: .guest).displayName == "sam")
+        controller.authStateDidChange(.signedIn(uid: "uid-max", email: "max@example.com"))
+        service.send(serverSnapshot(RemoteProfile(displayName: "sam")))
+        #expect(store.load(scope: .signedIn("uid-max")).displayName == "sam")
+    }
+
     // MARK: Account changes and unsynced edits
 
     @Test("Signing in as another account while a first upload runs still delivers that account's profile")
@@ -540,7 +737,7 @@ struct ProfileSyncControllerTests {
         #expect(await ProfileTestSupport.waitUntil { service.hasHeldUpload })
 
         controller.authStateDidChange(.signedOut)
-        let kim = ProfileScopeKey.signedIn("kim@example.com")
+        let kim = ProfileScopeKey.signedIn("uid-kim")
         controller.authStateDidChange(.signedIn(uid: "uid-kim", email: "kim@example.com"))
         service.send(serverSnapshot(RemoteProfile(displayName: "Kim", providerIDs: [15])))
         #expect(store.storedSettings(for: kim)?.displayName == "Kim")
