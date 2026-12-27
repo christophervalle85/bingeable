@@ -22,6 +22,13 @@ const RESEND_MS = MINUTE;
 const MAX_TRIES = 5;
 const MAX_RESENDS = 2;
 const PURGE_MS = DAY;
+// How long a follow-up is tried. Ends before the trigger's own retries do, after
+// 24 hours, so that the last run can report it.
+const FOLLOW_UP_MS = 20 * HOUR;
+// How long a write we stopped waiting for may still arrive. Firebase's client
+// tries again by itself, later still when the instance was paused, so this is
+// an estimate with room to spare.
+const LATE_WRITE_MS = HOUR;
 
 // Rolling windows as [length, events allowed]. The wide tier (an IPv6 /48)
 // gets three times its /64's share.
@@ -64,10 +71,11 @@ function waitFor(events, windows, now) {
 }
 
 /**
- * Challenges, email jobs and limits in Firestore. Each call is one transaction
- * that first reads the switch document; anything but `enabled: true` there
- * resolves to `{outcome: "unavailable"}`. Errors reject, so callers fail
- * closed. Times are checked here; the TTL on `purgeAt` only tidies up.
+ * Challenges, jobs and limits in Firestore. Each call is one transaction that
+ * first reads the switch document; anything but `enabled: true` there resolves
+ * to `{outcome: "unavailable"}`. Only `queueFollowUp` ignores the switch.
+ * Errors reject, so callers fail closed. Times are checked here; the TTL on
+ * `purgeAt` only tidies up.
  *
  * `hashKey` keys every stored hash and derives the tickets, so neither codes,
  * tickets nor addresses can be worked out from the documents alone. Changing
@@ -92,10 +100,11 @@ function createPasswordResetStore(db, {hashKey, dailySends, now = Date.now, retr
   const isOn = snapshot => snapshot.data()?.enabled === true;
   const enabled = async () => isOn(await db.doc(SWITCH_DOC).get());
 
-  const run = body => withTransientRetry(() => db.runTransaction(async tx => {
+  const transact = body => withTransientRetry(() => db.runTransaction(body, TRANSACTION), {...RETRY, ...retry});
+  const run = body => transact(async tx => {
     if (!isOn(await tx.get(db.doc(SWITCH_DOC)))) return {outcome: "unavailable"};
     return body(tx, now());
-  }, TRANSACTION), {...RETRY, ...retry});
+  });
 
   // Reads each limit's events. `record` adds this event to them; it writes, so
   // it comes after every read of the transaction. Limits shared by all callers
@@ -282,10 +291,38 @@ function createPasswordResetStore(db, {hashKey, dailySends, now = Date.now, retr
     });
   }
 
-  /** Whose email a job is for: `{email}` as typed, or `{uid}` for a resend. Null when it was handled already. */
+  /**
+   * Queues a job that finishes a reset whose last steps failed. With
+   * `lateWrite`, a write to the account may still arrive, so the job is done
+   * only once that has passed. The challenge names the job and is kept as
+   * long, so deleting the account deletes both. Turning the feature off doesn't
+   * stop it: the password may have changed already, and no email is sent.
+   */
+  function queueFollowUp({challengeId, uid, sentTo, lateWrite}) {
+    const ref = challengeRef(challengeId);
+    const job = jobRef(newSecret());
+    return transact(async tx => {
+      // Without the challenge the account is being deleted.
+      if (!(await tx.get(ref)).exists) return;
+      const at = now();
+      const purgeAt = new Date(at + FOLLOW_UP_MS + PURGE_MS);
+      tx.set(job, {followUp: true, uid, sentTo, settledAt: lateWrite ? at + LATE_WRITE_MS : at, expiresAt: at + FOLLOW_UP_MS,
+        review: null, purgeAt});
+      tx.set(ref, {job: job.id, purgeAt}, {merge: true});
+    });
+  }
+
+  /**
+   * What a job is for: an email to `{email}` as typed or to `{uid}` for a
+   * resend, or a `{followUp}`. Null when it was handled already.
+   */
   async function readJob(id) {
     const job = (await jobRef(id).get()).data();
-    if (!job) return null;
+    if (!job || job.review) return null;
+    if (job.followUp) {
+      const {uid, sentTo, settledAt} = job;
+      return {followUp: {uid, sentTo, settledAt}, expired: now() >= job.expiresAt};
+    }
     if (job.email) return {email: job.email, uid: null, expired: now() >= job.expiresAt};
     const challenge = (await db.collection(CHALLENGES).doc(job.challenge).get()).data();
     return {email: null, uid: challenge?.uid ?? null, expired: now() >= job.expiresAt};
@@ -334,10 +371,23 @@ function createPasswordResetStore(db, {hashKey, dailySends, now = Date.now, retr
 
   const minutesLeft = (data, at) => Math.max(1, Math.round((data.codeExpiresAt - at) / MINUTE));
 
-  /** Removes a job without an email: it's too old, or the flow is off. */
+  /** Removes a job: it's done, it's too old, or the flow is off. */
   const drop = id => jobRef(id).delete();
 
-  return {enabled, create, resend, verify, consume, release, readJob, claim, drop, addressKey};
+  return {enabled, create, resend, verify, consume, release, queueFollowUp, readJob, claim, drop, addressKey};
 }
 
-module.exports = {createPasswordResetStore, limited, newCode, waitFor, SWITCH_DOC, CHALLENGES, JOBS, LIMITS, RESEND_MS};
+/**
+ * Ends a follow-up but keeps its job until `purgeAt`, so that someone can find
+ * the account. `reason` is "other_address" or "unfinished". Needs no settings.
+ */
+function keepForReview(db, id, reason, retry = {}) {
+  const ref = db.collection(JOBS).doc(id);
+  return withTransientRetry(() => db.runTransaction(async tx => {
+    // It is gone when the account has been deleted.
+    if ((await tx.get(ref)).exists) tx.set(ref, {review: reason}, {merge: true});
+  }, TRANSACTION), {...RETRY, ...retry});
+}
+
+module.exports = {createPasswordResetStore, keepForReview, limited, newCode, waitFor, SWITCH_DOC, CHALLENGES, JOBS, LIMITS, RESEND_MS,
+  FOLLOW_UP_MS, LATE_WRITE_MS};

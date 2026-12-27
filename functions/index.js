@@ -405,7 +405,8 @@ exports.deleteAccount = onRequest({
 //   PASSWORD_RESET_FROM         the From address
 //   PASSWORD_RESET_RECIPIENTS   who may be sent email: a comma-separated list,
 //                               or * outside development
-//   PASSWORD_RESET_DAILY_SENDS  emails a day (default 50, the development maximum)
+//   PASSWORD_RESET_DAILY_SENDS  emails a day: 30 by default, and never more
+//                               than 5 in development
 const RESET_HASH_KEY = "PASSWORD_RESET_HASH_KEY";
 // Resend's key. Only two of the functions send email, but all four have it:
 // without a key the endpoints answer 503.
@@ -443,11 +444,15 @@ exports.requestPasswordReset = onRequest(RESET_ENDPOINT, early("requestPasswordR
   (req, res) => passwordReset().requestPasswordReset(req, res)));
 exports.verifyPasswordResetCode = onRequest(RESET_ENDPOINT, early("verifyPasswordResetCode", ACCOUNT_BODY_BYTES,
   (req, res) => passwordReset().verifyPasswordResetCode(req, res)));
-exports.completePasswordReset = onRequest(RESET_ENDPOINT, early("completePasswordReset", ACCOUNT_BODY_BYTES,
-  (req, res) => passwordReset().completePasswordReset(req, res)));
+// Longer than COMPLETE_DEADLINES in password-reset.js and its email. The app
+// has to wait longer than this for its answer.
+exports.completePasswordReset = onRequest({...RESET_ENDPOINT, timeoutSeconds: 45}, early("completePasswordReset",
+  ACCOUNT_BODY_BYTES, (req, res) => passwordReset().completePasswordReset(req, res)));
 
 // Looks the account up, stores the code's hash and sends the email. A job may
-// be delivered more than once; it is deleted before its email is sent.
+// be delivered more than once; it is deleted before its email is sent. A job can
+// also be the follow-up of a finished reset. That one is deleted once it's done,
+// or kept for about two days when someone has to look at the account.
 exports.sendPasswordResetCode = onDocumentCreated({
   document: "passwordResetJobs/{jobId}", region: "us-central1", retry: true,
   memory: "256MiB", timeoutSeconds: 60, maxInstances: 2, concurrency: 1, secrets: RESET_SECRETS,
