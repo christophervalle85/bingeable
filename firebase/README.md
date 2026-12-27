@@ -542,7 +542,7 @@ Confirming the account's own address signs nobody out.
 
 ### After a reset by link
 
-After the next password sign-in on the device that asked for the link, the app also calls `endEmailChanges` with `POST {}`, and repeats the call until it answers `200 {"status":"ended"}`. This ends the pending changes of the account's address. It needs an App Check token and the ID token of an email and password account. It sends no email, needs no settings and works whatever the switch says.
+App versions that can confirm an email call `endEmailChanges` with `POST {}` after the next password sign-in on the device that asked for the link, and repeat the call until it answers `200 {"status":"ended"}`. This ends the pending changes of the account's address. It needs an App Check token and the ID token of an email and password account. It sends no email, needs no settings and works whatever the switch says.
 
 ### Settings
 
