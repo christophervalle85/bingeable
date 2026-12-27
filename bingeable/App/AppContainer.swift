@@ -21,6 +21,8 @@ final class AppContainer: ObservableObject {
     let usernameGate = AccountUsernameGate()
     /// Emails reset codes and sets new passwords. Unavailable in local-only runs.
     let passwordResetClient: any PasswordResetServing
+    /// Confirms and changes an account's email, through `SessionManager`. Unavailable in local-only runs.
+    let emailConfirmationClient: any EmailConfirming
     /// Whether the email typed on Create account could receive anything.
     let emailDomainChecker: any EmailDomainChecking
     /// Deletes accounts, through `SessionManager.deleteAccount`. Unavailable in local-only runs.
@@ -66,7 +68,8 @@ final class AppContainer: ObservableObject {
         let environment = ProcessInfo.processInfo.environment
         let resetScript = PasswordResetUITestScript(environment: environment)
         let deletionScript = AccountDeletionUITestScript(environment: environment)
-        let sessionManager = injectedSession ?? deletionScript?.makeSessionManager()
+        let emailScript = EmailConfirmationUITestScript(environment: environment)
+        let sessionManager = injectedSession ?? emailScript?.makeSessionManager() ?? deletionScript?.makeSessionManager()
             ?? SessionManager(authAdapter: resetScript?.makeAuthAdapter())
 #else
         let sessionManager = injectedSession ?? SessionManager()
@@ -149,6 +152,14 @@ final class AppContainer: ObservableObject {
         emailDomainChecker = usesPracticeAddresses ? UITestEmailDomainChecker() : EmailDomainChecker()
 #else
         emailDomainChecker = EmailDomainChecker()
+#endif
+        let emailConfirmationClient = useLocalOnlySync
+            ? EmailConfirmationClient(endpoint: { _ in nil })
+            : EmailConfirmationClient()
+#if DEBUG
+        self.emailConfirmationClient = emailScript?.makeClient() ?? emailConfirmationClient
+#else
+        self.emailConfirmationClient = emailConfirmationClient
 #endif
         let accountDeletionClient = useLocalOnlySync
             ? AccountDeletionClient(endpoint: { nil })

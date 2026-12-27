@@ -45,6 +45,7 @@ struct bingeableApp: App {
     private let profileScopeSubscription: AnyCancellable
     private let sessionRestoredSubscription: AnyCancellable
     private let sessionCheckScheduler: SessionCheckScheduler
+    private let resetLinkFollowUp: ResetLinkFollowUp
     private let accountDeletionSubscriptions: [AnyCancellable]
     private let storageSubscriptions: [AnyCancellable]
     private let arrivedAlertsSubscription: AnyCancellable
@@ -190,6 +191,9 @@ struct bingeableApp: App {
         appContainer.sessionManager.resumeRemovingDeletedAccountData()
 
         sessionCheckScheduler = SessionCheckScheduler(session: appContainer.sessionManager)
+        resetLinkFollowUp = ResetLinkFollowUp(
+            session: appContainer.sessionManager, service: appContainer.emailConfirmationClient
+        )
 
         let seasonAlerts = appContainer.makeSeasonAlerts(
             libraryStore: libraryStore, isLibraryOpen: { [weak libraryStorage] in libraryStorage?.isLibraryOpen == true }
@@ -253,6 +257,7 @@ struct bingeableApp: App {
 
     func scenePhaseDidChange(_ phase: ScenePhase) {
         if phase == .active {
+            appContainer.sessionManager.forgetExpiredPassword()
             appContainer.prewarmCatalogCredentials()
             libraryStorage.appDidBecomeActive()
             libraryStore.retryAfterFailedSave()
@@ -266,8 +271,8 @@ struct bingeableApp: App {
         seasonAlerts.scenePhaseDidChange(phase)
     }
 
-    /// After a password reset the account signs in again with no change of auth state, so the
-    /// auth state subscriptions stay quiet. Reattaches what Firestore may have closed.
+    /// After a password reset or a change of email the same account signs in again, so the
+    /// subscriptions above stay quiet. Reattaches what Firestore may have closed.
     static func reconnectAfterReset(
         session: SessionManager, libraryStore: LibraryStore, profileSyncController: ProfileSyncController
     ) -> AnyCancellable {

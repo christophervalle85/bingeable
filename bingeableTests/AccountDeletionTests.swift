@@ -1190,6 +1190,73 @@ struct AccountEmailChangeTests {
         try await device.delete()
         try device.expectWiped()
     }
+
+    @Test("A change of email keeps the library, the profile, the photo and unsent edits on the device", arguments: [
+        true, false
+    ])
+    func keepsEverything(needsTypedPassword: Bool) async throws {
+        let device = try await Device.signedIn()
+        let service = FakeEmailService()
+        let new = EmailSessionFixture.newAddress
+        device.auth.skipsEventsForSameAccount = true
+        device.auth.signInUID = uid
+        if needsTypedPassword { device.auth.signInErrors = [new: [offlineError]] }
+        service.onCall = {
+            // The server ends the sessions before it answers.
+            device.auth.setCurrentAndNotify(nil)
+            await settle()
+        }
+
+        let result = try await device.session.confirmEmail(
+            code: "12345678", for: EmailSessionFixture.changeChallenge, using: service
+        )
+        await settle()
+        #expect(device.screen == .app)
+        try device.expectUnsentEdits()
+        if needsTypedPassword {
+            #expect(result == .signInNeeded(.network))
+            #expect(try await device.session.finishEmailChange(password: "password") == .changed)
+            await settle()
+        } else {
+            #expect(result == .changed)
+        }
+
+        #expect(device.session.authState == .signedIn(uid: uid, email: new))
+        #expect(device.screen == .app)
+        try device.expectUnsentEdits()
+        #expect(try device.rowIDs(of: uid) == Device.unsentIDs.union([Device.confirmedID]))
+        try device.expectOthersKept()
+    }
+
+    @Test("Closing the app while a change waits for the password signs out and keeps the local data", arguments: [
+        true, false
+    ])
+    func relaunchDuringUnfinishedChange(oldUserIsStillThere: Bool) async throws {
+        let device = try await Device.signedIn()
+        device.auth.skipsEventsForSameAccount = true
+        device.auth.signInUID = uid
+        device.auth.signInErrors = [EmailSessionFixture.newAddress: [offlineError]]
+        let service = FakeEmailService()
+        service.onCall = {
+            if !oldUserIsStillThere { device.auth.setCurrentAndNotify(nil) }
+        }
+        #expect(try await device.session.confirmEmail(
+            code: "12345678", for: EmailSessionFixture.changeChallenge, using: service
+        ) == .signInNeeded(.network))
+        #expect(device.session.isEmailChangeWaitingForPassword)
+
+        let relaunched = try device.relaunch()
+        await settle()
+        #expect(!relaunched.session.isEmailChangeWaitingForPassword)
+        #expect(relaunched.session.authState == (oldUserIsStillThere ? account : .signedOut))
+        // The server ended the old session, which Firebase says once it's asked.
+        if oldUserIsStillThere { relaunched.auth.idTokenErrors = [authError(17021)] }
+        await relaunched.session.recheckSessionIfNeeded()
+        await settle()
+        #expect(relaunched.session.authState == .signedOut)
+        try relaunched.expectUnsentEdits()
+        try relaunched.expectOthersKept()
+    }
 }
 
 /// Lets main-actor work already queued by auth listeners run.

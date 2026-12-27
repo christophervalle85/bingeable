@@ -122,6 +122,10 @@ final class SessionManager: ObservableObject {
 
     var profileScopeIdentifier: String { authState.profileScopeIdentifier }
 
+    /// The signed-in account's address, or nil for a guest and when signed out. Changes when the
+    /// address is confirmed or changed.
+    @Published private(set) var accountEmail: AccountEmail?
+
     private let defaults: UserDefaults
     private let authAdapter: any FirebaseAuthAdapting
     private var authStateListener: AuthStateListenerHandle?
@@ -153,19 +157,30 @@ final class SessionManager: ObservableObject {
     /// True while a reset request is waiting on Firebase, however long it takes.
     private var isPasswordResetInFlight = false
 
-    /// The account that stays on screen while its password is being changed or it is being
-    /// deleted. Either one ends every session, this one included, so until it finishes Firebase's
+    /// The account that stays on screen while its password or email is being changed or it is being
+    /// deleted. Each of these ends every session, this one included, so until it finishes Firebase's
     /// auth events are ignored and `authState` keeps showing this account.
     private var heldAccount: AuthSessionUser? {
         didSet { publishAccountRecords() }
     }
     /// A reset waiting for `retryPasswordReset()`. Holds the new password, in memory only.
     private var unfinishedPasswordReset: PasswordResetAttempt?
+    /// A change of email that still has to sign in again, for `finishEmailChange(password:)`.
+    private var unfinishedEmailChange: EmailChange?
+    /// Goes as soon as its time is over. That is checked at every use as well, because timers stand
+    /// still while the app is suspended.
+    private var recentPassword: RecentPassword? {
+        didSet { schedulePasswordExpiry() }
+    }
+    private var passwordExpiry: Task<Void, Never>?
+    /// An address the server says is confirmed, in case Firebase couldn't be asked afterwards.
+    private var knownConfirmedEmail: (uid: String, address: String)?
+    private let resetLinks: ResetLinkRecords
     /// Set once a reset has, or may have, saved its new password: the server then ends the held
     /// account's session.
     private var heldSessionMayHaveEnded = false
-    /// An account whose session a password reset may have ended, until Firebase says whether it
-    /// did. Kept across launches.
+    /// An account whose session a password reset or a change of email may have ended, until
+    /// Firebase says whether it did. Kept across launches.
     private var pendingSessionCheck: AccountRecord? {
         didSet { save(pendingSessionCheck, replacing: oldValue, forKey: Keys.pendingSessionCheck) }
     }
@@ -248,13 +263,20 @@ final class SessionManager: ObservableObject {
     }
     /// How long a session check waits for Firebase.
     private let sessionCheckTimeout: Duration
-    /// How long a deletion waits for the fresh token it starts with.
-    private let deletionTokenTimeout: Duration
+    /// How long a deletion, or a request about the email, waits for the token it starts with.
+    private let tokenTimeout: Duration
     /// Wall-clock time, which unlike `now` still means something after a relaunch.
     private let date: @MainActor () -> Date
+    private let sleep: @Sendable (Duration) async throws -> Void
+    private let emailChangesToEndSubject = CurrentValueSubject<String?, Never>(nil)
+    /// The signed-in account while `endEmailChanges(using:)` has something to do for it. Sends the
+    /// current value first, then each change, and the same account again after a new sign-in.
+    var emailChangesToEnd: AnyPublisher<String?, Never> {
+        emailChangesToEndSubject.eraseToAnyPublisher()
+    }
     private let accountSessionRestoredSubject = PassthroughSubject<String, Never>()
-    /// The uid of an account a reset signed in again without `authState` changing. Firestore
-    /// may have closed the account's listeners in between, so they need reattaching.
+    /// The uid of an account that a reset or a change of email signed in again while it stayed on
+    /// screen. Firestore may have closed its listeners in between, so they need reattaching.
     var accountSessionRestored: AnyPublisher<String, Never> {
         accountSessionRestoredSubject.eraseToAnyPublisher()
     }
@@ -294,18 +316,25 @@ final class SessionManager: ObservableObject {
         /// When it happened. For a password reset, the latest moment the save may have been on
         /// its way to the server.
         let savedAt: Date
+        /// For a session check: whether the account may have got a new address meanwhile.
+        let mayHaveNewEmail: Bool
 
-        init(uid: String, savedAt: Date) {
+        init(uid: String, savedAt: Date, mayHaveNewEmail: Bool = false) {
             self.uid = uid
             self.savedAt = savedAt
+            self.mayHaveNewEmail = mayHaveNewEmail
         }
 
         init?(stored: [String: Any]?) {
             guard let uid = stored?["uid"] as? String, let savedAt = stored?["savedAt"] as? Date else { return nil }
-            self.init(uid: uid, savedAt: savedAt)
+            self.init(uid: uid, savedAt: savedAt, mayHaveNewEmail: stored?["mayHaveNewEmail"] as? Bool == true)
         }
 
-        var stored: [String: Any] { ["uid": uid, "savedAt": savedAt] }
+        var stored: [String: Any] {
+            var fields: [String: Any] = ["uid": uid, "savedAt": savedAt]
+            if mayHaveNewEmail { fields["mayHaveNewEmail"] = true }
+            return fields
+        }
     }
 
     init(
@@ -315,12 +344,15 @@ final class SessionManager: ObservableObject {
         now: @escaping @MainActor () -> ContinuousClock.Instant = { ContinuousClock.now },
         date: @escaping @MainActor () -> Date = { Date() },
         sessionCheckTimeout: Duration = .seconds(5),
-        deletionTokenTimeout: Duration = .seconds(20)
+        deletionTokenTimeout: Duration = .seconds(20),
+        sleep: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
     ) {
         self.defaults = defaults
         self.date = date
+        self.sleep = sleep
+        resetLinks = ResetLinkRecords(defaults: defaults, date: date)
         self.sessionCheckTimeout = sessionCheckTimeout
-        self.deletionTokenTimeout = deletionTokenTimeout
+        tokenTimeout = deletionTokenTimeout
         self.isProtectedDataAvailable = isProtectedDataAvailable
         self.now = now
         if let authAdapter {
@@ -363,6 +395,8 @@ final class SessionManager: ObservableObject {
         hasSeenProtectedData = true
         // Saved settings can't be read before the first unlock either.
         loadAccountRecords()
+        resetLinks.removeExpired()
+        publishEmailChangesToEnd()
         if authAdapter.currentUser() == nil {
             forgetRealAccount()
         }
@@ -426,9 +460,13 @@ final class SessionManager: ObservableObject {
     /// Every token request goes through here, so an answer that the account no longer exists is
     /// noticed whoever asked, and however late it arrives.
     private func idToken(forceRefresh: Bool) async throws -> String? {
+        try await noticingDeletion { try await authAdapter.idToken(forceRefresh: forceRefresh) }
+    }
+
+    private func noticingDeletion<Value>(_ request: () async throws -> Value) async throws -> Value {
         let user = authAdapter.currentUser()
         do {
-            return try await authAdapter.idToken(forceRefresh: forceRefresh)
+            return try await request()
         } catch {
             if let user, !user.isAnonymous, CatalogCredentialFailure.isDeletedUser(error) {
                 noteDeleted(user)
@@ -445,6 +483,8 @@ final class SessionManager: ObservableObject {
         var ended = EndedAccount(account, reason: .deleted)
         ended.wasRequestedHere = isBeingDeletedHere || deletionRequest?.uid == account.uid || wasNoted
         accountToRemove = ended
+        resetLinks.accountWasDeleted(uid: account.uid, email: account.email)
+        publishEmailChangesToEnd()
         // Firebase can sign the account out before its answer gets here.
         if let endedAccount, endedAccount.uid == account.uid { accountWasDeleted(endedAccount) }
     }
@@ -480,13 +520,14 @@ final class SessionManager: ObservableObject {
     }
 
     /// The account is no longer signed in on this device. A check is kept only while the server
-    /// may still be saving a password, which would end a new session of the same account too.
+    /// may still be saving a password or an email, which would end a new session of the same
+    /// account too.
     private func forgetRealAccount() {
         setRealAccountMarker(false)
-        if !mayStillBeSavingPassword { pendingSessionCheck = nil }
+        if !mayStillBeSaving { pendingSessionCheck = nil }
     }
 
-    private var mayStillBeSavingPassword: Bool {
+    private var mayStillBeSaving: Bool {
         guard let pendingSessionCheck, !isPendingSaveConfirmed else { return false }
         return date() < pendingSessionCheck.savedAt.addingTimeInterval(Self.sessionCheckMargin)
     }
@@ -523,7 +564,9 @@ final class SessionManager: ObservableObject {
 
         try await performSerializedAuthOperation { [self] in
             endPasswordReset()
+            recentPassword = nil
             clearGuestLocalFlag()
+            let startedAt = now()
             do {
                 try await authAdapter.signIn(email: normalizedEmail, password: password)
             } catch {
@@ -531,6 +574,8 @@ final class SessionManager: ObservableObject {
             }
             dropSessionCheckAfterSignIn()
             markRealAccountIfCurrent()
+            keepPassword(password, signedInAt: startedAt)
+            noteSignIn(email: normalizedEmail)
         }
     }
 
@@ -542,7 +587,9 @@ final class SessionManager: ObservableObject {
 
         try await performSerializedAuthOperation { [self] in
             endPasswordReset()
+            recentPassword = nil
             clearGuestLocalFlag()
+            let startedAt = now()
             do {
                 try await authAdapter.signUp(email: normalizedEmail, password: password)
             } catch {
@@ -550,6 +597,7 @@ final class SessionManager: ObservableObject {
             }
             pendingSessionCheck = nil
             markRealAccountIfCurrent()
+            keepPassword(password, signedInAt: startedAt)
         }
     }
 
@@ -576,6 +624,8 @@ final class SessionManager: ObservableObject {
         guard passwordResetCooldownRemaining == nil else { throw AuthError.resetCooldown }
         isPasswordResetInFlight = true
         defer { isPasswordResetInFlight = false }
+        // Whatever the answer, because the email can be on its way without one.
+        resetLinks.linkWasRequested(for: normalizedEmail)
         do {
             try await authAdapter.sendPasswordReset(email: normalizedEmail)
         } catch is CancellationError {
@@ -633,6 +683,12 @@ final class SessionManager: ObservableObject {
 
         return try await performSerializedAuthOperation { [self] in
             unfinishedPasswordReset = nil
+            recentPassword = nil
+            if unfinishedEmailChange != nil {
+                // The reset takes over the held account, whose session has ended.
+                unfinishedEmailChange = nil
+                heldSessionMayHaveEnded = true
+            }
             if heldAccount == nil { heldAccount = remoteUser }
             if heldAccount != nil {
                 do {
@@ -667,6 +723,8 @@ final class SessionManager: ObservableObject {
     /// final answer the account stays, and `sessionCheckNeed` asks for another check.
     func abandonPasswordReset() async {
         try? await performSerializedAuthOperation { [self] in
+            // A change of email that waits for the password holds the account, not a reset.
+            guard unfinishedEmailChange == nil else { return }
             unfinishedPasswordReset = nil
             if heldSessionMayHaveEnded { await runPendingSessionCheck() }
             endPasswordReset()
@@ -719,14 +777,14 @@ final class SessionManager: ObservableObject {
             let earlierCheck = pendingSessionCheck
             let wasEarlierSaveConfirmed = earlierCheck == nil || isPendingSaveConfirmed
             // Before sending, so the check survives the app being closed during the save.
-            notePasswordSave()
+            noteSessionMayEnd()
             do {
                 try await attempt.service.complete(
                     challengeID: attempt.submission.challengeID,
                     ticket: attempt.submission.ticket,
                     newPassword: attempt.submission.newPassword
                 )
-                notePasswordSave()
+                noteSessionMayEnd()
                 isPendingSaveConfirmed = wasEarlierSaveConfirmed && !attempt.hasUnansweredSave
                 attempt.savedAt = date()
                 attempt.stage = .saved
@@ -743,7 +801,7 @@ final class SessionManager: ObservableObject {
                     stopRefusedPasswordReset()
                     throw failure
                 }
-                notePasswordSave()
+                noteSessionMayEnd()
                 attempt.hasUnansweredSave = true
                 attempt.savedAt = date()
                 attempt.stage = .unconfirmed
@@ -777,13 +835,14 @@ final class SessionManager: ObservableObject {
         if attempt.hasUnansweredSave, let savedAt = attempt.savedAt, let current = authAdapter.currentUser() {
             // The server may still be saving, and would end this new session too. Recorded here
             // because a reset started while signed out had no account to record until now.
-            pendingSessionCheck = AccountRecord(uid: current.uid, savedAt: savedAt)
+            pendingSessionCheck = sessionCheck(of: current.uid, savedAt: savedAt)
             isPendingSaveConfirmed = false
         } else {
             dropSessionCheckAfterSignIn()
         }
         endPasswordReset()
         markRealAccountIfCurrent()
+        noteSignIn(email: attempt.email)
         guard let previous else {
             handleRemoteAuthStateChange(authAdapter.currentUser())
             return .signedIn
@@ -811,12 +870,450 @@ final class SessionManager: ObservableObject {
     /// Stops holding the account and applies Firebase's real user.
     private func releaseHeldAccount() {
         guard heldAccount != nil else { return }
+        unfinishedEmailChange = nil
         heldAccount = nil
         let current = authAdapter.currentUser()
         if current == nil || current?.isAnonymous == true {
             forgetRealAccount()
         }
         handleRemoteAuthStateChange(current)
+    }
+
+    // MARK: - Confirming and changing the email
+
+    /// Sends a code to the account's own address, or to the new one it should get.
+    ///
+    /// Throws `EmailConfirmationError`: `.signInAgain`, without asking the server, when
+    /// `needsPassword(for: .sendCode)`. Throws `CancellationError` when its task is cancelled; the
+    /// code can be on its way then. A new address is sent in lower case, with an international
+    /// domain in its ASCII form.
+    func sendEmailCode(
+        for purpose: EmailCodePurpose, using service: any EmailConfirming
+    ) async throws -> EmailCodeSending {
+        guard case let .change(typed) = purpose else {
+            return try await requestEmailCode(for: purpose, replacing: nil, using: service)
+        }
+        guard let address = Self.newAddress(typed) else { throw EmailConfirmationError.invalidEmail }
+        guard !needsPassword(for: .sendCode) else { throw EmailConfirmationError.signInAgain }
+        return try await requestEmailCode(for: .change(to: address), replacing: nil, using: service)
+    }
+
+    /// Sends a new code for the same request. The earlier code stops working. Throws the same as
+    /// `sendEmailCode`.
+    func resendEmailCode(
+        for challenge: EmailChallenge, using service: any EmailConfirming
+    ) async throws -> EmailCodeSending {
+        try await requestEmailCode(for: challenge.purpose, replacing: challenge.id, using: service)
+    }
+
+    private func requestEmailCode(
+        for purpose: EmailCodePurpose, replacing challengeID: String?, using service: any EmailConfirming
+    ) async throws -> EmailCodeSending {
+        let (uid, token) = try await tokenForEmailRequest()
+        let sending: EmailCodeSending
+        do {
+            sending = try await service.sendCode(for: purpose, replacing: challengeID, idToken: token)
+        } catch {
+            switch error as? EmailConfirmationError {
+            case .signInAgain where recentPassword?.uid == uid: recentPassword = nil
+            // If the session has ended, this signs the account out.
+            case .unauthorized:
+                if await reloadAccount(uid) == .unknown { noteUnexplainedRefusal(uid: uid) }
+            default: break
+            }
+            throw error
+        }
+        guard remoteUser?.uid == uid else { throw EmailConfirmationError.unauthorized }
+        switch sending {
+        case .alreadyConfirmed:
+            guard await reloadAccount(uid) != .gone else { throw EmailConfirmationError.unauthorized }
+            if let address = remoteUser?.email { noteConfirmed(address, uid: uid) }
+        case let .sent(challenge) where purpose != .confirm:
+            forgetExpiredPassword()
+            recentPassword?.keep(untilCodeExpires: now() + .seconds(challenge.expiresIn))
+        case .sent:
+            break
+        }
+        return sending
+    }
+
+    /// Checks a code, then confirms or changes the address.
+    ///
+    /// Throws `EmailConfirmationError` when nothing changed and the account is signed in as before.
+    /// For a change that includes `.signInAgain`, before the code is sent, when
+    /// `needsPassword(for: .checkCode)`.
+    ///
+    /// A change ends the account's sessions, so it is one step in the serial auth queue that ends
+    /// with a new sign-in. `authState` keeps the account all along and gets the new address at the
+    /// end. After `.signInNeeded`, call `finishEmailChange(password:)` or, when the person leaves,
+    /// `abandonEmailChange()`; until then the account stays on screen, and another change only
+    /// returns `.signInNeeded(nil)`.
+    ///
+    /// Runs to the end even if the calling task is cancelled.
+    func confirmEmail(
+        code: String, for challenge: EmailChallenge, using service: any EmailConfirming
+    ) async throws -> EmailConfirmationResult {
+        switch challenge.purpose {
+        case .confirm:
+            try await Task { try await confirmAddress(code: code, for: challenge, using: service) }.value
+        case let .change(address):
+            try await performSerializedAuthOperation { [self] in
+                try await changeAddress(to: address, code: code, for: challenge, using: service)
+            }
+        }
+    }
+
+    private func confirmAddress(
+        code: String, for challenge: EmailChallenge, using service: any EmailConfirming
+    ) async throws -> EmailConfirmationResult {
+        let (uid, token) = try await tokenForEmailRequest()
+        let failure: EmailConfirmationError
+        do {
+            let address = try await service.confirm(code, for: challenge, idToken: token)
+            guard await reloadAccount(uid) != .gone else { throw EmailConfirmationError.unauthorized }
+            noteConfirmed(address, uid: uid)
+            return .confirmed
+        } catch {
+            failure = error as? EmailConfirmationError ?? .network
+        }
+        switch failure {
+        case .offline, .network, .invalidResponse, .unavailable, .unauthorized, .expired, .startAgain: break
+        default: throw failure
+        }
+        // This or an earlier try may have worked although its answer got lost.
+        switch await reloadAccount(uid) {
+        case .confirmed:
+            return .confirmed
+        case .unknown where failure == .expired || failure == .startAgain:
+            // Nobody can say yet whether the code is over or did its work.
+            throw EmailConfirmationError.network
+        case .unknown:
+            if failure == .unauthorized { noteUnexplainedRefusal(uid: uid) }
+            throw failure
+        case .unconfirmed, .gone:
+            throw failure
+        }
+    }
+
+    /// A change that ended the account's sessions, or may have, while it signs in again.
+    private struct EmailChange {
+        /// The addresses that may work, the new one first.
+        let addresses: [String]
+        let newAddress: String
+        /// What to say if the account still has the old address.
+        let stop: EmailChangeStop
+    }
+
+    /// Runs inside the auth queue.
+    private func changeAddress(
+        to newAddress: String, code: String, for challenge: EmailChallenge, using service: any EmailConfirming
+    ) async throws -> EmailConfirmationResult {
+        // An earlier change has to be finished or abandoned first.
+        guard unfinishedEmailChange == nil else { return .signInNeeded(nil) }
+        endPasswordReset()
+        guard let account = remoteUser, let oldAddress = account.email,
+              authAdapter.currentUser()?.uid == account.uid else { throw EmailConfirmationError.unauthorized }
+        guard !needsPassword(for: .checkCode) else { throw EmailConfirmationError.signInAgain }
+        heldAccount = account
+        let unclear = EmailChange(addresses: [newAddress, oldAddress], newAddress: newAddress, stop: .unclear)
+
+        // Stops here, with nothing sent, when the connection is down.
+        let token: String
+        do {
+            token = try await accountToken(forceRefresh: true)
+        } catch .sessionEnded {
+            try stopIfDeleted(account)
+            // An earlier try may have worked although its answer got lost.
+            return await signInAgain(after: unclear)
+        } catch {
+            releaseHeldAccount()
+            throw error == .offline ? EmailConfirmationError.offline : .network
+        }
+
+        let earlierCheck = pendingSessionCheck
+        let wasEarlierSaveConfirmed = earlierCheck == nil || isPendingSaveConfirmed
+        // Before sending, so the check survives the app being closed meanwhile.
+        noteSessionMayEnd(mayHaveNewEmail: true)
+        do {
+            let address = try await service.confirm(code, for: challenge, idToken: token)
+            isPendingSaveConfirmed = wasEarlierSaveConfirmed
+            return await signInAgain(after: EmailChange(addresses: [address], newAddress: address, stop: .unclear))
+        } catch {
+            let failure = error as? EmailConfirmationError ?? .network
+            switch failure {
+            case .changeStopped(.unclear), .offline, .network, .invalidResponse:
+                // The server may still be at it, so the check counts from now.
+                noteSessionMayEnd(mayHaveNewEmail: true)
+                return await signInAgain(after: unclear)
+            case let .changeStopped(stop):
+                isPendingSaveConfirmed = wasEarlierSaveConfirmed
+                return await signInAgain(after: EmailChange(addresses: [oldAddress], newAddress: newAddress, stop: stop))
+            case .unauthorized, .expired, .startAgain:
+                // Also the answers to a code that did its work earlier. The session is over then.
+                switch await verifyCurrentSession() {
+                case .ended:
+                    try stopIfDeleted(account)
+                    return await signInAgain(after: unclear)
+                case .unknown:
+                    // The check stays, to ask again later.
+                    releaseHeldAccount()
+                    throw failure
+                case .open:
+                    break
+                }
+            default:
+                break
+            }
+            pendingSessionCheck = earlierCheck
+            isPendingSaveConfirmed = wasEarlierSaveConfirmed
+            releaseHeldAccount()
+            throw failure
+        }
+    }
+
+    /// No password signs in to an account that is gone.
+    private func stopIfDeleted(_ account: AuthSessionUser) throws {
+        guard deletedUID == account.uid else { return }
+        releaseHeldAccount()
+        throw EmailConfirmationError.unauthorized
+    }
+
+    /// Whether a change of email waits for `finishEmailChange(password:)` or `abandonEmailChange()`.
+    var isEmailChangeWaitingForPassword: Bool { unfinishedEmailChange != nil }
+
+    /// Goes on after `.signInNeeded`, with the password the person typed. Returns the same as
+    /// `confirmEmail`: `.signInNeeded(.credentialsMismatch)` when it's the wrong one. Throws
+    /// `AuthError.missingPassword`, or `EmailConfirmationError.startAgain` with nothing to go on with.
+    func finishEmailChange(password: String) async throws -> EmailConfirmationResult {
+        guard !password.isEmpty else { throw AuthError.missingPassword }
+        return try await performSerializedAuthOperation { [self] in
+            guard let change = unfinishedEmailChange else { throw EmailConfirmationError.startAgain }
+            return await signIn(after: change, password: password)
+        }
+    }
+
+    /// Ends a change of email the person left at `.signInNeeded`, and shows whatever account
+    /// Firebase really has: usually none. Waits for a step already running. Does nothing when no
+    /// change is open.
+    func abandonEmailChange() async {
+        try? await performSerializedAuthOperation { [self] in
+            guard unfinishedEmailChange != nil else { return }
+            await runPendingSessionCheck()
+            releaseHeldAccount()
+        }
+    }
+
+    /// Uses up the kept password.
+    private func signInAgain(after change: EmailChange) async -> EmailConfirmationResult {
+        let password = heldAccount.flatMap { recentPassword?.value(for: $0.uid, at: now()) }
+        recentPassword = nil
+        guard let password else {
+            unfinishedEmailChange = change
+            return .signInNeeded(nil)
+        }
+        return await signIn(after: change, password: password)
+    }
+
+    private func signIn(after change: EmailChange, password: String) async -> EmailConfirmationResult {
+        var reason = AuthError.credentialsMismatch
+        for address in change.addresses {
+            do {
+                try await authAdapter.signIn(email: address, password: password)
+            } catch {
+                reason = mapAuthError(error)
+                if reason == .credentialsMismatch || reason == .invalidEmail { continue }
+                break
+            }
+            guard let account = heldAccount, authAdapter.currentUser()?.uid == account.uid else {
+                // Another account that has the same password, not the one being changed.
+                try? authAdapter.signOut()
+                reason = .credentialsMismatch
+                continue
+            }
+            let isChanged = address == change.newAddress
+            // The sessions end before the address changes, so nothing is left that could end this one.
+            if isChanged { isPendingSaveConfirmed = true }
+            dropSessionCheckAfterSignIn()
+            releaseHeldAccount()
+            noteSignIn(email: address)
+            accountSessionRestoredSubject.send(account.uid)
+            return isChanged ? .changed : .notChanged(change.stop)
+        }
+        unfinishedEmailChange = change
+        return .signInNeeded(reason)
+    }
+
+    /// Asks Firebase for the account's address and whether it's confirmed, which can have changed on
+    /// another device, and updates `accountEmail`. Call it when a screen about the email opens.
+    /// Without an answer nothing changes. Does nothing for a guest or while a reset, a change or a
+    /// deletion holds the account. Signs the account out if Firebase says its session has ended.
+    func refreshAccountEmail() async {
+        guard heldAccount == nil, let uid = remoteUser?.uid else { return }
+        await reloadAccount(uid)
+    }
+
+    enum EmailChangeStep {
+        case sendCode, checkCode
+    }
+
+    /// Whether the person has to enter their password, for `signInAgain(password:)`, before this
+    /// step of a change of email. Not in the first minutes after signing up or in, nor for the code
+    /// of a change that started then.
+    func needsPassword(for step: EmailChangeStep) -> Bool {
+        forgetExpiredPassword()
+        guard let recentPassword, recentPassword.uid == remoteUser?.uid else { return true }
+        return step == .sendCode && !recentPassword.canStartChange(at: now())
+    }
+
+    /// Signs the account in once more with the password the person typed, so that a change of email
+    /// can start or go on. Nothing on screen changes. Throws `AuthError`, and the account stays
+    /// signed in as before.
+    func signInAgain(password: String) async throws {
+        guard !password.isEmpty else { throw AuthError.missingPassword }
+        try await performSerializedAuthOperation { [self] in
+            guard heldAccount == nil, let account = remoteUser, let address = account.email else { throw AuthError.unknown }
+            heldAccount = account
+            defer { releaseHeldAccount() }
+            let startedAt = now()
+            do {
+                try await authAdapter.signIn(email: address, password: password)
+            } catch {
+                throw mapAuthError(error)
+            }
+            guard authAdapter.currentUser()?.uid == account.uid else {
+                // Another account has the address now, so this one's session is over.
+                try? authAdapter.signOut()
+                throw AuthError.credentialsMismatch
+            }
+            dropSessionCheckAfterSignIn()
+            keepPassword(password, signedInAt: startedAt)
+            noteSignIn(email: address)
+        }
+    }
+
+    /// Call when the app becomes active: time went on while it was suspended.
+    func forgetExpiredPassword() {
+        if recentPassword?.isOver(at: now()) == true { recentPassword = nil }
+    }
+
+    private func keepPassword(_ password: String, signedInAt: ContinuousClock.Instant) {
+        guard let current = authAdapter.currentUser(), !current.isAnonymous else { return }
+        recentPassword = RecentPassword(password, uid: current.uid, signedInAt: signedInAt)
+    }
+
+    private func schedulePasswordExpiry() {
+        passwordExpiry?.cancel()
+        passwordExpiry = nil
+        guard let recentPassword else { return }
+        let left = recentPassword.deadline - now()
+        passwordExpiry = Task { [weak self, sleep] in
+            do { try await sleep(left) } catch { return }
+            self?.forgetExpiredPassword()
+        }
+    }
+
+    /// The address as the server writes it. Nil if it isn't one.
+    private static func newAddress(_ typed: String) -> String? {
+        let email = SignUpRules.normalizedEmail(typed).lowercased()
+        guard let domain = SignUpRules.emailDomain(email), let name = EmailDomainChecker.asciiName(domain) else { return nil }
+        return email.dropLast(domain.count) + name
+    }
+
+    private func tokenForEmailRequest() async throws -> (uid: String, token: String) {
+        guard heldAccount == nil, let account = remoteUser, authAdapter.currentUser()?.uid == account.uid else {
+            throw EmailConfirmationError.unauthorized
+        }
+        do {
+            return (account.uid, try await accountToken(forceRefresh: false))
+        } catch {
+            throw switch error {
+            case .sessionEnded: EmailConfirmationError.unauthorized
+            case .offline: EmailConfirmationError.offline
+            case .noAnswer: EmailConfirmationError.network
+            }
+        }
+    }
+
+    private enum ReloadedAccount {
+        case confirmed, unconfirmed
+        /// No answer.
+        case unknown
+        /// The account isn't signed in any more.
+        case gone
+    }
+
+    /// Asks Firebase what the account looks like now and shows it. Signs the account out if its
+    /// session has ended. Waits for its turn in the auth queue.
+    @discardableResult
+    private func reloadAccount(_ uid: String) async -> ReloadedAccount {
+        let result = try? await performSerializedAuthOperation { [self] () -> ReloadedAccount in
+            guard heldAccount == nil, isCurrentAccount(uid) else { return .gone }
+            switch await verifyCurrentSession(reloading: true) {
+            case .ended:
+                return .gone
+            case .unknown:
+                return isCurrentAccount(uid) ? .unknown : .gone
+            case .open:
+                guard isCurrentAccount(uid) else { return .gone }
+                handleRemoteAuthStateChange(authAdapter.currentUser())
+                return accountEmail?.isConfirmed == true ? .confirmed : .unconfirmed
+            }
+        }
+        return result ?? .unknown
+    }
+
+    private func isCurrentAccount(_ uid: String) -> Bool {
+        remoteUser?.uid == uid && authAdapter.currentUser()?.uid == uid
+    }
+
+    private func noteConfirmed(_ address: String, uid: String) {
+        knownConfirmedEmail = (uid, address)
+        updateAuthStateFromSources()
+    }
+
+    private func isKnownConfirmed(_ address: String, uid: String) -> Bool {
+        guard let known = knownConfirmedEmail else { return false }
+        return known.uid == uid && known.address == address
+    }
+
+    // MARK: - After a reset by link
+
+    /// Ends changes of email that were asked for before a password reset by Firebase's link, if one
+    /// was asked for on this device before the account signed in (see `ResetLinkRecords`). Returns
+    /// how long to wait before calling this again, or nil when nothing is left to do.
+    ///
+    /// Stays out of the auth queue, so no sign-in ever waits for it.
+    func endEmailChanges(using service: any EmailConfirming) async -> Duration? {
+        guard let uid = remoteUser?.uid, let wait = resetLinks.wait(for: uid) else { return nil }
+        guard wait <= 0 else { return .seconds(wait) }
+        resetLinks.willTry(for: uid)
+        do {
+            guard heldAccount == nil, isCurrentAccount(uid) else { throw EmailConfirmationError.unauthorized }
+            let token = try await accountToken(forceRefresh: false)
+            try await service.endEmailChanges(idToken: token)
+            // Cancelled by a new sign-in, which needs an answer of its own.
+            guard !Task.isCancelled else { return nil }
+            resetLinks.isDone(for: uid)
+            publishEmailChangesToEnd()
+        } catch {
+            guard !Task.isCancelled else { return nil }
+            if case let .rateLimited(retryAfter?, _) = error as? EmailConfirmationError {
+                resetLinks.tryAgain(for: uid, after: retryAfter)
+            }
+        }
+        return remoteUser.flatMap { resetLinks.wait(for: $0.uid) }.map { .seconds(max($0, ResetLinkRecords.shortestWait)) }
+    }
+
+    /// Call after every sign-in with a password.
+    private func noteSignIn(email: String) {
+        guard let current = authAdapter.currentUser(), !current.isAnonymous,
+              resetLinks.didSignIn(uid: current.uid, email: email) else { return }
+        publishEmailChangesToEnd(startingOver: true)
+    }
+
+    private func publishEmailChangesToEnd(startingOver: Bool = false) {
+        let uid = remoteUser.flatMap { resetLinks.wait(for: $0.uid) == nil ? nil : $0.uid }
+        if startingOver || uid != emailChangesToEndSubject.value { emailChangesToEndSubject.send(uid) }
     }
 
     // MARK: - Account deletion
@@ -839,6 +1336,7 @@ final class SessionManager: ObservableObject {
         }
         try await performSerializedAuthOperation { [self] in
             endPasswordReset()
+            recentPassword = nil
             guard let account = remoteUser, authAdapter.currentUser()?.uid == account.uid else {
                 throw AccountDeletionError.unauthorized
             }
@@ -880,19 +1378,34 @@ final class SessionManager: ObservableObject {
     }
 
     private func freshTokenForDeletion() async throws -> String {
+        do {
+            return try await accountToken(forceRefresh: true)
+        } catch {
+            throw switch error {
+            case .sessionEnded: AccountDeletionError.unauthorized
+            case .offline: AccountDeletionError.offline
+            case .noAnswer: AccountDeletionError.unavailable
+            }
+        }
+    }
+
+    private enum TokenFailure: Error {
+        case sessionEnded, offline, noAnswer
+    }
+
+    /// The current user's token. Gives up after a while, because the auth queue has to go on.
+    private func accountToken(forceRefresh: Bool) async throws(TokenFailure) -> String {
         let answer: String??
         do {
-            answer = try await CatalogTokenDeadline.value(within: deletionTokenTimeout) { [self] in
-                try await idToken(forceRefresh: true)
+            answer = try await CatalogTokenDeadline.value(within: tokenTimeout) { [self] in
+                try await idToken(forceRefresh: forceRefresh)
             }
-        } catch where CatalogCredentialFailure.isStaleUser(error) {
-            throw AccountDeletionError.unauthorized
         } catch {
-            throw CatalogCredentialFailure.isOffline(error) ? AccountDeletionError.offline : .unavailable
+            if CatalogCredentialFailure.isStaleUser(error) { throw .sessionEnded }
+            throw CatalogCredentialFailure.isOffline(error) ? .offline : .noAnswer
         }
-        // No answer in time. Nothing was sent, and the auth queue has to go on.
-        guard let answer else { throw AccountDeletionError.unavailable }
-        guard let token = answer else { throw AccountDeletionError.unauthorized }
+        guard let answer else { throw .noAnswer }
+        guard let token = answer else { throw .sessionEnded }
         return token
     }
 
@@ -926,6 +1439,7 @@ final class SessionManager: ObservableObject {
     private func realAccountDidEnd() {
         let ended = remoteUser
         remoteUser = nil
+        recentPassword = nil
         updateAuthStateFromSources()
         if let ended {
             forgetRealAccount()
@@ -1064,7 +1578,7 @@ final class SessionManager: ObservableObject {
         let startedAt = date()
         // If the device clock was set back, the time since isn't known. Count again.
         if let check = pendingSessionCheck, startedAt < check.savedAt {
-            pendingSessionCheck = AccountRecord(uid: check.uid, savedAt: startedAt)
+            pendingSessionCheck = sessionCheck(of: check.uid, savedAt: startedAt)
         }
         if let missing = missingDocument, startedAt < missing.savedAt {
             missingDocument = AccountRecord(uid: missing.uid, savedAt: startedAt)
@@ -1072,7 +1586,13 @@ final class SessionManager: ObservableObject {
         if let request = deletionRequest, startedAt < request.savedAt {
             deletionRequest = AccountRecord(uid: request.uid, savedAt: startedAt)
         }
-        switch await verifyCurrentSession() {
+        var status = await verifyCurrentSession()
+        if status == .open, let check = pendingSessionCheck, check.uid == current.uid, check.mayHaveNewEmail {
+            // The change can have finished after the account signed in with its old address.
+            status = await verifyCurrentSession(reloading: true)
+            if status == .open { handleRemoteAuthStateChange(authAdapter.currentUser()) }
+        }
+        switch status {
         case .open:
             // Before the margin the server may still be saving, and would end the session next.
             if let check = pendingSessionCheck, startedAt >= check.savedAt.addingTimeInterval(Self.sessionCheckMargin) {
@@ -1096,7 +1616,7 @@ final class SessionManager: ObservableObject {
             }
         case .ended:
             // A save that may still be running would end the next session as well.
-            if !mayStillBeSavingPassword { pendingSessionCheck = nil }
+            if !mayStillBeSaving { pendingSessionCheck = nil }
         case .unknown:
             break
         }
@@ -1113,11 +1633,15 @@ final class SessionManager: ObservableObject {
     /// Asks Firebase whether the signed-in account's session is still accepted, and signs it out
     /// if it isn't. Call it inside the auth queue, so no sign-in can finish while it runs. A
     /// guest's or signed-out device's Firebase user is left alone.
-    private func verifyCurrentSession() async -> SessionStatus {
+    ///
+    /// With `reloading`, `currentUser()` has the account's present address afterwards.
+    private func verifyCurrentSession(reloading: Bool = false) async -> SessionStatus {
         guard let user = authAdapter.currentUser(), !user.isAnonymous else { return .unknown }
         do {
-            let answer = try await CatalogTokenDeadline.value(within: sessionCheckTimeout) { [self] in
-                try await idToken(forceRefresh: true)
+            let answer = try await CatalogTokenDeadline.value(within: sessionCheckTimeout) { [self] () -> String? in
+                guard reloading else { return try await idToken(forceRefresh: true) }
+                try await noticingDeletion { try await authAdapter.reloadUser() }
+                return user.uid
             }
             guard let token = answer, token != nil else { return .unknown }
             return .open
@@ -1142,17 +1666,31 @@ final class SessionManager: ObservableObject {
     /// After a sign-in, forgets the check unless a save may still be running on the server for
     /// this same account: that would end the new session as well.
     private func dropSessionCheckAfterSignIn() {
-        guard mayStillBeSavingPassword, pendingSessionCheck?.uid == authAdapter.currentUser()?.uid else {
+        guard mayStillBeSaving, pendingSessionCheck?.uid == authAdapter.currentUser()?.uid else {
             pendingSessionCheck = nil
             return
         }
     }
 
     /// Remembers that the held account's session has to be checked, counting from now.
-    private func notePasswordSave() {
+    private func noteSessionMayEnd(mayHaveNewEmail: Bool = false) {
         guard let heldAccount else { return }
         isPendingSaveConfirmed = false
-        pendingSessionCheck = AccountRecord(uid: heldAccount.uid, savedAt: date())
+        pendingSessionCheck = sessionCheck(of: heldAccount.uid, savedAt: date(), mayHaveNewEmail: mayHaveNewEmail)
+    }
+
+    /// Remembers to ask again about a session the server refused while Firebase didn't answer.
+    private func noteUnexplainedRefusal(uid: String) {
+        guard pendingSessionCheck?.uid != uid else { return }
+        // Nothing is being saved, so a new sign-in settles it.
+        isPendingSaveConfirmed = true
+        pendingSessionCheck = AccountRecord(uid: uid, savedAt: date())
+    }
+
+    /// Replaces the check there is, without losing that the address may be new.
+    private func sessionCheck(of uid: String, savedAt: Date, mayHaveNewEmail: Bool = false) -> AccountRecord {
+        let earlier = pendingSessionCheck?.uid == uid && pendingSessionCheck?.mayHaveNewEmail == true
+        return AccountRecord(uid: uid, savedAt: savedAt, mayHaveNewEmail: mayHaveNewEmail || earlier)
     }
 
     // MARK: - Sign out
@@ -1199,6 +1737,7 @@ final class SessionManager: ObservableObject {
             throw mapAuthError(error)
         }
         signedOutUID = current.uid
+        recentPassword = nil
         forgetRealAccount()
         endPasswordReset()
     }
@@ -1270,19 +1809,22 @@ final class SessionManager: ObservableObject {
             return
         }
 
+        let current = authAdapter.currentUser()
         // A reordered real-user event must not show an account Firebase no
         // longer holds.
-        if let user, authAdapter.currentUser()?.uid != user.uid {
+        if let user, current?.uid != user.uid {
             return
         }
 
         // A delayed sign-out event must not hide a real account that is
         // current again (sign out, then sign in).
-        if user == nil, let current = authAdapter.currentUser(), !current.isAnonymous {
+        if user == nil, let current, !current.isAnonymous {
             return
         }
 
-        guard let user else {
+        // From here on, what Firebase holds now counts: an event from before the email changed
+        // still has the old address.
+        guard user != nil, let user = current else {
             // A real account this process saw is gone (for example Firebase signed out a
             // deleted or disabled account), whatever the protected-data state. A nil at
             // launch, when no real user was seen, is handled by
@@ -1297,6 +1839,7 @@ final class SessionManager: ObservableObject {
         explainedEndUID = nil
         signedOutUID = nil
         remoteUser = user
+        if recentPassword?.uid != user.uid { recentPassword = nil }
         // Before `authState`, so uploads for an account being deleted never start.
         publishAccountRecords()
 
@@ -1316,8 +1859,15 @@ final class SessionManager: ObservableObject {
         } else {
             .signedOut
         }
+        let email = remoteUser.flatMap { user in
+            user.email.map {
+                AccountEmail(address: $0, isConfirmed: user.isEmailConfirmed || isKnownConfirmed($0, uid: user.uid))
+            }
+        }
         // Assigning an equal value would still publish it.
+        if email != accountEmail { accountEmail = email }
         if state != authState { authState = state }
+        publishEmailChangesToEnd()
     }
 
     nonisolated static let deviceProtectedDataAvailable: @MainActor () -> Bool = {
@@ -1404,6 +1954,24 @@ private extension EndedAccount {
     }
 }
 
+struct AccountEmail: Equatable, Sendable {
+    let address: String
+    /// Whether the person has shown that they receive email there.
+    let isConfirmed: Bool
+}
+
+/// How `SessionManager.confirmEmail` ended when it wasn't refused.
+enum EmailConfirmationResult: Equatable, Sendable {
+    case confirmed
+    /// Signed in again with the new address.
+    case changed
+    /// Signed in again with the old address, which still works.
+    case notChanged(EmailChangeStop)
+    /// The account's sessions ended and signing in again didn't work, or the password wasn't kept
+    /// any more (nil). `SessionManager.finishEmailChange(password:)` goes on with a typed one.
+    case signInNeeded(SessionManager.AuthError?)
+}
+
 /// What `SessionManager.finishPasswordReset` needs. Keep it in memory only.
 struct PasswordResetSubmission: Sendable {
     /// The address the code was sent to. In Settings, the account's own.
@@ -1482,6 +2050,8 @@ private struct DisabledFirebaseAuthAdapter: FirebaseAuthAdapting {
     func idTokenAfterSignOut(uid _: String) async throws -> String? {
         nil
     }
+
+    func reloadUser() async throws {}
 
     func signOut() throws {}
 
