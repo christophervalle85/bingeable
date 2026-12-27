@@ -528,6 +528,11 @@ extension View {
         }
     }
 
+    /// The keyboard can come after what it is for, and cover what was in view until then.
+    func onKeyboardShown(perform action: @escaping () -> Void) -> some View {
+        onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardDidShowNotification)) { _ in action() }
+    }
+
     /// Paper screen with a paper navigation bar.
     func authScreenBackground() -> some View {
         foregroundStyle(WatchGuide.ink)

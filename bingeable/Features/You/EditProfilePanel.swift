@@ -91,29 +91,31 @@ struct EditProfilePanel: View {
         VStack(spacing: 0) {
             header
             hairline
-            ScrollView {
-                VStack(alignment: .leading, spacing: 0) {
-                    if typeSize.isAccessibilitySize {
-                        // The header has no room for the title at these sizes.
-                        title
-                            .font(.system(.largeTitle, design: .serif))
-                            .padding(.bottom, 24)
+            ScrollViewReader { scroll in
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 0) {
+                        if typeSize.isAccessibilitySize {
+                            // The header has no room for the title at these sizes.
+                            title
+                                .font(.system(.largeTitle, design: .serif))
+                                .padding(.bottom, 24)
+                        }
+                        ProfileForm(model: model, showsUsername: true, focus: $focusedField, scroll: scroll)
                     }
-                    ProfileForm(model: model, showsUsername: true, focus: $focusedField)
+                    .frame(maxWidth: 460, alignment: .leading)
+                    .padding(.horizontal, 24)
+                    .padding(.top, 26)
+                    .padding(.bottom, 40)
+                    .frame(maxWidth: .infinity)
+                    // A tap on the page between fields puts the keyboard away.
+                    .background {
+                        Color.clear
+                            .contentShape(Rectangle())
+                            .onTapGesture { focusedField = nil }
+                    }
                 }
-                .frame(maxWidth: 460, alignment: .leading)
-                .padding(.horizontal, 24)
-                .padding(.top, 26)
-                .padding(.bottom, 40)
-                .frame(maxWidth: .infinity)
-                // A tap on the page between fields puts the keyboard away.
-                .background {
-                    Color.clear
-                        .contentShape(Rectangle())
-                        .onTapGesture { focusedField = nil }
-                }
+                .scrollDismissesKeyboard(.interactively)
             }
-            .scrollDismissesKeyboard(.interactively)
         }
         .foregroundStyle(WatchGuide.ink)
         // Without its own element, the identifier would replace those of the buttons in it.

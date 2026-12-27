@@ -327,7 +327,7 @@ final class AccountDeletionUITests: WatchGuideUITestCase {
         XCTAssertTrue(app.buttons["choose-username-sign-out"].isHittable)
         XCTAssertLessThanOrEqual(next.frame.maxY, keyboard.frame.minY, "Continue stays above the keyboard.")
         XCTAssertFalse(next.isEnabled)
-        XCTAssertFalse(delete.exists)
+        XCTAssertTrue(delete.waitForNonExistence(timeout: 3), "It fades out as the keyboard comes.")
         capture("Choose your username 1 opens", app)
 
         field.typeText("sam")
@@ -382,15 +382,22 @@ final class AccountDeletionUITests: WatchGuideUITestCase {
         XCTAssertTrue(element("edit-profile-name-error", in: app).waitForExistence(timeout: 3))
         XCTAssertFalse(create.isEnabled)
         capture("Choose your username 7 profile name error", app)
+        app.staticTexts["set-up-profile-title"].tap()
+        XCTAssertTrue(app.keyboards.firstMatch.waitForNonExistence(timeout: 5), "A tap on the title closes the keyboard.")
         app.buttons["edit-profile-name-clear"].tap()
         name.typeText("Sam Rivera")
         XCTAssertFalse(element("edit-profile-bio-count", in: app).exists)
         bio.tap()
         bio.typeText("Slow-burn thrillers and anything with a heist.")
         XCTAssertEqual(element("edit-profile-bio-count", in: app).label, "46 of 150 characters")
-        XCTAssertLessThanOrEqual(bio.frame.maxY, create.frame.minY, "The button doesn't cover the bio.")
+        bringBackKeyboard(app)
+        expect(bio, endsAtLeast: 30, above: create)
         capture("Choose your username 7 profile typing", app)
-        app.staticTexts["set-up-profile-title"].coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+        bio.typeText(" Mostly on Sundays, with tea and no spoilers, please. Ask me about Dark.")
+        bringBackKeyboard(app)
+        expect(bio, endsAtLeast: 30, above: create)
+        capture("Choose your username 7 profile typing more lines", app)
+        app.buttons["edit-profile-choose-photo"].coordinate(withNormalizedOffset: CGVector(dx: -0.6, dy: 0.5)).tap()
         XCTAssertTrue(app.keyboards.firstMatch.waitForNonExistence(timeout: 5), "A tap on the page closes the keyboard.")
         capture("Choose your username 7 profile filled in", app)
         create.tap()
@@ -758,11 +765,7 @@ final class AccountDeletionUITests: WatchGuideUITestCase {
     }
 
     private func closeKeyboard(_ app: XCUIApplication, line: UInt = #line) {
-        // The simulator may slide it away while a test types; a tap in the field brings it back.
-        if app.keyboards.firstMatch.frame.minY > app.frame.maxY - 100 {
-            app.descendants(matching: .any).matching(NSPredicate(format: "hasKeyboardFocus == true")).firstMatch.tap()
-            XCTAssertTrue(app.keyboards.firstMatch.wait(for: \.isHittable, toEqual: true, timeout: 5), line: line)
-        }
+        bringBackKeyboard(app, line: line)
         app.coordinate(withNormalizedOffset: CGVector(dx: 0.97, dy: 0.45))
             .press(forDuration: 0.05, thenDragTo: app.coordinate(withNormalizedOffset: CGVector(dx: 0.97, dy: 0.95)))
         XCTAssertTrue(app.keyboards.firstMatch.waitForNonExistence(timeout: 5), line: line)

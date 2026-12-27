@@ -516,11 +516,6 @@ private extension View {
     func keptInView(as place: PasswordResetPlace) -> some View {
         background { Color.clear.id(place) }
     }
-
-    /// The keyboard can come after what it is for, and cover what was in view until then.
-    func onKeyboardShown(perform action: @escaping () -> Void) -> some View {
-        onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardDidShowNotification)) { _ in action() }
-    }
 }
 
 private extension ScrollViewProxy {

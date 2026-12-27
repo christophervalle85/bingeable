@@ -97,6 +97,24 @@ class WatchGuideUITestCase: XCTestCase {
         }
     }
 
+    /// The simulator may slide the keyboard away while a test types; a tap in the field brings it back.
+    func bringBackKeyboard(_ app: XCUIApplication, file: StaticString = #filePath, line: UInt = #line) {
+        let keyboard = app.keyboards.firstMatch
+        if keyboard.exists, keyboard.frame.minY <= app.frame.maxY - 100 { return }
+        app.descendants(matching: .any).matching(NSPredicate(format: "hasKeyboardFocus == true")).firstMatch.tap()
+        XCTAssertTrue(app.keyboards.firstMatch.wait(for: \.isHittable, toEqual: true, timeout: 5), file: file, line: line)
+    }
+
+    /// Once the page has scrolled there.
+    func expect(
+        _ element: XCUIElement, endsAtLeast space: CGFloat, above other: XCUIElement,
+        file: StaticString = #filePath, line: UInt = #line
+    ) {
+        // The keyboard and the page can both still be moving.
+        RunLoop.current.run(until: Date().addingTimeInterval(1.5))
+        XCTAssertLessThanOrEqual(element.frame.maxY + space, other.frame.minY, file: file, line: line)
+    }
+
     /// Pastes into a field that is empty.
     func paste(_ text: String, into field: XCUIElement, app: XCUIApplication, line: UInt = #line) {
         UIPasteboard.general.string = text

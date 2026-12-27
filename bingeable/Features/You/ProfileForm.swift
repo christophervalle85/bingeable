@@ -10,12 +10,19 @@ struct ProfileForm: View {
     /// Edit profile shows the username under the picture. Right after choosing it there's no need.
     var showsUsername = false
     let focus: FocusState<Field?>.Binding
+    /// Scrolls the page that the form is on.
+    let scroll: ScrollViewProxy
 
+    @Environment(\.dynamicTypeSize) private var typeSize
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var pickedPhoto: PhotosPickerItem?
+    @State private var bioScroll: Task<Void, Never>?
     /// The account's photo can finish downloading while the form is open.
     @EnvironmentObject private var store: ProfileSettingsStore
 
     private static let avatarSize: CGFloat = 104
+    private static let bioPlace = "profile-form-bio"
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -25,7 +32,16 @@ struct ProfileForm: View {
             nameField
                 .padding(.bottom, 20)
             bioField
+                // It grows with the text, and with the message under it.
+                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { _ in showBio() }
+            // The page scrolls to here, for some room under the box.
+            Color.clear
+                .frame(height: 12)
+                .id(Self.bioPlace)
         }
+        .onChange(of: focus.wrappedValue) { showBio() }
+        .onKeyboardShown(perform: showBio)
+        .onDisappear { bioScroll?.cancel() }
         .onChange(of: pickedPhoto) {
             guard let item = pickedPhoto else { return }
             pickedPhoto = nil
@@ -206,6 +222,20 @@ struct ProfileForm: View {
             if model.isBioOverLimit {
                 AccessibilityNotification.Announcement("Bio is over \(ProfileBio.maxLength) characters.").post()
             }
+        }
+    }
+
+    /// While the bio is typed, iOS only keeps that line in view, and the keyboard or the button
+    /// above it can cut off the rest of the box.
+    private func showBio() {
+        // With larger text, or on its side, the box can be taller than the space left for it.
+        guard focus.wrappedValue == .bio, !typeSize.isAccessibilitySize, verticalSizeClass != .compact else { return }
+        bioScroll?.cancel()
+        bioScroll = Task {
+            // iOS scrolls to the line first, and an earlier scroll would be lost.
+            try? await Task.sleep(for: .milliseconds(400))
+            guard !Task.isCancelled, focus.wrappedValue == .bio else { return }
+            withAnimation(reduceMotion ? nil : .default) { scroll.scrollTo(Self.bioPlace, anchor: .bottom) }
         }
     }
 
