@@ -50,7 +50,7 @@ final class AccountDeletionUITests: WatchGuideUITestCase {
         let app = openSettings()
         delete(app)
         expectWelcome(app, notice: true)
-        XCTAssertFalse(app.buttons["settings-done"].exists)
+        XCTAssertTrue(app.buttons["settings-done"].waitForNonExistence(timeout: 5))
         capture("Welcome after deleting", app)
 
         app.buttons["auth-guest"].tap()
