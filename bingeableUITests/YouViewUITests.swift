@@ -634,12 +634,19 @@ final class YouViewUITests: WatchGuideUITestCase {
         let counter = element("edit-profile-bio-count", in: app)
         XCTAssertTrue(counter.waitForExistence(timeout: 3))
         XCTAssertEqual(counter.label, "120 of 150 characters")
+        bringBackKeyboard(app)
+        // The box ends 13 points lower, and the bar over the keys is about 43 high.
+        expect(bio, endsAtLeast: 60, above: app.keyboards.firstMatch)
+        capture("Edit profile, typing a bio", app, wholeScreen: true)
 
         bio.typeText(String(repeating: "b", count: 31))
         XCTAssertEqual(counter.label, "151 of 150 characters")
-        XCTAssertTrue(element("edit-profile-bio-error", in: app).exists)
+        let error = element("edit-profile-bio-error", in: app)
+        XCTAssertTrue(error.exists)
         XCTAssertFalse(app.buttons["edit-profile-save"].isEnabled)
-        capture("Edit profile with a bio over the limit", app)
+        bringBackKeyboard(app)
+        expect(error, endsAtLeast: 48, above: app.keyboards.firstMatch)
+        capture("Edit profile with a bio over the limit", app, wholeScreen: true)
         app.staticTexts["edit-profile-title"].tap()
         discardEdits(in: app)
     }

@@ -187,6 +187,64 @@ final class AuthFlowUITests: WatchGuideUITestCase {
         expectStaysHidden(password, in: app)
     }
 
+    /// With a password saved for the address already, iOS asks about updating it. That belongs
+    /// after "Create account", not while the suggestion is only being looked at.
+    func testIOSAsksAboutASuggestedPasswordOnlyOnceTheFormIsSent() {
+        let address = "viewer\(Int(Date().timeIntervalSince1970))@example.com"
+        savePassword(for: address)
+
+        let app = launchSignedOut()
+        let email = app.textFields["auth-email"], password = app.secureTextFields["auth-password"]
+        app.buttons["auth-create-account"].tap()
+        XCTAssertTrue(email.waitForExistence(timeout: 5))
+        email.tap()
+        email.typeText(address)
+        password.tap()
+        app.buttons["auth-password-suggest"].tap()
+        let fill = app.buttons["Fill Strong Password"]
+        XCTAssertTrue(fill.waitForExistence(timeout: 5))
+        fill.tap()
+        XCTAssertTrue(app.descendants(matching: .any)["auth-password-strength"].waitForExistence(timeout: 5))
+        tapPasswordEye(app)
+        XCTAssertGreaterThan((app.textFields["auth-password"].value as? String)?.count ?? 0, 8)
+        capture("Create account, strong password shown before sending", app, wholeScreen: true)
+
+        app.buttons["auth-submit"].tap()
+        XCTAssertTrue(app.staticTexts["Update Password?"].waitForExistence(timeout: 10))
+        capture("Create account, iOS asks after sending", app, wholeScreen: true)
+        dismissSavePasswordPrompt(app)
+        XCTAssertTrue(app.tabBars.buttons["You"].waitForExistence(timeout: 8), "The account was created.")
+    }
+
+    func testShowingASuggestedPasswordInTheResetAsksNothing() {
+        let address = "viewer\(Int(Date().timeIntervalSince1970))@example.com"
+        savePassword(for: address)
+
+        let app = launchSignedOut()
+        app.buttons["auth-sign-in"].tap()
+        let email = app.textFields["auth-email"]
+        XCTAssertTrue(email.waitForExistence(timeout: 5))
+        email.tap()
+        email.typeText(address)
+        let forgot = app.buttons["auth-forgot-password"]
+        show(forgot, in: app)
+        forgot.tap()
+        XCTAssertTrue(app.buttons["reset-send"].waitForExistence(timeout: 5))
+        app.buttons["reset-send"].tap()
+        XCTAssertTrue(app.textFields["reset-code"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5))
+        app.typeText("12345678")
+        XCTAssertTrue(app.secureTextFields["reset-new-password"].waitForExistence(timeout: 5))
+        app.buttons["reset-new-password-suggest"].tap()
+        let fill = app.buttons["Fill Strong Password"]
+        XCTAssertTrue(fill.waitForExistence(timeout: 5))
+        fill.tap()
+        XCTAssertTrue(app.descendants(matching: .any)["auth-password-strength"].waitForExistence(timeout: 5))
+        tapPasswordEye(app, field: "reset-new-password")
+        XCTAssertGreaterThan((app.textFields["reset-new-password"].value as? String)?.count ?? 0, 8)
+        capture("Reset step 3, strong password shown", app, wholeScreen: true)
+    }
+
     func testAPastedPasswordStaysHidden() {
         let app = openWelcome()
         app.buttons["auth-create-account"].tap()
@@ -277,6 +335,46 @@ final class AuthFlowUITests: WatchGuideUITestCase {
     }
 
     // MARK: Helpers
+
+    /// Signs in and lets iOS keep the password.
+    private func savePassword(for address: String) {
+        let app = launchSignedOut()
+        app.buttons["auth-sign-in"].tap()
+        let email = app.textFields["auth-email"], password = app.secureTextFields["auth-password"]
+        XCTAssertTrue(email.waitForExistence(timeout: 5))
+        email.tap()
+        email.typeText(address)
+        password.tap()
+        password.typeText("an older password")
+        app.buttons["auth-submit"].tap()
+        XCTAssertTrue(app.staticTexts["Save Password?"].waitForExistence(timeout: 10))
+        let save = app.buttons["Save"]
+        // A tap while the question still opens does nothing.
+        for _ in 0..<3 where save.exists {
+            save.tap()
+            _ = save.waitForNonExistence(timeout: 2)
+        }
+        XCTAssertFalse(save.exists)
+    }
+
+    /// Any address and password are accepted, and no request leaves the device.
+    private func launchSignedOut() -> XCUIApplication {
+        XCUIDevice.shared.orientation = .portrait
+        let app = XCUIApplication()
+        app.launchEnvironment["UI_TEST_USE_FIXTURE_REPOSITORY"] = "1"
+        app.launchEnvironment["UI_TEST_PASSWORD_RESET"] = "shortResend"
+        app.launch()
+        let guest = app.buttons["you-sign-in"]
+        if !app.buttons["auth-create-account"].waitForExistence(timeout: 5), app.tabBars.buttons["You"].exists {
+            // A guest from an earlier test: this opens Sign in, with the welcome page behind it.
+            app.tabBars.buttons["You"].tap()
+            XCTAssertTrue(guest.waitForExistence(timeout: 6))
+            guest.tap()
+            back(app)
+        }
+        XCTAssertTrue(app.buttons["auth-create-account"].waitForExistence(timeout: 6))
+        return app
+    }
 
     /// Starts as a guest, then leaves guest mode from the You tab, which opens Sign in; Back
     /// reaches Welcome.

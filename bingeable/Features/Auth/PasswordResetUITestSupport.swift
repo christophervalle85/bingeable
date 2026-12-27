@@ -103,7 +103,10 @@ final class UITestAuthAdapter: FirebaseAuthAdapting {
         setUser(AuthSessionUser(uid: "ui-test", email: email))
     }
 
-    func signUp(email _: String, password _: String) async throws { throw FirebaseAuthAdapterError.unavailable }
+    func signUp(email: String, password _: String) async throws {
+        setUser(AuthSessionUser(uid: "ui-test", email: email))
+    }
+
     func signInAnonymously() async throws { throw FirebaseAuthAdapterError.unavailable }
     func idToken(forceRefresh: Bool) async throws -> String? {
         if forceRefresh, failsNextTokenRefresh {

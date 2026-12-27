@@ -10,26 +10,28 @@ struct SetUpProfileView: View {
     @EnvironmentObject private var sessionManager: SessionManager
 
     var body: some View {
-        AuthActionPage(identifier: "set-up-profile", closeKeyboard: { focus = nil }) {
-            VStack(alignment: .leading, spacing: 0) {
-                AuthHeader(
-                    title: "Set up your profile",
-                    subtitle: "You can change all of this later.",
-                    identifier: "set-up-profile-title"
-                )
-                .padding(.bottom, 26)
-                // A tap on it closes the keyboard too.
-                .allowsHitTesting(false)
-                ProfileForm(model: model, focus: $focus)
-                    .disabled(signUp.isCreating)
-            }
-        } actions: { _ in
-            VStack(spacing: 12) {
-                if let message = signUp.message {
-                    AuthMessage(text: message)
-                        .accessibilityIdentifier("set-up-profile-error")
+        ScrollViewReader { scroll in
+            AuthActionPage(identifier: "set-up-profile", closeKeyboard: { focus = nil }) {
+                VStack(alignment: .leading, spacing: 0) {
+                    AuthHeader(
+                        title: "Set up your profile",
+                        subtitle: "You can change all of this later.",
+                        identifier: "set-up-profile-title"
+                    )
+                    .padding(.bottom, 26)
+                    // A tap on it closes the keyboard too.
+                    .allowsHitTesting(false)
+                    ProfileForm(model: model, focus: $focus, scroll: scroll)
+                        .disabled(signUp.isCreating)
                 }
-                createButton
+            } actions: { _ in
+                VStack(spacing: 12) {
+                    if let message = signUp.message {
+                        AuthMessage(text: message)
+                            .accessibilityIdentifier("set-up-profile-error")
+                    }
+                    createButton
+                }
             }
         }
         .announces(signUp.message)
