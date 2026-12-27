@@ -13,6 +13,8 @@ struct SignInView: View {
     @State private var email = ""
     @State private var password = ""
     @State private var errorMessage: String?
+    /// The field the error is about, until it is edited.
+    @State private var errorField: Field?
     @State private var isLoading = false
     @FocusState private var focus: Field?
 
@@ -22,7 +24,7 @@ struct SignInView: View {
                 AuthHeader(title: "Sign in", subtitle: "Pick up where you left off with your saved shows.")
                     .padding(.bottom, 28)
 
-                AuthField(label: "Email") {
+                AuthField(label: "Email", hasError: errorField == .email) {
                     AuthEmailInput(email: $email)
                         .focused($focus, equals: .email)
                         .submitLabel(.next)
@@ -33,6 +35,7 @@ struct SignInView: View {
                 AuthPasswordField(
                     password: $password,
                     contentType: .password,
+                    hasError: errorField == .password,
                     returnKey: .go,
                     focus: $focus,
                     field: .password,
@@ -79,6 +82,8 @@ struct SignInView: View {
         .scrollDismissesKeyboard(.interactively)
         .authScreenBackground()
         .navigationBarTitleDisplayMode(.inline)
+        .onChange(of: email) { if errorField == .email { errorField = nil } }
+        .onChange(of: password) { if errorField == .password { errorField = nil } }
         .announces(errorMessage)
         .passwordResetPage($router.passwordReset)
     }
@@ -106,6 +111,7 @@ struct SignInView: View {
         // Left in the field, iOS would offer to save it, and it's probably the wrong one.
         password = ""
         errorMessage = nil
+        errorField = nil
         router.passwordReset = PasswordResetModel(
             entry: .signedOut(email: email), client: appContainer.passwordResetClient, session: sessionManager
         )
@@ -116,12 +122,19 @@ struct SignInView: View {
         focus = nil
         isLoading = true
         errorMessage = nil
+        errorField = nil
         Task {
             defer { isLoading = false }
             do {
                 try await sessionManager.signIn(email: email, password: password)
             } catch {
                 errorMessage = error.localizedDescription
+                // A wrong password marks neither: it can be the email as well.
+                errorField = switch error as? SessionManager.AuthError {
+                case .invalidEmail: .email
+                case .missingPassword: .password
+                default: nil
+                }
             }
         }
     }

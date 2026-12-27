@@ -23,7 +23,7 @@ struct SignUpView: View {
                     .padding(.bottom, 28)
 
                 VStack(alignment: .leading, spacing: 6) {
-                    AuthField(label: "Email", hasError: advice?.refusal != nil) {
+                    AuthField(label: "Email", hasError: model.hasEmailError) {
                         AuthEmailInput(email: $model.email)
                             .focused($focus, equals: .email)
                             .submitLabel(.next)
@@ -31,6 +31,9 @@ struct SignUpView: View {
                     }
                     if model.showsFieldErrors, let emailProblem = model.emailProblem {
                         AuthMessage(text: emailProblem.message)
+                            .accessibilityIdentifier("auth-email-error")
+                    } else if let refusal = model.emailRefusal {
+                        AuthMessage(text: refusal)
                             .accessibilityIdentifier("auth-email-error")
                     } else if let advice {
                         EmailAdviceLine(advice: advice, useSuggestion: useSuggestion)
@@ -79,6 +82,7 @@ struct SignUpView: View {
         .authScreenBackground()
         .navigationBarTitleDisplayMode(.inline)
         .announces(model.errorMessage)
+        .announces(model.emailRefusal)
         .announcesOnceFocusMoved(advice?.text)
         .onChange(of: focus) { old, _ in
             if old == .email { model.emailFieldWasLeft() }

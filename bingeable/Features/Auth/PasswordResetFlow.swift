@@ -168,7 +168,7 @@ private struct PasswordResetEmailStep: View {
             )
             .padding(.bottom, 28)
 
-            AuthField(label: "Email") {
+            AuthField(label: "Email", hasError: model.problem?.email == model.email) {
                 AuthEmailInput(email: $model.email, identifier: "reset-email")
                     .focused($isEmailFocused)
                     .submitLabel(.send)
@@ -447,7 +447,8 @@ private struct PasswordResetNewPasswordStep: View {
             VStack(alignment: .leading, spacing: 6) {
                 AuthPasswordField(
                     password: $model.confirmation, label: "Confirm new password", identifier: "reset-confirm-password",
-                    contentType: .password, returnKey: .go, focus: $focus, field: .confirmation, onSubmit: save
+                    contentType: .password, hasError: model.mismatchProblem != nil,
+                    returnKey: .go, focus: $focus, field: .confirmation, onSubmit: save
                 )
                 if let problem = model.mismatchProblem {
                     AuthMessage(text: problem)

@@ -33,6 +33,8 @@ final class PasswordResetModel: Identifiable {
         var recovery = Recovery.edit
         /// The emailed link is offered while codes can't be sent.
         var offersLink = false
+        /// The address the problem is about, if it is about that.
+        var email: String?
     }
 
     /// The emailed link, kept for when codes can't be sent.
@@ -213,7 +215,7 @@ final class PasswordResetModel: Identifiable {
     func requestCode() {
         guard !isBusy, !isClosed else { return }
         if !isSignedIn, let emailProblem = SignUpRules.emailProblem(email) {
-            problem = Problem(message: emailProblem.message)
+            problem = Problem(message: emailProblem.message, email: email)
             return
         }
         email = SignUpRules.normalizedEmail(email)

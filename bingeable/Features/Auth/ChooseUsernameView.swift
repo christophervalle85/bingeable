@@ -126,7 +126,7 @@ struct ChooseUsernameView: View {
         VStack(alignment: .leading, spacing: 6) {
             AuthField(
                 label: "Username", note: "You can\u{2019}t change this later.", noteSymbol: "lock.fill",
-                isFocused: isFocused
+                isFocused: isFocused, hasError: isRefused
             ) {
                 HStack(spacing: 0) {
                     Text(verbatim: "@")
@@ -182,6 +182,13 @@ struct ChooseUsernameView: View {
                 .accessibilityHidden(true)
         case .idle, .offline, .failed:
             EmptyView()
+        }
+    }
+
+    private var isRefused: Bool {
+        switch model.check {
+        case .taken, .invalid: true
+        default: false
         }
     }
 

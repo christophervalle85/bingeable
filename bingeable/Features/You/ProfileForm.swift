@@ -154,7 +154,7 @@ struct ProfileForm: View {
 
     private var nameField: some View {
         VStack(alignment: .leading, spacing: 6) {
-            AuthField(label: "Display name", isFocused: focus.wrappedValue == .name) {
+            AuthField(label: "Display name", isFocused: focus.wrappedValue == .name, hasError: model.displayNameError != nil) {
                 TextField(
                     "Display name",
                     text: $model.displayName,
@@ -194,7 +194,7 @@ struct ProfileForm: View {
 
     private var bioField: some View {
         VStack(alignment: .leading, spacing: 6) {
-            AuthField(label: "Bio", isFocused: focus.wrappedValue == .bio) {
+            AuthField(label: "Bio", isFocused: focus.wrappedValue == .bio, hasError: model.bioError != nil) {
                 // Return adds a line break; the box grows from 3 lines to 6, then scrolls.
                 TextField(
                     "Bio",
