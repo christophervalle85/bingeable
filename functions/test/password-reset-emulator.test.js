@@ -87,6 +87,79 @@ test("the new password works and the old password and sessions stop working", {s
   assert.deepEqual([stale.code, stale.body], [401, {error: "unauthorized"}]);
 });
 
+test("a finished reset confirms the address and ends the sessions that were open", {skip}, async t => {
+  // With the real clock and the real wait.
+  const h = await setUp(t, {now: Date.now, sleep: undefined});
+  assert.equal((await h.auth.getUser(h.uid)).emailVerified, false);
+  const {challengeId, code} = await h.start(h.email);
+  const {ticket} = (await h.verify(challengeId, code)).body;
+  const {updateUser} = h.auth;
+  let session;
+  // The session starts just before the password changes.
+  h.auth.updateUser = async (...args) => {
+    session = await signIn(h.email, h.password);
+    return updateUser.apply(h.auth, args);
+  };
+  const next = randomUUID();
+  assert.equal((await h.complete(challengeId, ticket, next)).code, 200);
+  await assert.rejects(h.auth.verifyIdToken(session.body.idToken, true), {code: "auth/id-token-revoked"});
+  const account = await h.auth.getUser(h.uid);
+  assert.deepEqual([account.email, account.emailVerified], [h.email, true]);
+  const again = await signIn(h.email, next);
+  await h.auth.verifyIdToken(again.body.idToken, true);
+  assert.deepEqual([await h.jobs(), h.logs.filter(({level}) => level === "error")], [[], []]);
+});
+
+test("an address changed while the password was is set back", {skip}, async t => {
+  const h = await setUp(t);
+  const {challengeId, code} = await h.start(h.email);
+  const {ticket} = (await h.verify(challengeId, code)).body;
+  const revoke = h.auth.revokeRefreshTokens;
+  h.auth.revokeRefreshTokens = async uid => {
+    h.auth.revokeRefreshTokens = revoke;
+    await h.auth.updateUser(uid, {email: `other-${randomUUID()}@example.test`, emailVerified: false});
+    return h.auth.revokeRefreshTokens(uid);
+  };
+  const next = randomUUID();
+  assert.equal((await h.complete(challengeId, ticket, next)).code, 200);
+  const account = await h.auth.getUser(h.uid);
+  assert.deepEqual([account.email, account.emailVerified], [h.email, true]);
+  assert.equal((await signIn(h.email, next)).ok, true);
+  assert.deepEqual(await h.jobs(), []);
+});
+
+test("a reset that couldn't end pending changes leaves one follow-up, and either instance can do it", {skip}, async t => {
+  const h = await setUp(t);
+  const {challengeId, code} = await h.start(h.email);
+  const {ticket} = (await h.verify(challengeId, code)).body;
+  const end = h.auth.generateVerifyAndChangeEmailLink;
+  h.auth.generateVerifyAndChangeEmailLink = async () => "";
+  assert.deepEqual((await h.complete(challengeId, ticket)).body, {status: "changed"});
+  const jobs = await h.jobs();
+  assert.equal(jobs.length, 1);
+  assert.equal(JSON.stringify(jobs[0].data()).includes("@"), false);
+  await assert.rejects(h.second.sendPasswordResetCode(jobs[0].id));
+  h.auth.generateVerifyAndChangeEmailLink = end;
+  await Promise.all([h.api, h.second].map(instance => instance.sendPasswordResetCode(jobs[0].id)));
+  assert.deepEqual(await h.jobs(), []);
+  assert.equal(h.mailer.outbox.length, 2);
+});
+
+test("a follow-up is done for an account that was disabled in the meantime", {skip}, async t => {
+  const h = await setUp(t);
+  const {challengeId, code} = await h.start(h.email);
+  const {ticket} = (await h.verify(challengeId, code)).body;
+  const end = h.auth.generateVerifyAndChangeEmailLink;
+  h.auth.generateVerifyAndChangeEmailLink = async () => "";
+  assert.equal((await h.complete(challengeId, ticket)).code, 200);
+  h.auth.generateVerifyAndChangeEmailLink = end;
+  await h.auth.updateUser(h.uid, {disabled: true});
+  h.logs.length = 0;
+  await h.work();
+  assert.deepEqual([await h.jobs(), h.logs.filter(({level}) => level === "error")], [[], []]);
+  assert.equal((await h.auth.getUser(h.uid)).disabled, true);
+});
+
 test("an anonymous session is refused, and unusable Firebase accounts answer like unknown ones", {skip}, async t => {
   const h = await setUp(t);
   const guest = await identity("accounts:signUp", {returnSecureToken: true});

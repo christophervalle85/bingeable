@@ -4,7 +4,7 @@ const assert = require("node:assert/strict");
 const {createHmac, randomBytes} = require("node:crypto");
 const test = require("node:test");
 const {Firestore} = require("firebase-admin/firestore");
-const {memoryAuth, memoryFirestore, resetHarness, token, failure, wrong, HASH_KEY} = require("./password-reset-fixture.cjs");
+const {memoryAuth, memoryFirestore, resetHarness, token, failure, wrong, HASH_KEY, START, PATIENT_DEADLINES} = require("./password-reset-fixture.cjs");
 const {recipientPolicy, errorCode, CODE_MAIL_TIMEOUT_MS} = require("../password-reset");
 const {LONGEST_SEND_MS} = require("../resend-transport");
 const {createResetGate} = require("../password-reset-gate");
@@ -808,7 +808,7 @@ test("completing stops waiting for Firebase in time to reply", async () => {
   const slow = await ready();
   const {updateUser} = slow.h.auth;
   slow.h.auth.updateUser = never;
-  const via = slow.h.build({completeDeadlines: {updateMs: 20, revokeMs: 3_600_000}});
+  const via = slow.h.build({completeDeadlines: {...PATIENT_DEADLINES, updateMs: 20}});
   const late = await slow.h.complete(slow.challengeId, slow.ticket, undefined, {via});
   assert.deepEqual([late.code, late.body], [503, UNAVAILABLE]);
   // It may have changed, so the ticket is not given back.
@@ -818,7 +818,7 @@ test("completing stops waiting for Firebase in time to reply", async () => {
   const stuck = await ready();
   stuck.h.auth.revokeRefreshTokens = never;
   const done = await stuck.h.complete(stuck.challengeId, stuck.ticket, undefined,
-    {via: stuck.h.build({completeDeadlines: {updateMs: 3_600_000, revokeMs: 20}})});
+    {via: stuck.h.build({completeDeadlines: {...PATIENT_DEADLINES, stepMs: 20}})});
   assert.deepEqual([done.code, done.body], [200, {status: "changed"}]);
   assert.doesNotMatch(stuck.h.mailer.outbox.at(-1).text, /signed out/);
   assert.ok(stuck.h.logs.some(({fields}) => fields?.step === "revoke" && fields.code === "ETIMEDOUT"));
@@ -924,8 +924,9 @@ test("email goes only to allowed recipients, under the account and daily caps", 
   assert.equal(allowed({recipients: "*", development: true}), false);
   assert.equal(allowed({recipients: "*", development: false}), true);
   assert.equal(allowed({recipients: "b@example.test, A@example.test", development: true}), true);
-  assert.equal(recipientPolicy({dailySends: "500", development: true}).dailySends, 50);
-  assert.equal(recipientPolicy({dailySends: "90", development: false}).dailySends, 90);
+  const daySends = (dailySends, development) => recipientPolicy({dailySends, development}).dailySends;
+  for (const unset of [undefined, ""]) assert.deepEqual([daySends(unset, false), daySends(unset, true)], [30, 5]);
+  assert.deepEqual([daySends("500", true), daySends("3", true), daySends("90", false)], [5, 3, 90]);
 });
 
 test("nothing stored or logged reveals an address, code, ID, ticket, password or uid", async () => {

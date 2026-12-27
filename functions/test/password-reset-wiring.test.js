@@ -8,6 +8,7 @@ const Module = require("node:module");
 const path = require("node:path");
 const test = require("node:test");
 const {memoryFirestore, memoryAuth, HASH_KEY} = require("./password-reset-fixture.cjs");
+const {COMPLETE_MS} = require("../password-reset");
 const {resendServer, KEY} = require("./resend-server.cjs");
 
 const INDEX = path.join(__dirname, "..", "index.js");
@@ -70,13 +71,20 @@ test("the reset endpoints are public with two instances, and the email worker is
   for (const name of ENDPOINTS) {
     const endpoint = exported[name].__endpoint;
     assert.deepEqual([endpoint.maxInstances, endpoint.timeoutSeconds, endpoint.region, endpoint.httpsTrigger.invoker],
-      [2, 20, ["us-central1"], ["public"]], name);
+      [2, name === "completePasswordReset" ? 45 : 20, ["us-central1"], ["public"]], name);
   }
   const worker = exported.sendPasswordResetCode.__endpoint;
   assert.equal(worker.eventTrigger.eventType, "google.cloud.firestore.document.v1.created");
   assert.equal(worker.eventTrigger.eventFilterPathPatterns.document, "passwordResetJobs/{jobId}");
   assert.equal(worker.eventTrigger.retry, true);
   assert.equal(worker.httpsTrigger, undefined);
+});
+
+test("a completion always has time to answer, and its follow-up can be tried again for a day", t => {
+  const {exported} = loadIndex(t);
+  assert.ok(COMPLETE_MS + 1000 < exported.completePasswordReset.__endpoint.timeoutSeconds * 1000);
+  // Firebase delivers a failed event again for 24 hours when this is on.
+  assert.equal(exported.sendPasswordResetCode.__endpoint.eventTrigger.retry, true);
 });
 
 test("the four reset functions have both secrets and no other function has either", t => {
@@ -162,6 +170,7 @@ test("only production may email anyone, and unsigned tokens are never accepted o
   assert.deepEqual(Object.keys(options.mailer), ["sendResetCode", "sendPasswordChanged"]);
   assert.equal((await built({GCLOUD_PROJECT: "bingeable-prod"})).development, false);
   assert.equal((await built({GCLOUD_PROJECT: undefined})).development, true);
+  assert.equal((await built({PASSWORD_RESET_DAILY_SENDS: undefined})).dailySends, undefined);
   assert.equal((await built({FIREBASE_AUTH_EMULATOR_HOST: "127.0.0.1:9099"})).acceptTokens, false);
   assert.equal((await built({FIREBASE_AUTH_EMULATOR_HOST: "127.0.0.1:9099", FUNCTIONS_EMULATOR: "true"})).acceptTokens, true);
 });

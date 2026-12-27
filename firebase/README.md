@@ -390,6 +390,12 @@ If password reset is deployed in the project, deploy its four functions again to
 
 The app resets a password with an 8-digit code sent by email. `requestPasswordReset` queues an email job, `sendPasswordResetCode` sends the code, `verifyPasswordResetCode` exchanges it for a ticket, and `completePasswordReset` sets the new password and signs the account's sessions out.
 
+A finished reset also confirms the address and ends pending changes. The code arrived at the account's address, so the account is marked as having a confirmed email. A change of address that was asked for earlier and not confirmed yet stops working. If the address changed while the reset was finishing, it is set back to the one that received the code. This takes at least a second.
+
+If one of those last steps fails, the app is still told that the password changed, and `completePasswordReset` queues a follow-up in `passwordResetJobs`. It queues one too when Firebase didn't answer in time and the password may have changed; the app then gets a 503 and tries to sign in with the new password, so a new code is needed only if the password didn't change. `sendPasswordResetCode` picks the follow-up up. It only ends the pending changes again: it never repeats the sign-out, and it sends no email. It is tried for up to 20 hours. The job holds the account ID and a keyed hash of the address. It is deleted when it's done or when the account is deleted, and kept for about two days after the reset when someone has to look at the account (see Logs).
+
+`completePasswordReset` has 45 seconds, and the other two endpoints have 20. The app has to wait longer than that for an answer.
+
 The emails go out through [Resend](https://resend.com/docs/api-reference/emails/send-email). `functions/reset-mail.js` writes them and `functions/resend-transport.js` sends them. While the key, the From address, the hash key or the switch below is missing, the three endpoints answer 503 and the app offers Firebase's emailed link instead. The other functions aren't affected.
 
 ### Settings
@@ -400,7 +406,7 @@ The emails go out through [Resend](https://resend.com/docs/api-reference/emails/
 | `RESEND_API_KEY` | Secret Manager | A Resend key with sending access only, limited to the sending domain. Use a different one in each project. |
 | `PASSWORD_RESET_FROM` | `functions/.env.<project-id>` | The From address, as a plain address without a display name. Its domain must be verified in Resend. Required. |
 | `PASSWORD_RESET_RECIPIENTS` | `functions/.env.<project-id>` | Comma-separated addresses that may receive email. Empty means nobody. `*` means everyone and works only in `bingeable-prod`. |
-| `PASSWORD_RESET_DAILY_SENDS` | `functions/.env.<project-id>` | Emails in any 24 hours, 50 if it isn't set. See below. Every project except `bingeable-prod` has a low fixed maximum. |
+| `PASSWORD_RESET_DAILY_SENDS` | `functions/.env.<project-id>` | Emails in any 24 hours, 30 if it isn't set. See below. Every project except `bingeable-prod` sends at most 5, whatever is set. |
 
 Reset requests are rate limited. Past a limit, `requestPasswordReset` answers 429 or 503 until older requests expire.
 
@@ -415,7 +421,7 @@ The code reads these from the environment instead of declaring them as Firebase 
 
 ### The switch
 
-The Firestore document `config/passwordReset` turns the feature on with the boolean field `enabled: true`. A missing document or any other value means off: the endpoints answer 503, and queued emails are dropped. A change applies to the next request.
+The Firestore document `config/passwordReset` turns the feature on with the boolean field `enabled: true`. A missing document or any other value means off: the endpoints answer 503, and queued emails are dropped. Follow-ups of finished resets still run. A change applies to the next request.
 
 ### Turning it on
 
@@ -449,6 +455,20 @@ To turn it off, set `enabled` to `false`. No deploy is needed. A new secret or `
 ### Logs
 
 `Password reset outcomes` gives counts by outcome, at most once a minute per instance. `Password reset step failed` names the step and an error code. `Password reset emails reached the daily limit` means the sending cap was reached. `Password reset is misconfigured` names the settings to check: `RESEND_API_KEY`, `PASSWORD_RESET_FROM`, or the hash key and daily send limit. It is logged once per instance, and the endpoints answer 503 until it is fixed. None of them contain addresses, codes or account IDs.
+
+These come from the last steps of a reset:
+
+| Log | Meaning |
+| --- | --- |
+| Step `revoke`, `cancel` or `read` | Signing out the other sessions, ending pending changes of address or reading the account again failed. A follow-up is queued, unless repeating the steps worked. |
+| Step `address` | The address had changed and couldn't be set back. A follow-up is queued. |
+| Step `follow_up` | A follow-up couldn't be queued, or failed and will be tried again. With `app/not-configured`, it waits for the settings to be put right and the functions deployed. For a disabled account a failure is logged once and not tried again. |
+| `Password reset account has a different address than the one confirmed` | An error. Look at the account and check with its owner. When `completePasswordReset` logs it, the job is marked `other_address` only once the follow-up finishes, which can be more than an hour later. |
+| `Password reset follow-up ended without finishing` | An error. The follow-up didn't work for 20 hours, and its job is marked `unfinished`. Check that the account still has the right address. |
+
+To find the account behind the last two, look in `passwordResetJobs` for documents whose `review` is `other_address` or `unfinished`. Their `uid` is the account's ID in the Firebase console.
+
+After a password change that got no answer, the follow-up runs again until an hour has passed, in case the change still arrives. That is about a dozen runs. Each one but the last ends with the error `Password reset email job will be tried again`, which is expected.
 
 With the step `send` (a code) or `notice` (a "password changed" email), the error code says what went wrong at Resend:
 
@@ -511,7 +531,7 @@ Lines hold counts and fixed reasons, never an account, phone, time zone or show.
 | `catalogBudgetShutoff` | Listens on the Pub/Sub topic `catalog-budget-alerts` and switches off both catalog endpoints and season alerts when the month's cost reaches the budget threshold. |
 | `deleteAccount` | Public HTTPS endpoint that deletes the calling account and its data, described under Account deletion. |
 | `requestPasswordReset`, `verifyPasswordResetCode`, `completePasswordReset` | Public HTTPS endpoints for the app's password reset, described under Password reset. |
-| `sendPasswordResetCode` | Runs when a `passwordResetJobs` document is created and emails the code. |
+| `sendPasswordResetCode` | Runs when a `passwordResetJobs` document is created and emails the code, or finishes a reset whose last steps failed. |
 | `seasonAlerts` | Public HTTPS endpoint where a phone turns its season alerts on or off, described under Season alerts. |
 | `runSeasonAlerts` | Hourly job that sends season alerts and checks the followed shows with TMDB. |
 

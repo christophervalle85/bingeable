@@ -259,9 +259,10 @@ final class SessionManager: ObservableObject {
     static let initialAnonymousSignInBackoff: Duration = .seconds(60)
     static let maxAnonymousSignInBackoff: Duration = .seconds(300)
     /// How long after a save a session has to pass its check to count as still open. The save
-    /// can run for 20 seconds on the server, and the SDK can answer a check with a refresh that
-    /// started up to 60 seconds before it. The rest is slack.
-    static let sessionCheckMargin: TimeInterval = 120
+    /// can run for 45 seconds on the server, and the SDK can answer a check with a refresh that
+    /// started up to 60 seconds before it. The rest is slack. A save that reaches Firebase after
+    /// the server gave up on it isn't covered.
+    static let sessionCheckMargin: TimeInterval = 150
     /// How long after the last attempt an unfinished deletion is given up, if the account is still
     /// there. The server refuses writes for the account that long.
     static let deletionRequestLifetime: TimeInterval = 2 * 60 * 60

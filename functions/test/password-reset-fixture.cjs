@@ -80,7 +80,11 @@ function memoryFirestore() {
 
 const failure = code => Object.assign(new Error("secret detail"), {code});
 
-/** An in-memory Admin Auth. `calls` lists each method used; `fail[method]` makes it reject. */
+/**
+ * An in-memory Admin Auth. `calls` lists each method used; `fail[method]` makes
+ * it reject. `changes` holds each address's newest unconfirmed change,
+ * and `links` every link made.
+ */
 function memoryAuth(users) {
   const accounts = new Map(users.map(user => [user.uid, {disabled: false, password: "old password",
     providerData: [{providerId: "password"}], revoked: false, ...user}]));
@@ -89,11 +93,18 @@ function memoryAuth(users) {
     if (!user) throw failure("auth/user-not-found");
     return user;
   };
-  const auth = {accounts, calls: [], fail: {}};
+  const auth = {accounts, calls: [], fail: {}, changes: new Map(), links: []};
   const methods = {
-    getUser: uid => find(user => user.uid === uid),
-    getUserByEmail: email => find(user => user.email === email),
-    updateUser: (uid, {password}) => { find(user => user.uid === uid).password = password; },
+    // Copies, as from Firebase: an account read earlier doesn't change.
+    getUser: uid => ({...find(user => user.uid === uid)}),
+    getUserByEmail: email => ({...find(user => user.email === email)}),
+    updateUser: (uid, properties) => { Object.assign(find(user => user.uid === uid), properties); },
+    generateVerifyAndChangeEmailLink: (email, newEmail) => {
+      if (![...accounts.values()].some(user => user.email === email)) throw failure("auth/email-not-found");
+      auth.changes.set(email, newEmail);
+      auth.links.push(`https://auth.example.test/action?oobCode=link-code-${auth.links.length}`);
+      return auth.links.at(-1);
+    },
     revokeRefreshTokens: uid => { find(user => user.uid === uid).revoked = true; },
     deleteUser: uid => { accounts.delete(find(user => user.uid === uid).uid); },
     verifyIdToken: (token, checkRevoked) => {
@@ -120,6 +131,7 @@ const token = (uid, provider = "password") => "Bearer e30." + Buffer.from(uid + 
 // don't depend on how busy the machine is.
 const PATIENT = {attempts: 1000, budgetMs: 3_600_000, retryBudget: null};
 const NO_WAIT = {...PATIENT, sleep: async () => {}};
+const PATIENT_DEADLINES = {updateMs: 3_600_000, stepMs: 3_600_000, cleanUpMs: 3_600_000, queueMs: 3_600_000};
 
 /** The endpoints and worker over `db` and `auth`, with a settable clock, a fake mailer and captured logs. */
 async function resetHarness({db, auth, ...options}) {
@@ -131,7 +143,7 @@ async function resetHarness({db, auth, ...options}) {
   await db.doc(SWITCH_DOC).set({enabled: true});
   const build = extra => createPasswordReset({db, auth: () => auth, hashKey: HASH_KEY, keyHealth: {healthy: async () => true},
     retry: db.docs ? NO_WAIT : PATIENT, storeTimeoutMs: 3_600_000,
-    completeDeadlines: {updateMs: 3_600_000, revokeMs: 3_600_000}, mailer, recipients: "*",
+    completeDeadlines: PATIENT_DEADLINES, sleep: async () => {}, mailer, recipients: "*",
     dailySends: "1000", development: false, log, now: () => clock.now, ...options, ...extra});
   const api = build();
   async function post(name, body, {network = "198.51.100.20", headers = {}, via = api, ...rest} = {}) {
@@ -158,4 +170,4 @@ async function resetHarness({db, auth, ...options}) {
 
 const wrong = code => String((Number(code) + 1) % 1e8).padStart(8, "0");
 
-module.exports = {memoryFirestore, memoryAuth, resetHarness, token, failure, wrong, HASH_KEY, START};
+module.exports = {memoryFirestore, memoryAuth, resetHarness, token, failure, wrong, HASH_KEY, START, PATIENT_DEADLINES};
