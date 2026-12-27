@@ -78,6 +78,13 @@ extension AccessibilityNotification.Announcement {
         announcement.accessibilitySpeechAnnouncementPriority = .high
         Self(announcement).post()
     }
+
+    /// Posts text that VoiceOver reads once it has finished what it is saying.
+    static func post(afterOthers text: String) {
+        var announcement = AttributedString(text)
+        announcement.accessibilitySpeechAnnouncementPriority = .low
+        Self(announcement).post()
+    }
 }
 
 /// "Deleting your account…" with a spinner, in place of the control that started it.

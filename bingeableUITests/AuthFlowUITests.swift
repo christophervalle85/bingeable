@@ -66,6 +66,55 @@ final class AuthFlowUITests: WatchGuideUITestCase {
         XCTAssertEqual(passwordError.label, "Don't use your email's name in your password.")
     }
 
+    /// `totally-fake.zz` stands for a domain that doesn't exist.
+    func testAnEmailThatCannotArriveMakesNoAccount() {
+        let app = launchSignedOut()
+        app.buttons["auth-create-account"].tap()
+        let email = app.textFields["auth-email"], password = app.secureTextFields["auth-password"]
+        XCTAssertTrue(email.waitForExistence(timeout: 5))
+        email.tap()
+        email.typeText("rita@totally-fake.zz")
+        let error = app.descendants(matching: .any).matching(identifier: "auth-email-error").firstMatch
+        XCTAssertFalse(error.exists, "Nothing is said while typing.")
+        password.tap()
+        XCTAssertTrue(error.waitForExistence(timeout: 5))
+        XCTAssertEqual(error.label, "We can\u{2019}t find totally-fake.zz. Check your email for a typo.")
+        password.typeText("Late night TV 1")
+        app.buttons["auth-submit"].tap()
+        let typing = XCTNSPredicateExpectation(predicate: NSPredicate(format: "hasKeyboardFocus == true"), object: email)
+        XCTAssertEqual(XCTWaiter.wait(for: [typing], timeout: 5), .completed, "The email is what has to change.")
+        XCTAssertTrue(title(in: app, is: "Create account"))
+        XCTAssertTrue(error.exists)
+        capture("Create account, email domain not found", app)
+
+        email.typeText("z")
+        XCTAssertTrue(error.waitForNonExistence(timeout: 5), "Editing clears it.")
+        email.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: "totally-fake.zzz".count) + "example.com")
+        XCTAssertEqual(email.value as? String, "rita@example.com")
+        app.buttons["auth-submit"].tap()
+        dismissSavePasswordPrompt(app)
+        XCTAssertTrue(app.tabBars.buttons["You"].waitForExistence(timeout: 8), "The account was created.")
+    }
+
+    func testATypoInTheEmailCanBeFixedWithOneTap() {
+        let app = openWelcome()
+        app.buttons["auth-create-account"].tap()
+        let email = app.textFields["auth-email"], password = app.secureTextFields["auth-password"]
+        XCTAssertTrue(email.waitForExistence(timeout: 5))
+        email.tap()
+        email.typeText("sam.rivera@gmial.com")
+        password.tap()
+        let hint = app.buttons["auth-email-suggestion"]
+        XCTAssertTrue(hint.waitForExistence(timeout: 5))
+        XCTAssertEqual(hint.label, "Did you mean sam.rivera@gmail.com?")
+        XCTAssertEqual(email.value as? String, "sam.rivera@gmial.com", "The text never changes by itself.")
+        capture("Create account, email typo", app)
+        hint.tap()
+        XCTAssertTrue(hint.waitForNonExistence(timeout: 5))
+        XCTAssertEqual(email.value as? String, "sam.rivera@gmail.com")
+        XCTAssertTrue(title(in: app, is: "Create account"))
+    }
+
     func testCreateAccountPasswordCanBeShownAndHidden() {
         let app = openWelcome()
         app.buttons["auth-create-account"].tap()

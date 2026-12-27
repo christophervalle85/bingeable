@@ -173,6 +173,15 @@ struct EmailDomainCheckerTests {
             #expect(DNSAnswer(error: DNSServiceErrorType(code), type: ipv6, kind: .address) == nil)
         }
     }
+
+    @MainActor
+    @Test("Tests never look a real domain up")
+    func practiceChecker() async {
+        let checker = AppContainer().emailDomainChecker
+        #expect(checker is UITestEmailDomainChecker)
+        #expect(await checker.verdict(on: "example.com") == .accepted)
+        #expect(await checker.verdict(on: "totally-fake.zz") == .notFound)
+    }
 }
 
 /// Answers from a list. A question that isn't on it waits until it is cancelled.

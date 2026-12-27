@@ -235,6 +235,7 @@ final class AuthRouter: ObservableObject {
 /// The welcome screen: what the app does, then create an account, sign in, or go on as a guest.
 private struct AuthEntryView: View {
     @EnvironmentObject private var router: AuthRouter
+    @EnvironmentObject private var appContainer: AppContainer
     @State private var path: [AuthRoute] = []
 
     var body: some View {
@@ -245,7 +246,7 @@ private struct AuthEntryView: View {
                     case .signIn:
                         SignInView { path = [.signUp] }
                     case .signUp:
-                        SignUpView { path = [.signIn] }
+                        SignUpView(domains: appContainer.emailDomainChecker) { path = [.signIn] }
                     }
                 }
         }

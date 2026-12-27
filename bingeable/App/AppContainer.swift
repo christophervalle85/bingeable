@@ -21,6 +21,8 @@ final class AppContainer: ObservableObject {
     let usernameGate = AccountUsernameGate()
     /// Emails reset codes and sets new passwords. Unavailable in local-only runs.
     let passwordResetClient: any PasswordResetServing
+    /// Whether the email typed on Create account could receive anything.
+    let emailDomainChecker: any EmailDomainChecking
     /// Deletes accounts, through `SessionManager.deleteAccount`. Unavailable in local-only runs.
     let accountDeletionClient: any AccountDeleting
     let discoverCatalogRepository: (any DiscoverCatalogServing)?
@@ -139,6 +141,14 @@ final class AppContainer: ObservableObject {
         self.passwordResetClient = resetScript?.makeClient() ?? passwordResetClient
 #else
         self.passwordResetClient = passwordResetClient
+#endif
+#if DEBUG
+        // Addresses made up for a test or an emulator account aren't looked up.
+        let usesPracticeAddresses = useLocalOnlySync || AppConfiguration.isRunningUnderXCTest
+            || AppConfiguration.firebaseAuthUseEmulator
+        emailDomainChecker = usesPracticeAddresses ? UITestEmailDomainChecker() : EmailDomainChecker()
+#else
+        emailDomainChecker = EmailDomainChecker()
 #endif
         let accountDeletionClient = useLocalOnlySync
             ? AccountDeletionClient(endpoint: { nil })
