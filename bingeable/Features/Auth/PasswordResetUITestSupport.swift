@@ -116,6 +116,7 @@ final class UITestAuthAdapter: FirebaseAuthAdapting {
         return user.map { _ in "ui-test" }
     }
     func idTokenAfterSignOut(uid _: String) async throws -> String? { nil }
+    func reloadUser() async throws {}
     func signOut() throws { setUser(nil) }
     func sendPasswordReset(email _: String) async throws {}
 

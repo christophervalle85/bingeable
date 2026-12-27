@@ -6,11 +6,15 @@ struct AuthSessionUser: Equatable, Sendable {
     /// True for a Firebase anonymous account. The app uses one only as a
     /// catalog identity; it never counts as a signed-in account.
     let isAnonymous: Bool
+    /// Whether someone has shown that they receive email at the address. As of the sign-in or the
+    /// last `reloadUser()`.
+    let isEmailConfirmed: Bool
 
-    nonisolated init(uid: String, email: String?, isAnonymous: Bool = false) {
+    nonisolated init(uid: String, email: String?, isAnonymous: Bool = false, isEmailConfirmed: Bool = false) {
         self.uid = uid
         self.email = email
         self.isAnonymous = isAnonymous
+        self.isEmailConfirmed = isEmailConfirmed
     }
 }
 
@@ -52,6 +56,9 @@ protocol FirebaseAuthAdapting {
     /// out, which can say why it did. Works once for each sign-out, and never after `signOut()`.
     /// Returns nil when there is nothing to ask with. Errors are the SDK's own, unmapped.
     func idTokenAfterSignOut(uid: String) async throws -> String?
+    /// Asks the server for the current user's address and whether it's confirmed. `currentUser()`
+    /// has the answer afterwards; no auth event is sent. Errors are the SDK's own, unmapped.
+    func reloadUser() async throws
     func signOut() throws
     /// Asks Firebase to email a password reset link. Errors are the SDK's own, unmapped.
     func sendPasswordReset(email: String) async throws
@@ -151,6 +158,11 @@ struct FirebaseAuthAdapter: FirebaseAuthAdapting {
         return try await user.getIDToken(forcingRefresh: true)
     }
 
+    func reloadUser() async throws {
+        guard FirebaseBootstrap.isConfigured, let user = Auth.auth().currentUser else { return }
+        try await user.reload()
+    }
+
     func signOut() throws {
         guard FirebaseBootstrap.isConfigured else {
             return
@@ -175,7 +187,9 @@ struct FirebaseAuthAdapter: FirebaseAuthAdapting {
             return nil
         }
 
-        return AuthSessionUser(uid: user.uid, email: user.email, isAnonymous: user.isAnonymous)
+        return AuthSessionUser(
+            uid: user.uid, email: user.email, isAnonymous: user.isAnonymous, isEmailConfirmed: user.isEmailVerified
+        )
     }
 
 }
@@ -209,6 +223,8 @@ struct FirebaseAuthAdapter: FirebaseAuthAdapting {
     func idTokenAfterSignOut(uid _: String) async throws -> String? {
         nil
     }
+
+    func reloadUser() async throws {}
 
     func signOut() throws {}
 

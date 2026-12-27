@@ -680,6 +680,7 @@ final class FakeAuthAdapter: FirebaseAuthAdapting {
 
     var holdsAnonymousSignIn = false
     var signOutError: Error?
+    var onSignOut: () -> Void = {}
     var holdsEmailSignIn = false
     /// Thrown, in order, by the next `idToken` calls.
     var idTokenErrors: [Error] = []
@@ -706,6 +707,23 @@ final class FakeAuthAdapter: FirebaseAuthAdapting {
     private(set) var receivedPasswords: [String] = []
     /// The uid the next email sign-ins get, instead of one made from the address.
     var signInUID: String?
+    /// The same for single addresses.
+    var signInUIDs: [String: String] = [:]
+    /// Thrown by email sign-ins with these addresses, in order.
+    var signInErrors: [String: [Error]] = [:]
+    /// Addresses passed to `signIn`.
+    private(set) var signInEmails: [String] = []
+    /// Accounts signing in with one of these are confirmed.
+    var confirmedEmails: Set<String> = []
+    /// When true, listeners hear nothing while the uid stays the same, like the real ones.
+    var skipsEventsForSameAccount = false
+    /// What the server has for the account, for the next `reloadUser` calls.
+    var serverUser: AuthSessionUser?
+    /// Thrown, in order, by the next `reloadUser` calls.
+    var reloadErrors: [Error] = []
+    /// Runs during each `reloadUser`, before the answer.
+    var onReload: @MainActor () async -> Void = {}
+    private(set) var reloadCount = 0
     /// Addresses passed to `sendPasswordReset`.
     private(set) var passwordResetEmails: [String] = []
     /// Thrown by the next password reset requests while set.
@@ -742,7 +760,13 @@ final class FakeAuthAdapter: FirebaseAuthAdapting {
 
     func signIn(email: String, password: String) async throws {
         receivedPasswords.append(password)
+        signInEmails.append(email)
         if let emailAuthError { throw emailAuthError }
+        if var errors = signInErrors[email], !errors.isEmpty {
+            let error = errors.removeFirst()
+            signInErrors[email] = errors
+            throw error
+        }
         if holdsEmailSignIn {
             await withCheckedContinuation { continuation in
                 emailGate = continuation
@@ -751,7 +775,9 @@ final class FakeAuthAdapter: FirebaseAuthAdapting {
             }
         }
         log.append("email.signIn")
-        setCurrentAndNotify(AuthSessionUser(uid: signInUID ?? "uid_\(email)", email: email))
+        setCurrentAndNotify(AuthSessionUser(
+            uid: signInUIDs[email] ?? signInUID ?? "uid_\(email)", email: email, isEmailConfirmed: confirmedEmails.contains(email)
+        ))
     }
 
     func signUp(email: String, password: String) async throws {
@@ -802,6 +828,17 @@ final class FakeAuthAdapter: FirebaseAuthAdapting {
         return nil
     }
 
+    func reloadUser() async throws {
+        reloadCount += 1
+        await onReload()
+        if !reloadErrors.isEmpty {
+            let error = reloadErrors.removeFirst()
+            if CatalogCredentialFailure.isStaleUser(error) { setCurrentAndNotify(nil) }
+            throw error
+        }
+        if let serverUser, serverUser.uid == current?.uid { current = serverUser }
+    }
+
     func signOut() throws {
         if let signOutError {
             throw signOutError
@@ -809,6 +846,7 @@ final class FakeAuthAdapter: FirebaseAuthAdapting {
         signOutCount += 1
         log.append("signOut")
         setCurrentAndNotify(nil)
+        onSignOut()
     }
 
     func sendPasswordReset(email: String) async throws {
@@ -854,7 +892,9 @@ final class FakeAuthAdapter: FirebaseAuthAdapting {
     }
 
     func setCurrentAndNotify(_ user: AuthSessionUser?) {
+        let isSameAccount = user?.uid == current?.uid
         current = user
+        if isSameAccount, skipsEventsForSameAccount { return }
         deliver(user)
     }
 
