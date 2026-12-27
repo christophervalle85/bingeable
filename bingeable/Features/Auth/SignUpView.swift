@@ -6,52 +6,46 @@ struct SignUpView: View {
     let showSignIn: () -> Void
 
     @EnvironmentObject private var sessionManager: SessionManager
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var model: CreateAccountModel
+    @FocusState private var focus: CreateAccountModel.Field?
 
-    private enum Field: Hashable { case email, password }
-
-    @State private var email = ""
-    @State private var password = ""
-    /// Field errors show after the first Create account tap, then follow the typing.
-    @State private var showsFieldErrors = false
-    @State private var errorMessage: String?
-    @State private var isLoading = false
-    @FocusState private var focus: Field?
-
-    private var emailProblem: SignUpRules.EmailProblem? {
-        SignUpRules.emailProblem(email)
-    }
-
-    private var passwordProblem: SignUpRules.PasswordProblem? {
-        SignUpRules.passwordProblem(password, email: email)
+    init(domains: any EmailDomainChecking, showSignIn: @escaping () -> Void) {
+        self.showSignIn = showSignIn
+        _model = State(initialValue: CreateAccountModel(domains: domains))
     }
 
     var body: some View {
+        let advice = model.emailAdvice
         ScrollView {
             VStack(alignment: .leading, spacing: 0) {
                 AuthHeader(title: "Create account", subtitle: "Your saved shows sync to every device you sign in on.")
                     .padding(.bottom, 28)
 
                 VStack(alignment: .leading, spacing: 6) {
-                    AuthField(label: "Email") {
-                        AuthEmailInput(email: $email)
+                    AuthField(label: "Email", hasError: advice?.refusal != nil) {
+                        AuthEmailInput(email: $model.email)
                             .focused($focus, equals: .email)
                             .submitLabel(.next)
                             .onSubmit { focus = .password }
                     }
-                    if showsFieldErrors, let emailProblem {
+                    if model.showsFieldErrors, let emailProblem = model.emailProblem {
                         AuthMessage(text: emailProblem.message)
                             .accessibilityIdentifier("auth-email-error")
+                    } else if let advice {
+                        EmailAdviceLine(advice: advice, useSuggestion: useSuggestion)
+                            .disabled(model.isLoading)
                     }
                 }
                 .padding(.bottom, 16)
 
                 AuthNewPasswordField(
-                    password: $password, returnKey: .join,
-                    problem: showsFieldErrors ? passwordProblem?.message : nil,
+                    password: $model.password, returnKey: .join,
+                    problem: model.showsFieldErrors ? model.passwordProblem?.message : nil,
                     focus: $focus, field: .password, onSubmit: submit
                 )
 
-                if let errorMessage {
+                if let errorMessage = model.errorMessage {
                     AuthMessage(text: errorMessage)
                         .accessibilityIdentifier("auth-error")
                         .padding(.top, 12)
@@ -59,14 +53,14 @@ struct SignUpView: View {
 
                 Button(action: submit) {
                     HStack(spacing: 10) {
-                        if isLoading {
+                        if model.isLoading {
                             ProgressView().tint(WatchGuide.paper)
                         }
-                        Text(verbatim: isLoading ? "Creating account" : "Create account")
+                        Text(verbatim: model.isLoading ? "Creating account" : "Create account")
                     }
                 }
-                .buttonStyle(AuthPillButtonStyle(kind: .primary, isBusy: isLoading))
-                .disabled(isLoading)
+                .buttonStyle(AuthPillButtonStyle(kind: .primary, isBusy: model.isLoading))
+                .disabled(model.isLoading)
                 .accessibilityIdentifier("auth-submit")
                 .padding(.top, 12)
 
@@ -78,11 +72,19 @@ struct SignUpView: View {
             .padding(.top, 12)
             .padding(.bottom, 24)
             .frame(maxWidth: .infinity)
+            // It can come while the password is being typed, so the fields slide to make room.
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: advice)
         }
         .scrollDismissesKeyboard(.interactively)
         .authScreenBackground()
         .navigationBarTitleDisplayMode(.inline)
-        .announces(errorMessage)
+        .announces(model.errorMessage)
+        .announcesOnceFocusMoved(advice?.text)
+        .onChange(of: focus) { old, _ in
+            if old == .email { model.emailFieldWasLeft() }
+        }
+        .onAppear { model.pageDidOpen() }
+        .onDisappear { model.pageDidClose() }
     }
 
     private var switchLink: some View {
@@ -104,33 +106,83 @@ struct SignUpView: View {
     }
 
     private func submit() {
-        guard !isLoading else { return }
-        showsFieldErrors = true
-        errorMessage = nil
-        if let problem = emailProblem {
-            focus = .email
-            AccessibilityNotification.Announcement(problem.message).post()
-            return
-        }
-        if let problem = passwordProblem {
-            focus = .password
-            AccessibilityNotification.Announcement(problem.message).post()
-            return
-        }
-        focus = nil
-        isLoading = true
+        guard !model.isLoading else { return }
+        if let problem = model.checkFields() { return show(problem) }
+        // A refused address probably stays refused, so the keyboard stays for correcting it.
+        if model.emailAdvice?.refusal == nil { focus = nil }
         let session = sessionManager
-        let email = SignUpRules.normalizedEmail(email)
-        let password = password
         Task {
-            defer { isLoading = false }
-            do {
-                // Signing in replaces this screen with "Choose your username".
+            // Signing in replaces this screen with "Choose your username".
+            let problem = await model.create { email, password in
+                focus = nil
                 try await session.signUp(email: email, password: password)
-            } catch {
-                errorMessage = error.localizedDescription
             }
+            if let problem { show(problem) }
         }
+    }
+
+    private func show(_ problem: CreateAccountModel.Problem) {
+        focus = problem.field
+        if let announcement = problem.announcement {
+            // The focus moves now, and VoiceOver reads the field too.
+            AccessibilityNotification.Announcement.post(afterOthers: announcement)
+        }
+    }
+
+    private func useSuggestion() {
+        model.useSuggestion()
+        AccessibilityNotification.Announcement("Email changed to \(model.email)").post()
+    }
+}
+
+/// Why the email can't be used, or "Did you mean …?", which is a button as a whole.
+private struct EmailAdviceLine: View {
+    let advice: CreateAccountModel.EmailAdvice
+    let useSuggestion: () -> Void
+
+    var body: some View {
+        if let suggestion = advice.suggestion {
+            Button(action: useSuggestion) {
+                let text = text(suggesting: suggestion)
+                if advice.refusal != nil {
+                    AuthMessage(text: text)
+                } else {
+                    Text(text)
+                        .font(.subheadline)
+                        .multilineTextAlignment(.leading)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+            .buttonStyle(EmailAdviceButtonStyle())
+            .accessibilityLabel(Text(verbatim: advice.text))
+            .accessibilityHint(Text(verbatim: "Changes the email to this address."))
+            .accessibilityIdentifier("auth-email-suggestion")
+        } else {
+            AuthMessage(text: advice.text)
+                .accessibilityIdentifier("auth-email-error")
+        }
+    }
+
+    private func text(suggesting suggestion: String) -> AttributedString {
+        var address = AttributedString(suggestion)
+        address.font = .subheadline.weight(.semibold)
+        address.foregroundColor = WatchGuide.green
+        return AttributedString(advice.lead + " ") + address + AttributedString("?")
+    }
+}
+
+/// A line of text with a 44 pt target, which reaches into the space around it.
+private struct EmailAdviceButtonStyle: ButtonStyle {
+    private let reach = 8.0
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .padding(.vertical, reach)
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
+            .opacity(configuration.isPressed ? 0.6 : 1)
+            .padding(.vertical, -reach)
     }
 }
 

@@ -116,18 +116,20 @@ struct AuthField<Input: View, Accessory: View>: View {
     let note: String?
     let noteSymbol: String?
     let isFocused: Bool
+    let hasError: Bool
     @ViewBuilder let input: Input
     @ViewBuilder let accessory: Accessory
     @FocusState private var isInputFocused: Bool
 
     init(
         label: String, note: String? = nil, noteSymbol: String? = nil, isFocused: Bool = false,
-        @ViewBuilder input: () -> Input, @ViewBuilder accessory: () -> Accessory = { EmptyView() }
+        hasError: Bool = false, @ViewBuilder input: () -> Input, @ViewBuilder accessory: () -> Accessory = { EmptyView() }
     ) {
         self.label = label
         self.note = note
         self.noteSymbol = noteSymbol
         self.isFocused = isFocused
+        self.hasError = hasError
         self.input = input()
         self.accessory = accessory()
     }
@@ -157,7 +159,9 @@ struct AuthField<Input: View, Accessory: View>: View {
                     .onTapGesture { isInputFocused = true }
                     .accessibilityHidden(true)
             }
-            .overlay { shape.strokeBorder(WatchGuide.ink.opacity(isFocused ? 0.55 : 0.22)) }
+            .overlay {
+                shape.strokeBorder(hasError ? AuthStyle.error : WatchGuide.ink.opacity(isFocused ? 0.55 : 0.22))
+            }
         }
     }
 
@@ -240,12 +244,21 @@ struct AuthActionPage<Form: View, Actions: View>: View {
 
 /// An inline message under a form. Errors are rust with a warning symbol; notices are ink.
 struct AuthMessage: View {
-    let text: String
-    var isError = true
+    let text: AttributedString
+    let isError: Bool
+
+    init(text: String, isError: Bool = true) {
+        self.init(text: AttributedString(text), isError: isError)
+    }
+
+    init(text: AttributedString, isError: Bool = true) {
+        self.text = text
+        self.isError = isError
+    }
 
     var body: some View {
         Label {
-            Text(verbatim: text)
+            Text(text)
                 .fixedSize(horizontal: false, vertical: true)
         } icon: {
             Image(systemName: isError ? "exclamationmark.circle.fill" : "envelope")
@@ -533,6 +546,17 @@ extension View {
         onChange(of: message) { _, newValue in
             guard let newValue else { return }
             AccessibilityNotification.Announcement(newValue).post()
+        }
+    }
+
+    /// The same for a message that can come just as the focus moves, when the name of the next
+    /// field would cut it off. One that is gone or replaced by then isn't read.
+    func announcesOnceFocusMoved(_ message: String?) -> some View {
+        task(id: message) {
+            guard let message else { return }
+            try? await Task.sleep(for: .milliseconds(500))
+            guard !Task.isCancelled else { return }
+            AccessibilityNotification.Announcement.post(afterOthers: message)
         }
     }
 
