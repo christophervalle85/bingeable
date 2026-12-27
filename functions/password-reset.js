@@ -1,13 +1,14 @@
 "use strict";
 
-const {randomBytes} = require("node:crypto");
 const {setTimeout: pause} = require("node:timers/promises");
+const {endAddressChanges, lookUp, releaseLock, untilNextSecond} = require("./account-changes");
 const {RequestError, invalid, errorCode, withDeadline, parseBody, bearerToken, tokenError,
   createOutcomeReporter} = require("./account-request");
 const {clientPeer} = require("./client-peer");
 const {isAddress} = require("./reset-mail");
 const {createResetGate} = require("./password-reset-gate");
-const {createPasswordResetStore, keepForReview, newCode, JOBS, RESEND_MS} = require("./password-reset-store");
+const {newCode, CODE, SECRET} = require("./one-time-code");
+const {createPasswordResetStore, keepForReview, JOBS, RESEND_MS} = require("./password-reset-store");
 
 const MIN_PASSWORD_LENGTH = 8;
 const MAX_PASSWORD_BYTES = 1024;
@@ -25,15 +26,13 @@ const COMPLETE_DEADLINES = Object.freeze({updateMs: 12_000, stepMs: 4_000, clean
 // The longest a completion can take.
 const COMPLETE_MS = COMPLETE_DEADLINES.queueMs + NOTICE_TIMEOUT_MS + MAIL_GRACE_MS;
 const FOLLOW_UP_STEP_MS = 10_000;
-const SECOND = 1000;
-// A timer can fire a moment early.
-const TIMER_MARGIN_MS = 10;
+// When to try again after Firebase refused the write for its own reasons. Well
+// within the time a ticket lasts.
+const REFUSED_RETRY_SECONDS = 30;
 const DAILY_SENDS = 30;
 const DEV_DAILY_SENDS = 5;
 const OTHER_ADDRESS = "Password reset account has a different address than the one confirmed";
 
-const SECRET = /^[\w-]{43}$/;
-const CODE = /^\d{8}$/;
 const REFUSED_PASSWORDS = new Set(["auth/invalid-password", "auth/weak-password",
   "auth/password-does-not-meet-requirements"]);
 
@@ -50,13 +49,13 @@ function requireShape(value, pattern) {
 
 /**
  * Who may be sent email, from a comma-separated setting: "*" is everyone, an
- * empty setting is nobody. Production sends 30 emails a day unless
+ * empty setting is nobody. Production sends `defaultSends` emails a day unless
  * `dailySends` says otherwise. Development always needs a list and sends at
  * most 5.
  */
-function recipientPolicy({recipients = "", dailySends, development}) {
+function recipientPolicy({recipients = "", dailySends, development, defaultSends = DAILY_SENDS}) {
   const list = new Set(recipients.split(",").map(entry => entry.trim().toLowerCase()).filter(Boolean));
-  const wanted = Number(dailySends || DAILY_SENDS);
+  const wanted = Number(dailySends || defaultSends);
   return {
     allows: email => (list.has("*") && !development) || list.has(email.toLowerCase()),
     dailySends: development ? Math.min(wanted, DEV_DAILY_SENDS) : wanted,
@@ -65,11 +64,12 @@ function recipientPolicy({recipients = "", dailySends, development}) {
 
 /**
  * The three endpoints and the job worker. `auth` is a function returning
- * the Admin Auth instance. With no mailer or no usable hash key the endpoints
+ * the Admin Auth instance, and `updateAccount` writes a password or address, as
+ * in account-writer.js. With no mailer or no usable hash key the endpoints
  * answer 503, and the app falls back to Firebase's emailed link. `keyHealth`
  * is a probe from caller-identity.js for the ID token keys.
  */
-function createPasswordReset({db, auth, hashKey, mailer, recipients, dailySends, development = true, acceptTokens = true,
+function createPasswordReset({db, auth, updateAccount, hashKey, mailer, recipients, dailySends, development = true, acceptTokens = true,
   keyHealth, log, now = Date.now, sleep = pause, retry, storeTimeoutMs = STORE_TIMEOUT_MS,
   completeDeadlines = COMPLETE_DEADLINES}) {
   const policy = recipientPolicy({recipients, dailySends, development});
@@ -161,29 +161,6 @@ function createPasswordReset({db, auth, hashKey, mailer, recipients, dailySends,
   const canReset = user => user?.disabled === false && Boolean(user.email) &&
     user.providerData.some(({providerId}) => providerId === "password");
 
-  // Null when the account doesn't exist; other Auth errors reject.
-  async function lookUp(find) {
-    try {
-      return await find();
-    } catch (error) {
-      if (error?.code === "auth/user-not-found") return null;
-      throw error;
-    }
-  }
-
-  /**
-   * Ends the account's unconfirmed changes of address. Never log, keep or
-   * return the link. `step` gives each call its time limit.
-   */
-  async function endAddressChanges(email, step) {
-    const replace = async () => {
-      const nobody = randomBytes(16).toString("hex") + "@example.invalid";
-      const link = await step(auth().generateVerifyAndChangeEmailLink(email, nobody));
-      if (!link) throw Object.assign(new Error("Nothing was replaced"), {code: "app/empty-reply"});
-    };
-    await replace().catch(replace);
-  }
-
   /**
    * The steps after a new password: signs the other sessions out, ends pending
    * changes of address, and reads the account again. Never rejects. `moved` says
@@ -192,12 +169,11 @@ function createPasswordReset({db, auth, hashKey, mailer, recipients, dailySends,
   async function finishReset({uid, email, sentTo}, step) {
     const failures = new Map();
     const failed = name => error => { failures.set(name, error); };
-    // Sessions are ended by whole seconds.
-    await sleep(SECOND - now() % SECOND + TIMER_MARGIN_MS);
+    await sleep(untilNextSecond(now()));
     // Each try has its own limit, so none starts after the reply and ends the person's new session.
     const revoke = () => step(auth().revokeRefreshTokens(uid));
     await revoke().catch(revoke).catch(failed("revoke"));
-    await endAddressChanges(email, step).catch(failed("cancel"));
+    await endAddressChanges(auth(), email, step).catch(failed("cancel"));
     const user = await lookUp(() => step(auth().getUser(uid))).catch(failed("read"));
     // The account was deleted in the meantime, which is why the others failed.
     if (user === null) return {deleted: true};
@@ -211,38 +187,51 @@ function createPasswordReset({db, auth, hashKey, mailer, recipients, dailySends,
     const {updateMs, stepMs, cleanUpMs, queueMs} = completeDeadlines;
     const left = ms => Math.max(1, startedAt + ms - performance.now());
     const within = (promise, ms) => withDeadline(promise, left(ms));
-    const step = promise => withDeadline(promise, Math.min(stepMs, left(cleanUpMs)));
+    const stepLeft = () => Math.min(stepMs, left(cleanUpMs));
+    const step = promise => withDeadline(promise, stepLeft());
+    // Sent once, and stopped when its time is up.
+    const write = (uid, properties, timeoutMs) => withDeadline(updateAccount(uid, properties, {timeoutMs}), timeoutMs);
     const {challengeId, ticket, newPassword} = body;
     requireShape(challengeId, SECRET);
     if (Array.from(newPassword).length < MIN_PASSWORD_LENGTH || Buffer.byteLength(newPassword) > MAX_PASSWORD_BYTES) {
       throw new RequestError("weak_password");
     }
     const {call, uid, sentTo} = await stored(store.consume({challengeId, ticket, network}));
-    const user = await lookUp(() => within(auth().getUser(uid), updateMs));
+    // Only once it's known what happened to the account.
+    const release = () => within(releaseLock(db, {uid, call}, retry), queueMs).catch(error => stepFailed("release", error));
+    const unchanged = async error => {
+      await release();
+      throw error;
+    };
+    const user = await lookUp(() => within(auth().getUser(uid), updateMs)).catch(unchanged);
     // The code proved the inbox it was sent to, so the address must still be the account's.
-    if (!canReset(user) || store.addressKey(user.email) !== sentTo) throw new RequestError("start_again");
+    if (!canReset(user) || store.addressKey(user.email) !== sentTo) await unchanged(new RequestError("start_again"));
     const {email} = user;
-    const queueFollowUp = lateWrite => within(store.queueFollowUp({challengeId, uid, sentTo, lateWrite}), queueMs)
+    const queueFollowUp = lateWrite => within(store.queueFollowUp({challengeId, call, uid, sentTo, lateWrite}), queueMs)
       .catch(error => stepFailed("follow_up", error));
     try {
       // One call, so the address can't be confirmed without the new password.
-      await within(auth().updateUser(uid, {password: newPassword, email, emailVerified: true}), updateMs);
+      await write(uid, {password: newPassword, email, emailVerified: true}, left(updateMs));
     } catch (error) {
-      if (error?.code === "auth/user-not-found") throw new RequestError("start_again");
-      if (!REFUSED_PASSWORDS.has(error?.code)) {
+      if (error?.code === "auth/user-not-found") await unchanged(new RequestError("start_again"));
+      const refusedPassword = REFUSED_PASSWORDS.has(error?.code);
+      if (!refusedPassword && !error?.refused) {
         // The password may still have changed, so the ticket stays spent and the rest is done later.
         await queueFollowUp(true);
         throw error;
       }
-      checked(await within(store.release({challengeId, call}), cleanUpMs));
-      throw new RequestError("weak_password");
+      // Nothing was changed, so the ticket works again.
+      await within(store.release({challengeId, call}), cleanUpMs);
+      if (refusedPassword) throw new RequestError("weak_password");
+      stepFailed("complete", error);
+      throw new RequestError("rate_limited", {retryAfter: REFUSED_RETRY_SECONDS});
     }
     // The password has changed from here on, so failures are logged and the reply says so.
     let result = await finishReset({uid, email, sentTo}, step);
     let lateWrite = false;
     if (result.moved) {
       // Changed while the password was. The code proved this address, so it stays the account's.
-      await step(auth().updateUser(uid, {email, emailVerified: true}))
+      await write(uid, {email, emailVerified: true}, stepLeft())
         .then(() => reporter.count("complete.address_set_back"), error => {
           lateWrite = true;
           stepFailed("address", error);
@@ -252,6 +241,7 @@ function createPasswordReset({db, auth, hashKey, mailer, recipients, dailySends,
     const {deleted, moved, signedOut, incomplete} = result;
     if (moved) log.error(OTHER_ADDRESS);
     if (!deleted && (moved || incomplete || lateWrite)) await queueFollowUp(lateWrite);
+    else await release();
     // Nobody is left to tell when the account was deleted.
     if (!deleted && policy.allows(email)) {
       await sendWithin(NOTICE_TIMEOUT_MS, signal => mailer.sendPasswordChanged({to: email, signedOut, signal}))
@@ -276,7 +266,7 @@ function createPasswordReset({db, auth, hashKey, mailer, recipients, dailySends,
     const user = await lookUp(() => step(auth().getUser(uid)));
     if (user) {
       try {
-        if (user.email) await endAddressChanges(user.email, step);
+        if (user.email) await endAddressChanges(auth(), user.email, step);
       } catch (error) {
         // It may never work for a disabled account, so that is reported once.
         if (!user.disabled) throw error;
@@ -290,7 +280,15 @@ function createPasswordReset({db, auth, hashKey, mailer, recipients, dailySends,
         return false;
       }
       if (store.addressKey(user.email ?? "") !== sentTo) {
-        await keepForReview(db, jobId, "other_address", retry);
+        const kept = await keepForReview(db, {id: jobId, uid, reason: "other_address", at: now()}, retry);
+        if (kept === "busy") {
+          reporter.count("follow_up.waiting");
+          return false;
+        }
+        if (kept === "gone") {
+          reporter.count("follow_up.done");
+          return true;
+        }
         log.error(OTHER_ADDRESS);
         reporter.count("follow_up.other_address");
         return true;
@@ -314,7 +312,7 @@ function createPasswordReset({db, auth, hashKey, mailer, recipients, dailySends,
       if (!job) return reporter.count("send.duplicate");
       if (job.expired) {
         if (job.followUp) {
-          await keepForReview(db, jobId, "unfinished", retry);
+          await keepForReview(db, {id: jobId, uid: job.followUp.uid, reason: "unfinished", at: now()}, retry);
           log.error("Password reset follow-up ended without finishing");
           return reporter.count("follow_up.unfinished");
         }

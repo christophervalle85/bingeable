@@ -118,9 +118,10 @@ test("an Auth emulator host outside the emulator refuses every token", async t =
   assert.deepEqual(await call(inside.deleteAccount, token("known")), [200, {status: "deleted"}]);
 });
 
-test("markers expire through a TTL policy, and the fields accounts are found by stay indexed", () => {
+test("markers and email records expire through TTL policies, and the fields accounts are found by stay indexed", () => {
   const {fieldOverrides} = require("../../firebase/firestore.indexes.json");
   const override = (group, field) => fieldOverrides.find(o => o.collectionGroup === group && o.fieldPath === field);
-  assert.equal(override("deletions", "expiresAt")?.ttl, true);
-  for (const group of ["usernames", "passwordResetChallenges", "alertDevices"]) assert.equal(override(group, "uid"), undefined, group);
+  for (const [group, field] of [["deletions", "expiresAt"], ["accountChanges", "expiresAt"], ["emailConfirmations", "purgeAt"],
+    ["emailConfirmationLimits", "purgeAt"]]) assert.equal(override(group, field)?.ttl, true, group);
+  for (const group of ["usernames", "passwordResetChallenges", "passwordResetJobs", "emailConfirmations", "alertDevices"]) assert.equal(override(group, "uid"), undefined, group);
 });

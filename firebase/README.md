@@ -38,12 +38,12 @@ firebase emulators:start --only auth,firestore
 Run the functions and Firestore rules tests against the local emulators from the repository root:
 
 ```bash
-firebase emulators:exec --project demo-bingeable --only auth,firestore "npm --prefix functions test && node firebase/library-rules.test.cjs && node firebase/profile-rules.test.cjs && node firebase/password-reset-rules.test.cjs && node firebase/season-alerts-rules.test.cjs && node scripts/migrate-usernames.test.cjs"
+firebase emulators:exec --project demo-bingeable --only auth,firestore "npm --prefix functions test && node firebase/library-rules.test.cjs && node firebase/profile-rules.test.cjs && node firebase/password-reset-rules.test.cjs && node firebase/email-confirmation-rules.test.cjs && node firebase/season-alerts-rules.test.cjs && node scripts/migrate-usernames.test.cjs"
 ```
 
 The files run with plain `node` because `node --test` can loop forever on Node 22 ([nodejs/node#62693](https://github.com/nodejs/node/issues/62693)). For the same reason `npm test` starts each functions test file on its own (`functions/test/run.cjs`) and stops one that takes more than 5 minutes.
 
-`profile-rules.test.cjs` covers the profile fields on `users/{uid}`, the photo at `users/{uid}/profile/photo`, username claims in `usernames/{name}` and the account deletion marker in `deletions/{uid}`. `password-reset-rules.test.cjs` checks that clients can't read, list or write the password reset records or `config/passwordReset`. `season-alerts-rules.test.cjs` does the same for the phones in `alertDevices`, their used keys and limits, the followed shows in `alertShows`, their schedule and `config/seasonAlerts`. `migrate-usernames.test.cjs` covers the username migration script. It needs the functions dependencies installed (`npm --prefix functions ci`).
+`profile-rules.test.cjs` covers the profile fields on `users/{uid}`, the photo at `users/{uid}/profile/photo`, username claims in `usernames/{name}` and the account deletion marker in `deletions/{uid}`. `password-reset-rules.test.cjs` checks that clients can't read, list or write the password reset records or `config/passwordReset`. `email-confirmation-rules.test.cjs` does the same for the email confirmation records, `accountChanges` and `config/emailConfirmation`. `season-alerts-rules.test.cjs` does the same for the phones in `alertDevices`, their used keys and limits, the followed shows in `alertShows`, their schedule and `config/seasonAlerts`. `migrate-usernames.test.cjs` covers the username migration script. It needs the functions dependencies installed (`npm --prefix functions ci`).
 
 ## Deploy rules/indexes
 
@@ -363,13 +363,13 @@ The steps run in this order, and each one is safe to repeat:
 2. Delete the account's phones in `alertDevices`, so none of them gets another season alert, and its counters in `alertLimits`.
 3. Delete the account's `usernames` documents, which frees the name at once.
 4. Delete `users/{uid}/library` and `users/{uid}/profile`.
-5. Delete the password reset records tied to the account.
+5. Delete the password reset records tied to the account, then its email confirmation records and its document in `accountChanges`.
 6. Repeat steps 2 and 3 for anything written since, then delete `users/{uid}` and everything left under it.
 7. Delete the Auth user.
 
 If a step fails, the answer is `500 {"error":"incomplete"}`. Send the request again and it starts from step 1. The Auth user goes last, so the same person can still sign in to do that. If the account no longer exists, the deletion had finished and only its answer was lost. `503 {"error":"unavailable"}` means this request deleted nothing, though an earlier one may have.
 
-Until `expiresAt`, the rules refuse to create or change anything under `users/{uid}` or to claim a username for that account, so a device that is still signed in can't write data back. Reads, and deletes of shows or the photo document, are still allowed. A marker without `expiresAt` never expires. Password reset and season alerts use the same test (`functions/deletion-marker.js`). Clients can't read or write markers, and a TTL policy on `expiresAt` removes old ones.
+Until `expiresAt`, the rules refuse to create or change anything under `users/{uid}` or to claim a username for that account, so a device that is still signed in can't write data back. Reads, and deletes of shows or the photo document, are still allowed. A marker without `expiresAt` never expires. Password reset, email confirmation and season alerts use the same test (`functions/deletion-marker.js`). Clients can't read or write markers, and a TTL policy on `expiresAt` removes old ones.
 
 ### Deploying it
 
@@ -380,15 +380,17 @@ firebase deploy --only firestore:rules,firestore:indexes --project <project-id>
 firebase deploy --only functions:deleteAccount --project <project-id>
 ```
 
-If password reset is deployed in the project, deploy its four functions again too, so that they read the marker the same way. The app version that offers account deletion comes last.
+If password reset is deployed in the project, deploy its four functions again too, so that they read the marker the same way. The same goes for `sendEmailConfirmation` and `confirmEmail`. The app version that offers account deletion comes last.
 
 ### Logs
 
-`Account deletion finished` gives the number of usernames and reset records removed. `Account deletion step failed` is an error with the step and an error code. The step `verify` means the token couldn't be checked, so this request deleted nothing. `Account deletion outcomes` gives counts by outcome, at most once a minute per instance. None of them contain addresses, usernames or account IDs.
+`Account deletion finished` gives the number of usernames, reset records and email confirmation records removed. `Account deletion step failed` is an error with the step and an error code. The step `verify` means the token couldn't be checked, so this request deleted nothing. `Account deletion outcomes` gives counts by outcome, at most once a minute per instance. None of them contain addresses, usernames or account IDs.
 
 ## Password reset
 
 The app resets a password with an 8-digit code sent by email. `requestPasswordReset` queues an email job, `sendPasswordResetCode` sends the code, `verifyPasswordResetCode` exchanges it for a ticket, and `completePasswordReset` sets the new password and signs the account's sessions out.
+
+Only one thing at a time may change an account's password or address. While a change of address is under way, `completePasswordReset` answers `429` with a wait, and the ticket still works afterwards (see The lock under Confirming and changing an email). A finished reset also closes the account's open codes for confirming or changing its email.
 
 A finished reset also confirms the address and ends pending changes. The code arrived at the account's address, so the account is marked as having a confirmed email. A change of address that was asked for earlier and not confirmed yet stops working. If the address changed while the reset was finishing, it is set back to the one that received the code. This takes at least a second.
 
@@ -461,6 +463,8 @@ These come from the last steps of a reset:
 | Log | Meaning |
 | --- | --- |
 | Step `revoke`, `cancel` or `read` | Signing out the other sessions, ending pending changes of address or reading the account again failed. A follow-up is queued, unless repeating the steps worked. |
+| Step `complete` | The request failed. When Firebase refused to set the password for a reason of its own, nothing changed, the app gets a `429` and the ticket works again. |
+| Step `release` | The lock on the account couldn't be given back. It ends by itself within two minutes. |
 | Step `address` | The address had changed and couldn't be set back. A follow-up is queued. |
 | Step `follow_up` | A follow-up couldn't be queued, or failed and will be tried again. With `app/not-configured`, it waits for the settings to be put right and the functions deployed. For a disabled account a failure is logged once and not tried again. |
 | `Password reset account has a different address than the one confirmed` | An error. Look at the account and check with its owner. When `completePasswordReset` logs it, the job is marked `other_address` only once the follow-up finishes, which can be more than an hour later. |
@@ -484,6 +488,127 @@ With the step `send` (a code) or `notice` (a "password changed" email), the erro
 When Resend is busy, failing or unreachable, the email is tried once more after a second, with the same idempotency key, so that Resend doesn't send it twice. A "password changed" email has three seconds in all, so it often gets one attempt only. No other failure is tried again. After a failed code email the person can tap "Send again", which sends a new code.
 
 If the key, the sender or a quota is the problem, no code can be sent until it is fixed, but the app still says that codes are on their way. Set `enabled` to `false` until then, so that the app offers the link.
+
+## Confirming and changing an email
+
+An account confirms its address, or changes it, with an 8-digit code sent by email. `sendEmailConfirmation` sends the code and `confirmEmail` checks it. Both need an App Check token and the ID token of an email and password account. A code lasts 10 minutes and allows five tries, and only the account's newest code works.
+
+| Request to `sendEmailConfirmation` | What it does |
+| --- | --- |
+| `{"purpose":"confirm"}` | Sends a code to the account's own address. |
+| `{"purpose":"change","email":"…"}` | Sends a code to the new address. The person must have signed in within the last 5 minutes. |
+| `{"challengeId":"…"}`, with `email` for a change | Sends a new code for the same request, a minute after the last one at the earliest. The new address is needed again because only a hash of it is stored. |
+
+A new address is always used in lower case and with its domain in ASCII. After a change, the address that is stored is exactly the one that got the code. The answer is `202` with `challengeId`, `expiresIn` and `resendIn` in seconds, or `200 {"status":"already_confirmed"}`. `confirmEmail` takes `{challengeId, code}`, with `email` for a change, and answers `200` with the `status` `confirmed` or `changed` and the account's `email`.
+
+| Answer | Meaning |
+| --- | --- |
+| `400 invalid_request`, `405`, `415` | The request doesn't have the shape above. |
+| `400 invalid_email` | The address is malformed, or it's the one the account has already. |
+| `401 unauthorized` | A token is missing or no longer valid, or the account doesn't exist. After a finished change this is what the old session gets. |
+| `403 not_allowed`, `403 sign_in_again` | Not an email and password account, or the sign-in is too old to ask for a change. |
+| `409 email_in_use` | Another account has the new address. Only a right code gets this answer, and the code is used up. |
+| `410 expired`, `410 start_again` | The code is over, or it can't be used any more: it was used already, a newer one was sent, or the account changed. Ask for a new one, after the check described below. |
+| `422 wrong_code` | With `attemptsLeft`. |
+| `422 undeliverable_domain` | With `reason`: `missing` when the domain doesn't exist, `no_mail` when it takes no email. |
+| `429 rate_limited` | `retryAfter` says how many seconds to wait, an hour at most. When the wait is longer there is also `tryAgain`: `tomorrow` for up to a day, `later` for more. A code that is still valid works afterwards. |
+| `429 too_many_tries` | The code is over. Ask for a new one. |
+| `503 daily_limit` | The day's emails are used up. Try again tomorrow. |
+| `503 send_failed` | We couldn't confirm that the code email was sent. When this was a code sent again, the earlier code has already stopped working. |
+| `503 unavailable` | Something else failed, or the feature is off. |
+
+When a change stops after the account's sessions were ended, a `409` or `503` also has `signInWith`, and the code is used up. `old` means that the address wasn't changed. `either` means that Firebase didn't say whether it was, so the new address may work or the old one.
+
+A `503 unavailable` of `confirmEmail` without `signInWith` leaves the session as it is, but doesn't say whether the code is used up. The same code can be tried again: a `410 start_again` then means that it is. For the account's own address, reload the account first, because Firebase may have confirmed it after all.
+
+An answer can also get lost on the way:
+
+- After `confirmEmail` for the account's own address, repeating the request answers `410 start_again` although it worked. Reload the account first. If its email is confirmed, it's done; if not, ask for a new code.
+- After `confirmEmail` for a change, no answer at all means the same as `either`. Repeating the request answers `401` or `410` if the change went through. Sign in with the new address, and if that doesn't work, with the old one.
+
+`sendEmailConfirmation` has 45 seconds and `confirmEmail` has 60. The app has to wait longer than that for an answer.
+
+Before a code is sent, the server asks DNS whether the domain exists and takes email. It refuses only on a clear answer: when the lookup is slow or fails, the code is sent.
+
+### What a change does
+
+After a right code, `confirmEmail` ends the account's sessions and its other pending changes of address, writes the new address as confirmed in one call, and tells the old address about it if that one was confirmed. When Firebase doesn't say whether the address was changed, the old one gets an email that says so. The person has to sign in again with the new address. If the sessions or the pending changes can't be ended, the address stays as it is.
+
+Confirming the account's own address signs nobody out.
+
+### The lock
+
+`accountChanges/{uid}` keeps a password reset and a change of address of the same account apart. It is taken in the transaction that uses up the ticket or the code, and lasts two minutes at most. Whoever finds it taken gets `429 rate_limited`, and the ticket or code still works afterwards. It is given back once it's known what happened to the account. Passwords and addresses are written with one request that ends after 8 seconds and is never sent again (`functions/account-writer.js`).
+
+### After a reset by link
+
+App versions that can confirm an email call `endEmailChanges` with `POST {}` after the next password sign-in on the device that asked for the link, and repeat the call until it answers `200 {"status":"ended"}`. This ends the pending changes of the account's address. It needs an App Check token and the ID token of an email and password account. It sends no email, needs no settings and works whatever the switch says.
+
+### Settings
+
+| Key | Where | Purpose |
+| --- | --- | --- |
+| `EMAIL_CONFIRMATION_HASH_KEY` | Secret Manager | Random value of at least 32 bytes, different in each project and different from `PASSWORD_RESET_HASH_KEY`. Changing it ends the open codes and restarts the limits. |
+| `RESEND_API_KEY` | Secret Manager | The same key as for the password reset. |
+| `EMAIL_CONFIRMATION_FROM` | `functions/.env.<project-id>` | The From address, as a plain address without a display name. Its domain must be verified in Resend. Required. |
+| `EMAIL_CONFIRMATION_RECIPIENTS` | `functions/.env.<project-id>` | Comma-separated addresses that may receive email. Empty means nobody. `*` means everyone and works only in `bingeable-prod`. |
+| `EMAIL_CONFIRMATION_DAILY_SENDS` | `functions/.env.<project-id>` | Emails in any 24 hours, 35 if it isn't set. Every project except `bingeable-prod` sends at most 5, whatever is set. |
+| `EMAIL_CONFIRMATION_SUPPORT_ADDRESS` | `functions/.env.<project-id>` | Where to write if a change wasn't yours. The emails to the old address leave it out when it isn't set. |
+
+Requests are rate limited. Every code email counts. One that Resend refused because of the key, the sender, a quota or its own rate limit isn't held against the account or the address. A change from a confirmed address counts two emails before its code is sent, so the one to the old address can always go out.
+
+With the default limits, all projects together stay under Resend's 100 a day. Neither feature can use the other's share. Nothing else should send from the same Resend account.
+
+### The switch
+
+The Firestore document `config/emailConfirmation` turns both endpoints on with the boolean field `enabled: true`. A missing document or any other value means off: they answer 503. A change applies to the next request.
+
+### Turning it on
+
+Each deploy needs approval, development first, and production needs its own. Set up Resend first, as described under Password reset.
+
+1. Deploy the indexes: `firebase deploy --only firestore:indexes --project <project-id>`. This adds the TTL policies on `purgeAt` for `emailConfirmations` and `emailConfirmationLimits`, and on `expiresAt` for `accountChanges`. The rules don't change, because no rule matches these collections.
+2. Set `EMAIL_CONFIRMATION_HASH_KEY` with `firebase functions:secrets:set EMAIL_CONFIRMATION_HASH_KEY --project <project-id>`, and `RESEND_API_KEY` if it isn't set yet.
+3. Add the other settings to `functions/.env.<project-id>`.
+4. Deploy `deleteAccount` first, so that the new records are deleted with an account:
+
+   ```bash
+   firebase deploy --only functions:deleteAccount --project <project-id>
+   ```
+
+5. Deploy the reset's functions with the new ones, so that they use the lock:
+
+   ```bash
+   firebase deploy --only functions:requestPasswordReset,functions:verifyPasswordResetCode,functions:completePasswordReset,functions:sendPasswordResetCode,functions:sendEmailConfirmation,functions:confirmEmail,functions:endEmailChanges --project <project-id>
+   ```
+
+6. Create `config/emailConfirmation` with `enabled` set to `true`.
+7. Confirm and then change the address of a test account from `EMAIL_CONFIRMATION_RECIPIENTS`, and check that the emails arrive and aren't marked as spam.
+
+To turn it off, set `enabled` to `false`. A new secret or `.env` value takes effect only after `sendEmailConfirmation` and `confirmEmail` are deployed again.
+
+### What is stored
+
+Every document is server-only, and none holds an address in plain text.
+
+- `emailConfirmations`: one document for each request, with the account's ID, keyed hashes of the code and the addresses, and times. It goes a day after the last code, or with the account.
+- `emailConfirmationLimits`: the times of recent emails and tries, under keyed hashes. The one for an address that got a code stays for 30 days, also after the account is deleted.
+- `accountChanges`: the lock. It holds a random value and the time it ends.
+
+TTL can take another day or so.
+
+### Logs
+
+`Email confirmation outcomes` and `Pending email changes outcomes` give counts by outcome, at most once a minute per instance. None of the lines contain addresses, codes, links or account IDs.
+
+| Log | Meaning |
+| --- | --- |
+| `Email confirmation emails reached the daily limit` | An error. The day's emails are used up, and no more codes are sent until older ones are 24 hours old. |
+| `Email confirmation emails reached the hourly limit` | A warning. Codes are sent again within the hour. |
+| `Email confirmation is misconfigured` | Names the setting to check. Without a usable hash key, `RESEND_API_KEY` or `EMAIL_CONFIRMATION_FROM` both endpoints answer 503. Without a usable `EMAIL_CONFIRMATION_SUPPORT_ADDRESS` only the sentence in the emails is missing. In production this is logged when it isn't set, too. |
+| `Email change ended without a known result` | An error. Firebase didn't answer, and the address may or may not have changed. The person can sign in with one of the two, and the old address was told if it was confirmed. |
+| `Email confirmation step failed` | An error with the step and an error code. `send` and `notice` are emails, with the codes listed under Password reset. `revoke` and `cancel` are the sessions and pending changes that had to end first. `confirm`, `change` and `read` are calls to Firebase, and `release` is the lock, which then ends by itself. `give_back` is the count of a refused email, which then stays. |
+| `Ending pending email changes failed` | An error of `endEmailChanges`. |
 
 ## Season alerts
 
@@ -521,7 +646,7 @@ Lines hold counts and fixed reasons, never an account, phone, time zone or show.
 
 ## Deploy Cloud Functions
 
-`functions/index.js` defines eleven functions, all in `us-central1`:
+`functions/index.js` defines fourteen functions, all in `us-central1`:
 
 | Function | What it does |
 | --- | --- |
@@ -532,6 +657,8 @@ Lines hold counts and fixed reasons, never an account, phone, time zone or show.
 | `deleteAccount` | Public HTTPS endpoint that deletes the calling account and its data, described under Account deletion. |
 | `requestPasswordReset`, `verifyPasswordResetCode`, `completePasswordReset` | Public HTTPS endpoints for the app's password reset, described under Password reset. |
 | `sendPasswordResetCode` | Runs when a `passwordResetJobs` document is created and emails the code, or finishes a reset whose last steps failed. |
+| `sendEmailConfirmation`, `confirmEmail` | Public HTTPS endpoints that confirm or change an account's address with an emailed code, described under Confirming and changing an email. |
+| `endEmailChanges` | Public HTTPS endpoint that ends an account's pending changes of address, described there too. |
 | `seasonAlerts` | Public HTTPS endpoint where a phone turns its season alerts on or off, described under Season alerts. |
 | `runSeasonAlerts` | Hourly job that sends season alerts and checks the followed shows with TMDB. |
 
@@ -558,7 +685,7 @@ The Firebase CLI resolves every setting the code declares, even when you deploy 
 | `CATALOG_SYNC_LIMIT` | No (60) | Titles per run. It can only lower development's 60, and no other project reads it. |
 | `CATALOG_GENRE_INTAKE`, `DETAIL_CHANGE_INVALIDATION`, `CATALOG_FEED_MEASURE`, `CATALOG_SHOW_EVIDENCE`, `CATALOG_CONTINUE_VISIBLE` | No (false) | Development switches. No other project reads them; production's values are in the table under Settings per project. `CATALOG_FEED_MEASURE` turns on the change-feed measurement described under Catalog job. `CATALOG_SHOW_EVIDENCE` fences captions by each show's own last refresh, also described there; it needs `syncCatalogScheduled`, `searchCatalog` and `showDetail` deployed. |
 
-The password reset settings are listed under Password reset. They aren't needed to deploy the other functions.
+The password reset settings are listed under Password reset, and those for confirming an email under Confirming and changing an email. They aren't needed to deploy the other functions.
 
 The TMDB key is a secret, not a dotenv setting. Set it with `firebase functions:secrets:set TMDB_API_KEY --project <project-id>`.
 

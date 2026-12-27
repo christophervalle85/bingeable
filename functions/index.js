@@ -7,7 +7,9 @@ const {onMessagePublished} = require("firebase-functions/v2/pubsub");
 const {onSchedule} = require("firebase-functions/v2/scheduler");
 const logger = require("firebase-functions/logger");
 const {MAX_BODY_BYTES: ACCOUNT_BODY_BYTES} = require("./account-request");
+const {createAccountWriter} = require("./account-writer");
 const {createBudgetShutoff} = require("./budget-shutoff");
+const {createConfirmationMailer} = require("./confirmation-mail");
 const {createCallerVerifier, defaultKeyHealth, defaultVerifiers, resolveCallerCheckMode} = require("./caller-identity");
 const {createKillSwitch, readKillSwitchDoc, tripKillSwitch} = require("./kill-switch");
 const {createEarlyChecks} = require("./early-request-checks");
@@ -27,6 +29,9 @@ const {createTMDBLimiter} = require("./tmdb-limiter");
 const {createShowDetailStore, tripTMDBBreaker} = require("./show-detail-store");
 const {createShowDetailHandler, createTMDBDetail, limits: {MAX_BODY_BYTES: DETAIL_BODY_BYTES}} = require("./show-detail");
 const {createAccountDeletion} = require("./account-deletion");
+const {createEmailConfirmation} = require("./email-confirmation");
+const {createEndEmailChanges} = require("./end-email-changes");
+const {createDomainCheck} = require("./mail-domain");
 const {createPasswordReset} = require("./password-reset");
 const {createResetMailer} = require("./reset-mail");
 const {createResendTransport} = require("./resend-transport");
@@ -377,6 +382,9 @@ exports.catalogBudgetShutoff = onMessagePublished({
 
 // ---- Accounts ----------------------------------------------------------------
 const adminAuth = () => require("firebase-admin/auth").getAuth();
+// Sets passwords and addresses with the server's own credential.
+const accountWriter = () => createAccountWriter({projectID, credential: () => require("firebase-admin/app").applicationDefault(),
+  emulatorHost: process.env.FIREBASE_AUTH_EMULATOR_HOST});
 // Tokens are not accepted when an Auth emulator host is set, except inside the
 // Functions emulator.
 const acceptTokens = () => !process.env.FIREBASE_AUTH_EMULATOR_HOST || process.env.FUNCTIONS_EMULATOR === "true";
@@ -419,6 +427,7 @@ function passwordReset() {
   resetInstance ??= createPasswordReset({
     db: getFirestore(),
     auth: adminAuth,
+    updateAccount: accountWriter(),
     hashKey: process.env[RESET_HASH_KEY],
     mailer: createResetMailer({
       from: process.env.PASSWORD_RESET_FROM,
@@ -457,6 +466,69 @@ exports.sendPasswordResetCode = onDocumentCreated({
   document: "passwordResetJobs/{jobId}", region: "us-central1", retry: true,
   memory: "256MiB", timeoutSeconds: 60, maxInstances: 2, concurrency: 1, secrets: RESET_SECRETS,
 }, event => passwordReset().sendPasswordResetCode(event.params.jobId));
+
+// ---- Confirming and changing an account's email ------------------------------
+// Has its own switch, `config/emailConfirmation`, and its own settings, which
+// are set up like those of the password reset above:
+//   EMAIL_CONFIRMATION_FROM             the From address
+//   EMAIL_CONFIRMATION_RECIPIENTS       who may be sent email: a comma-separated
+//                                       list, or * outside development
+//   EMAIL_CONFIRMATION_DAILY_SENDS      emails a day: 35 by default, and never
+//                                       more than 5 in development
+//   EMAIL_CONFIRMATION_SUPPORT_ADDRESS  where to write if a change wasn't yours;
+//                                       left out of the email when it isn't set
+const CONFIRMATION_HASH_KEY = "EMAIL_CONFIRMATION_HASH_KEY";
+
+let confirmationInstance;
+function emailConfirmation() {
+  const misconfigured = setting => () => logger.error("Email confirmation is misconfigured: check " + setting);
+  confirmationInstance ??= createEmailConfirmation({
+    db: getFirestore(),
+    auth: adminAuth,
+    updateAccount: accountWriter(),
+    isGenuineApp: appCheckTest(),
+    checkDomain: createDomainCheck(),
+    hashKey: process.env[CONFIRMATION_HASH_KEY],
+    mailer: createConfirmationMailer({
+      from: process.env.EMAIL_CONFIRMATION_FROM,
+      supportAddress: process.env.EMAIL_CONFIRMATION_SUPPORT_ADDRESS,
+      needsSupport: projectID === PRODUCTION_PROJECT,
+      transport: createResendTransport({apiKey: process.env[RESEND_KEY], onInvalidKey: misconfigured(RESEND_KEY)}),
+      onInvalidFrom: misconfigured("EMAIL_CONFIRMATION_FROM"),
+      onInvalidSupport: misconfigured("EMAIL_CONFIRMATION_SUPPORT_ADDRESS"),
+    }),
+    recipients: process.env.EMAIL_CONFIRMATION_RECIPIENTS,
+    dailySends: process.env.EMAIL_CONFIRMATION_DAILY_SENDS,
+    development: projectID !== PRODUCTION_PROJECT,
+    acceptTokens: acceptTokens(),
+    keyHealth: defaultKeyHealth().auth,
+    log: logger,
+  });
+  return confirmationInstance;
+}
+
+// Both times are longer than the deadlines in email-confirmation.js. The app has
+// to wait longer than these for its answer.
+const CONFIRMATION_ENDPOINT = {
+  region: "us-central1", invoker: "public", timeoutSeconds: 45,
+  memory: "256MiB", maxInstances: 2, concurrency: 8, secrets: [CONFIRMATION_HASH_KEY, RESEND_KEY],
+};
+
+exports.sendEmailConfirmation = onRequest(CONFIRMATION_ENDPOINT, early("sendEmailConfirmation", ACCOUNT_BODY_BYTES,
+  (req, res) => emailConfirmation().sendEmailConfirmation(req, res)));
+exports.confirmEmail = onRequest({...CONFIRMATION_ENDPOINT, timeoutSeconds: 60}, early("confirmEmail", ACCOUNT_BODY_BYTES,
+  (req, res) => emailConfirmation().confirmEmail(req, res)));
+
+// Works whatever the switch and the settings say, and holds no secret.
+let endChangesInstance;
+exports.endEmailChanges = onRequest({
+  region: "us-central1", invoker: "public", timeoutSeconds: 20,
+  memory: "256MiB", maxInstances: 1, concurrency: 8,
+}, early("endEmailChanges", ACCOUNT_BODY_BYTES, (req, res) => {
+  endChangesInstance ??= createEndEmailChanges({auth: adminAuth, acceptTokens: acceptTokens(), isGenuineApp: appCheckTest(),
+    keyHealth: defaultKeyHealth().auth, log: logger});
+  return endChangesInstance(req, res);
+}));
 
 // ---- Season alerts -----------------------------------------------------------
 // Off until `config/seasonAlerts` holds `enabled: true`. Turning a phone's

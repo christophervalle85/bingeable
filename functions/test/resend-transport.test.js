@@ -161,6 +161,21 @@ test("without a usable key there is no transport, and the key isn't repeated", (
   assert.equal(typeof createResendTransport({apiKey: KEY + "\n"}), "function");
 });
 
+test("a failure says that the email certainly wasn't sent only when every attempt was refused, and not because of the address", async t => {
+  const server = await resendServer(t);
+  const send = createResendTransport({apiKey: KEY, url: server.url, retryWaitMs: 1, attemptTimeoutMs: 200});
+  const busy = refusal(429, "rate_limit_exceeded");
+  const down = refusal(500, "internal_server_error");
+  for (const [answers, code, refused] of [[[refusal(422, "validation_error")], "mail/refused", false],
+    [[refusal(408, "timeout")], "mail/refused", false], [[busy, refusal(422, "validation_error")], "mail/refused", false],
+    [[refusal(401, "missing_api_key")], "mail/key-refused", true], [[busy, busy], "mail/rate-limited", true],
+    [[down, busy], "mail/rate-limited", false], [[() => {}, busy], "mail/rate-limited", false], [[busy, down], "mail/provider-error", false],
+    [[refusal(409, "concurrent_idempotent_requests")], "mail/in-progress", false]]) {
+    server.answers.push(...answers);
+    await assert.rejects(send(MESSAGE), {code, refused});
+  }
+});
+
 // Last, because it empties the list that fails this file.
 test("tests can't reach Resend or any other machine", async () => {
   assert.deepEqual([refused, unhandled], [[], []]);

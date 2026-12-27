@@ -5,6 +5,7 @@ const {createHmac, randomBytes} = require("node:crypto");
 const test = require("node:test");
 const {Firestore} = require("firebase-admin/firestore");
 const {memoryAuth, memoryFirestore, resetHarness, token, failure, wrong, HASH_KEY, START, PATIENT_DEADLINES} = require("./password-reset-fixture.cjs");
+const {LOCK_MS} = require("../account-changes");
 const {recipientPolicy, errorCode, CODE_MAIL_TIMEOUT_MS} = require("../password-reset");
 const {LONGEST_SEND_MS} = require("../resend-transport");
 const {createResetGate} = require("../password-reset-gate");
@@ -645,6 +646,8 @@ test("nothing is taken back once another reset of the same account has finished"
   h.auth.updateUser = async () => {
     h.auth.updateUser = update;
     const second = await verified(h, "known@example.test");
+    // The first one took so long that its lock has expired.
+    h.clock.now += LOCK_MS;
     assert.equal((await h.complete(second.challengeId, second.ticket, "the second password")).code, 200);
     throw failure("auth/weak-password");
   };
@@ -762,13 +765,14 @@ test("a challenge closed by a later completion can't be reopened", async () => {
   const h = await memory();
   const first = await h.start("known@example.test");
   const {ticket} = (await h.verify(first.challengeId, first.code)).body;
-  // While the first completion is under way, a newer challenge finishes. Then
-  // Firebase refuses the first one's password.
+  // While the first completion is under way, for longer than its lock lasts, a
+  // newer challenge finishes. Then Firebase refuses the first one's password.
   const {getUser} = h.auth;
   h.auth.getUser = async uid => {
     h.auth.getUser = getUser;
     const second = await h.start("known@example.test");
     const verified = await h.verify(second.challengeId, second.code);
+    h.clock.now += LOCK_MS;
     assert.equal((await h.complete(second.challengeId, verified.body.ticket)).code, 200);
     h.auth.fail.updateUser = failure("auth/invalid-password");
     return getUser(uid);

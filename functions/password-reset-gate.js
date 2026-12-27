@@ -1,7 +1,7 @@
 "use strict";
 
 const {wideNetwork} = require("./client-peer");
-const {limited, waitFor} = require("./password-reset-store");
+const {limited, waitFor} = require("./rolling-limits");
 
 const MINUTE = 60_000;
 // Per instance. Each endpoint is deployed as its own service, so in production
