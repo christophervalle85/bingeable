@@ -76,6 +76,7 @@ struct PasswordResetClientTests {
         let complete = StubTransport(status: 200, body: #"{"status":"changed"}"#)
         try await makeClient(complete).complete(challengeID: "ch-1", ticket: "t-1", newPassword: " pass word ")
         let completeRequest = try #require(await complete.requests.first)
+        #expect(completeRequest.timeoutInterval > 45, "The server can take that long and still succeed.")
         #expect(completeRequest.url?.lastPathComponent == "completePasswordReset")
         #expect(try body(of: completeRequest) == ["challengeId": "ch-1", "ticket": "t-1", "newPassword": " pass word "])
     }

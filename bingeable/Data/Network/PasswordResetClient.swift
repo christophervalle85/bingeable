@@ -173,8 +173,8 @@ nonisolated struct PasswordResetClient: PasswordResetServing {
             .complete,
             body: ["challengeId": challengeID, "ticket": ticket, "newPassword": newPassword],
             expectedStatus: 200,
-            // Longer than the server's own 20 s limit, so a slow success isn't cut off.
-            timeout: 30
+            // Longer than the server's own 45 s limit, so a slow success isn't cut off.
+            timeout: 60
         )
         guard reply.status == "changed" else { throw PasswordResetError.invalidResponse }
     }
