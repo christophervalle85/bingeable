@@ -46,11 +46,10 @@ struct SignUpView: View {
                 .padding(.bottom, 16)
 
                 AuthNewPasswordField(
-                    password: $password, submitLabel: .join,
+                    password: $password, returnKey: .join,
                     problem: showsFieldErrors ? passwordProblem?.message : nil,
-                    focus: $focus, field: .password
+                    focus: $focus, field: .password, onSubmit: submit
                 )
-                .onSubmit(submit)
 
                 if let errorMessage {
                     AuthMessage(text: errorMessage)

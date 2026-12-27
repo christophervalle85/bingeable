@@ -400,9 +400,9 @@ private struct PasswordResetNewPasswordStep: View {
                 TextField("Email", text: .constant(model.email))
                     .textContentType(.username)
                     .foregroundStyle(WatchGuide.muted)
-                    .disabled(true)
                     .accessibilityIdentifier("reset-account-email")
             }
+            .disabled(true)
 
             AuthNewPasswordField(
                 password: $model.newPassword, label: "New password", identifier: "reset-new-password",
@@ -410,17 +410,15 @@ private struct PasswordResetNewPasswordStep: View {
                 // keyboard's place whenever this one is empty. No type at all doesn't stop it.
                 restingContentType: .oneTimeCode,
                 problem: model.passwordProblem, focus: $focus, field: .password,
-                onSuggested: { model.confirmation = $0 }
+                onSuggested: { model.confirmation = $0 },
+                onSubmit: { focus = .confirmation }
             )
-            .onSubmit { focus = .confirmation }
 
             VStack(alignment: .leading, spacing: 6) {
                 AuthPasswordField(
                     password: $model.confirmation, label: "Confirm new password", identifier: "reset-confirm-password",
-                    contentType: .password, focus: $focus, field: .confirmation
+                    contentType: .password, returnKey: .go, focus: $focus, field: .confirmation, onSubmit: save
                 )
-                .submitLabel(.go)
-                .onSubmit(save)
                 if let problem = model.mismatchProblem {
                     AuthMessage(text: problem)
                         .accessibilityIdentifier("reset-mismatch")

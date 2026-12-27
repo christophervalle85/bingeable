@@ -79,10 +79,41 @@ final class AuthFlowUITests: WatchGuideUITestCase {
         let shown = app.textFields["auth-password"]
         XCTAssertTrue(shown.waitForExistence(timeout: 5))
         XCTAssertEqual(shown.value as? String, "Late night TV 1", "Not trimmed")
+        // Typing goes on where it was, both ways.
+        app.typeText("2")
+        XCTAssertEqual(shown.value as? String, "Late night TV 12")
+        toggle.tap()
+        XCTAssertTrue(hidden.waitForExistence(timeout: 5))
+        app.typeText("3")
+        toggle.tap()
+        XCTAssertTrue(shown.waitForExistence(timeout: 5))
+        XCTAssertEqual(shown.value as? String, "Late night TV 123", "Hiding it doesn't clear it.")
+        // The cursor stays too.
+        shown.coordinate(withNormalizedOffset: CGVector(dx: 0, dy: 0.5)).tap()
+        toggle.tap()
+        XCTAssertTrue(hidden.waitForExistence(timeout: 5))
+        app.typeText("A")
+        toggle.tap()
+        XCTAssertTrue(shown.waitForExistence(timeout: 5))
+        XCTAssertEqual(shown.value as? String, "ALate night TV 123")
         XCTAssertEqual(app.descendants(matching: .any).matching(identifier: "auth-password-strength").firstMatch.label,
                        "Password strength: Strong")
         toggle.tap()
         XCTAssertTrue(app.secureTextFields["auth-password"].waitForExistence(timeout: 5))
+    }
+
+    func testATapAnywhereInTheBoxStartsTyping() {
+        let app = openWelcome()
+        app.buttons["auth-create-account"].tap()
+        let email = app.textFields["auth-email"], password = app.secureTextFields["auth-password"]
+        XCTAssertTrue(email.waitForExistence(timeout: 5))
+        // Above and below the text, but inside the 48 pt box around it.
+        for (field, isAbove) in [(password, true), (email, false), (password, false), (email, true)] {
+            field.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: isAbove ? 0 : 1))
+                .withOffset(CGVector(dx: 0, dy: isAbove ? -8 : 8)).tap()
+            let typing = XCTNSPredicateExpectation(predicate: NSPredicate(format: "hasKeyboardFocus == true"), object: field)
+            XCTAssertEqual(XCTWaiter.wait(for: [typing], timeout: 5), .completed, "\(field), above: \(isAbove)")
+        }
     }
 
     func testTheStrongPasswordPanelOpensOnlyWhenAskedFor() {
@@ -91,7 +122,8 @@ final class AuthFlowUITests: WatchGuideUITestCase {
         let email = app.textFields["auth-email"]
         XCTAssertTrue(email.waitForExistence(timeout: 5))
         email.tap()
-        email.typeText("viewer@example.com")
+        // A new one each time: iOS asks about updating a password it has saved from an earlier run.
+        email.typeText("viewer\(Int(Date().timeIntervalSince1970))@example.com")
         let password = app.secureTextFields["auth-password"]
         password.tap()
         let fill = app.buttons["Fill Strong Password"]
@@ -117,21 +149,17 @@ final class AuthFlowUITests: WatchGuideUITestCase {
         capture("Create account, strong password suggested", app, wholeScreen: true)
 
         // Closed, it gives the keyboard back, and the eye still works on what is typed then.
-        app.buttons["Close"].tap()
-        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5))
+        closePasswordPanel(app)
         password.typeText("abc 123")
-        app.buttons["auth-password-visibility"].tap()
-        // The eye swaps one field for another, which iOS can take for a finished form.
-        dismissSavePasswordPrompt(app)
+        tapPasswordEye(app)
         let shown = app.textFields["auth-password"]
         XCTAssertTrue(shown.waitForExistence(timeout: 5))
         email.tap()
         XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5))
         XCTAssertEqual(shown.value as? String, "abc 123")
-        app.buttons["auth-password-visibility"].tap()
-        dismissSavePasswordPrompt(app)
+        tapPasswordEye(app)
         XCTAssertTrue(password.waitForExistence(timeout: 5))
-        password.tap()
+        expectStaysHidden(password, in: app)
         password.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: 7))
         XCTAssertTrue(suggest.waitForExistence(timeout: 5))
         suggest.tap()
@@ -142,14 +170,59 @@ final class AuthFlowUITests: WatchGuideUITestCase {
         capture("Create account, strong password filled", app, wholeScreen: true)
 
         // Shown to be copied, it stays so when another field is tapped.
-        app.buttons["auth-password-visibility"].tap()
-        dismissSavePasswordPrompt(app)
+        tapPasswordEye(app)
         XCTAssertTrue(shown.waitForExistence(timeout: 5))
         email.tap()
         XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5))
         XCTAssertTrue(shown.exists)
         XCTAssertGreaterThan((shown.value as? String)?.count ?? 0, 8)
         capture("Create account, strong password shown", app)
+        // iOS's cover over a password it filled in would take no typing.
+        let filled = shown.value as? String
+        shown.tap()
+        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5))
+        app.typeText(XCUIKeyboardKey.delete.rawValue)
+        XCTAssertEqual((shown.value as? String)?.count, (filled?.count ?? 0) - 1)
+        tapPasswordEye(app)
+        expectStaysHidden(password, in: app)
+    }
+
+    func testAPastedPasswordStaysHidden() {
+        let app = openWelcome()
+        app.buttons["auth-create-account"].tap()
+        let email = app.textFields["auth-email"], password = app.secureTextFields["auth-password"]
+        XCTAssertTrue(app.buttons["auth-password-suggest"].waitForExistence(timeout: 5))
+        app.buttons["auth-password-suggest"].tap()
+        XCTAssertTrue(app.buttons["Fill Strong Password"].waitForExistence(timeout: 5))
+        closePasswordPanel(app)
+        // In place of iOS's own suggestion.
+        paste("Late night TV 1", into: password, app: app)
+        XCTAssertTrue(app.descendants(matching: .any).matching(identifier: "auth-password-strength").firstMatch
+            .waitForExistence(timeout: 5))
+        email.tap()
+        expectStaysHidden(password, in: app)
+
+        tapPasswordEye(app)
+        let shown = app.textFields["auth-password"]
+        XCTAssertTrue(shown.waitForExistence(timeout: 5))
+        XCTAssertEqual(shown.value as? String, "Late night TV 1")
+        email.tap()
+        tapPasswordEye(app)
+        expectStaysHidden(password, in: app)
+    }
+
+    func testForgotPasswordDoesNotOfferToSaveWhatWasTyped() {
+        let app = openWelcome()
+        app.buttons["auth-sign-in"].tap()
+        let email = app.textFields["auth-email"], password = app.secureTextFields["auth-password"]
+        XCTAssertTrue(email.waitForExistence(timeout: 5))
+        email.tap()
+        email.typeText("viewer@example.com")
+        password.tap()
+        password.typeText("not this one")
+        app.buttons["auth-forgot-password"].tap()
+        XCTAssertTrue(app.textFields["reset-email"].waitForExistence(timeout: 5))
+        expectNoSavePasswordPrompt(app)
     }
 
     func testPasswordCanBeShownAndHidden() {
@@ -217,6 +290,16 @@ final class AuthFlowUITests: WatchGuideUITestCase {
         back(app)
         XCTAssertTrue(app.buttons["auth-create-account"].waitForExistence(timeout: 6))
         return app
+    }
+
+    /// Gives the keyboard back. A tap while the panel is still on its way up is lost.
+    private func closePasswordPanel(_ app: XCUIApplication, line: UInt = #line) {
+        let close = app.buttons["Close"], keyboard = app.keyboards.firstMatch
+        for _ in 0..<3 where !keyboard.exists {
+            if close.exists { close.tap() }
+            _ = keyboard.waitForExistence(timeout: 3)
+        }
+        XCTAssertTrue(keyboard.exists, line: line)
     }
 
     private func title(in app: XCUIApplication, is text: String) -> Bool {

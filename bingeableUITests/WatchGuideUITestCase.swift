@@ -82,6 +82,39 @@ class WatchGuideUITestCase: XCTestCase {
         }
     }
 
+    /// Taps the eye beside a password. iOS must not take that for a finished form: it would close
+    /// the keyboard, and ask to save what is still being typed.
+    func tapPasswordEye(_ app: XCUIApplication, file: StaticString = #filePath, line: UInt = #line) {
+        let hadKeyboard = app.keyboards.firstMatch.exists
+        app.buttons["auth-password-visibility"].tap()
+        expectNoSavePasswordPrompt(app, file: file, line: line)
+        XCTAssertEqual(app.keyboards.firstMatch.exists, hadKeyboard, file: file, line: line)
+    }
+
+    func expectNoSavePasswordPrompt(_ app: XCUIApplication, file: StaticString = #filePath, line: UInt = #line) {
+        for owner in [app, XCUIApplication(bundleIdentifier: "com.apple.springboard")] {
+            XCTAssertFalse(owner.buttons["Not Now"].waitForExistence(timeout: 2), file: file, line: line)
+        }
+    }
+
+    /// Pastes into a field that is empty.
+    func paste(_ text: String, into field: XCUIElement, app: XCUIApplication, line: UInt = #line) {
+        UIPasteboard.general.string = text
+        let paste = app.menuItems["Paste"]
+        field.press(forDuration: 1.2)
+        if !paste.waitForExistence(timeout: 3) { field.tap() }
+        XCTAssertTrue(paste.waitForExistence(timeout: 5), line: line)
+        paste.tap()
+    }
+
+    /// Taps a password that was hidden again. iOS can show it then, whatever the eye says.
+    func expectStaysHidden(_ password: XCUIElement, in app: XCUIApplication, file: StaticString = #filePath, line: UInt = #line) {
+        XCTAssertTrue(password.waitForExistence(timeout: 5), file: file, line: line)
+        password.tap()
+        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5), file: file, line: line)
+        XCTAssertFalse(password.waitForNonExistence(timeout: 2), "It shows.", file: file, line: line)
+    }
+
     /// `wholeScreen` also shows what isn't the app's own, such as the keyboard.
     func capture(_ name: String, _ app: XCUIApplication, wholeScreen: Bool = false) {
         let attachment = XCTAttachment(screenshot: wholeScreen ? XCUIScreen.main.screenshot() : app.screenshot())

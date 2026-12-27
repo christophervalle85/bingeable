@@ -118,6 +118,7 @@ struct AuthField<Input: View, Accessory: View>: View {
     let isFocused: Bool
     @ViewBuilder let input: Input
     @ViewBuilder let accessory: Accessory
+    @FocusState private var isInputFocused: Bool
 
     init(
         label: String, note: String? = nil, noteSymbol: String? = nil, isFocused: Bool = false,
@@ -143,12 +144,19 @@ struct AuthField<Input: View, Accessory: View>: View {
             HStack(spacing: 4) {
                 input
                     .font(.body)
+                    .focused($isInputFocused)
                     .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
                 accessory
             }
             .padding(.leading, 14)
             .padding(.trailing, 4)
-            .background(Color.white.opacity(0.5), in: shape)
+            .background {
+                // The input itself is only as tall as its text; a tap anywhere in the box counts.
+                shape.fill(Color.white.opacity(0.5))
+                    .contentShape(shape)
+                    .onTapGesture { isInputFocused = true }
+                    .accessibilityHidden(true)
+            }
             .overlay { shape.strokeBorder(WatchGuide.ink.opacity(isFocused ? 0.55 : 0.22)) }
         }
     }
@@ -377,33 +385,30 @@ struct AuthPasswordField<Focus: Hashable>: View {
     /// Also names the show/hide button, with "-visibility" added.
     var identifier = "auth-password"
     let contentType: UITextContentType
+    /// What the field is for once its text was shown, if that is something else.
+    var contentTypeOnceShown: UITextContentType?
     var prompt: String = ""
+    let returnKey: UIReturnKeyType
     let focus: FocusState<Focus?>.Binding
     let field: Focus
+    var onPaste: () -> Void = {}
+    let onSubmit: () -> Void
 
     @State private var isRevealed = false
+    @State private var wasShown = false
+    @State private var fieldID = 0
 
     var body: some View {
         AuthField(label: label) {
-            Group {
-                if isRevealed {
-                    TextField(label, text: $password, prompt: promptText)
-                        .autocorrectionDisabled()
-                        .textInputAutocapitalization(.never)
-                } else {
-                    SecureField(label, text: $password, prompt: promptText)
-                }
-            }
-            .textContentType(contentType)
+            PasswordTextField(
+                text: $password, label: label, prompt: prompt, identifier: identifier,
+                contentType: wasShown ? contentTypeOnceShown ?? contentType : contentType,
+                isRevealed: isRevealed, returnKey: returnKey, onPaste: onPaste, onSubmit: onSubmit
+            )
+            .id(fieldID)
             .focused(focus, equals: field)
-            .accessibilityIdentifier(identifier)
         } accessory: {
-            Button {
-                let wasFocused = focus.wrappedValue == field
-                isRevealed.toggle()
-                // Swapping the field drops focus; give it back.
-                if wasFocused { focus.wrappedValue = field }
-            } label: {
+            Button(action: toggle) {
                 Image(systemName: isRevealed ? "eye.slash" : "eye")
                     .font(.body)
                     // Bigger than this it no longer fits its 44 pt button.
@@ -418,8 +423,18 @@ struct AuthPasswordField<Focus: Hashable>: View {
         }
     }
 
-    private var promptText: Text {
-        Text(verbatim: prompt).foregroundStyle(WatchGuide.muted)
+    private func toggle() {
+        isRevealed.toggle()
+        guard !password.isEmpty, !wasShown else { return }
+        wasShown = true
+        // iOS 26 puts a cover over a password it filled in, which only a new field is without.
+        // iOS 27 doesn't. When the field is replaced, iOS offers to update the password if it has
+        // one saved for that email.
+        if #unavailable(iOS 27), contentType == .newPassword {
+            let wasFocused = focus.wrappedValue == field
+            fieldID += 1
+            if wasFocused { focus.wrappedValue = field }
+        }
     }
 }
 
@@ -429,7 +444,7 @@ struct AuthNewPasswordField<Focus: Hashable>: View {
     @Binding var password: String
     var label = "Password"
     var identifier = "auth-password"
-    var submitLabel = SubmitLabel.next
+    var returnKey = UIReturnKeyType.next
     /// What the field is for while no suggestion is asked for.
     var restingContentType = UITextContentType.password
     /// What is wrong with the password, once errors show.
@@ -438,10 +453,15 @@ struct AuthNewPasswordField<Focus: Hashable>: View {
     let field: Focus
     /// Called with a password that iOS filled in, which nobody has typed and could repeat.
     var onSuggested: (String) -> Void = { _ in }
+    let onSubmit: () -> Void
 
     /// The panel belongs to a field for new passwords, so this is one only while it is asked for.
     @State private var isSuggesting = false
-    /// iOS only looks at what a field is for when the field is new, so the field is replaced then.
+    /// Whether the password was typed or pasted after all. iOS takes what is in a field for new
+    /// passwords for its own suggestion, and can show it on coming back to the field, even when
+    /// it's hidden. So the field stops being one then, and also once its text was shown.
+    @State private var isTyped = false
+    /// iOS only opens the panel for a field that is new, so the field is replaced then.
     /// Never with text in it: iOS would take that for a finished form, and offer to save it.
     @State private var fieldID = 0
 
@@ -449,11 +469,12 @@ struct AuthNewPasswordField<Focus: Hashable>: View {
         VStack(alignment: .leading, spacing: 6) {
             AuthPasswordField(
                 password: $password, label: label, identifier: identifier,
-                contentType: isSuggesting ? .newPassword : restingContentType,
-                prompt: "At least \(SignUpRules.minPasswordLength) characters", focus: focus, field: field
+                contentType: isSuggesting && !isTyped ? .newPassword : restingContentType,
+                contentTypeOnceShown: restingContentType,
+                prompt: "At least \(SignUpRules.minPasswordLength) characters", returnKey: returnKey, focus: focus, field: field,
+                onPaste: { isTyped = true }, onSubmit: onSubmit
             )
             .id(fieldID)
-            .submitLabel(submitLabel)
             if let problem {
                 AuthMessage(text: problem)
                     .accessibilityIdentifier("\(identifier)-error")
@@ -474,12 +495,14 @@ struct AuthNewPasswordField<Focus: Hashable>: View {
             if old == field, isSuggesting, password.isEmpty { replaceField(suggesting: false) }
         }
         .onChange(of: password) { old, new in
-            if isSuggesting, old.isEmpty, new.count > 1 { onSuggested(new) }
+            guard isSuggesting else { return }
+            if old.isEmpty, new.count > 1, !isTyped { onSuggested(new) } else { isTyped = true }
         }
     }
 
     private func replaceField(suggesting: Bool) {
         isSuggesting = suggesting
+        isTyped = false
         fieldID += 1
     }
 
