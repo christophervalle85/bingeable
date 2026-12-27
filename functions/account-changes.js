@@ -45,6 +45,17 @@ async function readLock(tx, db, uid, at) {
   };
 }
 
+/**
+ * Finds the account's open codes inside a transaction. `close()` ends them; it
+ * writes, so it comes after every read.
+ */
+async function closeConfirmations(tx, db, uid, at) {
+  const {docs} = await tx.get(db.collection(CONFIRMATIONS).where("uid", "==", uid));
+  return {close: () => {
+    for (const doc of docs) if (doc.data().closedAt === null) tx.set(doc.ref, {closedAt: at, codeHash: null}, {merge: true});
+  }};
+}
+
 /** `release` from `readLock`, in a transaction of its own. */
 function releaseLock(db, {uid, call}, retry = {}) {
   return withTransientRetry(() => db.runTransaction(async tx => (await readLock(tx, db, uid, 0)).release(call), TRANSACTION),
@@ -77,4 +88,5 @@ async function lookUp(find) {
   }
 }
 
-module.exports = {readLock, releaseLock, lockRef, untilNextSecond, endAddressChanges, lookUp, LOCKS, LOCK_MS, CONFIRMATIONS};
+module.exports = {readLock, releaseLock, lockRef, closeConfirmations, untilNextSecond, endAddressChanges, lookUp, LOCKS, LOCK_MS,
+  CONFIRMATIONS};

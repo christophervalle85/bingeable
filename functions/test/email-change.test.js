@@ -8,11 +8,13 @@ const {randomBytes} = require("node:crypto");
 const test = require("node:test");
 const {Firestore} = require("firebase-admin/firestore");
 const {CONFIRMATIONS, LOCKS, LOCK_MS} = require("../account-changes");
+const {createAccountDeletion} = require("../account-deletion");
 const {CONFIRM_MS, SEND_MS, CODE_MAIL_TIMEOUT_MS} = require("../email-confirmation");
+const {LIMITS} = require("../email-confirmation-store");
 const {JOBS} = require("../password-reset-store");
 const {LONGEST_SEND_MS} = require("../resend-transport");
 const {harness, failure, PATIENT_TIMES, ANA, OTHER} = require("./email-confirmation-fixture.cjs");
-const {memoryFirestore, resetHarness, wrong, START} = require("./password-reset-fixture.cjs");
+const {memoryFirestore, resetHarness, token, wrong, START} = require("./password-reset-fixture.cjs");
 
 const offline = /^127\.0\.0\.1:\d+$/.test(process.env.FIRESTORE_EMULATOR_HOST ?? "");
 const MINUTE = 60_000;
@@ -380,17 +382,24 @@ both("a reset that comes during a change waits, and then finds another address",
   assert.deepEqual([h.account.email, h.account.password], [NEW, "old password"]);
 });
 
-both("a change that comes during a reset waits, and its session is over afterwards", async h => {
+both("a change that comes during a reset can't start, and its session is over afterwards", async h => {
   const reset = await withReset(h);
   const right = await h.start({}, NEW);
   const signedInAt = Math.floor(h.clock.now / 1000);
-  let during;
+  const during = [];
+  let next;
   const {revokeRefreshTokens} = h.auth;
-  h.auth.revokeRefreshTokens = async uid => { during = await h.confirm(right); return revokeRefreshTokens(uid); };
+  h.auth.revokeRefreshTokens = async uid => {
+    during.push(await h.confirm(right));
+    // Nor with a code asked for since the reset began.
+    next = await h.start(network(60), OTHER);
+    during.push(await h.confirm(next));
+    return revokeRefreshTokens(uid);
+  };
   assert.deepEqual(await reset.finish(), [200, {status: "changed"}]);
   h.auth.revokeRefreshTokens = revokeRefreshTokens;
-  assert.deepEqual(errorOf(during), [429, "rate_limited"]);
-  assert.deepEqual(await h.confirm(right, {signedInAt}), [401, {error: "unauthorized"}]);
+  assert.deepEqual(during.map(errorOf), [[410, "start_again"], [429, "rate_limited"]]);
+  for (const code of [right, next]) assert.deepEqual(await h.confirm(code, {signedInAt}), [401, {error: "unauthorized"}]);
   assert.deepEqual([h.account.email, h.account.password], [ANA, "a new password"]);
 });
 
@@ -410,6 +419,37 @@ test("of a reset and a change at the same moment exactly one wins, whichever sta
     assert.deepEqual([h.account.email, h.account.password], won[0] ? [ANA, "a new password"] : [NEW, "old password"]);
   }
   assert.equal(winners.size, 2);
+});
+
+both("a finished reset closes the account's open codes, and nobody else's", async h => {
+  const reset = await withReset(h);
+  const right = await h.start({}, NEW);
+  const other = await h.start({uid: "cleo", ...network(1)});
+  assert.deepEqual(await reset.finish(), [200, {status: "changed"}]);
+  // Even for a session that began after it.
+  assert.deepEqual(await h.confirm(right), START_AGAIN);
+  assert.equal((await h.confirm(other, {uid: "cleo"}))[0], 200);
+  assert.equal((await h.all(CONFIRMATIONS)).filter(({codeHash}) => codeHash !== null).length, 0);
+  assert.equal(h.account.email, ANA);
+}, {users: [{uid: "ana", email: ANA}, {uid: "cleo", email: "cleo@example.test", emailVerified: false}]});
+
+test("a reset's follow-up waits for a change under way instead of reporting its address", async () => {
+  const h = await harness();
+  const reset = await withReset(h);
+  h.auth.fail.generateVerifyAndChangeEmailLink = failure("auth/internal-error");
+  assert.deepEqual(await reset.finish(), [200, {status: "changed"}]);
+  h.auth.fail = {};
+  const right = await h.start({}, NEW);
+  const {updateUser} = h.auth;
+  let during;
+  h.auth.updateUser = async (...args) => {
+    await updateUser(...args);
+    during = await reset.work().then(() => "done", ({message}) => message);
+  };
+  assert.deepEqual(await h.confirm(right), CHANGED);
+  assert.equal(during, "Password reset email job will be tried again");
+  assert.deepEqual(await reset.jobs(), []);
+  assert.equal(reset.logs.some(({message}) => /different address/.test(message)), false);
 });
 
 test("two changes of one account at the same moment: one wins and the other is told to wait or start again", async () => {
@@ -452,6 +492,43 @@ test("an account deleted during a change answers 401 and leaves nothing to undo"
     assert.deepEqual([await h.all(LOCKS), h.outbox.length, h.auth.accounts.has("ana")], [[], 1, false]);
   }
 });
+
+test("a deletion that runs in the middle of a change leaves no account and no record", async () => {
+  for (const name of ["getUserByEmail", "revokeRefreshTokens", "updateUser"]) {
+    const h = await harness({users: confirmed});
+    const right = await h.start({}, NEW);
+    const remove = createAccountDeletion({db: h.db, auth: () => h.auth, keyHealth: {healthy: async () => true}, now: () => h.clock.now,
+      log: {info() {}, error() {}}});
+    // The deletion's own request was let in before the change ended the session.
+    const authorization = token("ana", "password", Math.floor(h.clock.now / 1000) + 60);
+    const run = h.auth[name];
+    let deleted;
+    h.auth[name] = async (...args) => {
+      h.auth[name] = run;
+      deleted = (await h.post("deleteAccount", {confirm: "delete-account"}, {via: {deleteAccount: remove}, headers: {authorization}}))[0];
+      return run(...args);
+    };
+    assert.equal((await h.confirm(right))[0], 401, name);
+    assert.equal(deleted, 200, name);
+    assert.deepEqual([await h.all(CONFIRMATIONS), await h.all(LOCKS), h.auth.accounts.has("ana"), h.outbox.length], [[], [], false, 1], name);
+    // What the address used of its limits stays.
+    assert.ok((await h.all(LIMITS)).length > 0);
+  }
+});
+
+both("an address's limit outlives the account", async h => {
+  const ask = i => {
+    h.auth.accounts.set("again" + i, {uid: "again" + i, email: ANA, emailVerified: false});
+    return h.send({purpose: "confirm"}, {uid: "again" + i, ...network(i)});
+  };
+  const remove = createAccountDeletion({db: h.db, auth: () => h.auth, keyHealth: {healthy: async () => true}, now: () => h.clock.now,
+    log: {info() {}, error() {}}});
+  for (let i = 0; i < 3; i++) {
+    assert.equal((await ask(i))[0], 202);
+    assert.equal((await h.post("deleteAccount", {confirm: "delete-account"}, {uid: "again" + i, via: {deleteAccount: remove}}))[0], 200);
+  }
+  assert.deepEqual(errorOf(await ask(3)), [429, "rate_limited"]);
+}, {users: confirmed.slice(1)});
 
 test("links, addresses, codes and account IDs stay out of logs, answers and stored records", async () => {
   const h = await harness({users: confirmed});

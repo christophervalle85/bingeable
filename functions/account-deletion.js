@@ -2,6 +2,7 @@
 
 const {RequestError, invalid, errorCode, withDeadline, parseBody, bearerToken, tokenError,
   createOutcomeReporter} = require("./account-request");
+const {CONFIRMATIONS, lockRef} = require("./account-changes");
 const {clientPeer} = require("./client-peer");
 const {markerRef, newMarker} = require("./deletion-marker");
 const {withTransientRetry} = require("./firestore-retry");
@@ -80,6 +81,13 @@ function createAccountDeletion({db, auth, keyHealth, acceptTokens = true, log, n
         const {job} = doc.data();
         return job ? [doc.ref, db.collection(JOBS).doc(job)] : [doc.ref];
       }));
+    // The codes sent to confirm or change the address, and the record that keeps
+    // two changes of the account apart.
+    const deleteConfirmations = () => deleteFound(async tx => {
+      const {docs} = await tx.get(db.collection(CONFIRMATIONS).where("uid", "==", uid));
+      const lock = await tx.get(lockRef(db, uid));
+      return [...docs.map(doc => doc.ref), ...(lock.exists ? [lock.ref] : [])];
+    });
     // The account's phones, and what it used of the daily limits.
     const deleteSeasonAlerts = () => deleteFound(async tx => {
       const {docs} = await tx.get(db.collection(DEVICES).where("uid", "==", uid));
@@ -93,6 +101,7 @@ function createAccountDeletion({db, auth, keyHealth, acceptTokens = true, log, n
       ["library", () => db.recursiveDelete(user.collection("library"))],
       ["profile", () => db.recursiveDelete(user.collection("profile"))],
       ["resets", deleteResets],
+      ["confirmations", deleteConfirmations],
       // Again, for writes that were on their way when the marker was written.
       ["usernames_again", releaseUsernames],
       ["season_alerts_again", deleteSeasonAlerts],

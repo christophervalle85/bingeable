@@ -1,7 +1,7 @@
 "use strict";
 
 const {createHmac} = require("node:crypto");
-const {readLock} = require("./account-changes");
+const {closeConfirmations, readLock} = require("./account-changes");
 const {isLiveMarker, markerRef} = require("./deletion-marker");
 const {withTransientRetry} = require("./firestore-retry");
 const {newCode, newSecret, same} = require("./one-time-code");
@@ -210,6 +210,7 @@ function createPasswordResetStore(db, {hashKey, dailySends, now = Date.now, retr
         .map(([field, value]) => tx.get(db.collection(CHALLENGES).where(field, "==", value))));
       const others = new Map(found.flatMap(({docs}) => docs).map(doc => [doc.id, doc]));
       others.delete(ref.id);
+      const confirmations = await closeConfirmations(tx, db, data.uid, at);
       // The "password changed" email counts towards the day's sends and the limit
       // on new requests, but is never held back.
       const daily = await readLimits(tx, [requests, sends], at);
@@ -220,6 +221,7 @@ function createPasswordResetStore(db, {hashKey, dailySends, now = Date.now, retr
         tx.set(other.ref, {closedAt: other.data().closedAt ?? at, closedBy: null, codeHash: null}, {merge: true});
       }
       tx.set(ref, {closedAt: at, closedBy: call, codeHash: null}, {merge: true});
+      confirmations.close();
       lock.take(call);
       return consumed();
     });

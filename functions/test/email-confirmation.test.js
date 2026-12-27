@@ -10,7 +10,8 @@ const {Firestore} = require("firebase-admin/firestore");
 const {CONFIRMATIONS, LOCKS} = require("../account-changes");
 const {createConfirmationMailer} = require("../confirmation-mail");
 const {recipientPolicy} = require("../password-reset");
-const {LIMITS, SWITCH_DOC} = require("../email-confirmation-store");
+const {createEmailConfirmationStore, LIMITS, SWITCH_DOC} = require("../email-confirmation-store");
+const {createPasswordResetStore} = require("../password-reset-store");
 const {createResendTransport} = require("../resend-transport");
 const {harness, failure, CONFIRM_KEY, ANA, OTHER} = require("./email-confirmation-fixture.cjs");
 const {memoryFirestore, resetHarness, wrong, START} = require("./password-reset-fixture.cjs");
@@ -198,6 +199,28 @@ both("both endpoints are off until the switch holds exactly true", async h => {
   assert.deepEqual(await h.send({purpose: "confirm"}), UNAVAILABLE);
   await h.db.doc(SWITCH_DOC).set({enabled: true});
   assert.deepEqual(await h.confirm(right), CONFIRMED);
+});
+
+test("the switch is read before the token is checked, and again before a code is stored or used", async () => {
+  const off = await harness();
+  await off.db.doc(SWITCH_DOC).set({enabled: false});
+  assert.deepEqual(await off.send({purpose: "confirm"}), UNAVAILABLE);
+  assert.deepEqual(off.auth.calls, []);
+  // It goes off while the domain is being looked up.
+  const h = await harness({checkDomain: async () => { await h.db.doc(SWITCH_DOC).set({enabled: false}); return "ok"; }});
+  assert.deepEqual(await h.send({purpose: "confirm"}), UNAVAILABLE);
+  assert.deepEqual([h.outbox.length, (await h.all(CONFIRMATIONS)).length], [0, 0]);
+});
+
+test("the two features, and the two kinds of code, never share a hash", async () => {
+  const options = {hashKey: CONFIRM_KEY, dailySends: 5};
+  assert.notEqual(createEmailConfirmationStore(memoryFirestore(), options).addressKey(ANA),
+    createPasswordResetStore(memoryFirestore(), options).addressKey(ANA));
+  const h = await harness();
+  const right = await h.start();
+  const [path] = [...h.db.docs.keys()].filter(key => key.startsWith(CONFIRMATIONS));
+  h.db.docs.set(path, {...h.db.docs.get(path), purpose: "change"});
+  assert.deepEqual(errorOf(await h.confirm({...right, email: ANA})), [422, "wrong_code"]);
 });
 
 test("a domain that doesn't exist or takes no mail is refused before anything is sent or counted for it", async () => {
