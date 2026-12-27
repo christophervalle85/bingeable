@@ -141,7 +141,9 @@ async function resetHarness({db, auth, ...options}) {
     [level, (message, fields) => logs.push({level, message, fields})]));
   const mailer = createMemoryMailer();
   await db.doc(SWITCH_DOC).set({enabled: true});
-  const build = extra => createPasswordReset({db, auth: () => auth, hashKey: HASH_KEY, keyHealth: {healthy: async () => true},
+  // Goes through `auth`, so that tests see and replace every call in one place.
+  const updateAccount = (uid, properties) => auth.updateUser(uid, properties);
+  const build = extra => createPasswordReset({db, auth: () => auth, updateAccount, hashKey: HASH_KEY, keyHealth: {healthy: async () => true},
     retry: db.docs ? NO_WAIT : PATIENT, storeTimeoutMs: 3_600_000,
     completeDeadlines: PATIENT_DEADLINES, sleep: async () => {}, mailer, recipients: "*",
     dailySends: "1000", development: false, log, now: () => clock.now, ...options, ...extra});

@@ -7,6 +7,7 @@ const {onMessagePublished} = require("firebase-functions/v2/pubsub");
 const {onSchedule} = require("firebase-functions/v2/scheduler");
 const logger = require("firebase-functions/logger");
 const {MAX_BODY_BYTES: ACCOUNT_BODY_BYTES} = require("./account-request");
+const {createAccountWriter} = require("./account-writer");
 const {createBudgetShutoff} = require("./budget-shutoff");
 const {createCallerVerifier, defaultKeyHealth, defaultVerifiers, resolveCallerCheckMode} = require("./caller-identity");
 const {createKillSwitch, readKillSwitchDoc, tripKillSwitch} = require("./kill-switch");
@@ -379,6 +380,8 @@ exports.catalogBudgetShutoff = onMessagePublished({
 const adminAuth = () => require("firebase-admin/auth").getAuth();
 // Tokens are not accepted when an Auth emulator host is set, except inside the
 // Functions emulator.
+const accountWriter = () => createAccountWriter({projectID, credential: () => require("firebase-admin/app").applicationDefault(),
+  emulatorHost: process.env.FIREBASE_AUTH_EMULATOR_HOST});
 const acceptTokens = () => !process.env.FIREBASE_AUTH_EMULATOR_HOST || process.env.FUNCTIONS_EMULATOR === "true";
 
 // Deletes the caller's account and everything stored for it. It has its own
@@ -419,6 +422,7 @@ function passwordReset() {
   resetInstance ??= createPasswordReset({
     db: getFirestore(),
     auth: adminAuth,
+    updateAccount: accountWriter(),
     hashKey: process.env[RESET_HASH_KEY],
     mailer: createResetMailer({
       from: process.env.PASSWORD_RESET_FROM,

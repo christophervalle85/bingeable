@@ -1,6 +1,7 @@
 "use strict";
 
 const {createHmac, randomBytes, randomInt, timingSafeEqual} = require("node:crypto");
+const {readLock} = require("./account-changes");
 const {isLiveMarker, markerRef} = require("./deletion-marker");
 const {withTransientRetry} = require("./firestore-retry");
 const {createRollingLimits, limited, networkLimits, seconds, waitFor} = require("./rolling-limits");
@@ -25,9 +26,8 @@ const PURGE_MS = DAY;
 // How long a follow-up is tried. Ends before the trigger's own retries do, after
 // 24 hours, so that the last run can report it.
 const FOLLOW_UP_MS = 20 * HOUR;
-// How long a write we stopped waiting for may still arrive. Firebase's client
-// tries again by itself, later still when the instance was paused, so this is
-// an estimate with room to spare.
+// How long a write we stopped waiting for may still arrive. It is sent only
+// once, so this has room to spare.
 const LATE_WRITE_MS = HOUR;
 
 // Rolling windows as [length, events allowed].
@@ -60,9 +60,9 @@ function same(a, b) {
 /**
  * Challenges, jobs and limits in Firestore. Each call is one transaction that
  * first reads the switch document; anything but `enabled: true` there resolves
- * to `{outcome: "unavailable"}`. Only `queueFollowUp` ignores the switch.
- * Errors reject, so callers fail closed. Times are checked here; the TTL on
- * `purgeAt` only tidies up.
+ * to `{outcome: "unavailable"}`. Only `release` and `queueFollowUp` ignore the
+ * switch. Errors reject, so callers fail closed. Times are checked here; the
+ * TTL on `purgeAt` only tidies up.
  *
  * `hashKey` keys every stored hash and derives the tickets, so neither codes,
  * tickets nor addresses can be worked out from the documents alone. Changing
@@ -189,9 +189,11 @@ function createPasswordResetStore(db, {hashKey, dailySends, now = Date.now, retr
   }
 
   /**
-   * Spends a ticket and closes the account's other challenges. Resolves to
-   * the account it was for and this call's ID, which `release` needs; every
-   * kind of bad ticket gets "start_again".
+   * Spends a ticket, closes the account's other challenges and takes the
+   * account's lock. Resolves to the account it was for and this call's ID, which
+   * `release`, `queueFollowUp` and `releaseLock` need. Every kind of bad ticket
+   * gets "start_again". While the account is being changed already, a good
+   * ticket gets "rate_limited" and stays good.
    */
   function consume({challengeId, ticket, network}) {
     const ref = challengeRef(challengeId);
@@ -209,6 +211,8 @@ function createPasswordResetStore(db, {hashKey, dailySends, now = Date.now, retr
         caller.record();
         return {outcome: "start_again"};
       }
+      const lock = await readLock(tx, db, data.uid, at);
+      if (lock.busy) return lock.busy;
       const found = await Promise.all([["uid", data.uid], ["account", data.account]]
         .map(([field, value]) => tx.get(db.collection(CHALLENGES).where(field, "==", value))));
       const others = new Map(found.flatMap(({docs}) => docs).map(doc => [doc.id, doc]));
@@ -223,48 +227,54 @@ function createPasswordResetStore(db, {hashKey, dailySends, now = Date.now, retr
         tx.set(other.ref, {closedAt: other.data().closedAt ?? at, closedBy: null, codeHash: null}, {merge: true});
       }
       tx.set(ref, {closedAt: at, closedBy: call, codeHash: null}, {merge: true});
+      lock.take(call);
       return consumed();
     });
   }
 
   /**
-   * Reopens the ticket that `call` spent, after Firebase refused the password
-   * itself, so nothing was changed and no email is due. Repeating this changes
-   * nothing. A ticket spent again since, or closed by another reset, stays
-   * closed, and what this call counted then stays counted.
+   * Reopens the ticket that `call` spent and gives the lock back, after
+   * Firebase refused the write, so nothing was changed and no email is due.
+   * Repeating this changes nothing. A ticket spent again since, or closed by
+   * another reset, stays closed, and what this call counted then stays counted.
+   * Turning the feature off doesn't stop it.
    */
   function release({challengeId, call}) {
     const ref = challengeRef(challengeId);
-    return run(async (tx, at) => {
+    return transact(async tx => {
+      const at = now();
       const data = (await tx.get(ref)).data();
+      const lock = data && await readLock(tx, db, data.uid, at);
       if (data?.closedBy === call) {
         const daily = await readLimits(tx, [requests, sends], at);
         // `consume` recorded both at the time it closed the challenge.
         daily.takeBack(data.closedAt);
         tx.set(ref, {closedAt: null, closedBy: null}, {merge: true});
       }
-      return {outcome: "released"};
+      lock?.release(call);
     });
   }
 
   /**
    * Queues a job that finishes a reset whose last steps failed. With
    * `lateWrite`, a write to the account may still arrive, so the job is done
-   * only once that has passed. The challenge names the job and is kept as
+   * only once that has passed, and the lock isn't given back. The challenge names the job and is kept as
    * long, so deleting the account deletes both. Turning the feature off doesn't
    * stop it: the password may have changed already, and no email is sent.
    */
-  function queueFollowUp({challengeId, uid, sentTo, lateWrite}) {
+  function queueFollowUp({challengeId, call, uid, sentTo, lateWrite}) {
     const ref = challengeRef(challengeId);
     const job = jobRef(newSecret());
     return transact(async tx => {
       // Without the challenge the account is being deleted.
       if (!(await tx.get(ref)).exists) return;
       const at = now();
+      const lock = await readLock(tx, db, uid, at);
       const purgeAt = new Date(at + FOLLOW_UP_MS + PURGE_MS);
       tx.set(job, {followUp: true, uid, sentTo, settledAt: lateWrite ? at + LATE_WRITE_MS : at, expiresAt: at + FOLLOW_UP_MS,
         review: null, purgeAt});
       tx.set(ref, {job: job.id, purgeAt}, {merge: true});
+      if (!lateWrite) lock.release(call);
     });
   }
 
