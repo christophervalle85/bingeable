@@ -38,6 +38,13 @@ nonisolated enum SignUpRules {
         return nil
     }
 
+    /// What comes after "@", in lowercase. Nil unless the email has the right shape.
+    static func emailDomain(_ raw: String) -> String? {
+        let email = normalizedEmail(raw)
+        guard emailProblem(email) == nil else { return nil }
+        return email.split(separator: "@").last?.lowercased()
+    }
+
     // MARK: Password
 
     enum PasswordProblem: Equatable, Sendable {
