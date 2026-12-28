@@ -184,6 +184,22 @@ struct SessionManagerPasswordTests {
         #expect(session.passwordResetCooldownRemaining == nil)
     }
 
+    @Test("An international domain reaches Firebase in one form, however it was typed", arguments: [
+        "me@b\u{FC}cher.de", " Me@B\u{DC}CHER.de ", "me@xn--bcher-kva.de"
+    ])
+    func internationalDomain(email: String) async throws {
+        let auth = FakeAuthAdapter()
+        let session = makeSession(auth)
+        try await session.sendPasswordReset(email: email)
+        #expect(auth.passwordResetEmails == ["me@xn--bcher-kva.de"])
+        try await session.signIn(email: email, password: "late night tv 1")
+        #expect(auth.signInEmails == ["me@xn--bcher-kva.de"])
+
+        let newAuth = FakeAuthAdapter()
+        try await makeSession(newAuth).signUp(email: email, password: "late night tv 1")
+        #expect(newAuth.current?.email == "me@xn--bcher-kva.de")
+    }
+
     @Test("After a reset, another waits 30 s on the session's clock")
     func resetCooldown() async throws {
         let auth = FakeAuthAdapter()

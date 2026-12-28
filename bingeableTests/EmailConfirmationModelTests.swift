@@ -382,6 +382,18 @@ struct EmailConfirmationModelTests {
         #expect(page.service.calls.isEmpty)
     }
 
+    @Test("The account's own address is refused in any spelling")
+    func refusesOwnInternationalAddress() async throws {
+        let fixture = Fixture()
+        try await fixture.session.signIn(email: "viewer@b\u{FC}cher.de", password: Fixture.password)
+        await fixture.settle()
+        let page = Page(fixture, entry: .newEmail)
+        page.model.address.email = "Viewer@B\u{DC}CHER.de"
+        #expect(page.model.sendCodeToNewEmail() == .email)
+        #expect(page.model.hasEmailError)
+        #expect(page.service.calls.isEmpty)
+    }
+
     @Test("A domain that doesn't exist is refused before the password is used")
     func refusesDomain() async throws {
         let page = try await Page.open(.newEmail)

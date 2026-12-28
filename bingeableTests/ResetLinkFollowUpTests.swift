@@ -134,6 +134,24 @@ struct ResetLinkFollowUpTests {
         withExtendedLifetime(followUp) {}
     }
 
+    @Test("The link and the sign-in can spell the domain differently", arguments: [false, true])
+    func internationalDomain(byCode: Bool) async throws {
+        let fixture = Fixture()
+        try await fixture.session.sendPasswordReset(email: "viewer@b\u{FC}cher.de")
+        let followUp = fixture.followUp()
+        if byCode {
+            let submission = PasswordResetSubmission(
+                email: "Viewer@B\u{DC}CHER.de", challengeID: "ch-1", ticket: "t-1", newPassword: "another one 2"
+            )
+            _ = try await fixture.session.finishPasswordReset(submission, using: FakePasswordResetService())
+        } else {
+            try await fixture.session.signIn(email: "viewer@xn--bcher-kva.de", password: Fixture.password)
+        }
+        #expect(fixture.auth.signInEmails == ["viewer@xn--bcher-kva.de"])
+        #expect(await fixture.hasCalled(1))
+        withExtendedLifetime(followUp) {}
+    }
+
     @Test("Another account signing in leaves the note for the right one")
     func anotherAccount() async throws {
         let fixture = Fixture()

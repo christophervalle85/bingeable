@@ -45,6 +45,20 @@ nonisolated enum SignUpRules {
         return email.split(separator: "@").last?.lowercased()
     }
 
+    /// The email as accounts have it, whichever way it was typed: in lower case, with an international
+    /// domain in its ASCII form. Whatever can't be converted only gets the lower case.
+    static func accountEmail(_ raw: String) -> String {
+        convertedEmail(raw) ?? normalizedEmail(raw).lowercased()
+    }
+
+    /// The same, but nil for what can't be an email.
+    static func convertedEmail(_ raw: String) -> String? {
+        // Lower case first: a few letters would turn into another domain otherwise.
+        let email = normalizedEmail(raw).lowercased()
+        guard let domain = emailDomain(email), let name = EmailDomainChecker.asciiName(domain) else { return nil }
+        return email.dropLast(domain.count) + name
+    }
+
     // MARK: Password
 
     enum PasswordProblem: Equatable, Sendable {
