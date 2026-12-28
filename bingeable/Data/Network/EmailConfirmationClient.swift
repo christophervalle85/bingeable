@@ -134,10 +134,8 @@ nonisolated enum EmailConfirmationError: LocalizedError, Equatable {
             return "We couldn\u{2019}t send the code. Try again."
         case .unavailable:
             return "We can\u{2019}t do that right now. Try again in a moment."
-        case .changeStopped(.failed):
-            return "We couldn\u{2019}t change your email. Try again."
-        case .changeStopped(.unclear):
-            return "We couldn\u{2019}t confirm the change."
+        case .changeStopped(.failed), .changeStopped(.unclear):
+            return "We couldn\u{2019}t change your email. Send a new code to try again."
         case .offline:
             return "You\u{2019}re offline. Check your connection and try again."
         }

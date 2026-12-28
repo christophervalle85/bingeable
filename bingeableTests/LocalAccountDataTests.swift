@@ -38,6 +38,19 @@ struct LocalAccountDataTests {
         #expect(device.defaults.bool(forKey: FirestoreCacheReset.key))
     }
 
+    @Test("When the card about the email was put away is forgotten with the account only")
+    func forgetsConfirmEmailCard() throws {
+        let device = try DeviceData()
+        let card = ConfirmEmailCardRecord(defaults: device.defaults)
+        card.putAway(for: "uid-a")
+        card.putAway(for: "uid-b")
+        device.data.accountDidEnd(EndedAccount(uid: "uid-a", reason: .sessionEnded))
+        #expect(card.isPutAway(for: "uid-a"))
+        device.data.accountDidEnd(a)
+        #expect(!card.isPutAway(for: "uid-a"))
+        #expect(card.isPutAway(for: "uid-b"))
+    }
+
     @Test("Shows still to be added to it stay as a guest's, unless it was deleted from this device", arguments: [true, false])
     func showsNeverSent(wasRequestedHere: Bool) throws {
         let device = try DeviceData()
