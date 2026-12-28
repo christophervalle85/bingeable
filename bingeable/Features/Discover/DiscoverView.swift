@@ -3,17 +3,22 @@ import SwiftUI
 
 struct DiscoverView: View {
     let visit: DiscoverVisit
+    /// The page the card at the top opens. Nothing else takes the screen while it is open.
+    @Binding var emailPage: EmailConfirmationModel?
 
     @EnvironmentObject private var appContainer: AppContainer
+    @EnvironmentObject private var sessionManager: SessionManager
     @EnvironmentObject private var libraryStore: LibraryStore
     @Environment(AppNotices.self) private var notices: AppNotices?
     @Environment(\.libraryRefreshCoordinator) private var libraryRefreshCoordinator
     @Environment(\.dynamicTypeSize) private var typeSize
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @StateObject private var viewModel = DiscoverViewModel()
     @StateObject private var browseModel = DiscoverBrowseViewModel()
     @State private var position = ScrollPosition()
     @State private var rowOrder = DiscoverRowOrder()
+    @State private var emailCard = ConfirmEmailCardModel()
 
     private let edge: CGFloat = 16
 
@@ -31,9 +36,23 @@ struct DiscoverView: View {
         let suggestions = usesBrowse ? visit.suggestions(for: libraryStore.activeScopeID) : nil
         let suggestionDeadlines = suggestions?.cards.compactMap { latestCard($0, in: suggestions).expiresAt } ?? []
         let shelves = Dictionary(libraryStore.items.map { ($0.showID, $0.shelf) }, uniquingKeysWith: { first, _ in first })
+        let emailAccount = emailCard.account(in: sessionManager, record: appContainer.confirmEmailCardRecord)
 
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 26) {
+                if let emailAccount {
+                    ConfirmEmailCard(
+                        address: emailAccount.address, isSending: emailCard.isSending, message: emailCard.message,
+                        sendCode: { sendEmailCode(to: emailAccount) },
+                        putAway: {
+                            emailCard.putAway(emailAccount, in: appContainer.confirmEmailCardRecord)
+                            notices?.show(ConfirmEmailCard.laterMessage)
+                        },
+                        fixEmail: { openEmailPage(.newEmail) }
+                    )
+                    .padding(.horizontal, edge)
+                    .transition(.opacity)
+                }
                 Text("The watch guide")
                     .font(.system(.largeTitle, design: .serif))
                     .fontWeight(.medium)
@@ -92,6 +111,7 @@ struct DiscoverView: View {
             .padding(.vertical, 20)
             .frame(maxWidth: 800)
             .frame(maxWidth: .infinity)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.25), value: emailAccount)
         }
         .background(WatchGuide.paper.ignoresSafeArea())
         .foregroundStyle(WatchGuide.ink)
@@ -131,6 +151,49 @@ struct DiscoverView: View {
             ShowDetailView(seedShow: show)
                 .toolbar(.visible, for: .navigationBar)
         }
+        .emailConfirmationPage($emailPage) { notices?.show($0.message) }
+        .onChange(of: emailAccount) { _, account in emailCard.accountDidChange(to: account) }
+        // Again whenever Discover is back on screen.
+        .task(id: emailCard.challenge) { await openCodePage() }
+        .onChange(of: emailCard.wasConfirmed) { _, wasConfirmed in
+            if wasConfirmed { notices?.show(EmailConfirmationModel.Outcome.confirmed.message) }
+        }
+        // It may have been confirmed on another device meanwhile.
+        .task(id: emailAccount != nil && scenePhase == .active) {
+            if emailAccount != nil, scenePhase == .active { await sessionManager.refreshAccountEmail() }
+        }
+    }
+
+    private func sendEmailCode(to account: ConfirmEmailCardModel.Account) {
+        let isSending = emailCard.sendCode(
+            to: account, session: sessionManager, using: appContainer.emailConfirmationClient
+        )
+        // It opens at the password then.
+        if !isSending { openEmailPage(.newEmail) }
+    }
+
+    /// Someone who went on to another page or tab meanwhile finds the page here when they come back.
+    /// It doesn't open under a question, and what was just closed may still lead away from here.
+    private func openCodePage() async {
+        var wasCovered = false
+        while !Task.isCancelled, emailCard.challenge != nil, emailPage == nil {
+            let isCovered = PresentedScreens.count > 0
+            if !isCovered, !wasCovered {
+                let account = emailCard.account(in: sessionManager, record: appContainer.confirmEmailCardRecord)
+                // Nothing opens for a code that is over. The card is still there for another.
+                if let challenge = emailCard.takeChallenge(for: account) { openEmailPage(.code(challenge)) }
+                return
+            }
+            wasCovered = isCovered
+            guard (try? await Task.sleep(for: .milliseconds(300))) != nil else { return }
+        }
+    }
+
+    private func openEmailPage(_ entry: EmailConfirmationModel.Entry) {
+        emailPage = EmailConfirmationModel(
+            entry: entry, client: appContainer.emailConfirmationClient, domains: appContainer.emailDomainChecker,
+            session: sessionManager
+        )
     }
 
     private func observeCatalogNetwork() async {

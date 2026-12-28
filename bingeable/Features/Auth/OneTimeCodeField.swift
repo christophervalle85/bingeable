@@ -7,6 +7,7 @@ struct OneTimeCodeField: View {
     /// Dims the digits while the code is checked. The keyboard stays up.
     var isLocked = false
     var hasError = false
+    var identifier = "reset-code"
     let focus: FocusState<Bool>.Binding
 
     @Environment(\.dynamicTypeSize) private var typeSize
@@ -42,7 +43,7 @@ struct OneTimeCodeField: View {
             .focused(focus)
             .accessibilityLabel(Text(verbatim: "8-digit code"))
             .speechSpellsOutCharacters()
-            .accessibilityIdentifier("reset-code")
+            .accessibilityIdentifier(identifier)
             // Along the bottom, so making room for the keyboard keeps both rows in view.
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
             .allowsHitTesting(code.isEmpty)

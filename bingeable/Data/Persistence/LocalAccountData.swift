@@ -40,6 +40,7 @@ struct LocalAccountData {
             profileSettingsStore.removeDeviceCopy(for: .signedIn(account.uid))
             readinessStore.remove(scopeID: account.uid)
             showDetailSnapshots.removeAll()
+            ConfirmEmailCardRecord(defaults: defaults).forget(account.uid)
             FirestoreCacheReset.request(in: defaults)
             // With nothing open, storage removes them as soon as something is.
             return areRowsGone || libraryStorage.place == nil

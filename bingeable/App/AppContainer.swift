@@ -23,6 +23,8 @@ final class AppContainer: ObservableObject {
     let passwordResetClient: any PasswordResetServing
     /// Confirms and changes an account's email, through `SessionManager`. Unavailable in local-only runs.
     let emailConfirmationClient: any EmailConfirming
+    /// When the card that asks to confirm the email was put away.
+    let confirmEmailCardRecord: ConfirmEmailCardRecord
     /// Whether the email typed on Create account could receive anything.
     let emailDomainChecker: any EmailDomainChecking
     /// Deletes accounts, through `SessionManager.deleteAccount`. Unavailable in local-only runs.
@@ -158,8 +160,10 @@ final class AppContainer: ObservableObject {
             : EmailConfirmationClient()
 #if DEBUG
         self.emailConfirmationClient = emailScript?.makeClient() ?? emailConfirmationClient
+        confirmEmailCardRecord = emailScript?.makeCardRecord() ?? ConfirmEmailCardRecord()
 #else
         self.emailConfirmationClient = emailConfirmationClient
+        confirmEmailCardRecord = ConfirmEmailCardRecord()
 #endif
         let accountDeletionClient = useLocalOnlySync
             ? AccountDeletionClient(endpoint: { nil })

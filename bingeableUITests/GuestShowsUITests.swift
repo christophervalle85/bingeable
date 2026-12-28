@@ -23,10 +23,13 @@ final class GuestShowsUITests: WatchGuideUITestCase {
         XCTAssertTrue(app.buttons["library-row-9900011"].waitForExistence(timeout: 5))
         XCTAssertTrue(app.staticTexts["library-section-readyNow"].waitForExistence(timeout: 5))
         XCTAssertTrue(app.staticTexts["app-wordmark"].isHittable)
-        // The account's own copy of a show stays where it was.
-        XCTAssertTrue(app.staticTexts["library-section-watching"].exists)
         XCTAssertFalse(app.staticTexts["change-not-saved"].exists)
         capture("Library after adding", app)
+        // The account's own copy of a show stays. The guest had saved it too, and it is there once.
+        let own = app.buttons.matching(identifier: "library-row-9900001")
+        show(own.firstMatch, in: app)
+        XCTAssertEqual(own.count, 1)
+        assertValue(app.buttons["library-bookmark-9900001"], "Saved")
 
         app = launch("keep,account,details")
         expectNoQuestion(in: app)

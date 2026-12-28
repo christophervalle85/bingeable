@@ -22,6 +22,9 @@ struct SettingsRow: View {
     var isBusy = false
     /// For an action that can't be undone.
     var isDestructive = false
+    /// For the person's own email as the title. It can be long, and is shown whole: the note goes
+    /// under it when they don't fit side by side. The row needs a VoiceOver label of its own.
+    var isAddress = false
 
     @Environment(\.dynamicTypeSize) private var typeSize
     @Environment(\.isEnabled) private var isEnabled
@@ -52,20 +55,30 @@ struct SettingsRow: View {
     /// Title and value side by side, or stacked when the text is large.
     @ViewBuilder
     private var words: some View {
-        let title = Text(verbatim: title)
-            .font(.body.weight(.semibold))
+        let isLarge = typeSize.isAccessibilitySize
+        let title = Text(verbatim: isAddress ? title.wrappingAsAddress(isLargeText: isLarge, isAlone: true) : title)
+            .font(isAddress ? .body : .body.weight(.semibold))
             .foregroundStyle(isEnabled ? (isDestructive ? AuthStyle.error : WatchGuide.ink) : WatchGuide.muted)
         if let value {
             let note = Text(verbatim: value)
                 .font(.body.monospacedDigit())
                 .foregroundStyle(WatchGuide.muted)
                 .accessibilityLabel(Text(verbatim: spokenValue ?? value))
-            if typeSize.isAccessibilitySize {
-                VStack(alignment: .leading, spacing: 4) {
-                    title
-                    note
+            let stacked = VStack(alignment: .leading, spacing: 4) {
+                title
+                note
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            if isLarge {
+                stacked
+            } else if isAddress {
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 12) {
+                        title.frame(maxWidth: .infinity, alignment: .leading)
+                        note
+                    }
+                    stacked
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
             } else {
                 title.frame(maxWidth: .infinity, alignment: .leading)
                 note

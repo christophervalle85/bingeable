@@ -68,9 +68,11 @@ class WatchGuideUITestCase: XCTestCase {
     }
 
     /// The message about what was just done, at the top of the screen.
-    func expectNotice(_ text: String, in app: XCUIApplication, file: StaticString = #filePath, line: UInt = #line) {
+    func expectNotice(
+        _ text: String, in app: XCUIApplication, timeout: TimeInterval = 5, file: StaticString = #filePath, line: UInt = #line
+    ) {
         let notice = app.staticTexts["app-notice"]
-        XCTAssertTrue(notice.wait(for: \.label, toEqual: text, timeout: 5), file: file, line: line)
+        XCTAssertTrue(notice.wait(for: \.label, toEqual: text, timeout: timeout), file: file, line: line)
         XCTAssertLessThan(notice.frame.maxY, app.frame.height / 4, file: file, line: line)
     }
 

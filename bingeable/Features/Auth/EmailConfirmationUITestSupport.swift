@@ -7,16 +7,23 @@ import Foundation
 /// confirmed:
 /// - `confirmed`: the email is confirmed
 /// - `confirmedElsewhere`: it turns out to be when a code is asked for
+/// - `confirmedMeanwhile`: it turns out to be when the account is looked at again
+/// - `cardPutAway`, `cardPutAwayTwice`: Not now was tapped just now, or twice, 3 days apart
+/// - `cardIsBack`: it was tapped 3 days ago
 /// - `signedOut`: start without an account. Any email and password then make or open one
 /// - `shortResend`: a new code can be requested after 3 seconds instead of 60
 /// - `slow`: every reply takes 5 seconds
 /// - `unavailable`, `dailyLimit`, `sendFails`, `sendLimited`, `sendTomorrow`, `sendLater`,
 ///   `sendOffline`: a reply to asking for a code, one for each request in the order given. After
 ///   the last one, codes are sent
-/// - `busy`, `checkUnavailable`, `lostReply`, `changeFails`, `changeTaken`, `changeUnclear`,
+/// - `busy`, `checkUnavailable`, `checkOffline`, `lostReply`, `changeFails`, `changeTaken`, `changeUnclear`,
 ///   `changeUnclearDone`: the same for a right code. `lostReply` and `changeUnclearDone` do what
 ///   was asked, the others don't
 /// - `signInFails`: the first sign-in after a change can't reach Firebase
+/// - `signInRefused`: it is told that the password is wrong
+/// - `staysOffline`: after a change nothing can, so nobody knows whether the session has ended
+/// - `signOutFails`: the first sign-out doesn't work
+/// - `address=`: the account's address
 ///
 /// The right code is `12345678` and `00000000` has expired. Any other code is wrong, and the fifth
 /// wrong one is the last. No email reaches `totally-fake.zz` or `takes-no-mail.zz`, and another
@@ -39,10 +46,24 @@ struct EmailConfirmationUITestScript {
     /// Keeps its settings apart from the app's, so nothing left open here shows up in other tests.
     @MainActor
     func makeSessionManager() -> SessionManager {
-        let suite = "ui-test-email-confirmation"
-        let defaults = UserDefaults(suiteName: suite) ?? .standard
-        defaults.removePersistentDomain(forName: suite)
+        defaults.removePersistentDomain(forName: Self.suite)
         return SessionManager(defaults: defaults, authAdapter: account)
+    }
+
+    private static let suite = "ui-test-email-confirmation"
+    private var defaults: UserDefaults { UserDefaults(suiteName: Self.suite) ?? .standard }
+
+    /// Call after `makeSessionManager`, which starts with nothing kept.
+    func makeCardRecord() -> ConfirmEmailCardRecord {
+        let earlier = Date().addingTimeInterval(-ConfirmEmailCardRecord.returnsAfter)
+        if options.contains("cardIsBack") || options.contains("cardPutAwayTwice") {
+            ConfirmEmailCardRecord(defaults: defaults) { earlier }.putAway(for: UITestEmailAccount.uid)
+        }
+        let record = ConfirmEmailCardRecord(defaults: defaults)
+        if options.contains("cardPutAway") || options.contains("cardPutAwayTwice") {
+            record.putAway(for: UITestEmailAccount.uid)
+        }
+        return record
     }
 
     func makeClient() -> any EmailConfirming {
@@ -61,6 +82,7 @@ struct EmailConfirmationUITestScript {
 /// One account, as Firebase and the email confirmation functions know it.
 @MainActor
 final class UITestEmailAccount: FirebaseAuthAdapting {
+    nonisolated static let uid = "ui-test"
     private static let sendReplies: [String: (Int, String)] = [
         "unavailable": (503, #"{"error":"unavailable"}"#),
         "dailyLimit": (503, #"{"error":"daily_limit"}"#),
@@ -71,7 +93,7 @@ final class UITestEmailAccount: FirebaseAuthAdapting {
         "sendOffline": (0, "")
     ]
     private static let checkReplies: Set<String> = [
-        "busy", "checkUnavailable", "lostReply", "changeFails", "changeTaken", "changeUnclear", "changeUnclearDone"
+        "busy", "checkUnavailable", "checkOffline", "lostReply", "changeFails", "changeTaken", "changeUnclear", "changeUnclearDone"
     ]
 
     private var address: String?
@@ -79,6 +101,10 @@ final class UITestEmailAccount: FirebaseAuthAdapting {
     private var isConfirmed: Bool
     private var failsNextSignIn: Bool
     private var turnsOutConfirmed: Bool
+    private let isConfirmedMeanwhile: Bool
+    private let staysOffline: Bool
+    private var refusesNextSignIn: Bool
+    private var failsNextSignOut: Bool
     private let resendIn: Int
     private var sendReplies: [(Int, String)]
     private var checkReplies: [String]
@@ -91,18 +117,23 @@ final class UITestEmailAccount: FirebaseAuthAdapting {
     init(options: [String]) {
         isConfirmed = options.contains("confirmed")
         turnsOutConfirmed = options.contains("confirmedElsewhere")
+        isConfirmedMeanwhile = options.contains("confirmedMeanwhile")
         failsNextSignIn = options.contains("signInFails")
+        staysOffline = options.contains("staysOffline")
+        refusesNextSignIn = options.contains("signInRefused")
+        failsNextSignOut = options.contains("signOutFails")
         resendIn = options.contains("shortResend") ? 3 : 60
         sendReplies = options.compactMap { Self.sendReplies[$0] }
         checkReplies = options.filter(Self.checkReplies.contains)
         if !options.contains("signedOut") {
-            address = "viewer@example.com"
+            let prefix = "address="
+            address = options.first { $0.hasPrefix(prefix) }.map { String($0.dropFirst(prefix.count)) } ?? "viewer@example.com"
             user = current
         }
     }
 
     private var current: AuthSessionUser {
-        AuthSessionUser(uid: "ui-test", email: address, isEmailConfirmed: isConfirmed)
+        AuthSessionUser(uid: Self.uid, email: address, isEmailConfirmed: isConfirmed)
     }
 
     // MARK: - Firebase
@@ -119,11 +150,16 @@ final class UITestEmailAccount: FirebaseAuthAdapting {
     }
 
     func signIn(email: String, password: String) async throws {
+        try checkConnection()
         if isSessionOver, failsNextSignIn {
             failsNextSignIn = false
             throw URLError(.notConnectedToInternet)
         }
-        let isRight = self.password.map { $0 == password } ?? (password != "wrong password")
+        var isRight = self.password.map { $0 == password } ?? (password != "wrong password")
+        if isSessionOver, refusesNextSignIn {
+            refusesNextSignIn = false
+            isRight = false
+        }
         guard isRight, address == nil || address == email else {
             throw NSError(domain: CatalogCredentialFailure.authErrorDomain, code: FirebaseAuthCode.invalidCredential)
         }
@@ -137,6 +173,7 @@ final class UITestEmailAccount: FirebaseAuthAdapting {
     func signInAnonymously() async throws { throw FirebaseAuthAdapterError.unavailable }
 
     func idToken(forceRefresh: Bool) async throws -> String? {
+        try checkConnection()
         if isSessionOver, forceRefresh { throw endSession() }
         return user.map { _ in "ui-test" }
     }
@@ -144,11 +181,24 @@ final class UITestEmailAccount: FirebaseAuthAdapting {
     func idTokenAfterSignOut(uid _: String) async throws -> String? { nil }
 
     func reloadUser() async throws {
+        try checkConnection()
         if isSessionOver { throw endSession() }
+        if isConfirmedMeanwhile { isConfirmed = true }
         if user != nil { setUser(current) }
     }
 
-    func signOut() throws { setUser(nil) }
+    func signOut() throws {
+        if failsNextSignOut {
+            failsNextSignOut = false
+            throw URLError(.unknown)
+        }
+        setUser(nil)
+    }
+
+    private func checkConnection() throws {
+        if isSessionOver, staysOffline { throw URLError(.notConnectedToInternet) }
+    }
+
     func sendPasswordReset(email _: String) async throws {}
 
     private func open(_ email: String, _ password: String) {
@@ -214,6 +264,7 @@ final class UITestEmailAccount: FirebaseAuthAdapting {
         switch answer {
         case "busy": return (429, #"{"error":"rate_limited","retryAfter":40}"#)
         case "checkUnavailable": return (503, #"{"error":"unavailable"}"#)
+        case "checkOffline": return (0, "")
         case "changeFails", "changeTaken", "changeUnclear":
             isSessionOver = true
             return answer == "changeTaken" ? (409, #"{"error":"email_in_use","signInWith":"old"}"#)
