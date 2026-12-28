@@ -12,6 +12,8 @@ struct MainTabView: View {
 
     /// How often a guest's shows were added to the account. Each time, the Library shows them.
     let guestShowsAdded: Int
+    /// Whether `emailPage` is open, for what comes up over the tabs.
+    @Binding var isEmailPageOpen: Bool
 
     @EnvironmentObject private var appContainer: AppContainer
     @EnvironmentObject private var libraryStore: LibraryStore
@@ -21,6 +23,8 @@ struct MainTabView: View {
     @Environment(\.scenePhase) private var scenePhase
     @State private var selection = Tab.discover
     @State private var discoverVisits = DiscoverVisits()
+    /// Confirming or changing the account's email, opened from Discover.
+    @State private var emailPage: EmailConfirmationModel?
     @State private var libraryPath: [Show] = []
     /// How often the Library was opened to show its first shows. Each time, it goes to its top.
     @State private var libraryTopVisits = 0
@@ -31,7 +35,7 @@ struct MainTabView: View {
 
     var body: some View {
         TabView(selection: $selection) {
-            root { DiscoverView(visit: discoverVisits.current) }
+            root { DiscoverView(visit: discoverVisits.current, emailPage: $emailPage) }
                 .tabItem { Label("Discover", systemImage: "sparkles.tv") }
                 .tag(Tab.discover)
             root { SearchView() }
@@ -62,20 +66,24 @@ struct MainTabView: View {
         .preferredColorScheme(.light)
         // At launch and when the account changes.
         .onChange(of: libraryStore.activeScopeID, initial: true) { startDiscoverVisit() }
-        .onChange(of: selection) { if selection == .discover { startDiscoverVisit() } }
+        .onChange(of: selection) {
+            // The page can't stay open where nobody sees it.
+            if selection == .discover { startDiscoverVisit() } else { emailPage = nil }
+        }
         .onChange(of: scenePhase, initial: true) {
             let isBack = discoverVisits.isBackAfterLongBreak(scenePhase)
             if isBack, selection == .discover { startDiscoverVisit() }
         }
+        .onChange(of: emailPage != nil, initial: true) { isEmailPageOpen = emailPage != nil }
         .onChange(of: libraryPath) { if libraryPath.isEmpty { alertSeason = nil } }
         .onChange(of: guestShowsAdded) { openLibraryAtTop() }
         // Also an alert tapped before the person got here.
         .task(id: seasonAlerts.tap) {
             // Not under a sheet or a cover, where nobody would see it, and not in its place either:
-            // something may have been typed there. Settings closes by itself.
+            // something may have been typed there. Settings closes by itself. The email page counts too.
             var wasCovered = false
             while seasonAlerts.tap != nil {
-                let isCovered = PresentedScreens.count > 0
+                let isCovered = PresentedScreens.count > 0 || emailPage != nil
                 // What was just closed may still have something to do, such as going to the Library.
                 if !isCovered, !wasCovered { return followTappedAlert() }
                 wasCovered = isCovered

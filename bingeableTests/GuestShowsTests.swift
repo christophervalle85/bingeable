@@ -919,6 +919,21 @@ struct GuestShowsTests {
         #expect(await ProfileTestSupport.waitUntil { window.isAsking })
     }
 
+    @Test("It waits for a page that mustn't be interrupted, and until that has slid away")
+    func whilePageIsOpen() async throws {
+        let device = try Device()
+        try device.insert(1, .watching, day: 2)
+        let store = try await device.signIn(uid, sync: MockLibrarySyncService())
+        let window = try QuestionWindow(store, isPageOpen: true)
+        try await Task.sleep(for: .milliseconds(1_500))
+        #expect(!window.isAsking)
+        #expect(!store.hasAskedAboutGuestShows)
+        window.page.isOpen = false
+        try await Task.sleep(for: .milliseconds(900))
+        #expect(!window.isAsking)
+        #expect(await ProfileTestSupport.waitUntil { window.isAsking })
+    }
+
     @Test("With nothing to ask it looks once, and doesn't keep looking")
     func nothingToAsk() async throws {
         let device = try Device()
@@ -991,14 +1006,23 @@ private extension LibraryStore {
 /// A window that asks about a guest's shows, with a text field.
 @MainActor
 private final class QuestionWindow {
+    final class Page {
+        var isOpen = false
+    }
+
     let field = UITextField()
+    let page = Page()
     private let window: UIWindow
 
-    init(_ store: LibraryStore, isTyping: Bool = false) throws {
+    init(_ store: LibraryStore, isTyping: Bool = false, isPageOpen: Bool = false) throws {
+        let page = page
+        page.isOpen = isPageOpen
         let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
         window = UIWindow(windowScene: scene)
         let content = UIHostingController(
-            rootView: Color.clear.guestShowsQuestion(isAllowed: true, isNoticeShown: false, didAdd: {}).environmentObject(store)
+            rootView: Color.clear
+                .guestShowsQuestion(isAllowed: true, isNoticeShown: false, isPageOpen: { page.isOpen }, didAdd: {})
+                .environmentObject(store)
         )
         content.view.addSubview(field)
         window.rootViewController = UIViewController()

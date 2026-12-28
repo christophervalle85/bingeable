@@ -10,6 +10,7 @@ struct LaunchGateView: View {
     @StateObject private var router = AuthRouter()
     @State private var notices = AppNotices()
     @State private var guestShowsAdded = 0
+    @State private var isEmailPageOpen = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
@@ -20,7 +21,7 @@ struct LaunchGateView: View {
         Group {
             switch screen {
             case .app:
-                MainTabView(guestShowsAdded: guestShowsAdded)
+                MainTabView(guestShowsAdded: guestShowsAdded, isEmailPageOpen: $isEmailPageOpen)
             case .auth:
                 AuthEntryView()
             case let .accountCheck(email):
@@ -95,6 +96,7 @@ struct LaunchGateView: View {
                 place: storage.place, problem: storage.problem
             ),
             isNoticeShown: libraryStore.failedChange != nil || sessionManager.showsIncompleteDeletionNotice,
+            isPageOpen: { isEmailPageOpen },
             didAdd: { guestShowsAdded += 1 }
         )
     }

@@ -55,15 +55,21 @@ enum GuestShowsQuestion: Equatable {
 
 extension View {
     /// Asks what to do with a guest's shows, once per sign-in, while `isAllowed`. It waits while
-    /// `isNoticeShown` or anything else is on top of the screen. `didAdd` runs once they were added.
-    func guestShowsQuestion(isAllowed: Bool, isNoticeShown: Bool, didAdd: @escaping () -> Void) -> some View {
-        modifier(GuestShowsQuestionPresenter(isAllowed: isAllowed, isNoticeShown: isNoticeShown, didAdd: didAdd))
+    /// `isNoticeShown`, while `isPageOpen` says that a page is open that mustn't be interrupted, or
+    /// while anything else is on top of the screen. `didAdd` runs once they were added.
+    func guestShowsQuestion(
+        isAllowed: Bool, isNoticeShown: Bool, isPageOpen: @escaping () -> Bool, didAdd: @escaping () -> Void
+    ) -> some View {
+        modifier(GuestShowsQuestionPresenter(
+            isAllowed: isAllowed, isNoticeShown: isNoticeShown, isPageOpen: isPageOpen, didAdd: didAdd
+        ))
     }
 }
 
 private struct GuestShowsQuestionPresenter: ViewModifier {
     let isAllowed: Bool
     let isNoticeShown: Bool
+    let isPageOpen: () -> Bool
     let didAdd: () -> Void
 
     private enum Answer {
@@ -95,10 +101,15 @@ private struct GuestShowsQuestionPresenter: ViewModifier {
                 }
                 guard situation.isAllowed, !isNoticeShown else { return }
                 // Again until the question is on screen, in case something else opened at that moment.
+                var wasPageOpen = false
                 while let shows = libraryStore.guestShowsToAskAbout() {
+                    let isPageOpen = isPageOpen()
                     // It would be lost, because a second sheet can't open over one, or would take the
                     // keyboard away from someone who is typing.
-                    if PresentedScreens.count == 0, !PresentedScreens.isTyping { self.shows = shows }
+                    let isCovered = PresentedScreens.count > 0 || PresentedScreens.isTyping || isPageOpen
+                    // Nor while the page slides away.
+                    if !isCovered, !wasPageOpen { self.shows = shows }
+                    wasPageOpen = isPageOpen
                     guard (try? await Task.sleep(for: .seconds(1))) != nil else { return }
                 }
             }
