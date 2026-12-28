@@ -236,7 +236,7 @@ private struct PasswordResetCodeStep: View {
             if showsCode {
                 OneTimeCodeField(
                     code: $model.code, isLocked: model.isChecking,
-                    hasError: model.problem != nil, focus: $isCodeFocused
+                    hasError: model.problem?.isAboutCode == true, focus: $isCodeFocused
                 )
                 .onChange(of: model.code) { model.codeDidChange() }
                 .padding(.bottom, typeSize.isAccessibilitySize ? 12 : 0)

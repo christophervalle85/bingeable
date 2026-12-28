@@ -35,6 +35,8 @@ final class PasswordResetModel: Identifiable {
         var offersLink = false
         /// The address the problem is about, if it is about that.
         var email: String?
+        /// Whether the code is no good. The connection or the service being down says nothing about it.
+        var isAboutCode = false
     }
 
     /// The emailed link, kept for when codes can't be sent.
@@ -381,7 +383,9 @@ final class PasswordResetModel: Identifiable {
             problem = Problem(message: error.localizedDescription, recovery: .startAgain)
         case .startAgain, .unauthorized:
             problem = Problem(message: "That code no longer works. Send a new one.", recovery: .startAgain)
-        case .wrongCode, .expired, .invalidRequest, .invalidEmail, .weakPassword:
+        case .wrongCode, .expired:
+            problem = Problem(message: error.localizedDescription, isAboutCode: true)
+        case .invalidRequest, .invalidEmail, .weakPassword:
             problem = Problem(message: error.localizedDescription)
         }
         code = ""

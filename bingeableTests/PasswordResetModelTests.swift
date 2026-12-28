@@ -127,6 +127,7 @@ struct PasswordResetModelTests {
         let focusRequests = fixture.model.codeFocusRequests
         await fixture.submitCode(failing: .wrongCode(attemptsLeft: 3))
         #expect(fixture.model.problem?.message == "That code isn\u{2019}t right. 3 tries left.")
+        #expect(fixture.model.problem?.isAboutCode == true)
         #expect(fixture.model.code.isEmpty)
         #expect(fixture.model.codeFocusRequests == focusRequests + 1)
 
@@ -149,6 +150,7 @@ struct PasswordResetModelTests {
         fixture.model.refreshCountdown()
         await fixture.submitCode(failing: .expired)
         #expect(fixture.model.problem?.message == "That code has expired. Send a new one.")
+        #expect(fixture.model.problem?.isAboutCode == true)
         #expect(fixture.model.canResend)
 
         fixture.model.resendCode()
@@ -233,6 +235,7 @@ struct PasswordResetModelTests {
         await fixture.submitCode(failing: error)
         #expect(fixture.model.code == "12345678")
         #expect(fixture.model.problem?.recovery == .tryAgain)
+        #expect(fixture.model.problem?.isAboutCode == false)
         // Nothing is sent again by itself.
         fixture.model.codeDidChange()
         #expect(!fixture.model.isChecking)
@@ -326,6 +329,7 @@ struct PasswordResetModelTests {
             #expect(fixture.model.code == "1234")
             #expect(fixture.model.canResend)
             #expect(fixture.model.problem?.offersLink == (error != .offline))
+            #expect(fixture.model.problem?.isAboutCode == false)
             #expect(fixture.model.problem?.recovery == .edit)
             if error == .unavailable {
                 #expect(fixture.model.problem?.message
