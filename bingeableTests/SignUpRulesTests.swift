@@ -21,6 +21,32 @@ struct SignUpRuleTests {
         #expect(SignUpRules.emailProblem(raw) == problem)
     }
 
+    @Test("Every spelling of an email is the same account", arguments: [
+        ("me@b\u{FC}cher.de", "me@xn--bcher-kva.de"),
+        (" Me@B\u{DC}CHER.de ", "me@xn--bcher-kva.de"),
+        // The accent on its own, after the letter.
+        ("me@bu\u{308}cher.de", "me@xn--bcher-kva.de"),
+        ("me@xn--bcher-kva.de", "me@xn--bcher-kva.de"),
+        // Two domains, whichever case the letter has.
+        ("me@fa\u{DF}.de", "me@xn--fa-hia.de"),
+        ("me@FA\u{1E9E}.de", "me@xn--fa-hia.de"),
+        ("me@fass.de", "me@fass.de"),
+        ("  Sam.Lee+TV@Mail.Example.co.uk ", "sam.lee+tv@mail.example.co.uk")
+    ])
+    func accountEmail(_ raw: String, email: String) {
+        #expect(SignUpRules.accountEmail(raw) == email)
+        #expect(SignUpRules.convertedEmail(raw) == email)
+    }
+
+    @Test("What can't be converted only gets the lower case", arguments: [
+        ("Me@ex!ample.com", "me@ex!ample.com"), ("me@ex%61mple.com", "me@ex%61mple.com"),
+        ("Me@example.com.", "me@example.com."), ("me@example.c", "me@example.c"), ("Me", "me"), (" ", "")
+    ])
+    func notConverted(_ raw: String, email: String) {
+        #expect(SignUpRules.accountEmail(raw) == email)
+        #expect(SignUpRules.convertedEmail(raw) == nil)
+    }
+
     @Test("Password rules", arguments: [
         ("correct horse", "sam@example.com", nil),
         ("  spaced  ", "sam@example.com", nil),

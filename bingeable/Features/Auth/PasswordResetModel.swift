@@ -224,7 +224,7 @@ final class PasswordResetModel: Identifiable {
         clearSecrets()
         resetMessages()
         isSending = true
-        let recipient: PasswordResetRecipient = isSignedIn ? .signedInAccount : .email(email)
+        let recipient: PasswordResetRecipient = isSignedIn ? .signedInAccount : .email(SignUpRules.accountEmail(email))
         run { [client] in try await client.requestCode(for: recipient) } finish: { model, result in
             model.isSending = false
             switch result {

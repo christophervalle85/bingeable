@@ -893,7 +893,7 @@ final class SessionManager: ObservableObject {
         guard case let .change(typed) = purpose else {
             return try await requestEmailCode(for: purpose, replacing: nil, using: service)
         }
-        guard let address = Self.newAddress(typed) else { throw EmailConfirmationError.invalidEmail }
+        guard let address = SignUpRules.convertedEmail(typed) else { throw EmailConfirmationError.invalidEmail }
         guard !needsPassword(for: .sendCode) else { throw EmailConfirmationError.signInAgain }
         return try await requestEmailCode(for: .change(to: address), replacing: nil, using: service)
     }
@@ -1210,13 +1210,6 @@ final class SessionManager: ObservableObject {
             do { try await sleep(left) } catch { return }
             self?.forgetExpiredPassword()
         }
-    }
-
-    /// The address as the server writes it. Nil if it isn't one.
-    private static func newAddress(_ typed: String) -> String? {
-        let email = SignUpRules.normalizedEmail(typed).lowercased()
-        guard let domain = SignUpRules.emailDomain(email), let name = EmailDomainChecker.asciiName(domain) else { return nil }
-        return email.dropLast(domain.count) + name
     }
 
     private func tokenForEmailRequest() async throws -> (uid: String, token: String) {
@@ -1879,11 +1872,11 @@ final class SessionManager: ObservableObject {
     }
 
     private func validateEmail(_ input: String) throws -> String {
-        let normalized = input.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard normalized.contains("@"), normalized.contains(".") else {
+        let email = SignUpRules.accountEmail(input)
+        guard email.contains("@"), email.contains(".") else {
             throw AuthError.invalidEmail
         }
-        return normalized
+        return email
     }
 
     func mapAuthError(_ error: Error) -> AuthError {

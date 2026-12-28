@@ -315,7 +315,7 @@ final class EmailConfirmationModel: Identifiable {
         showsFieldErrors = true
         if asksForPassword, password.isEmpty { return .password }
         if address.emailProblem != nil { return .email }
-        if SignUpRules.normalizedEmail(address.email).lowercased() == accountAddress.lowercased() {
+        if SignUpRules.accountEmail(address.email) == SignUpRules.accountEmail(accountAddress) {
             refuseEmail(EmailConfirmationError.invalidEmail.localizedDescription)
             return .email
         }

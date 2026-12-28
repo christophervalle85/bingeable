@@ -24,6 +24,21 @@ struct PasswordResetModelTests {
         #expect(fixture.model.resendSeconds == 60)
     }
 
+    @Test("An international domain is asked for in the form accounts have, and shown as typed")
+    func internationalDomain() async {
+        let fixture = Fixture(email: "Me@b\u{FC}cher.de")
+        await fixture.sendCode()
+        #expect(fixture.client.calls == ["request me@xn--bcher-kva.de"])
+        #expect(fixture.model.email == "Me@b\u{FC}cher.de")
+
+        fixture.type("12345678")
+        await fixture.settle()
+        fixture.enter("late night tv 1", "late night tv 1")
+        await fixture.settle()
+        #expect(fixture.model.outcome == .signedIn)
+        #expect(fixture.auth.signInEmails == ["me@xn--bcher-kva.de"])
+    }
+
     @Test("A malformed address is refused before anything is sent", arguments: ["", "viewer", "viewer@example"])
     func malformedEmail(email: String) {
         let fixture = Fixture(email: email)
