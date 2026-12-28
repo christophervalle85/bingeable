@@ -1,13 +1,15 @@
 import SwiftUI
 
-/// The Account rows in Settings. Signed in: the account's email, Reset password, Sign out and
-/// Delete account.
+/// The Account rows in Settings. Signed in: the account's email, which opens confirming or changing
+/// it, Reset password, Sign out and Delete account.
 /// A guest gets a single Sign in row.
 struct SettingsAccountSection: View {
     /// Slides Settings away, then runs the action once the page is gone.
     let closeThen: (@escaping () -> Void) -> Void
     /// Removes Settings at once, for when the screen behind it is about to be replaced.
     let closeNow: () -> Void
+    /// Opens the page about the account's email.
+    let openEmail: () -> Void
     /// Opens the reset page for the account's own address.
     let resetPassword: (_ email: String) -> Void
     let deletion: AccountDeletionModel
@@ -16,7 +18,6 @@ struct SettingsAccountSection: View {
 
     @EnvironmentObject private var sessionManager: SessionManager
     @EnvironmentObject private var authRouter: AuthRouter
-    @Environment(\.dynamicTypeSize) private var typeSize
 
     @State private var confirmingSignOut = false
     @State private var isSigningOut = false
@@ -41,22 +42,15 @@ struct SettingsAccountSection: View {
     // MARK: Signed in
 
     private func emailRow(_ email: String) -> some View {
-        HStack(spacing: 12) {
-            if !typeSize.isAccessibilitySize {
-                Image(systemName: "envelope")
-                    .foregroundStyle(WatchGuide.muted)
-                    .frame(width: 26)
-            }
-            Text(verbatim: email)
-                .font(.body)
-                .lineLimit(typeSize.isAccessibilitySize ? nil : 1)
-                .truncationMode(.middle)
-                .minimumScaleFactor(0.85)
-                .frame(maxWidth: .infinity, alignment: .leading)
+        let isUnconfirmed = sessionManager.accountEmail?.isConfirmed == false
+        return Button(action: openEmail) {
+            SettingsRow(
+                title: email, icon: "envelope", value: isUnconfirmed ? "Not confirmed" : nil, isAddress: true
+            )
         }
-        .padding(.vertical, 17)
-        .accessibilityElement(children: .ignore)
         .accessibilityLabel(Text(verbatim: "Signed in as \(email)"))
+        .accessibilityValue(Text(verbatim: isUnconfirmed ? "Not confirmed" : ""))
+        .accessibilityHint(Text(verbatim: isUnconfirmed ? "Confirms or fixes your email." : "Changes your email."))
         .accessibilityIdentifier("settings-account-email")
     }
 

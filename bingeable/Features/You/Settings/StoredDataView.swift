@@ -28,6 +28,8 @@ struct StoredDataView: View {
                     "The shows you saved and the shelf each one is on"
                 ])
                 paragraph("Your password is handled by Firebase Authentication, and the app doesn\u{2019}t keep it. When you reset it, the new password passes through Bingeable\u{2019}s server, which doesn\u{2019}t keep it either.")
+                paragraph("When you confirm or change your email, Bingeable\u{2019}s servers keep a record of the code for about a day: your account ID, scrambled copies of the code and the addresses involved, and when you asked for it.")
+                paragraph("A scrambled record of an address that got a code stays for up to 30 days, even if you delete your account. It limits how many of these emails one address can get.")
 
                 heading("On this device")
                 items([
@@ -36,7 +38,9 @@ struct StoredDataView: View {
                     "A copy of your profile and photo, when you\u{2019}re signed in",
                     "Show details and artwork you\u{2019}ve already loaded, so pages open faster",
                     "Which shows you opened in the last 8 days, so your Library can list what\u{2019}s new",
-                    "Suggestions based on the last show you saved"
+                    "Suggestions based on the last show you saved",
+                    "When you tapped \u{201C}Not now\u{201D} on the card that asks you to confirm your email, with your account ID",
+                    "After you ask for a password reset link: a scrambled copy of the address for up to 30 days, and once you sign in, your account ID for up to 30 more"
                 ] + (seasonAlerts.isAvailable
                     ? ["The season alerts that arrived in the last week, and a random key that stands for this device"] : []))
                 paragraph("If saved shows can\u{2019}t be opened, they may stay in a file on this device that Bingeable no longer opens. That file is deleted when you delete the app, or when an account that\u{2019}s signed in on this device is deleted, here or on another device.")
@@ -47,7 +51,7 @@ struct StoredDataView: View {
                 if seasonAlerts.isAvailable { seasonAlertsPart }
 
                 heading("If you delete your account")
-                paragraph("You can delete your account in Settings, under Account. That removes your account and everything listed under \u{201C}With your account\u{201D} from Bingeable\u{2019}s servers, right away and for good. Bingeable\u{2019}s servers keep the old account ID and the time it was deleted for about a day. This stops a device that\u{2019}s still signed in from saving to the deleted account.")
+                paragraph("You can delete your account in Settings, under Account. That removes your account and everything listed under \u{201C}With your account\u{201D} from Bingeable\u{2019}s servers, right away and for good. Bingeable\u{2019}s servers keep the old account ID and the time it was deleted for about a day. This stops a device that\u{2019}s still signed in from saving to the deleted account. If the account\u{2019}s address got a code for confirming or changing an email, the scrambled record of it stays for up to 30 days.")
                 paragraph("On this device, the account\u{2019}s saved shows, profile and photo are removed too. The last cached copies are cleared the next time you open the app. The shows you recently opened from Search stay on the device until you clear them in Search, and so does your region.")
                 paragraph("If this device has a library that Bingeable couldn\u{2019}t open, deleting your account deletes that too, along with any shows in it from before you had an account. The app tells you before you delete. If the device was only too full to open it, or you deleted the account on another device, the library stays, and the account\u{2019}s shows are removed as soon as it opens.")
                 paragraph("If a deletion stops partway, the app says \u{201C}Deletion didn\u{2019}t finish\u{201D} and lets you try again. If it still hasn\u{2019}t finished two hours after your last try, your account opens again once you\u{2019}re online, with whatever is left, and a short message says so. You can then delete it again in Settings.")

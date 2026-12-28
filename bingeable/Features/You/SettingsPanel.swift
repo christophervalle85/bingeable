@@ -70,6 +70,9 @@ private struct SettingsPanel: View {
     @State private var webPage: SafariView.Page?
     /// The password reset in progress. Kept here because the rows change with the account.
     @State private var passwordReset: PasswordResetModel?
+    /// Confirming or changing the email, kept here for the same reason.
+    @State private var emailPage: EmailConfirmationModel?
+    @State private var emailResult: EmailConfirmationModel.Outcome?
     @State private var passwordChanged = false
     @State private var deletion = AccountDeletionModel()
     /// Shown under Contact support when no mail app could take the message.
@@ -119,6 +122,7 @@ private struct SettingsPanel: View {
                             close()
                         }
                     }
+                    .emailConfirmationPage($emailPage) { emailResult = $0 }
             }
             .background {
                 WatchGuide.paper
@@ -134,9 +138,15 @@ private struct SettingsPanel: View {
                             text: "Password changed. You\u{2019}re still signed in.", identifier: "settings-password-changed"
                         ) { passwordChanged = false }
                             .transition(.dropIn(reduceMotion: reduceMotion))
+                    } else if let emailResult {
+                        DropInNotice(text: emailResult.message, identifier: "settings-email-result", isImportant: false) {
+                            self.emailResult = nil
+                        }
+                        .transition(.dropIn(reduceMotion: reduceMotion))
                     }
                 }
                 .animation(.easeOut(duration: 0.25), value: passwordChanged)
+                .animation(.easeOut(duration: 0.25), value: emailResult)
             }
             .offset(x: reduceMotion ? 0 : (isShown ? drag.offset : -(width + 24)))
             .opacity(reduceMotion && !isShown ? 0 : 1)
@@ -146,11 +156,13 @@ private struct SettingsPanel: View {
         }
         .tint(WatchGuide.green)
         .onAppear(perform: animateIn)
+        // The email may have been confirmed on another device meanwhile.
+        .task { await sessionManager.refreshAccountEmail() }
         // Makes way for what a tapped alert opens, once nothing is open over it, no password is
-        // being reset and no account is being deleted.
+        // being reset, no email is being confirmed or changed and no account is being deleted.
         .task(id: seasonAlerts.tap) {
             while seasonAlerts.tap != nil {
-                if PresentedScreens.count == 1, passwordReset == nil, !deletion.isDeleting { return close() }
+                if PresentedScreens.count == 1, isAccountPageClosed, !deletion.isDeleting { return close() }
                 guard (try? await Task.sleep(for: .milliseconds(300))) != nil else { return }
             }
         }
@@ -160,10 +172,22 @@ private struct SettingsPanel: View {
         }
     }
 
-    private var isListOnTop: Bool { path.isEmpty && passwordReset == nil }
+    /// Whether no password is being reset and no email is being confirmed or changed.
+    private var isAccountPageClosed: Bool { passwordReset == nil && emailPage == nil }
+    private var isListOnTop: Bool { path.isEmpty && isAccountPageClosed }
+
+    private func openEmail() {
+        passwordChanged = false
+        emailResult = nil
+        emailPage = EmailConfirmationModel(
+            entry: .account, client: appContainer.emailConfirmationClient, domains: appContainer.emailDomainChecker,
+            session: sessionManager
+        )
+    }
 
     private func resetPassword(email: String) {
         passwordChanged = false
+        emailResult = nil
         passwordReset = PasswordResetModel(
             entry: .account(email: email), client: appContainer.passwordResetClient, session: sessionManager
         )
@@ -196,7 +220,7 @@ private struct SettingsPanel: View {
                     }
                     SettingsAccountSection(
                         closeThen: { animateOut(then: $0) }, closeNow: close,
-                        resetPassword: resetPassword,
+                        openEmail: openEmail, resetPassword: resetPassword,
                         deletion: deletion, deleteAccount: deleteAccount
                     )
                     if seasonAlerts.isAvailable { SeasonAlertsSection() }
@@ -395,7 +419,7 @@ private struct SettingsPanel: View {
 
     /// Closes the page, then runs `action` once it has been removed.
     private func animateOut(then action: @escaping () -> Void) {
-        guard !isClosing, passwordReset == nil, !deletion.isDeleting else { return }
+        guard !isClosing, isAccountPageClosed, !deletion.isDeleting else { return }
         isClosing = true
         let animation: Animation = reduceMotion
             ? .easeIn(duration: 0.2)
